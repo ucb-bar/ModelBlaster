@@ -152,9 +152,35 @@ static inline void mb_lc_rq_vec(const int32_t *src, int8_t *dst,
 /* Replicated per-channel tables: rep[i] = tab[c0 + i % P], i < L. */
 enum { MB_LC_REP = 256 };
 
-/* Requantize one drained tile into NHWC output (pixel stride x->out_ps,
- * nearest upsample x->up written in the store addressing). */
-static void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
+/* Strided byte scatter of n pixels of P bytes (src contiguous) to dst with pixel
+ * stride `ds`, using the widest element (8/4/2/1 B) that divides P, ds and both
+ * base addresses (misaligned vector element accesses fault). */
+static void mb_lc_scatter(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n)
+{
+    const size_t g = P | ds | (size_t)(uintptr_t)dst | (size_t)(uintptr_t)src;
+#define MB_LC_SC(EW, VT, LD, ST, SV)                                              \
+    for (size_t j = 0; j < P / EW; j++)                                          \
+        for (size_t p = 0; p < n; ) {                                            \
+            size_t vl = SV(n - p);                                               \
+            VT v = LD((const void *)(src + p * P + j * EW), (ptrdiff_t)P, vl);   \
+            ST((void *)(dst + p * ds + j * EW), (ptrdiff_t)ds, v, vl);           \
+            p += vl;                                                             \
+        }
+    if (g % 8 == 0)      { MB_LC_SC(8, vuint64m8_t, __riscv_vlse64_v_u64m8, __riscv_vsse64_v_u64m8, __riscv_vsetvl_e64m8) }
+    else if (g % 4 == 0) { MB_LC_SC(4, vuint32m8_t, __riscv_vlse32_v_u32m8, __riscv_vsse32_v_u32m8, __riscv_vsetvl_e32m8) }
+    else if (g % 2 == 0) { MB_LC_SC(2, vuint16m8_t, __riscv_vlse16_v_u16m8, __riscv_vsse16_v_u16m8, __riscv_vsetvl_e16m8) }
+    else                 { MB_LC_SC(1, vuint8m8_t, __riscv_vlse8_v_u8m8, __riscv_vsse8_v_u8m8, __riscv_vsetvl_e8m8) }
+#undef MB_LC_SC
+}
+
+static int8_t mb_lc_tmp[16384] __attribute__((aligned(64)));
+
+/* Requantize rows [r0, r1) of one drained tile into NHWC output (pixel stride
+ * x->out_ps, nearest upsample x->up in the store addressing). The int32 drain
+ * row (pocols pixels x P channels, contiguous) is requantized as ONE flat run
+ * against replicated per-channel tables, then either stored directly (dense
+ * output) or scattered with strided stores. */
+static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0, int r1,
         int8_t *output, int OW, int OC,
         const int32_t *mult, const int32_t *shift,
         int32_t *rep_m, int32_t *rep_s, uint16_t *rep_s16, const uint16_t *sh16, int *rep_key,
@@ -163,11 +189,12 @@ static void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
     const int P = t->pochs_;
     const int up = x->up, ops = x->out_ps;
     const size_t OWu = (size_t)OW * up;
-    if (up == 1 && P == OC && ops == OC && P <= MB_LC_REP / 2) {
-        /* Flat runs: a row of k pixels is k*P contiguous int32 in the drain
-         * (stride P) and k*P contiguous output bytes. */
-        const int ppv = MB_LC_REP / P;
-        const int L = ppv * P;
+    const int dense = (up == 1 && P == OC && ops == OC);
+    const size_t n_row = (size_t)t->pocols_ * P;
+    const int flat = P <= MB_LC_REP / 2 && n_row <= sizeof(mb_lc_tmp);
+    int L = 0;
+    if (flat) {
+        L = (MB_LC_REP / P) * P;
         if (*rep_key != t->poch * 4096 + P) {
             for (int i = 0; i < L; i++) {
                 rep_m[i] = mult[t->poch + i % P];
@@ -176,45 +203,52 @@ static void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
             }
             *rep_key = t->poch * 4096 + P;
         }
-        for (int r = 0; r < t->porows_; r++) {
-            const acc_t *src = drain + (size_t)r * t->pocols_ * P;
-            int8_t *dst = output + ((size_t)(t->porow + r) * OW + t->pocol) * OC + t->poch;
-            size_t n = (size_t)t->pocols_ * P;
+    }
+    for (int r = r0; r < r1; r++) {
+        const acc_t *src = drain + (size_t)r * n_row;
+        const size_t oh = (size_t)(t->porow + r);
+        int8_t *row_dst = output + ((oh * up) * OWu + (size_t)t->pocol * up) * ops + t->poch;
+        int8_t *rq_dst = dense ? row_dst : mb_lc_tmp;
+        if (flat) {
+            size_t n = n_row; const acc_t *s2 = src; int8_t *d2 = rq_dst;
             while (n > 0) {
                 size_t c = n < (size_t)L ? n : (size_t)L;
-                mb_lc_rq_vec(src, dst, rep_m, rep_s, rep_s16, off, lo, hi, c, x);
-                src += c; dst += c; n -= c;
+                mb_lc_rq_vec(s2, d2, rep_m, rep_s, rep_s16, off, lo, hi, c, x);
+                s2 += c; d2 += c; n -= c;
             }
-        }
-        return;
-    }
-    /* Per pixel: requantize its P channels once into a small buffer, then
-     * store the bytes up*up times. */
-    int8_t pix[1024];
-    for (int r = 0; r < t->porows_; r++)
-        for (int p = 0; p < t->pocols_; p++) {
-            const acc_t *src = drain + ((size_t)r * t->pocols_ + p) * P;
-            const size_t oh = (size_t)(t->porow + r), ow = (size_t)(t->pocol + p);
-            int8_t *d0 = output + ((oh * up) * OWu + ow * up) * ops + t->poch;
-            if (up == 1 && P <= 1024) {
-                mb_lc_rq_vec(src, d0, mult + t->poch, shift + t->poch, sh16 + t->poch, off, lo, hi, (size_t)P, x);
-                continue;
-            }
-            for (int c0 = 0; c0 < P; c0 += 1024) {
-                const int cn = P - c0 < 1024 ? P - c0 : 1024;
-                mb_lc_rq_vec(src + c0, pix, mult + t->poch + c0, shift + t->poch + c0,
-                             sh16 + t->poch + c0, off, lo, hi, (size_t)cn, x);
+            if (dense) continue;
+            for (int dy = 0; dy < up; dy++)
+                for (int dx = 0; dx < up; dx++)
+                    mb_lc_scatter(row_dst + ((size_t)dy * OWu + dx) * ops, (size_t)up * ops,
+                                  mb_lc_tmp, (size_t)P, (size_t)t->pocols_);
+        } else {
+            /* wide channel blocks: per pixel (P > 128 or a very long row) */
+            for (int p = 0; p < t->pocols_; p++) {
+                int8_t *pix = mb_lc_tmp;
+                mb_lc_rq_vec(src + (size_t)p * P, pix, mult + t->poch, shift + t->poch,
+                             sh16 + t->poch, off, lo, hi, (size_t)P, x);
                 for (int dy = 0; dy < up; dy++)
                     for (int dx = 0; dx < up; dx++) {
-                        int8_t *d = d0 + ((size_t)dy * OWu + dx) * ops + c0;
-                        for (size_t i = 0; i < (size_t)cn; ) {
-                            size_t vl = __riscv_vsetvl_e8m8((size_t)cn - i);
+                        int8_t *d = row_dst + (((size_t)dy * OWu) + (size_t)p * up + dx) * ops;
+                        for (size_t i = 0; i < (size_t)P; ) {
+                            size_t vl = __riscv_vsetvl_e8m8((size_t)P - i);
                             __riscv_vse8_v_i8m8(d + i, __riscv_vle8_v_i8m8(pix + i, vl), vl);
                             i += vl;
                         }
                     }
             }
         }
+    }
+}
+
+static inline void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
+        int8_t *output, int OW, int OC,
+        const int32_t *mult, const int32_t *shift,
+        int32_t *rep_m, int32_t *rep_s, uint16_t *rep_s16, const uint16_t *sh16, int *rep_key,
+        int off, int lo, int hi, const mb_lc_x_t *x)
+{
+    mb_lc_requant_rows(drain, t, 0, t->porows_, output, OW, OC, mult, shift,
+                       rep_m, rep_s, rep_s16, sh16, rep_key, off, lo, hi, x);
 }
 
 /* ---------------------------------------------------------------------------
@@ -364,7 +398,8 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
     static uint16_t rep_s16[MB_LC_REP];
     int rep_key = -1;
 
-#define MB_MM_ISSUE(I0IDX, DRAIN) do {                                                  \
+#define MB_MM_ISSUE(I0IDX, DRAIN, NL, AFTER) do {                                \
+        int _l = 0;                                                  \
         const size_t _i0 = (I0IDX);                                                     \
         const size_t _I = _i0 < I0 - 1 ? tile_I : (I_pad / DIM) - _i0 * tile_I;         \
         const size_t _rows = _I * DIM;                                                  \
@@ -389,20 +424,38 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
                     _I, _J, _K, _pad_I, _pad_J, _pad_K,                                 \
                     (size_t)IC, (size_t)OC, (size_t)OC, (size_t)OC,                     \
                     false, false, true, false, no_bias, true, NO_ACTIVATION, 0, 0);     \
+                AFTER; _l++;                                                            \
               }                                                                         \
         }                                                                               \
     } while (0)
 
-    MB_MM_ISSUE(0, mb_mm_drain[0]);
+    /* Pipeline: the loop_ws commands of row tile i0+1 are issued one at a time,
+     * and between them RVV requantizes a slice of row tile i0 (a loop_ws
+     * command blocks the CPU while Gemmini's two loop slots are busy, so
+     * interleaving is what lets the requant overlap the compute). */
+    const int nloops = (int)(J0 * KH * K0);
+    MB_MM_ISSUE(0, mb_mm_drain[0], nloops, (void)0);
     for (size_t i0 = 0; i0 < I0; i0++) {
         gemmini_fence();
-        if (i0 + 1 < I0) MB_MM_ISSUE(i0 + 1, mb_mm_drain[(i0 + 1) & 1]);
         const size_t row0 = i0 * tile_I * DIM;
         size_t rows = tile_I * DIM;
         if (row0 + rows > I_all) rows = I_all - row0;
-        mb_mm_requant(mb_mm_drain[i0 & 1], (int)row0, (int)rows, Wp, OW, OC, output,
-                      mult, shift, sh16, rep_m, rep_s, rep_s16, &rep_key,
-                      output_offset, lo, hi, x);
+        int done = 0;
+#define MB_MM_SLICE(L) do {                                                       \
+            int _upto = (int)((rows * (size_t)((L) + 1)) / (size_t)nloops);      \
+            if (_upto > done) {                                                  \
+                mb_mm_requant(mb_mm_drain[i0 & 1] + (size_t)done * OC, (int)row0 + done, \
+                    _upto - done, Wp, OW, OC, output, mult, shift, sh16,         \
+                    rep_m, rep_s, rep_s16, &rep_key, output_offset, lo, hi, x);  \
+                done = _upto;                                                    \
+            }                                                                    \
+        } while (0)
+        if (i0 + 1 < I0) MB_MM_ISSUE(i0 + 1, mb_mm_drain[(i0 + 1) & 1], nloops, MB_MM_SLICE(_l));
+        if (done < (int)rows)
+            mb_mm_requant(mb_mm_drain[i0 & 1] + (size_t)done * OC, (int)row0 + done,
+                          (int)rows - done, Wp, OW, OC, output, mult, shift, sh16,
+                          rep_m, rep_s, rep_s16, &rep_key, output_offset, lo, hi, x);
+#undef MB_MM_SLICE
     }
     gemmini_fence();
 #undef MB_MM_ISSUE
@@ -532,7 +585,7 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
     } while (0)
 
     /* Issue every k-tile loop of one output tile group, then the raw drain. */
-#define MB_LC_ISSUE(T, DRAIN) do {                                              \
+#define MB_LC_ISSUE_LOOPS(T, HALF) do {                                              \
         const int porow_ = (T).porow, pocol_ = (T).pocol, poch_ = (T).poch;     \
         const int orow = porow_, ocol = pocol_;                                 \
         gemmini_extended_config_st(0, NO_ACTIVATION, ACC_SCALE_IDENTITY);      \
@@ -573,26 +626,29 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
                   false, false, false, false, false,                            \
                   no_bias, true, false, false, false, a_spad_id, b_spad_id);    \
               if (last) {                                                       \
-                const uint32_t half = mb_lc_c_row;                              \
+                (HALF) = mb_lc_c_row;                                           \
                 mb_lc_c_row = (mb_lc_c_row + ACC_ROWS / 2) % ACC_ROWS;          \
-                gemmini_extended_config_st((size_t)pochs_ * sizeof(acc_t),      \
-                                           NO_ACTIVATION, ACC_SCALE_IDENTITY);  \
-                const int area = porows_ * pocols_;                             \
-                for (int och = 0; och < pochs_; och += DIM) {                   \
-                  const int J = pochs_ - och > DIM ? DIM : pochs_ - och;        \
-                  for (int orr = 0; orr < porows_; orr++)                       \
-                    for (int occ = 0; occ < pocols_; occ += DIM) {              \
-                      const int I = pocols_ - occ > DIM ? DIM : pocols_ - occ;  \
-                      const uint32_t row = half + (uint32_t)((och / DIM) * area \
-                                         + orr * pocols_ + occ);                \
-                      const uint32_t la = (1u << 31) | (1u << 29) | row;        \
-                      gemmini_extended_mvout((DRAIN) + ((size_t)orr * pocols_ + occ) * pochs_ + och, \
-                                             la, J, I);                         \
-                    }                                                           \
-                }                                                               \
               }                                                                 \
             }                                                                   \
           }                                                                     \
+        }                                                                       \
+    } while (0)
+#define MB_LC_ISSUE_MVOUT(T, DRAIN, HALF) do {                                  \
+        const int porows_ = (T).porows_, pocols_ = (T).pocols_, pochs_ = (T).pochs_; \
+        gemmini_extended_config_st((size_t)pochs_ * sizeof(acc_t),              \
+                                   NO_ACTIVATION, ACC_SCALE_IDENTITY);          \
+        const int area = porows_ * pocols_;                                     \
+        for (int och = 0; och < pochs_; och += DIM) {                           \
+          const int J = pochs_ - och > DIM ? DIM : pochs_ - och;                \
+          for (int orr = 0; orr < porows_; orr++)                               \
+            for (int occ = 0; occ < pocols_; occ += DIM) {                      \
+              const int I = pocols_ - occ > DIM ? DIM : pocols_ - occ;          \
+              const uint32_t row = (HALF) + (uint32_t)((och / DIM) * area       \
+                                 + orr * pocols_ + occ);                        \
+              const uint32_t la = (1u << 31) | (1u << 29) | row;                \
+              gemmini_extended_mvout((DRAIN) + ((size_t)orr * pocols_ + occ) * pochs_ + och, \
+                                     la, J, I);                                 \
+            }                                                                   \
         }                                                                       \
     } while (0)
 
@@ -602,17 +658,26 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
 #else
 #define MB_LC_T(V, STMT) do { STMT; } while (0)
 #endif
+    /* Pipeline: Gemmini runs group g+1's loop while RVV requantizes group g.
+     * The raw mvouts of a group must follow its loop in the command stream and
+     * block the CPU until that loop has been unrolled, so they are issued
+     * AFTER the overlapped requant. */
+    uint32_t halves[2] = {0, 0};
     MB_LC_TILE_OF(0, tiles[0]);
-    MB_LC_T(_ti, MB_LC_ISSUE(tiles[0], mb_lc_drain[0]));
+    MB_LC_T(_ti, MB_LC_ISSUE_LOOPS(tiles[0], halves[0]));
+    MB_LC_T(_ti, MB_LC_ISSUE_MVOUT(tiles[0], mb_lc_drain[0], halves[0]));
     for (int g = 0; g < ngroups; g++) {
         MB_LC_T(_tw, gemmini_fence());
+        const int nx = (g + 1) & 1;
         if (g + 1 < ngroups) {
-            MB_LC_TILE_OF(g + 1, tiles[(g + 1) & 1]);
-            MB_LC_T(_ti, MB_LC_ISSUE(tiles[(g + 1) & 1], mb_lc_drain[(g + 1) & 1]));
+            MB_LC_TILE_OF(g + 1, tiles[nx]);
+            MB_LC_T(_ti, MB_LC_ISSUE_LOOPS(tiles[nx], halves[nx]));
         }
         MB_LC_T(_tr, mb_lc_requant_tile(mb_lc_drain[g & 1], &tiles[g & 1], output, OW, OC,
             output_multiplier, output_shift, rep_m, rep_s, rep_s16, sh16, &rep_key,
             output_offset, activation_min, activation_max, x));
+        if (g + 1 < ngroups)
+            MB_LC_T(_ti, MB_LC_ISSUE_MVOUT(tiles[nx], mb_lc_drain[nx], halves[nx]));
     }
     MB_LC_T(_tw, gemmini_fence());
 #ifdef MB_LC_PROF
@@ -622,7 +687,8 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
 #endif
 #undef MB_LC_T
 #undef MB_LC_TILE_OF
-#undef MB_LC_ISSUE
+#undef MB_LC_ISSUE_LOOPS
+#undef MB_LC_ISSUE_MVOUT
 }
 
 #endif /* MB_LOOPCONV_IMPL_H */

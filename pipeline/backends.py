@@ -623,7 +623,12 @@ GEMMINI_RVV = Backend(
     kernel_cflags=tuple(
         "-march=rv64imafdcv" if f == "-march=rv64imafdc" else f
         for f in GEMMINI.kernel_cflags
-    ) + ("-isystem<repo_root>/kernels/rvv", "-isystem<repo_root>/kernels/gemmini_rvv"),
+    ) + ("-isystem<repo_root>/kernels/rvv", "-isystem<repo_root>/kernels/gemmini_rvv",
+         # One vsetvli per vector instruction: GCC's default vsetvl fusion runs
+         # unit-stride loads/stores under a vtype whose SEW != EEW (legal RVV,
+         # e.g. vle16 under e32m8), which this Saturn build's history treats as a
+         # spike-invisible hazard (rvv_conv2d_s8_rvv_vsmul_vnclip.c noipa note).
+         "--param=vsetvl-strategy=simple"),
     kernel_includes=GEMMINI.kernel_includes + ("<riscv_vector.h>",),
     prj_conf_overlay="gemmini_q31.conf",
     curated_aliases=("gemmini",),
