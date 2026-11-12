@@ -18,6 +18,7 @@
 #define __riscv_vsmul_vv_i32m4(a, b, rm, vl) __riscv_vsmul_vv_i32m4(a, b, vl)
 #define __riscv_vssra_vv_i32m4(a, b, rm, vl) __riscv_vssra_vv_i32m4(a, b, vl)
 #define __riscv_vsmul_vx_i32m8(a, b, rm, vl) __riscv_vsmul_vx_i32m8(a, b, vl)
+#define __riscv_vnclip_wv_i16m4(a, b, rm, vl) __riscv_vnclip_wv_i16m4(a, b, vl)
 #define __riscv_vssra_vx_i32m8(a, b, rm, vl) __riscv_vssra_vx_i32m8(a, b, vl)
 #ifndef __RISCV_VXRM_RNU
 #define __RISCV_VXRM_RNU 0
@@ -30,6 +31,11 @@
 #define MB_LC_DRAIN_ELEMS ((ACC_ROWS / 2) * DIM)   /* one acc half, int32 */
 #endif
 
+#ifdef MB_LC_PROF
+#include <zephyr/sys/printk.h>
+static inline unsigned long mb_lc_rdcycle(void)
+{ unsigned long c; __asm__ volatile("rdcycle %0" : "=r"(c)); return c; }
+#endif
 static uint32_t mb_lc_c_row = 0;                    /* mirrors ex_c_addr_start */
 static elem_t mb_lc_sink[8192] __attribute__((aligned(64)));
 static acc_t mb_lc_drain[2][MB_LC_DRAIN_ELEMS] __attribute__((aligned(64)));
@@ -100,29 +106,46 @@ static void mb_lc_conv_scalar_nhwc(const int8_t *input, const int8_t *weight,
 
 /* Requantize n int32 lanes with per-lane multiplier/shift vectors (RNU). */
 static inline void mb_lc_rq_vec(const int32_t *src, int8_t *dst,
-        const int32_t *m, const int32_t *sh, int off, int lo, int hi, size_t n,
-        const mb_lc_x_t *x)
+        const int32_t *m, const int32_t *sh, const uint16_t *sh16,
+        int off, int lo, int hi, size_t n, const mb_lc_x_t *x)
 {
-    while (n > 0) {
-        size_t vl = __riscv_vsetvl_e32m8(n);
-        vint32m8_t a  = __riscv_vle32_v_i32m8(src, vl);
-        vint32m8_t vm = __riscv_vle32_v_i32m8(m, vl);
-        vuint32m8_t vs = __riscv_vle32_v_u32m8((const uint32_t *)sh, vl);
-        a = __riscv_vsmul_vv_i32m8(a, vm, __RISCV_VXRM_RNU, vl);
-        a = __riscv_vssra_vv_i32m8(a, vs, __RISCV_VXRM_RNU, vl);
-        a = __riscv_vadd_vx_i32m8(a, off, vl);
-        a = __riscv_vmax_vx_i32m8(a, lo, vl);
-        a = __riscv_vmin_vx_i32m8(a, hi, vl);
-        if (x->rq2) {   /* exact integer replacement of cat's per-input requant */
+    if (x->rq2) {   /* fused cat requant: second (exact integer) requant, all at e32 */
+        while (n > 0) {
+            size_t vl = __riscv_vsetvl_e32m8(n);
+            vint32m8_t a  = __riscv_vle32_v_i32m8(src, vl);
+            vint32m8_t vm = __riscv_vle32_v_i32m8(m, vl);
+            vuint32m8_t vs = __riscv_vle32_v_u32m8((const uint32_t *)sh, vl);
+            a = __riscv_vsmul_vv_i32m8(a, vm, __RISCV_VXRM_RNU, vl);
+            a = __riscv_vssra_vv_i32m8(a, vs, __RISCV_VXRM_RNU, vl);
+            a = __riscv_vadd_vx_i32m8(a, off, vl);
+            a = __riscv_vmax_vx_i32m8(a, lo, vl);
+            a = __riscv_vmin_vx_i32m8(a, hi, vl);
             a = __riscv_vsmul_vx_i32m8(a, x->m2, __RISCV_VXRM_RNU, vl);
             if (x->sh2) a = __riscv_vssra_vx_i32m8(a, (size_t)x->sh2, __RISCV_VXRM_RNU, vl);
             a = __riscv_vmax_vx_i32m8(a, x->lo2, vl);
             a = __riscv_vmin_vx_i32m8(a, x->hi2, vl);
+            vint16m4_t h = __riscv_vncvt_x_x_w_i16m4(a, vl);
+            __riscv_vse8_v_i8m2(dst, __riscv_vncvt_x_x_w_i8m2(h, vl), vl);
+            src += vl; dst += vl; m += vl; sh += vl; n -= vl;
         }
-        vint16m4_t h = __riscv_vncvt_x_x_w_i16m4(a, vl);
-        vint8m2_t  b = __riscv_vncvt_x_x_w_i8m2(h, vl);
-        __riscv_vse8_v_i8m2(dst, b, vl);
-        src += vl; dst += vl; m += vl; sh += vl; n -= vl;
+        return;
+    }
+    /* vsmul.vv (RNU) at e32, then vnclip.wv (RNU, per-lane shift) does the
+     * rounding right shift AND the saturating narrow to int16 in one op; the
+     * clamp to [lo, hi] (inside int16) then runs at e16, so the int16
+     * saturation never changes a result. 2 e32 ops instead of 5. */
+    while (n > 0) {
+        size_t vl = __riscv_vsetvl_e32m8(n);
+        vint32m8_t a  = __riscv_vle32_v_i32m8(src, vl);
+        vint32m8_t vm = __riscv_vle32_v_i32m8(m, vl);
+        a = __riscv_vsmul_vv_i32m8(a, vm, __RISCV_VXRM_RNU, vl);
+        vuint16m4_t vs = __riscv_vle16_v_u16m4(sh16, vl);
+        vint16m4_t h = __riscv_vnclip_wv_i16m4(a, vs, __RISCV_VXRM_RNU, vl);
+        if (off) h = __riscv_vadd_vx_i16m4(h, (int16_t)off, vl);
+        h = __riscv_vmax_vx_i16m4(h, (int16_t)lo, vl);
+        h = __riscv_vmin_vx_i16m4(h, (int16_t)hi, vl);
+        __riscv_vse8_v_i8m2(dst, __riscv_vncvt_x_x_w_i8m2(h, vl), vl);
+        src += vl; dst += vl; m += vl; sh16 += vl; sh += vl; n -= vl;
     }
 }
 
@@ -134,7 +157,7 @@ enum { MB_LC_REP = 256 };
 static void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
         int8_t *output, int OW, int OC,
         const int32_t *mult, const int32_t *shift,
-        int32_t *rep_m, int32_t *rep_s, int *rep_key,
+        int32_t *rep_m, int32_t *rep_s, uint16_t *rep_s16, const uint16_t *sh16, int *rep_key,
         int off, int lo, int hi, const mb_lc_x_t *x)
 {
     const int P = t->pochs_;
@@ -149,6 +172,7 @@ static void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
             for (int i = 0; i < L; i++) {
                 rep_m[i] = mult[t->poch + i % P];
                 rep_s[i] = shift[t->poch + i % P];
+                rep_s16[i] = sh16[t->poch + i % P];
             }
             *rep_key = t->poch * 4096 + P;
         }
@@ -158,7 +182,7 @@ static void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
             size_t n = (size_t)t->pocols_ * P;
             while (n > 0) {
                 size_t c = n < (size_t)L ? n : (size_t)L;
-                mb_lc_rq_vec(src, dst, rep_m, rep_s, off, lo, hi, c, x);
+                mb_lc_rq_vec(src, dst, rep_m, rep_s, rep_s16, off, lo, hi, c, x);
                 src += c; dst += c; n -= c;
             }
         }
@@ -173,13 +197,13 @@ static void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
             const size_t oh = (size_t)(t->porow + r), ow = (size_t)(t->pocol + p);
             int8_t *d0 = output + ((oh * up) * OWu + ow * up) * ops + t->poch;
             if (up == 1 && P <= 1024) {
-                mb_lc_rq_vec(src, d0, mult + t->poch, shift + t->poch, off, lo, hi, (size_t)P, x);
+                mb_lc_rq_vec(src, d0, mult + t->poch, shift + t->poch, sh16 + t->poch, off, lo, hi, (size_t)P, x);
                 continue;
             }
             for (int c0 = 0; c0 < P; c0 += 1024) {
                 const int cn = P - c0 < 1024 ? P - c0 : 1024;
                 mb_lc_rq_vec(src + c0, pix, mult + t->poch + c0, shift + t->poch + c0,
-                             off, lo, hi, (size_t)cn, x);
+                             sh16 + t->poch + c0, off, lo, hi, (size_t)cn, x);
                 for (int dy = 0; dy < up; dy++)
                     for (int dx = 0; dx < up; dx++) {
                         int8_t *d = d0 + ((size_t)dy * OWu + dx) * ops + c0;
@@ -191,6 +215,197 @@ static void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
                     }
             }
         }
+}
+
+/* ---------------------------------------------------------------------------
+ * PATH B (stride-1 convs and 1x1): the conv as KH chained matmuls on Gemmini's
+ * hardware matmul loop (loop_ws), the A operand read STRAIGHT out of a
+ * zero-padded NHWC copy of the input by the DMA -- no im2col anywhere.
+ *
+ * For stride 1, output pixel (oh, ow) and kernel row kh need the KW*IC bytes
+ * starting at padded (oh+kh, ow): a CONTIGUOUS run in NHWC. Indexing output
+ * pixels on a "virtual" row of Wp = IW+2PW columns (q = oh*Wp + ow; the
+ * PW*2 columns ow >= OW are computed and discarded), row q of A for kernel row
+ * kh starts at pad + (q + kh*Wp)*IC with stride IC: one affine matrix, so
+ * one loop_ws per (row tile, col tile, kh, K chunk) accumulates in the
+ * accumulator (D = bias on the first, C = int32 full-width on the last), like
+ * gemmini.h's tiled_matmul_outer with its K loop split by kernel row.
+ * Shape efficiency: K = KW*IC (padded to 16 once per kh, not per IC), I =
+ * OH*Wp (all pixels, no per-row padding to 16) -- higher than loop_conv's for
+ * narrow images (OW 10/20) and odd channel counts (IC 36/72).
+ * The pad copy is RVV row copies (no gather); the drain is loop_ws's native
+ * full_C int32 mvout; requant is the same RVV integer epilogue.
+ * ------------------------------------------------------------------------ */
+#ifndef MB_MM_PAD_BYTES
+#define MB_MM_PAD_BYTES (512 * 1024)
+#endif
+#ifndef MB_MM_DRAIN_ELEMS
+#define MB_MM_DRAIN_ELEMS (64 * 1024)      /* int32, per buffer */
+#endif
+static elem_t mb_mm_pad[MB_MM_PAD_BYTES] __attribute__((aligned(64)));
+static acc_t mb_mm_drain[2][MB_MM_DRAIN_ELEMS] __attribute__((aligned(64)));
+
+static void mb_mm_copy(int8_t *d, const int8_t *s, size_t n)
+{
+    while (n) {
+        size_t vl = __riscv_vsetvl_e8m8(n);
+        __riscv_vse8_v_i8m8(d, __riscv_vle8_v_i8m8(s, vl), vl);
+        d += vl; s += vl; n -= vl;
+    }
+}
+static void mb_mm_zero(int8_t *d, size_t n)
+{
+    while (n) {
+        size_t vl = __riscv_vsetvl_e8m8(n);
+        __riscv_vse8_v_i8m8(d, __riscv_vmv_v_x_i8m8(0, vl), vl);
+        d += vl; n -= vl;
+    }
+}
+
+static int mb_mm_ok(int IC, int IH, int IW, int OC, int KH, int KW, int SH, int SW,
+                    int PH, int PW)
+{
+    if (SH != 1 || SW != 1) return 0;
+    const size_t Wp = (size_t)IW + 2 * PW;
+    const size_t padb = ((size_t)IH + 2 * PH + 1) * Wp * IC + (size_t)KW * IC;
+    if (padb > MB_MM_PAD_BYTES) return 0;
+    if ((size_t)Wp * OC > MB_MM_DRAIN_ELEMS) return 0;   /* at least one virtual row */
+    return 1;
+}
+
+/* drain rows [q0, q0+rows) of the virtual output (stride OC int32) -> NHWC out */
+static void mb_mm_requant(const acc_t *drain, int q0, int rows, int Wp, int OW, int OC,
+        int8_t *output, const int32_t *mult, const int32_t *shift, const uint16_t *sh16,
+        int32_t *rep_m, int32_t *rep_s, uint16_t *rep_s16, int *rep_key,
+        int off, int lo, int hi, const mb_lc_x_t *x)
+{
+    /* walk virtual rows segment by segment: each run of valid pixels within one
+     * output row is an mb_lc_tile_t of 1 row, so the tile requant is reused. */
+    int q = q0;
+    const int qe = q0 + rows;
+    while (q < qe) {
+        const int oh = q / Wp, ow = q % Wp;
+        int run = Wp - ow; if (run > qe - q) run = qe - q;
+        int valid = OW - ow; if (valid > run) valid = run;
+        if (valid > 0) {
+            mb_lc_tile_t t = { oh, ow, 0, 1, valid, OC };
+            mb_lc_requant_tile(drain + (size_t)(q - q0) * OC, &t, output, OW, OC, mult, shift,
+                               rep_m, rep_s, rep_s16, sh16, rep_key, off, lo, hi, x);
+        }
+        q += run;
+    }
+}
+
+static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t *bias,
+        int8_t *output, int IC, int IH, int IW, int OC, int KH, int KW, int PH, int PW,
+        int output_offset, const int32_t *mult, const int32_t *shift, const uint16_t *sh16,
+        int lo, int hi, const mb_lc_x_t *x)
+{
+    const int OH = IH + 2 * PH - KH + 1, OW = IW + 2 * PW - KW + 1;
+    const int Wp = IW + 2 * PW, Hp = IH + 2 * PH;
+    /* 1. zero-padded compact NHWC copy (row copies; borders + one slack row zeroed) */
+    const elem_t *A0;
+    if (PH == 0 && PW == 0 && KH == 1 && KW == 1 && x->in_ps == IC) {
+        A0 = input;   /* 1x1, unpadded: the input already is the A matrix */
+    } else {
+        int8_t *P = mb_mm_pad;
+        const size_t row = (size_t)Wp * IC;
+        mb_mm_zero(P, (size_t)PH * row);
+        for (int h = 0; h < IH; h++) {
+            int8_t *d = P + (size_t)(h + PH) * row;
+            if (PW) mb_mm_zero(d, (size_t)PW * IC);
+            if (x->in_ps == IC) mb_mm_copy(d + (size_t)PW * IC, input + (size_t)h * IW * IC, (size_t)IW * IC);
+            else for (int w = 0; w < IW; w++)
+                mb_mm_copy(d + (size_t)(PW + w) * IC, input + ((size_t)h * IW + w) * x->in_ps, (size_t)IC);
+            if (PW) mb_mm_zero(d + (size_t)(PW + IW) * IC, (size_t)PW * IC);
+        }
+        mb_mm_zero(P + (size_t)(PH + IH) * row, (size_t)(Hp - PH - IH + 1) * row + (size_t)KW * IC);
+        A0 = P;
+    }
+    asm volatile("fence" ::: "memory");
+
+    const size_t I_all = (size_t)OH * Wp;
+    const size_t K_kh = (size_t)KW * IC;
+    const size_t I_pad = (I_all + DIM - 1) / DIM * DIM, J_pad = ((size_t)OC + DIM - 1) / DIM * DIM;
+    const size_t K_pad = (K_kh + DIM - 1) / DIM * DIM;
+    /* tile factors: gemmini.h tiled_matmul_auto's double-buffered heuristic,
+     * with the K of ONE kernel row as dim_K. */
+    size_t tile_I = I_pad / DIM < db_max_tile_i_j ? I_pad / DIM : db_max_tile_i_j;
+    size_t tile_J = J_pad / DIM < db_max_tile_i_j ? J_pad / DIM : db_max_tile_i_j;
+    size_t tile_K = K_pad / DIM < db_max_tile_k ? K_pad / DIM : db_max_tile_k;
+    const size_t max_spad_rows = BANK_NUM * BANK_ROWS / 2, max_acc_rows = ACC_ROWS / 2;
+    for (;;) {
+        bool inc = false;
+        if (tiled_matmul_total_spad_rows(tile_I, tile_J + 1, tile_K) <= max_spad_rows &&
+            tiled_matmul_total_acc_rows(tile_I, tile_J + 1) <= max_acc_rows &&
+            (tile_J + 1) * DIM <= J_pad) { tile_J++; inc = true; }
+        if (tiled_matmul_total_spad_rows(tile_I + 1, tile_J, tile_K) <= max_spad_rows &&
+            tiled_matmul_total_acc_rows(tile_I + 1, tile_J) <= max_acc_rows &&
+            (tile_I + 1) * DIM <= I_pad) { tile_I++; inc = true; }
+        if (tiled_matmul_total_spad_rows(tile_I, tile_J, tile_K + 1) <= max_spad_rows &&
+            (tile_K + 1) * DIM <= K_pad) { tile_K++; inc = true; }
+        if (!inc) break;
+    }
+    /* the drain of one row tile must fit a drain buffer */
+    while (tile_I > 1 && tile_I * DIM * (size_t)OC > MB_MM_DRAIN_ELEMS) tile_I--;
+    const size_t I0 = (I_pad / DIM + tile_I - 1) / tile_I;
+    const size_t J0 = (J_pad / DIM + tile_J - 1) / tile_J;
+    const size_t K0 = (K_pad / DIM + tile_K - 1) / tile_K;
+    const bool no_bias = bias == NULL;
+    const void *Dbase = no_bias ? (const void *)1 : (const void *)bias;
+
+    gemmini_extended_config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, 0, 1, false, false);
+    gemmini_extended_config_st((size_t)OC * sizeof(acc_t), NO_ACTIVATION, ACC_SCALE_IDENTITY);
+    gemmini_extended3_config_ld((size_t)IC * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 0);
+    gemmini_extended3_config_ld((size_t)OC * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 1);
+    gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);   /* repeating bias */
+
+    static int32_t rep_m[MB_LC_REP], rep_s[MB_LC_REP];
+    static uint16_t rep_s16[MB_LC_REP];
+    int rep_key = -1;
+
+#define MB_MM_ISSUE(I0IDX, DRAIN) do {                                                  \
+        const size_t _i0 = (I0IDX);                                                     \
+        const size_t _I = _i0 < I0 - 1 ? tile_I : (I_pad / DIM) - _i0 * tile_I;         \
+        const size_t _rows = _I * DIM;                                                  \
+        const size_t _row0 = _i0 * tile_I * DIM;                                        \
+        const size_t _pad_I = (_row0 + _rows > I_all) ? _row0 + _rows - I_all : 0;      \
+        for (size_t j0 = 0; j0 < J0; j0++) {                                            \
+            const size_t _J = j0 < J0 - 1 ? tile_J : (J_pad / DIM) - j0 * tile_J;       \
+            const size_t _pad_J = (j0 == J0 - 1) ? J_pad - OC : 0;                      \
+            for (int kh = 0; kh < KH; kh++)                                             \
+              for (size_t k0 = 0; k0 < K0; k0++) {                                      \
+                const size_t _K = k0 < K0 - 1 ? tile_K : (K_pad / DIM) - k0 * tile_K;   \
+                const size_t _pad_K = (k0 == K0 - 1) ? K_pad - K_kh : 0;                \
+                const elem_t *a = A0 + (_row0 + (size_t)kh * Wp) * IC + k0 * tile_K * DIM; \
+                const elem_t *b = weight + ((size_t)kh * K_kh + k0 * tile_K * DIM) * OC  \
+                                  + j0 * tile_J * DIM;                                  \
+                const void *pre = (kh == 0 && k0 == 0)                                  \
+                    ? (const void *)((const int8_t *)Dbase + j0 * tile_J * DIM * sizeof(acc_t)) : NULL; \
+                void *out = (kh == KH - 1 && k0 == K0 - 1)                              \
+                    ? (void *)((DRAIN) + j0 * tile_J * DIM) : NULL;                     \
+                sp_tiled_matmul_ws(a, b, pre, out,                                      \
+                    MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, (scale_acc_t)1,           \
+                    _I, _J, _K, _pad_I, _pad_J, _pad_K,                                 \
+                    (size_t)IC, (size_t)OC, (size_t)OC, (size_t)OC,                     \
+                    false, false, true, false, no_bias, true, NO_ACTIVATION, 0, 0);     \
+              }                                                                         \
+        }                                                                               \
+    } while (0)
+
+    MB_MM_ISSUE(0, mb_mm_drain[0]);
+    for (size_t i0 = 0; i0 < I0; i0++) {
+        gemmini_fence();
+        if (i0 + 1 < I0) MB_MM_ISSUE(i0 + 1, mb_mm_drain[(i0 + 1) & 1]);
+        const size_t row0 = i0 * tile_I * DIM;
+        size_t rows = tile_I * DIM;
+        if (row0 + rows > I_all) rows = I_all - row0;
+        mb_mm_requant(mb_mm_drain[i0 & 1], (int)row0, (int)rows, Wp, OW, OC, output,
+                      mult, shift, sh16, rep_m, rep_s, rep_s16, &rep_key,
+                      output_offset, lo, hi, x);
+    }
+    gemmini_fence();
+#undef MB_MM_ISSUE
 }
 
 static void mb_lc_conv(const int8_t *input, const int8_t *weight,
@@ -208,7 +423,7 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
     int ok = (KH == KW) && (SH == SW) && (PH == PW) && PH < KH
              && input_offset == 0 && filter_offset == 0 && N == 1
              && OC <= 65535 && IC <= 65535 && x->in_ps <= 65535
-             && (x->up == 1 || x->up == 2) && x->sh2 >= 0 && x->sh2 <= 31;
+             && (x->up == 1 || x->up == 2) && x->sh2 >= 0 && x->sh2 <= 31 && OC <= 4096;
     for (int oc = 0; ok && oc < OC; oc++)
         if (output_shift[oc] < 0 || output_shift[oc] > 31) ok = 0;
     if (!ok) {
@@ -286,6 +501,20 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
     gemmini_extended3_config_ex(WEIGHT_STATIONARY, 0, 0, 0, 1, stride, false, false, false);
 
     static int32_t rep_m[MB_LC_REP], rep_s[MB_LC_REP];
+    static uint16_t rep_s16[MB_LC_REP], sh16[4096];
+    for (int oc = 0; oc < OC && oc < 4096; oc++) sh16[oc] = (uint16_t)output_shift[oc];
+#ifndef MB_LC_NO_MM
+    if (mb_mm_ok(IC, IH, IW, OC, KH, KW, SH, SW, PH, PW)) {
+#ifndef MB_UNIT_USERMODE
+        asm volatile("csrs mstatus, %0" : : "r"(0x18000) : "memory");
+#endif
+        gemmini_flush(0);
+        mb_mm_conv(input, weight, bias, output, IC, IH, IW, OC, KH, KW, PH, PW,
+                   output_offset, output_multiplier, output_shift, sh16,
+                   activation_min, activation_max, x);
+        return;
+    }
+#endif
     int rep_key = -1;
 
     const int ngroups = (int)(num_porow * num_pocol * num_poch);
@@ -367,19 +596,31 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
         }                                                                       \
     } while (0)
 
+#ifdef MB_LC_PROF
+    unsigned long _t0 = mb_lc_rdcycle(), _tw = 0, _ti = 0, _tr = 0, _a, _b;
+#define MB_LC_T(V, STMT) do { _a = mb_lc_rdcycle(); STMT; _b = mb_lc_rdcycle(); V += _b - _a; } while (0)
+#else
+#define MB_LC_T(V, STMT) do { STMT; } while (0)
+#endif
     MB_LC_TILE_OF(0, tiles[0]);
-    MB_LC_ISSUE(tiles[0], mb_lc_drain[0]);
+    MB_LC_T(_ti, MB_LC_ISSUE(tiles[0], mb_lc_drain[0]));
     for (int g = 0; g < ngroups; g++) {
-        gemmini_fence();
+        MB_LC_T(_tw, gemmini_fence());
         if (g + 1 < ngroups) {
             MB_LC_TILE_OF(g + 1, tiles[(g + 1) & 1]);
-            MB_LC_ISSUE(tiles[(g + 1) & 1], mb_lc_drain[(g + 1) & 1]);
+            MB_LC_T(_ti, MB_LC_ISSUE(tiles[(g + 1) & 1], mb_lc_drain[(g + 1) & 1]));
         }
-        mb_lc_requant_tile(mb_lc_drain[g & 1], &tiles[g & 1], output, OW, OC,
-            output_multiplier, output_shift, rep_m, rep_s, &rep_key,
-            output_offset, activation_min, activation_max, x);
+        MB_LC_T(_tr, mb_lc_requant_tile(mb_lc_drain[g & 1], &tiles[g & 1], output, OW, OC,
+            output_multiplier, output_shift, rep_m, rep_s, rep_s16, sh16, &rep_key,
+            output_offset, activation_min, activation_max, x));
     }
-    gemmini_fence();
+    MB_LC_T(_tw, gemmini_fence());
+#ifdef MB_LC_PROF
+    printk("MB_LC_PROF IC=%d IH=%d IW=%d OC=%d K=%d S=%d tile(r=%d c=%d oc=%d kr=%d kc=%d kch=%d) groups=%d total=%lu issue=%lu fence_wait=%lu requant=%lu\n",
+           IC, IH, IW, OC, KH, SH, porows, pocols, pochs, krows, kcols, kchs, ngroups,
+           mb_lc_rdcycle() - _t0, _ti, _tw, _tr);
+#endif
+#undef MB_LC_T
 #undef MB_LC_TILE_OF
 #undef MB_LC_ISSUE
 }
