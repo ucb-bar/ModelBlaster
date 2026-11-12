@@ -1,61 +1,51 @@
 /* source: curated */
 /* algorithm: rvv_pc_i16w */
 /* accuracy_class: bit_exact */
-/* origin: racing-opt (2026-11-12). PER-CHANNEL port of the production tiled-direct
- * conv (kernels/rvv/rvv_conv2d_s8_rvv_vsmul_vnclip.c, path A: OC-vectorised,
- * output-pixel register tiling 4 -> 2 -> 1, size_t-hoisted indexing, OC slab
- * blocking), with two Saturn-directed changes:
+/* origin: racing-opt (2026-11-12). Per-channel int8 conv for Saturn (RVV), NCHW
+ * activations, IHWOC weights ([IC][KH][KW][OC], weight_layout="ihwoc").
+ * (v1 of this file, a direct port of the per-tensor tiled kernel, is in git
+ * cb9b8f3.)
  *
- *  1. Per-channel requantize fully in vector registers: vsmul.vv (RNU) against
- *     the per-OC multiplier vector, vssra.vv (RNU) against the per-OC shift
- *     vector, + offset, vmax/vmin clamp, two vncvt narrows. Exactly the
- *     reference's (acc*M + 2^30) >> 31 then (x + 2^(s-1)) >> s. No mask-producing
- *     compares at SEW>=32 (Saturn byte-split VRF bug) and no .vi shifts at e64.
- *     The old per-channel kernel (`direct`) drained lanes to memory and
- *     requantised in scalar code: that is the 2.1x it lost to per-tensor.
- *  2. Weights pre-widened to int16 once per call (scratch), so the inner loop is
- *     ONE vector instruction per (tap, pixel) -- vwmacc.vx e16->e32 -- instead of
- *     vwadd + vwmacc. On Saturn D128 the int32-result multiply-accumulate retires
- *     DLEN/32 = 4 lanes per cycle, so this loop's ceiling is 4 MAC/cycle; the
- *     vwadd it removes cost another 8 lanes-per-cycle slot per weight vector.
- *
- * Weights IHWOC ([IC][KH][KW][OC], weight_layout="ihwoc", packed at codegen).
- * NCHW activations. Symmetric quant (input/filter offset must be 0, as in every
- * ModelBlaster int8 extract); a shift outside [0,31] or nonzero offsets take the
- * scalar path (same arithmetic). */
+ *  * OC-vectorised GEMM with output-pixel register tiling: each weight vector
+ *    (one tap, vl output channels) is reused by T output pixels. LMUL follows OC:
+ *    OC <= VLMAX(e32m2) (16 at VLEN 256) -> e32m2 accumulators, T = 8 pixels;
+ *    otherwise e32m4, T = 4. VLEN-agnostic (spike defaults to VLEN 128).
+ *  * Weights pre-widened to int16 once per call, so the inner loop is one
+ *    vwmacc.vx (e16 -> e32) per (tap, pixel): on Saturn D128 the int32-result
+ *    multiply-accumulate retires DLEN/32 = 4 lanes/cycle, this loop's ceiling.
+ *  * The input is copied once into a zero-padded NCHW scratch (vector copies), so
+ *    the MAC loop has no bounds checks (the zero point is 0 in every
+ *    ModelBlaster int8 extract; nonzero offsets take the scalar path).
+ *  * Per-channel requantize in vector registers: vsmul.vv (RNU) with the per-OC
+ *    multiplier, vssra.vv (RNU) with the per-OC shift = the reference's
+ *    (acc*M + 2^30) >> 31 then (x + 2^(s-1)) >> s; vmax/vmin clamp; narrows.
+ *    No mask-producing compares at SEW >= 32 and no .vi shifts at e64 (Saturn
+ *    byte-split VRF and ZextImm5 bugs). The old per-channel kernel (`direct`)
+ *    requantised in scalar code: the 2.1x it lost to per-tensor.
+ * A shift outside [0,31], nonzero offsets or an oversized layer take the scalar
+ * path (same arithmetic). */
 #include <stdint.h>
 #include <stddef.h>
 #include <riscv_vector.h>
 #if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic < 12000
-/* v0.11 intrinsics (no explicit vxrm): RNU is the vxrm reset value and is set
- * explicitly at kernel entry; drop the argument. */
 #define MB_RQ_OLD_INTRIN 1
-#define __riscv_vsmul_vv_i32m8(a, b, rm, vl) __riscv_vsmul_vv_i32m8(a, b, vl)
-#define __riscv_vssra_vv_i32m8(a, b, rm, vl) __riscv_vssra_vv_i32m8(a, b, vl)
 #define __riscv_vsmul_vv_i32m4(a, b, rm, vl) __riscv_vsmul_vv_i32m4(a, b, vl)
 #define __riscv_vssra_vv_i32m4(a, b, rm, vl) __riscv_vssra_vv_i32m4(a, b, vl)
+#define __riscv_vsmul_vv_i32m2(a, b, rm, vl) __riscv_vsmul_vv_i32m2(a, b, vl)
+#define __riscv_vssra_vv_i32m2(a, b, rm, vl) __riscv_vssra_vv_i32m2(a, b, vl)
 #ifndef __RISCV_VXRM_RNU
 #define __RISCV_VXRM_RNU 0
 #endif
 #endif
 
 #ifndef MB_PCI16_WMAX
-#define MB_PCI16_WMAX (512 * 1024)   /* int16 elements (1 MiB) */
+#define MB_PCI16_WMAX (512 * 1024)   /* int16 weight elements (1 MiB) */
+#endif
+#ifndef MB_PCI16_PADMAX
+#define MB_PCI16_PADMAX (512 * 1024) /* padded input bytes */
 #endif
 static int16_t mb_pci16_w[MB_PCI16_WMAX] __attribute__((aligned(64)));
-
-static inline vint8m1_t mb_pci16_rq(vint32m4_t a, const int32_t *m, const int32_t *s,
-                                    int off, int lo, int hi, size_t vl)
-{
-    vint32m4_t vm = __riscv_vle32_v_i32m4(m, vl);
-    vuint32m4_t vs = __riscv_vle32_v_u32m4((const uint32_t *)s, vl);
-    a = __riscv_vsmul_vv_i32m4(a, vm, __RISCV_VXRM_RNU, vl);
-    a = __riscv_vssra_vv_i32m4(a, vs, __RISCV_VXRM_RNU, vl);
-    a = __riscv_vadd_vx_i32m4(a, off, vl);
-    a = __riscv_vmax_vx_i32m4(a, lo, vl);
-    a = __riscv_vmin_vx_i32m4(a, hi, vl);
-    return __riscv_vncvt_x_x_w_i8m1(__riscv_vncvt_x_x_w_i16m2(a, vl), vl);
-}
+static int8_t mb_pci16_pad[MB_PCI16_PADMAX] __attribute__((aligned(64)));
 
 static void mb_pci16_scalar(const int8_t *input, const int8_t *weight,
         const int32_t *bias, int8_t *output, int N, int IC, int IH, int IW, int OC,
@@ -87,30 +77,51 @@ static void mb_pci16_scalar(const int8_t *input, const int8_t *weight,
           }
 }
 
-/* Tiles of 4 and 1 output pixels, OC lanes [oc_base, oc_base+vl). Sizeless RVV
- * types cannot live in arrays, hence the explicit accumulators. */
-#define MB_PCI16_X(T) ((interior) ? q[(T) * SW] : \
-    ((iw0 + kw + (T) * SW >= 0 && iw0 + kw + (T) * SW < IW) ? in_row[iw0 + kw + (T) * SW] : 0))
-#define MB_PCI16_LOOP(BODY) \
+static void mb_pci16_copy(int8_t *d, const int8_t *s, size_t n)
+{
+    while (n) {
+        size_t vl = __riscv_vsetvl_e8m8(n);
+        __riscv_vse8_v_i8m8(d, __riscv_vle8_v_i8m8(s, vl), vl);
+        d += vl; s += vl; n -= vl;
+    }
+}
+
+static void mb_pci16_zero(int8_t *d, size_t n)
+{
+    while (n) {
+        size_t vl = __riscv_vsetvl_e8m8(n);
+        __riscv_vse8_v_i8m8(d, __riscv_vmv_v_x_i8m8(0, vl), vl);
+        d += vl; n -= vl;
+    }
+}
+
+/* MAC loop over (ic, kh, kw) for one tile; `xp` = padded input at (ic 0, row
+ * oh*SH, col ow*SW); per tap the T scalars are xr[t*SW]. */
+#define MB_PCI16_MAC(LM, BODY)                                                    \
     for (int ic = 0; ic < IC; ic++) {                                             \
-        const int8_t *in_ic = input + ((size_t)n * IC + ic) * IH * IW;            \
-        const int16_t *w_ic = mb_pci16_w + (size_t)ic * KH * KW * OC + oc_base;   \
+        const int8_t *xi = xp + (size_t)ic * plane;                               \
+        const int16_t *wq = mb_pci16_w + (size_t)ic * KH * KW * OC + oc_base;     \
         for (int kh = 0; kh < KH; kh++) {                                         \
-            const int ih = oh * SH - PH + kh;                                     \
-            if (ih < 0 || ih >= IH) continue;  /* zero pad, offset 0 */           \
-            const int8_t *in_row = in_ic + (size_t)ih * IW;                       \
-            const int16_t *wq = w_ic + (size_t)kh * KW * OC;                      \
-            const int iw0 = ow * SW - PW;                                         \
-            for (int kw = 0; kw < KW; kw++, wq += OC) {                           \
-                vint16m2_t w16 = __riscv_vle16_v_i16m2(wq, vl);                   \
-                const int8_t *q = in_row + iw0 + kw;                              \
+            const int8_t *xr = xi + (size_t)kh * IWp;                             \
+            for (int kw = 0; kw < KW; kw++, wq += OC, xr++) {                     \
+                vint16m##LM##_t w16 = __riscv_vle16_v_i16m##LM(wq, vl);           \
                 BODY                                                              \
             }                                                                     \
         }                                                                         \
     }
-#define MB_PCI16_ST(A, T) __riscv_vsse8_v_i8m1(op + (T), (ptrdiff_t)OH * OW,       \
-    mb_pci16_rq((A), output_multiplier + oc_base, output_shift + oc_base,          \
-                output_offset, activation_min, activation_max, vl), vl)
+
+#define MB_PCI16_ACC(A, LM2, T) \
+    A = __riscv_vwmacc_vx_i32m##LM2(A, (int16_t)xr[(T) * SW], w16, vl);
+
+#define MB_PCI16_RQ(A, LM2, LM, LM1, T) do {                                      \
+        vint32m##LM2##_t _a = __riscv_vsmul_vv_i32m##LM2(A, vm, __RISCV_VXRM_RNU, vl); \
+        _a = __riscv_vssra_vv_i32m##LM2(_a, vs, __RISCV_VXRM_RNU, vl);            \
+        _a = __riscv_vadd_vx_i32m##LM2(_a, output_offset, vl);                    \
+        _a = __riscv_vmax_vx_i32m##LM2(_a, activation_min, vl);                   \
+        _a = __riscv_vmin_vx_i32m##LM2(_a, activation_max, vl);                   \
+        __riscv_vsse8_v_i8m##LM1(op + (T), (ptrdiff_t)OH * OW,                    \
+            __riscv_vncvt_x_x_w_i8m##LM1(__riscv_vncvt_x_x_w_i16m##LM(_a, vl), vl), vl); \
+    } while (0)
 
 void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                          const int32_t *bias, int8_t *output,
@@ -123,7 +134,10 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
 {
     __asm__ volatile("csrwi vxrm, 0" ::: "memory");   /* RNU */
     const size_t R = (size_t)IC * KH * KW;
-    int ok = input_offset == 0 && filter_offset == 0 && R * (size_t)OC <= MB_PCI16_WMAX;
+    const int IHp = IH + 2 * PH, IWp = IW + 2 * PW;
+    const size_t plane = (size_t)IHp * IWp;
+    int ok = input_offset == 0 && filter_offset == 0 && R * (size_t)OC <= MB_PCI16_WMAX
+             && plane * IC <= MB_PCI16_PADMAX;
     for (int oc = 0; ok && oc < OC; oc++)
         if (output_shift[oc] < 0 || output_shift[oc] > 31) ok = 0;
     if (!ok) {
@@ -132,11 +146,9 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                         output_multiplier, output_shift, activation_min, activation_max);
         return;
     }
-    /* widen weights once (IHWOC order kept). Hand-written so every vector
-     * memory op runs under a vtype whose SEW equals its EEW: compilers fold
-     * this into "vle8 under e16" (GCC 14) or an illegal "vsext.vf2 under e8"
-     * (GCC 13), and mixed-EEW unit-stride accesses are treated as a hazard on
-     * this Saturn build (see rvv_conv2d_s8_rvv_vsmul_vnclip.c's noipa note). */
+    /* widen weights once (IHWOC order kept). Hand-written so every vector memory
+     * op runs under a vtype whose SEW equals its EEW (compilers emit "vle8 under
+     * e16" here, or with GCC 13 an illegal "vsext.vf2 under e8"). */
     {
         const int8_t *src = weight; int16_t *dst = mb_pci16_w;
         size_t n = R * OC;
@@ -155,42 +167,89 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
         }
     }
     const int OH = (IH + 2*PH - KH) / SH + 1, OW = (IW + 2*PW - KW) / SW + 1;
-    for (int n = 0; n < N; n++)
-      for (int oh = 0; oh < OH; oh++) {
-        int ow = 0;
-        for (; ow + 4 <= OW; ow += 4) {
-          const int iw0 = ow * SW - PW;
-          const int interior = iw0 >= 0 && iw0 + 3 * SW + KW - 1 < IW;
+    for (int n = 0; n < N; n++) {
+        /* zero-padded NCHW copy of this image */
+        const int8_t *xin = input + (size_t)n * IC * IH * IW;
+        if (PH == 0 && PW == 0) {
+            mb_pci16_copy(mb_pci16_pad, xin, (size_t)IC * IH * IW);
+        } else {
+            mb_pci16_zero(mb_pci16_pad, plane * IC);
+            for (int c = 0; c < IC; c++)
+                for (int h = 0; h < IH; h++)
+                    mb_pci16_copy(mb_pci16_pad + (size_t)c * plane + (size_t)(h + PH) * IWp + PW,
+                                  xin + ((size_t)c * IH + h) * IW, (size_t)IW);
+        }
+        int8_t *out_n = output + (size_t)n * OC * OH * OW;
+        if ((size_t)OC <= __riscv_vsetvlmax_e32m2()) {
+          /* small OC: m2 accumulators, 8-pixel tile (one OC block covers all) */
           for (int oc_base = 0; oc_base < OC; ) {
-            size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc_base));
-            vint32m4_t a0 = bias ? __riscv_vle32_v_i32m4(bias + oc_base, vl)
-                                 : __riscv_vmv_v_x_i32m4(0, vl);
-            vint32m4_t a1 = a0, a2 = a0, a3 = a0;
-            MB_PCI16_LOOP(
-                a0 = __riscv_vwmacc_vx_i32m4(a0, MB_PCI16_X(0), w16, vl);
-                a1 = __riscv_vwmacc_vx_i32m4(a1, MB_PCI16_X(1), w16, vl);
-                a2 = __riscv_vwmacc_vx_i32m4(a2, MB_PCI16_X(2), w16, vl);
-                a3 = __riscv_vwmacc_vx_i32m4(a3, MB_PCI16_X(3), w16, vl);)
-            int8_t *op = output + ((size_t)n * OC + oc_base) * OH * OW + (size_t)oh * OW + ow;
-            MB_PCI16_ST(a0, 0); MB_PCI16_ST(a1, 1); MB_PCI16_ST(a2, 2); MB_PCI16_ST(a3, 3);
+            const size_t vl = __riscv_vsetvl_e32m2((size_t)(OC - oc_base));
+            for (int oh = 0; oh < OH; oh++) {
+                int ow = 0;
+                for (; ow + 8 <= OW; ow += 8) {
+                    const int8_t *xp = mb_pci16_pad + (size_t)oh * SH * IWp + (size_t)ow * SW;
+                    vint32m2_t a0 = bias ? __riscv_vle32_v_i32m2(bias + oc_base, vl) : __riscv_vmv_v_x_i32m2(0, vl);
+                    vint32m2_t a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+                    MB_PCI16_MAC(1,
+                        MB_PCI16_ACC(a0, 2, 0) MB_PCI16_ACC(a1, 2, 1)
+                        MB_PCI16_ACC(a2, 2, 2) MB_PCI16_ACC(a3, 2, 3)
+                        MB_PCI16_ACC(a4, 2, 4) MB_PCI16_ACC(a5, 2, 5)
+                        MB_PCI16_ACC(a6, 2, 6) MB_PCI16_ACC(a7, 2, 7))
+                    vint32m2_t vm = __riscv_vle32_v_i32m2(output_multiplier + oc_base, vl);
+                    vuint32m2_t vs = __riscv_vle32_v_u32m2((const uint32_t *)output_shift + oc_base, vl);
+                    int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
+                    MB_PCI16_RQ(a0, 2, 1, f2, 0); MB_PCI16_RQ(a1, 2, 1, f2, 1);
+                    MB_PCI16_RQ(a2, 2, 1, f2, 2); MB_PCI16_RQ(a3, 2, 1, f2, 3);
+                    MB_PCI16_RQ(a4, 2, 1, f2, 4); MB_PCI16_RQ(a5, 2, 1, f2, 5);
+                    MB_PCI16_RQ(a6, 2, 1, f2, 6); MB_PCI16_RQ(a7, 2, 1, f2, 7);
+                }
+                for (; ow < OW; ow++) {
+                    const int8_t *xp = mb_pci16_pad + (size_t)oh * SH * IWp + (size_t)ow * SW;
+                    vint32m2_t a0 = bias ? __riscv_vle32_v_i32m2(bias + oc_base, vl) : __riscv_vmv_v_x_i32m2(0, vl);
+                    MB_PCI16_MAC(1, MB_PCI16_ACC(a0, 2, 0))
+                    vint32m2_t vm = __riscv_vle32_v_i32m2(output_multiplier + oc_base, vl);
+                    vuint32m2_t vs = __riscv_vle32_v_u32m2((const uint32_t *)output_shift + oc_base, vl);
+                    int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
+                    MB_PCI16_RQ(a0, 2, 1, f2, 0);
+                }
+            }
             oc_base += (int)vl;
           }
+        } else {
+            for (int oh = 0; oh < OH; oh++) {
+                int ow = 0;
+                for (; ow + 4 <= OW; ow += 4)
+                    for (int oc_base = 0; oc_base < OC; ) {
+                        const size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc_base));
+                        const int8_t *xp = mb_pci16_pad + (size_t)oh * SH * IWp + (size_t)ow * SW;
+                        vint32m4_t a0 = bias ? __riscv_vle32_v_i32m4(bias + oc_base, vl) : __riscv_vmv_v_x_i32m4(0, vl);
+                        vint32m4_t a1 = a0, a2 = a0, a3 = a0;
+                        MB_PCI16_MAC(2,
+                            MB_PCI16_ACC(a0, 4, 0) MB_PCI16_ACC(a1, 4, 1)
+                            MB_PCI16_ACC(a2, 4, 2) MB_PCI16_ACC(a3, 4, 3))
+                        vint32m4_t vm = __riscv_vle32_v_i32m4(output_multiplier + oc_base, vl);
+                        vuint32m4_t vs = __riscv_vle32_v_u32m4((const uint32_t *)output_shift + oc_base, vl);
+                        int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
+                        MB_PCI16_RQ(a0, 4, 2, 1, 0); MB_PCI16_RQ(a1, 4, 2, 1, 1);
+                        MB_PCI16_RQ(a2, 4, 2, 1, 2); MB_PCI16_RQ(a3, 4, 2, 1, 3);
+                        oc_base += (int)vl;
+                    }
+                for (; ow < OW; ow++)
+                    for (int oc_base = 0; oc_base < OC; ) {
+                        const size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc_base));
+                        const int8_t *xp = mb_pci16_pad + (size_t)oh * SH * IWp + (size_t)ow * SW;
+                        vint32m4_t a0 = bias ? __riscv_vle32_v_i32m4(bias + oc_base, vl) : __riscv_vmv_v_x_i32m4(0, vl);
+                        MB_PCI16_MAC(2, MB_PCI16_ACC(a0, 4, 0))
+                        vint32m4_t vm = __riscv_vle32_v_i32m4(output_multiplier + oc_base, vl);
+                        vuint32m4_t vs = __riscv_vle32_v_u32m4((const uint32_t *)output_shift + oc_base, vl);
+                        int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
+                        MB_PCI16_RQ(a0, 4, 2, 1, 0);
+                        oc_base += (int)vl;
+                    }
+            }
         }
-        for (; ow < OW; ow++) {
-          const int interior = 0;
-          for (int oc_base = 0; oc_base < OC; ) {
-            size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc_base));
-            vint32m4_t a0 = bias ? __riscv_vle32_v_i32m4(bias + oc_base, vl)
-                                 : __riscv_vmv_v_x_i32m4(0, vl);
-            MB_PCI16_LOOP(
-                a0 = __riscv_vwmacc_vx_i32m4(a0, MB_PCI16_X(0), w16, vl);)
-            int8_t *op = output + ((size_t)n * OC + oc_base) * OH * OW + (size_t)oh * OW + ow;
-            MB_PCI16_ST(a0, 0);
-            oc_base += (int)vl;
-          }
-        }
-      }
+    }
 }
-#undef MB_PCI16_X
-#undef MB_PCI16_LOOP
-#undef MB_PCI16_ST
+#undef MB_PCI16_MAC
+#undef MB_PCI16_ACC
+#undef MB_PCI16_RQ
