@@ -15726,4 +15726,51 @@ KERNEL_SPECS["conv2d_s8_pc_x"] = KernelSpec(
 )
 
 
+# racing-opt: cat2_c1_s8_i -- cat2_c1_s8 with the float32 per-input requant replaced
+# by an exact integer one (pipeline/fuse_upcat.py int_cat); ident_i=1 means copy.
+_CAT2_I_REF = """\
+void kernel_cat2_c1_s8_i(const int8_t *in0, int c0, int id0, int m0, int s0,
+                         const int8_t *in1, int c1, int id1, int m1, int s1,
+                         int8_t *output, int N, int H, int W,
+                         int activation_min, int activation_max) {
+    const int8_t *ins[2] = { in0, in1 }; int cs[2] = { c0, c1 };
+    int ids[2] = { id0, id1 }, ms[2] = { m0, m1 }, ss[2] = { s0, s1 };
+    size_t hw = (size_t)H * W;
+    for (int n = 0; n < N; n++) {
+        size_t oc = 0;
+        for (int i = 0; i < 2; i++) {
+            for (size_t k = 0; k < (size_t)cs[i] * hw; k++) {
+                int32_t v = ins[i][(size_t)n * cs[i] * hw + k];
+                if (!ids[i]) {
+                    int64_t p = ((int64_t)v * ms[i] + (1LL << 30)) >> 31;
+                    v = (int32_t)p;
+                    if (ss[i] > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (ss[i] - 1))) >> ss[i]);
+                    if (v < activation_min) v = activation_min;
+                    if (v > activation_max) v = activation_max;
+                }
+                output[((size_t)n * (c0 + c1)) * hw + oc * hw + k] = (int8_t)v;
+            }
+            oc += cs[i];
+        }
+    }
+}
+"""
+
+KERNEL_SPECS["cat2_c1_s8_i"] = KernelSpec(
+    op="cat2_c1_s8_i",
+    signature=("void kernel_cat2_c1_s8_i(const int8_t *in0, int c0, int id0, int m0, int s0, "
+               "const int8_t *in1, int c1, int id1, int m1, int s1, int8_t *output, "
+               "int N, int H, int W, int activation_min, int activation_max)"),
+    semantics="NCHW channel concat; input i copied (id_i=1) or integer-requantized (m_i, s_i).",
+    reference_impl=_CAT2_I_REF,
+    algorithms=[
+        AlgorithmCandidate(name="rvv", description="RVV copy / vsmul+vssra requant",
+            reference_impl=_CAT2_I_REF, target_affinity=("rvv", "gemmini_rvv"),
+            accuracy_class=AccuracyClass.BIT_EXACT),
+        AlgorithmCandidate(name="direct", description="scalar reference",
+            reference_impl=_CAT2_I_REF, accuracy_class=AccuracyClass.BIT_EXACT),
+    ],
+)
+
+
 _racing_opt_register()

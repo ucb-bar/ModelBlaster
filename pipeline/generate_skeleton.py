@@ -3937,6 +3937,15 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{mult}, {shift}, "
                 f"{q['activation_min']}, {q['activation_max']})"
             )
+        elif op["op"] == "cat2_c1_s8_i":
+            q = op["quant"]; sh = op["shape"]
+            ips = [ptr_for(t, "in") for t in op["inputs"]]
+            (i0, m0, s0), (i1, m1, s1) = q["rq"]
+            c0, c1 = sh["C_inputs"]
+            call = (f"kernel_cat2_c1_s8_i({ips[0]}, {c0}, {i0}, {m0}, {s0}, "
+                    f"{ips[1]}, {c1}, {i1}, {m1}, {s1}, {out_ptr}, "
+                    f"{sh['N']}, {sh['H']}, {sh['W']}, "
+                    f"{q['activation_min']}, {q['activation_max']})")
         elif op["op"] == "conv2d_s8_pc_x":
             # racing-opt (pipeline/fuse_upcat.py): NHWC channel slices. The
             # channel offsets are folded into the pointers here.

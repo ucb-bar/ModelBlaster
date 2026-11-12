@@ -31,7 +31,6 @@ import numpy as np
 def _cat_map(s_in, s_out, lo, hi, vmin, vmax):
     v = np.arange(vmin, vmax + 1, dtype=np.int32)
     f = v.astype(np.float32) * np.float32(s_in)
-    q = np.round(f / np.float32(s_out))            # placeholder, replaced below
     # C roundf: half away from zero, on the float32 quotient
     quo = (f / np.float32(s_out)).astype(np.float32)
     q = np.where(quo >= 0, np.floor(quo.astype(np.float64) + 0.5), np.ceil(quo.astype(np.float64) - 0.5))
@@ -171,12 +170,39 @@ def fuse(g):
     return g, log
 
 
+def int_cat(g):
+    """Replace every remaining cat2_c1_s8 (float32 per-input requant in the
+    reference) by cat2_c1_s8_i, whose per-input requant is an exact integer
+    (mult, shift) pair -- or a copy when the map is the identity -- verified
+    against the float reference for every input byte. NCHW-contiguous inputs
+    (the planner's 2-D cat; 4-D cats are folded by fuse())."""
+    log = []
+    for o in g["ops"]:
+        if o["op"] != "cat2_c1_s8":
+            continue
+        q = o["quant"]; rq = []
+        for i, s_in in enumerate(q["scales_in"]):
+            r = find_rq2(s_in, q["scale_out"], q["activation_min"], q["activation_max"], -128, 127)
+            rq.append(r)
+        if any(r is None for r in rq):
+            log.append(f"{o['name']}: no exact integer requant {rq}; left as float cat"); continue
+        if any(len(g["tensors"].get(t, {}).get("shape", [])) == 4 and g["tensors"][t].get("layout") == "nhwc"
+               and g["tensors"][t]["shape"][2] * g["tensors"][t]["shape"][3] > 1 for t in o["inputs"]):
+            log.append(f"{o['name']}: NHWC 4-D cat, not handled by int_cat"); continue
+        o["op"] = "cat2_c1_s8_i"
+        q["rq"] = [[int(r[0]), int(r[1]), int(r[2])] for r in rq]
+        log.append(f"{o['name']}: integer cat {q['rq']}")
+    return g, log
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("inp"); a.add_argument("out")
     a = a.parse_args()
     g = json.load(open(a.inp))
     g2, log = fuse(g)
+    g2, log2 = int_cat(g2)
+    log += log2
     for l in log:
         print("[fuse_upcat]", l)
     json.dump(g2, open(a.out, "w"), indent=1)
