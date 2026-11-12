@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Fold `cat2_c1_s8(upsample_nearest_s8(a), s)` into the producers' write addressing.
+
+  fuse_upcat.py IN.json OUT.json [--report]
+
+racing-opt (2026-11-12). Runs AFTER assign_layouts (every tensor involved must be
+nhwc). For a channel concat c = cat(up(a), s) whose inputs come straight from
+convolutions, the concat and the upsample stop being ops:
+
+  * the producer of `s` writes its output directly into c's channel slice
+    [C0, C0+C1) (pixel stride C_total), and every other consumer of `s` reads it
+    from there (input pixel stride C_total);
+  * the producer of `a` writes each output pixel 2x2 times into c's slice
+    [0, C0) (nearest upsample in the store addressing);
+  * cat's per-input requantize -- the reference is float32
+    clamp(roundf(v*s_in/s_out)) -- is replaced by an INTEGER second requantize
+    (Q0.31 multiplier + rounding shift, the same arithmetic as every conv tail),
+    found here by search and accepted only if it reproduces the float reference
+    for EVERY input byte the producer can emit. If no exact pair exists the
+    pattern is left alone. An input whose reference map is the identity needs
+    no second requantize at all.
+
+Fused convs become `conv2d_s8_pc_x` (signature = conv2d_s8_pc + in/out pixel
+strides, upsample factor, optional second requantize). The model output is
+unchanged byte for byte, so io.npz's golden still applies.
+"""
+import argparse, copy, json, sys
+import numpy as np
+
+
+def _cat_map(s_in, s_out, lo, hi, vmin, vmax):
+    v = np.arange(vmin, vmax + 1, dtype=np.int32)
+    f = v.astype(np.float32) * np.float32(s_in)
+    q = np.round(f / np.float32(s_out))            # placeholder, replaced below
+    # C roundf: half away from zero, on the float32 quotient
+    quo = (f / np.float32(s_out)).astype(np.float32)
+    q = np.where(quo >= 0, np.floor(quo.astype(np.float64) + 0.5), np.ceil(quo.astype(np.float64) - 0.5))
+    q = np.clip(q, lo, hi).astype(np.int32)
+    return v, q
+
+
+def _int_requant(v, m, sh):
+    p = (v.astype(np.int64) * m + (1 << 30)) >> 31
+    if sh > 0:
+        p = (p + (1 << (sh - 1))) >> sh
+    return p
+
+
+def find_rq2(s_in, s_out, lo, hi, vmin, vmax):
+    """(identity, mult, shift) or None. identity -> no second requantize needed."""
+    v, q = _cat_map(s_in, s_out, lo, hi, vmin, vmax)
+    if np.array_equal(v, q):
+        return True, 0, 0
+    r = float(s_in) / float(s_out)
+    for sh in range(0, 31):
+        m0 = int(round(r * 2.0 ** (31 + sh)))
+        if m0 >= 2 ** 31:
+            break
+        if m0 < 2 ** 29:
+            continue
+        for dm in range(-64, 65):
+            m = m0 + dm
+            if not (0 < m < 2 ** 31):
+                continue
+            got = np.clip(_int_requant(v, m, sh), lo, hi)
+            if np.array_equal(got, q):
+                return False, m, sh
+    return None
+
+
+def fuse(g):
+    g = copy.deepcopy(g)
+    ops = g["ops"]
+    tensors = g.get("tensors", {})
+    prod = {}
+    cons = {}
+    for o in ops:
+        for t in o.get("outputs") or []:
+            prod[t] = o
+        for t in o.get("inputs") or []:
+            cons.setdefault(t, []).append(o)
+    removed = set()
+    log = []
+
+    def conv_like(o):
+        return o is not None and o["op"] in ("conv2d_s8_pc", "conv2d_s8_pc_x")
+
+    def to_x(o):
+        if o["op"] == "conv2d_s8_pc":
+            o["op"] = "conv2d_s8_pc_x"
+            q = o["quant"]
+            q.setdefault("in_pstride", o["shape"]["IC"]); q.setdefault("in_coff", 0)
+            q.setdefault("out_pstride", o["shape"]["OC"]); q.setdefault("out_coff", 0)
+            q.setdefault("up", 1); q.setdefault("rq2", 0)
+            q.setdefault("rq2_mult", 0); q.setdefault("rq2_shift", 0)
+            q.setdefault("rq2_min", -128); q.setdefault("rq2_max", 127)
+
+    for c in [o for o in ops if o["op"] == "cat2_c1_s8"]:
+        u_t, s_t = c["inputs"]
+        U = prod.get(u_t)
+        if U is None or U["op"] != "upsample_nearest_s8" or U["shape"].get("scale") != 2:
+            log.append(f"{c['name']}: input 0 is not a 2x upsample; skipped"); continue
+        a_t = U["inputs"][0]
+        Pa, Ps = prod.get(a_t), prod.get(s_t)
+        if not (conv_like(Pa) and conv_like(Ps)):
+            log.append(f"{c['name']}: producers are not convs; skipped"); continue
+        if len(cons.get(a_t, [])) != 1 or len(cons.get(u_t, [])) != 1:
+            log.append(f"{c['name']}: upsample input/output has other consumers; skipped"); continue
+        s_cons = [o for o in cons.get(s_t, []) if o is not c]
+        if any(not conv_like(o) for o in s_cons):
+            log.append(f"{c['name']}: skip tensor has a non-conv consumer; skipped"); continue
+        if any(t.get("layout") != "nhwc" for t in (tensors.get(x, {}) for x in (u_t, s_t, a_t, c["outputs"][0]))):
+            log.append(f"{c['name']}: tensors not nhwc (run assign_layouts first); skipped"); continue
+        if s_t in (g["output"].get("tensors") or []) or a_t in (g["output"].get("tensors") or []):
+            log.append(f"{c['name']}: a fused tensor is a model output; skipped"); continue
+        q = c["quant"]; C0, C1 = c["shape"]["C_inputs"]; CT = c["shape"]["C_total"]
+        rqs = []
+        for i, P in enumerate((Pa, Ps)):
+            r = find_rq2(q["scales_in"][i], q["scale_out"], q["activation_min"], q["activation_max"],
+                         P["quant"]["activation_min"], P["quant"]["activation_max"])
+            rqs.append(r)
+        if rqs[0] is None or rqs[1] is None or not rqs[1][0]:
+            log.append(f"{c['name']}: no exact integer requant (or skip input not identity) {rqs}; skipped")
+            continue
+        c_t = c["outputs"][0]
+        # producer of a: write upsampled into c[:, :, :, 0:C0]
+        to_x(Pa); qa = Pa["quant"]
+        Pa["outputs"] = [c_t]; qa.update(out_pstride=CT, out_coff=0, up=2)
+        if not rqs[0][0]:
+            qa.update(rq2=1, rq2_mult=rqs[0][1], rq2_shift=rqs[0][2],
+                      rq2_min=q["activation_min"], rq2_max=q["activation_max"])
+        # producer of s: write into c[:, :, :, C0:CT]
+        to_x(Ps); qs = Ps["quant"]
+        Ps["outputs"] = [c_t]; qs.update(out_pstride=CT, out_coff=C0)
+        for o in s_cons:
+            to_x(o)
+            o["inputs"] = [c_t if t == s_t else t for t in o["inputs"]]
+            o["quant"].update(in_pstride=CT, in_coff=C0)
+        removed.add(id(U)); removed.add(id(c))
+        log.append(f"{c['name']}: fused (up {U['name']} folded into {Pa['name']} "
+                   f"rq2={'none' if rqs[0][0] else rqs[0][1:]}, {Ps['name']} writes slice {C0}:{CT}, "
+                   f"{[o['name'] for o in s_cons]} read it)")
+    new_ops = [o for o in ops if id(o) not in removed]
+    # renumber + depends_on from dataflow (a tensor may now have two producers)
+    old2new = {}
+    nxt = 0
+    for o in new_ops:
+        if o.get("dispatch_id") is None:
+            continue
+        old2new[o["dispatch_id"]] = nxt
+        o["dispatch_id"] = nxt; nxt += 1
+    producers = {}
+    for o in new_ops:
+        if o.get("dispatch_id") is None:
+            continue
+        for t in o.get("outputs") or []:
+            producers.setdefault(t, []).append(o["dispatch_id"])
+    for o in new_ops:
+        if o.get("dispatch_id") is None:
+            continue
+        deps = set()
+        for t in o.get("inputs") or []:
+            for p in producers.get(t, []):
+                if p < o["dispatch_id"]:
+                    deps.add(p)
+        o["depends_on"] = sorted(deps)
+    g["ops"] = new_ops
+    if isinstance(g.get("dispatches"), list):
+        g["dispatches"] = [o["dispatch_id"] for o in new_ops if o.get("dispatch_id") is not None]
+    g.setdefault("_rewrite", []).append({"pass": "fuse_upcat", "log": log})
+    return g, log
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("inp"); a.add_argument("out")
+    a = a.parse_args()
+    g = json.load(open(a.inp))
+    g2, log = fuse(g)
+    for l in log:
+        print("[fuse_upcat]", l)
+    json.dump(g2, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

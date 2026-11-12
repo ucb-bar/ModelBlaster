@@ -52,7 +52,11 @@ LAYOUT_CONTRACT = "modelblaster.layout_hints/v1"
 #: anything whose declared act_layouts do not cover what this pass assigned, so
 #: a stale entry here is caught rather than shipped.
 NHWC_CAPABLE: set[str] = {"conv2d_s8", "maxpool2d_s8", "conv2d_pool_s8",
-                          "groupnorm_s8"}  # bn dropped: scalar_chan_lut_nhwc is float-hot-path, unusable on misa.F=0; NCHW integer bn kept. conv2d_pool_s8 = fused conv+maxpool (NHWC HW mvout pool tail). groupnorm_s8: patches/0105 pext_int_rsqrt_nhwc.
+                          "groupnorm_s8",
+                          # racing-opt: gemmini_rvv has NHWC kernels for these
+                          # (loopconv_rawacc, rvv_nhwc_lut, rvv_nhwc). The codegen
+                          # gate still refuses any backend without a native one.
+                          "conv2d_s8_pc", "cat2_c1_s8", "upsample_nearest_s8"}  # bn dropped: scalar_chan_lut_nhwc is float-hot-path, unusable on misa.F=0; NCHW integer bn kept. conv2d_pool_s8 = fused conv+maxpool (NHWC HW mvout pool tail). groupnorm_s8: patches/0105 pext_int_rsqrt_nhwc.
 
 #: Layout-agnostic: pure elementwise, same bytes in any order, so they never
 #: force a conversion and never need a variant. They join an island for free.
@@ -67,7 +71,7 @@ LAYOUT_AGNOSTIC = {"add_s8", "relu_s8", "mul_s8", "sigmoid_s8", "silu_s8",
 #: channel-axis slices/concats whose codegen assumes contiguous planes, which is
 #: exactly what NHWC removes. Design doc section 10.
 ISLAND_FORBIDDEN = {"view", "chunk2_c1", "chunk2_c1_f16", "chunk2_c1_s8",
-                    "cat2_c1_s8", "cat3_c1_s8", "cat4_c1_s8",
+                    "cat3_c1_s8", "cat4_c1_s8",
                     "cat2_c1_f16", "slice_c_s8", "slice_c_f16",
                     "linear_s8", "linear", "linear_s8_pc"}
 

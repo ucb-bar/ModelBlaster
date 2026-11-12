@@ -606,6 +606,35 @@ GEMMINI_Q31_RVV = Backend(
 )
 
 
+# racing-opt (2026-11-12): fused Gemmini+Saturn(RVV) target for the FLOAT-scale
+# DefaultGemminiConfig bitstream (fixed3 dual Rocket + Saturn V256/D128 + Gemmini
+# 16x16; both harts carry V and a Gemmini RoCC). The bit-exact Gemmini kernels on
+# this target never use Gemmini's float acc_scale on the data path: conv drains
+# raw int32 accumulators (loop_conv_ws, then a full-width mvout) and requantises
+# per output channel with integer RVV (vsmul/vssra RNU). Inherits every `gemmini`
+# curated kernel (curated_aliases) for ops that have no gemmini_rvv kernel.
+GEMMINI_RVV = Backend(
+    name="gemmini_rvv",
+    description=(
+        "Fused Gemmini+Saturn(RVV) on the float-scale DefaultGemminiConfig "
+        "bitstream: Gemmini loop_conv_ws conv with raw int32 drain + RVV "
+        "integer per-channel requantize, NHWC activations, RVV glue."
+    ),
+    kernel_cflags=tuple(
+        "-march=rv64imafdcv" if f == "-march=rv64imafdc" else f
+        for f in GEMMINI.kernel_cflags
+    ) + ("-isystem<repo_root>/kernels/rvv", "-isystem<repo_root>/kernels/gemmini_rvv"),
+    kernel_includes=GEMMINI.kernel_includes + ("<riscv_vector.h>",),
+    prj_conf_overlay="gemmini_q31.conf",
+    curated_aliases=("gemmini",),
+    spike_args=("--extension=gemmini", "--isa=rv64gcv_zicntr"),
+    optimization_guide=GEMMINI.optimization_guide,
+    verify_method=GEMMINI.verify_method,
+    atol_override=0.0,
+    rtol_override=0.0,
+)
+
+
 # RVV_HETERO: same kernel codegen as plain RVV (kernels/rvv/*, no
 # Saturn OP-V custom instructions) but with a kernel-only-V Kconfig
 # overlay so the binary BOOTS on a heterogeneous bitstream where hart 0
@@ -883,6 +912,7 @@ BACKENDS: dict[str, Backend] = {
     GEMMINI_Q31.name: GEMMINI_Q31,
     GEMMINI_Q31_SOFTFP.name: GEMMINI_Q31_SOFTFP,
     GEMMINI_Q31_RVV.name: GEMMINI_Q31_RVV,
+    GEMMINI_RVV.name: GEMMINI_RVV,
     GEMMINI_Q31_RVV_SOFTFP.name: GEMMINI_Q31_RVV_SOFTFP,
     GEMMINI_Q31_RVV_ZVE64X.name: GEMMINI_Q31_RVV_ZVE64X,
     PEXT.name: PEXT,

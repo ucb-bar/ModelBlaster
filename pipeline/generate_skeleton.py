@@ -3937,6 +3937,32 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{mult}, {shift}, "
                 f"{q['activation_min']}, {q['activation_max']})"
             )
+        elif op["op"] == "conv2d_s8_pc_x":
+            # racing-opt (pipeline/fuse_upcat.py): NHWC channel slices. The
+            # channel offsets are folded into the pointers here.
+            q = op["quant"]
+            in_ptr = ptr_for(op["inputs"][0], "in")
+            if q.get("in_coff", 0):
+                in_ptr = f"({in_ptr} + {q['in_coff']})"
+            _xo = out_ptr if not q.get("out_coff", 0) else f"({out_ptr} + {q['out_coff']})"
+            w = _weight_name(model_name, op["weight"], backend)
+            b = _weight_name(model_name, op["bias"], backend) if op.get("bias") else "NULL"
+            sh = op["shape"]
+            mult = _weight_name(model_name, q["output_multiplier_per_oc_key"], backend)
+            shift = _weight_name(model_name, q["output_shift_per_oc_key"], backend)
+            call = (
+                f"kernel_conv2d_s8_pc_x({in_ptr}, {w}, {b}, {_xo}, "
+                f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                f"{q['input_offset']}, {q['filter_offset']}, "
+                f"{q['output_offset']}, "
+                f"{mult}, {shift}, "
+                f"{q['activation_min']}, {q['activation_max']}, "
+                f"{q['in_pstride']}, {q['out_pstride']}, {q['up']}, "
+                f"{q['rq2']}, {q['rq2_mult']}, {q['rq2_shift']}, "
+                f"{q['rq2_min']}, {q['rq2_max']})"
+            )
         elif op["op"] == "linear_s8_pc":
             in_ptr = ptr_for(op["inputs"][0], "in")
             w = _weight_name(model_name, op["weight"], backend)

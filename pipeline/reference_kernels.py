@@ -15567,3 +15567,163 @@ def shapes_from_ir(ir: dict, op: str) -> list[dict[str, int]]:
         seen.add(key)
         out.append(dict(shape))
     return out
+
+
+# ---------------------------------------------------------------------------
+# racing-opt (2026-11-12): gemmini_rvv NHWC kernels, prepended so they are the
+# first candidate tried (curated selection is first-accepted-wins). All three
+# are NHWC-only, so they are picked only for graphs whose tensors
+# assign_layouts marked nhwc; an nchw graph skips them.
+# ---------------------------------------------------------------------------
+def _racing_opt_register():
+    _gr = ("gemmini_rvv",)
+    adds = {
+        "conv2d_s8_pc": AlgorithmCandidate(
+            name="gemmini_loopconv_rawacc",
+            description=("Gemmini loop_conv_ws (hardware padding/im2col) on NHWC "
+                         "input + HWIO weights; raw int32 accumulator drain via "
+                         "full-width mvout; RVV integer per-channel requantize "
+                         "(vsmul.vv RNU + vssra.vv RNU)."),
+            reference_impl=KERNEL_SPECS["conv2d_s8_pc"].reference_impl,
+            target_affinity=_gr, accuracy_class=AccuracyClass.BIT_EXACT,
+            weight_layout="hwio", act_layouts=("nhwc",)),
+        "cat2_c1_s8": AlgorithmCandidate(
+            name="rvv_nhwc_lut",
+            description="NHWC channel concat, per-input 256-entry LUT (RVV).",
+            reference_impl=KERNEL_SPECS["cat2_c1_s8"].reference_impl,
+            target_affinity=_gr, accuracy_class=AccuracyClass.BIT_EXACT,
+            act_layouts=("nhwc",)),
+        "upsample_nearest_s8": AlgorithmCandidate(
+            name="rvv_nhwc",
+            description="NHWC nearest upsample (RVV copies).",
+            reference_impl=KERNEL_SPECS["upsample_nearest_s8"].reference_impl,
+            target_affinity=_gr, accuracy_class=AccuracyClass.BIT_EXACT,
+            act_layouts=("nhwc",)),
+    }
+    rvv_pc = AlgorithmCandidate(
+        name="rvv_pc_i16w",
+        description=("Per-channel tiled-direct RVV conv: IHWOC weights widened to "
+                     "int16 once per call, vwmacc.vx e16->e32 over OC lanes, 4-pixel "
+                     "register tiling, vsmul.vv/vssra.vv per-channel requantize."),
+        reference_impl=KERNEL_SPECS["conv2d_s8_pc"].reference_impl,
+        target_affinity=("rvv",), accuracy_class=AccuracyClass.BIT_EXACT,
+        weight_layout="ihwoc")
+    if not any(a.name == rvv_pc.name for a in KERNEL_SPECS["conv2d_s8_pc"].algorithms):
+        KERNEL_SPECS["conv2d_s8_pc"].algorithms.insert(0, rvv_pc)
+    # relayouts at the island edges: reuse the RVV segment-store kernels
+    # (kernels/gemmini_rvv/ copies of the gemmini_q31_rvv files) ahead of the
+    # scalar gemmini_blocked_tb32 inherited from `gemmini`.
+    for op in ("nchw_to_nhwc_s8", "nhwc_to_nchw_s8"):
+        algs = KERNEL_SPECS[op].algorithms
+        for i, a in enumerate(algs):
+            if a.name == "rvv_seg" and "gemmini_rvv" not in a.target_affinity:
+                import dataclasses as _dc
+                algs.pop(i)
+                algs.insert(0, _dc.replace(a, target_affinity=tuple(a.target_affinity) + ("gemmini_rvv",)))
+                break
+    for op, cand in adds.items():
+        algs = KERNEL_SPECS[op].algorithms
+        if not any(a.name == cand.name for a in algs):
+            algs.insert(0, cand)
+
+
+# racing-opt: conv2d_s8_pc_x -- conv2d_s8_pc with strided NHWC input/output slices,
+# a store-side nearest upsample and an optional exact integer second requantize.
+# Produced only by pipeline/fuse_upcat.py (folding cat2_c1_s8(upsample(a), s)).
+# NHWC by definition (its strides are pixel strides).
+_CONV2D_S8_PC_X_REF = """\
+void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
+                           const int32_t *bias, int8_t *output,
+                           int N, int IC, int IH, int IW, int OC,
+                           int KH, int KW, int SH, int SW, int PH, int PW,
+                           int input_offset, int filter_offset, int output_offset,
+                           const int32_t *output_multiplier,
+                           const int32_t *output_shift,
+                           int activation_min, int activation_max,
+                           int in_pstride, int out_pstride, int up,
+                           int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max) {
+    /* NHWC; weight HWIO [KH][KW][IC][OC] on gemmini-family backends, else OIHW. */
+    int OH = (IH + 2*PH - KH) / SH + 1;
+    int OW = (IW + 2*PW - KW) / SW + 1;
+    for (int n = 0; n < N; n++)
+    for (int oh = 0; oh < OH; oh++)
+    for (int ow = 0; ow < OW; ow++)
+    for (int oc = 0; oc < OC; oc++) {
+        int32_t acc = bias ? bias[oc] : 0;
+        for (int kh = 0; kh < KH; kh++) {
+            int ih = oh * SH - PH + kh;
+            for (int kw = 0; kw < KW; kw++) {
+                int iw = ow * SW - PW + kw;
+                for (int ic = 0; ic < IC; ic++) {
+                    int32_t iv = input_offset;
+                    if (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
+                        iv += input[(((size_t)n*IH + ih)*IW + iw)*in_pstride + ic];
+#if defined(MODELBLASTER_GEMMINI_HWIO_WEIGHTS)
+                    int32_t wv = weight[(((size_t)kh*KW + kw)*IC + ic)*OC + oc];
+#else
+                    int32_t wv = weight[(((size_t)oc*IC + ic)*KH + kh)*KW + kw];
+#endif
+                    acc += iv * (wv + filter_offset);
+                }
+            }
+        }
+        int64_t prod = ((int64_t)acc * (int64_t)output_multiplier[oc] + (1LL << 30)) >> 31;
+        int32_t v = (int32_t)prod; int32_t sh = output_shift[oc];
+        if (sh > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (sh - 1))) >> sh);
+        else if (sh < 0) v <<= -sh;
+        v += output_offset;
+        if (v < activation_min) v = activation_min;
+        if (v > activation_max) v = activation_max;
+        if (rq2) {
+            int64_t p2 = ((int64_t)v * (int64_t)rq2_mult + (1LL << 30)) >> 31;
+            v = (int32_t)p2;
+            if (rq2_shift > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (rq2_shift - 1))) >> rq2_shift);
+            if (v < rq2_min) v = rq2_min;
+            if (v > rq2_max) v = rq2_max;
+        }
+        for (int dy = 0; dy < up; dy++)
+        for (int dx = 0; dx < up; dx++)
+            output[(((size_t)n*OH*up + oh*up + dy)*OW*up + ow*up + dx)*out_pstride + oc] = (int8_t)v;
+    }
+}
+"""
+
+
+def _conv2d_s8_pc_x_argtypes():
+    import ctypes
+    return _conv2d_s8_pc_argtypes() + [ctypes.c_int] * 8
+
+
+KERNEL_SPECS["conv2d_s8_pc_x"] = KernelSpec(
+    op="conv2d_s8_pc_x",
+    signature=(
+        "void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight, "
+        "const int32_t *bias, int8_t *output, "
+        "int N, int IC, int IH, int IW, int OC, "
+        "int KH, int KW, int SH, int SW, int PH, int PW, "
+        "int input_offset, int filter_offset, int output_offset, "
+        "const int32_t *output_multiplier, const int32_t *output_shift, "
+        "int activation_min, int activation_max, "
+        "int in_pstride, int out_pstride, int up, "
+        "int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max)"
+    ),
+    semantics=("conv2d_s8_pc on NHWC slices: input pixel stride in_pstride, output pixel "
+               "stride out_pstride, output written up x up times (nearest upsample), and "
+               "an optional second integer requantize (rq2) applied after the clamp."),
+    reference_impl=_CONV2D_S8_PC_X_REF,
+    argtypes_factory=_conv2d_s8_pc_x_argtypes,
+    algorithms=[
+        AlgorithmCandidate(
+            name="gemmini_loopconv_rawacc",
+            description="Gemmini loop_conv_ws + raw int32 drain + RVV requant, strided NHWC slices.",
+            reference_impl=_CONV2D_S8_PC_X_REF, target_affinity=("gemmini_rvv",),
+            accuracy_class=AccuracyClass.BIT_EXACT, weight_layout="hwio", act_layouts=("nhwc",)),
+        AlgorithmCandidate(
+            name="direct", description="scalar reference",
+            reference_impl=_CONV2D_S8_PC_X_REF, accuracy_class=AccuracyClass.BIT_EXACT,
+            act_layouts=("nhwc",)),
+    ],
+)
+
+
+_racing_opt_register()
