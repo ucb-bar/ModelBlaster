@@ -736,7 +736,7 @@ static void mb_pc_restore_slots(void)
         ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, 0, k_LOOP_WS_CONFIG_STRIDES_AB);
         ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, 0, k_LOOP_WS_CONFIG_STRIDES_DC);
         ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, (uint64_t)(s_ * hs), (uint64_t)((s_ + 1) * hs), 24);
-        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, ((uint64_t)1 << 3) | ((uint64_t)1 << 4) | ((uint64_t)1 << 5), k_LOOP_WS);
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, ((uint64_t)1 << 3) | ((uint64_t)1 << 4), k_LOOP_WS);
     }
 }
 
@@ -861,6 +861,10 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
     static int32_t mb_pc_probe[2][DIM] __attribute__((aligned(64)));
     static int32_t mb_pc_seq;
     const uint32_t zblk = mb_pc_wbase - 16;     /* 16 zero rows just below the weights */
+/* ldA / ldB are marked done (rs2 bits 3/4); ldD is NEVER marked done: with D = 0 it issues
+ * nothing, but its firing is what advances its accumulator-half register (LoopMatmul.scala
+ * ld_d_addr_start), which must stay in step with ex / stC (FireSim job: skipping it put the
+ * next bias load in the wrong half, 131 LSB) */
 #define MB_PC_LOOP(I_, J_, PI_, PJ_, PK_, ASP, BEND, D_, C_, CSTR, ACCUM, SKIPD) do {          \
         ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, ((uint64_t)(PK_) << 32) | ((uint64_t)(PJ_) << 16) | (uint64_t)(PI_), \
                                  ((uint64_t)1 << 32) | ((uint64_t)(J_) << 16) | (uint64_t)(I_), k_LOOP_WS_CONFIG_BOUNDS); \
@@ -870,7 +874,7 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
         ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, (uint64_t)(CSTR), k_LOOP_WS_CONFIG_STRIDES_DC); \
         ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, (uint64_t)(ASP), (uint64_t)(BEND), 24);           \
         ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, ((uint64_t)(act & 3) << 8) | (uint64_t)(ACCUM),   \
-                                 ((uint64_t)1 << 3) | ((uint64_t)1 << 4) | ((uint64_t)(SKIPD) << 5), k_LOOP_WS); \
+                                 ((uint64_t)1 << 3) | ((uint64_t)1 << 4), k_LOOP_WS); (void)(SKIPD); \
     } while (0)
     gemmini_extended3_config_ld(16, MVIN_SCALE_IDENTITY, false, 1);   /* weights are in; zero block rows are 16 B */
     gemmini_extended_mvin2(mb_pc_zero, zblk, 16, 16);
