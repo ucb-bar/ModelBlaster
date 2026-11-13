@@ -8,8 +8,18 @@
 #define MB_LOOPCONV_IMPL_H
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
+/* racing-opt isolated targets: the same file builds the Gemmini-only `gemmini`
+ * target (no V extension: -march=rv64imafdc). Every RVV helper below has a scalar
+ * twin under !MB_HAVE_V; the native-scaling conv paths need none of them on the
+ * hot path (Gemmini stores int8 itself, upsample = strided mvouts in path C2). */
+#if defined(__riscv_vector)
+#define MB_HAVE_V 1
 #include <riscv_vector.h>
-#if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic < 12000
+#else
+#define MB_HAVE_V 0
+#endif
+#if MB_HAVE_V && defined(__riscv_v_intrinsic) && __riscv_v_intrinsic < 12000
 /* v0.11 intrinsics (no explicit vxrm): RNU is the vxrm reset value and is set
  * explicitly at kernel entry; drop the argument. */
 #define MB_RQ_OLD_INTRIN 1
@@ -139,6 +149,7 @@ static void mb_lc_conv_scalar_nhwc(const int8_t *input, const int8_t *weight,
           }
 }
 
+#if MB_HAVE_V
 /* Requantize n int32 lanes with per-lane multiplier/shift vectors (RNU). */
 static inline void mb_lc_rq_vec(const int32_t *src, int8_t *dst,
         const int32_t *m, const int32_t *sh, const uint16_t *sh16,
@@ -184,12 +195,21 @@ static inline void mb_lc_rq_vec(const int32_t *src, int8_t *dst,
     }
 }
 
+#endif /* MB_HAVE_V */
+
 /* Replicated per-channel tables: rep[i] = tab[c0 + i % P], i < L. */
 enum { MB_LC_REP = 256 };
 
 /* Strided byte scatter of n pixels of P bytes (src contiguous) to dst with pixel
  * stride `ds`, using the widest element (8/4/2/1 B) that divides P, ds and both
  * base addresses (misaligned vector element accesses fault). */
+#if !MB_HAVE_V
+/* scalar (Gemmini-only target): n chunks of P bytes, src stride ss (0 = repeat) -> dst stride ds */
+static void mb_lc_scatter2(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n, size_t ss)
+{
+    for (size_t p = 0; p < n; p++) __builtin_memcpy(dst + p * ds, src + p * ss, P);
+}
+#else
 static void mb_lc_scatter2(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n, size_t ss)
 {
     /* n chunks of P bytes, src stride ss -> dst stride ds. Each chunk is moved with
@@ -237,6 +257,7 @@ static void mb_lc_scatter2(int8_t *dst, size_t ds, const int8_t *src, size_t P, 
         }
     }
 }
+#endif /* scatter2 */
 /* n pixels of P bytes: src contiguous (stride P) -> dst stride ds */
 static inline void mb_lc_scatter(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n)
 { mb_lc_scatter2(dst, ds, src, P, n, P); }
@@ -265,6 +286,7 @@ static int8_t mb_lc_tmp_all[MB_LC_NH][16384] __attribute__((aligned(64)));
 #ifndef MB_LC_SEGSTORE
 #define MB_LC_SEGSTORE 0
 #endif
+#if MB_HAVE_V
 /* Strided segment scatter of n pixels of P bytes (src contiguous) to pixel
  * stride ds: P = nf * w with w in {8, 4} and nf <= 8 (or two groups of nf). */
 #define MB_SEG_CASE(W, NF) case NF: { \
@@ -333,7 +355,35 @@ static void mb_lc_segscatter(int8_t *dst, size_t ds, const int8_t *src, size_t P
     }
 }
 #undef MB_SEG_CASE
+#endif /* MB_HAVE_V (segment scatter) */
 
+#if !MB_HAVE_V
+/* scalar requant of rows [r0, r1) of one drained tile (exact integer path; on the
+ * Gemmini-only target only reached by non-native layers) */
+static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0, int r1,
+        int8_t *output, int OW, int OC,
+        const int32_t *mult, const int32_t *shift,
+        int32_t *rep_m, int32_t *rep_s, uint16_t *rep_s16, const uint16_t *sh16, int *rep_key,
+        int off, int lo, int hi, const mb_lc_x_t *x)
+{
+    (void)OW; (void)OC; (void)rep_m; (void)rep_s; (void)rep_s16; (void)sh16; (void)rep_key;
+    const int P = t->pochs_, up = x->up, ops = x->out_ps;
+    const size_t OWu = (size_t)x->out_pitch, n_row = (size_t)t->pocols_ * P;
+    for (int r = r0; r < r1; r++) {
+        const acc_t *src = drain + (size_t)r * n_row;
+        const size_t oh = (size_t)(t->porow + r);
+        int8_t *row_dst = output + ((oh * up) * OWu + (size_t)t->pocol * up) * ops + t->poch;
+        for (int p = 0; p < t->pocols_; p++)
+            for (int c = 0; c < P; c++) {
+                const int8_t v = (int8_t)mb_lc_rq2_scalar(mb_lc_requant_scalar(src[(size_t)p * P + c],
+                                     mult[t->poch + c], shift[t->poch + c], off, lo, hi), x);
+                for (int dy = 0; dy < up; dy++)
+                    for (int dx = 0; dx < up; dx++)
+                        row_dst[(((size_t)dy * OWu) + (size_t)p * up + dx) * ops + c] = v;
+            }
+    }
+}
+#else
 /* One requant step on vl lanes, multiplier/shift vectors resident (vm, vs).
  * No rq2: vsmul.vv (RNU) -> vnclip.wv (RNU rounding shift + saturate to int16)
  * -> vnclip.wx 0 (saturate to int8) -> vmax lo [-> vmin hi if hi < 127]: the
@@ -479,6 +529,8 @@ static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0
     }
 }
 
+#endif /* requant_rows */
+
 static inline void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
         int8_t *output, int OW, int OC,
         const int32_t *mult, const int32_t *shift,
@@ -517,6 +569,10 @@ static inline void mb_lc_requant_tile(const acc_t *drain, const mb_lc_tile_t *t,
 static elem_t mb_mm_pad[MB_MM_PAD_BYTES] __attribute__((aligned(64)));
 static acc_t mb_mm_drain[2][MB_MM_DRAIN_ELEMS] __attribute__((aligned(64)));
 
+#if !MB_HAVE_V
+static void mb_mm_copy(int8_t *d, const int8_t *s, size_t n) { __builtin_memcpy(d, s, n); }
+static void mb_mm_zero(int8_t *d, size_t n) { __builtin_memset(d, 0, n); }
+#else
 static void mb_mm_copy(int8_t *d, const int8_t *s, size_t n)
 {
     while (n) {
@@ -533,6 +589,7 @@ static void mb_mm_zero(int8_t *d, size_t n)
         d += vl; n -= vl;
     }
 }
+#endif
 
 static int mb_mm_ok(int IC, int IH, int IW, int OC, int KH, int KW, int SH, int SW,
                     int PH, int PW)
@@ -580,7 +637,7 @@ static void mb_mm_requant(const acc_t *drain, int q0, int rows, int Wp, int OW, 
  * Disable with -DMB_RQ_NO_HELPER.
  * ------------------------------------------------------------------------ */
 #if defined(CONFIG_SMP) && defined(CONFIG_MP_MAX_NUM_CPUS) && CONFIG_MP_MAX_NUM_CPUS > 1 \
-    && !defined(MB_RQ_NO_HELPER) && !defined(MB_UNIT_USERMODE)
+    && !defined(MB_RQ_NO_HELPER) && !defined(MB_UNIT_USERMODE) && MB_HAVE_V
 #define MB_RQ_HELPER 1
 #include <zephyr/kernel.h>
 typedef struct {
@@ -988,6 +1045,49 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
 }
 
 
+/* Gemmini-only target (no V): copy staged int8 output rows (pitch Wp pixels of OC bytes,
+ * band rows b0 .. b0+nb) into the output buffer with pixel stride out_ps and a nearest
+ * upsample by x->up, using the Gemmini DMA: each 16-pixel chunk is moved into the
+ * scratchpad once (mvin, up to 64 channels per command) and written up*up times with
+ * strided mvouts from the scratchpad (raw int8, no scaling). Chunks rotate over 32
+ * scratchpad regions so the mvins of chunk n+1 overlap the mvouts of chunk n (Gemmini
+ * orders accesses to the same scratchpad rows). */
+#ifndef MB_GEM_UPCOPY
+#define MB_GEM_UPCOPY 1
+#endif
+#if !MB_HAVE_V
+static void mb_gem_upcopy(int8_t *output, const mb_lc_x_t *x, const int8_t *ntmp, int b0, int nb,
+                          int Wp, int OW, int OC)
+{
+    const int up = x->up;
+    const int nblk = (OC + DIM - 1) / DIM;            /* 16-channel blocks per pixel */
+    const uint32_t region = (uint32_t)nblk * DIM;     /* scratchpad rows per chunk */
+    gemmini_extended3_config_ld((size_t)OC, MVIN_SCALE_IDENTITY, false, 0);
+    ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, ((uint64_t)NO_ACTIVATION << 2) | CONFIG_ST,
+                             ((uint64_t)0x3F800000u << 32) | (uint32_t)((size_t)up * x->out_ps), k_CONFIG);
+    uint32_t slot = 0;
+    for (int oh = b0; oh < b0 + nb; oh++)
+        for (int p0 = 0; p0 < OW; p0 += DIM, slot = (slot + 1) % 32) {
+            const int n = OW - p0 < DIM ? OW - p0 : DIM;
+            const uint32_t sp = slot * region;
+            const int8_t *src = ntmp + ((size_t)(oh - b0) * Wp + p0) * OC;
+            for (int c0 = 0; c0 < OC; c0 += 4 * DIM) {
+                const int cols = OC - c0 < 4 * DIM ? OC - c0 : 4 * DIM;
+                gemmini_extended_mvin(src + c0, sp + (uint32_t)(c0 / DIM) * DIM, cols, n);
+            }
+            for (int k = 0; k < nblk; k++) {
+                const int cols = OC - k * DIM < DIM ? OC - k * DIM : DIM;
+                for (int dy = 0; dy < up; dy++)
+                    for (int dx = 0; dx < up; dx++)
+                        gemmini_extended_mvout(output + ((((size_t)oh * up + dy) * x->out_pitch
+                                               + (size_t)p0 * up + dx) * x->out_ps) + (size_t)k * DIM,
+                                               sp + (uint32_t)k * DIM, cols, n);
+            }
+        }
+    gemmini_fence();
+}
+#endif
+
 /* racing-opt round 2: s2d == 2 convs read their 2x2 space-to-depth view straight from the
  * (unsliced, zero-ring) source rows, no staging copy. One s2d kernel row kh with source-row
  * parity dy reads 4C contiguous source bytes (s2d columns kw = 0,1 x parity dx = 0,1 x C)
@@ -1001,7 +1101,13 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
     const int OH = IH + 2 * PH - KH + 1, OW = IW + 2 * PW - KW + 1;
     const int Hp = IH + 2 * PH;
 #ifndef MB_PC_UP2_MAXOC
+#if MB_HAVE_V
 #define MB_PC_UP2_MAXOC 32
+#else
+/* Gemmini-only: loop_ws on an up-2 layer needs a CPU scatter of the staged
+ * output (RVV on gemmini_rvv); path C2 drains it with 4 strided mvouts instead */
+#define MB_PC_UP2_MAXOC 4096
+#endif
 #endif
 #ifndef MB_PC_MODE
 #define MB_PC_MODE 1   /* 0 off; 1 up=2 or OC <= 16 layers; 2 every eligible layer */
@@ -1244,6 +1350,12 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
                         mb_lc_scatter2(output + ((size_t)oh * Wp + OW) * x->out_ps, (size_t)x->out_ps,
                                        zeros, (size_t)OC, (size_t)(Wp - OW), 0);
                 }
+#if !MB_HAVE_V
+            } else if (MB_GEM_UPCOPY) {
+                /* Gemmini-only: the staged rows are copied (and nearest-upsampled) by the
+                 * Gemmini DMA, not by the CPU */
+                mb_gem_upcopy(output, x, ntmp, b0, nb, Wp, OW, OC);
+#endif
             } else {
                 const int up = x->up;
                 for (int oh = b0; oh < b0 + nb; oh++)
@@ -1383,7 +1495,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #undef MB_MM_ISSUE
 }
 
-#ifdef MB_LC_MICRO
+#if defined(MB_LC_MICRO) && MB_HAVE_V
 /* racing-opt store-pattern microbenchmark (profiling builds only): scatter n
  * pixels of P=12 bytes to pixel stride 36 (e0.0's cat slice) four ways. */
 static int8_t mb_mc_src[5120 * 12] __attribute__((aligned(64)));
@@ -1432,8 +1544,10 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
                          const int32_t *output_shift,
                          int activation_min, int activation_max, const mb_lc_x_t *x)
 {
+#if MB_HAVE_V
     __asm__ volatile("csrwi vxrm, 0" ::: "memory");   /* RNU */
-#ifdef MB_LC_MICRO
+#endif
+#if defined(MB_LC_MICRO) && MB_HAVE_V
     { static int once; if (!once) { once = 1; mb_lc_micro(); } }
 #endif
     const int OH = (IH + 2*PH - KH) / SH + 1;

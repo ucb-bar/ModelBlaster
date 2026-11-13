@@ -430,6 +430,10 @@ GEMMINI = Backend(
         # HWIO blob. Other backends (scalar/rvv) leave weights in OIHW,
         # so the define is gemmini-only.
         "-DMODELBLASTER_GEMMINI_HWIO_WEIGHTS=1",
+        # racing-opt isolated targets: the Gemmini-only conv2d_s8_pc_x kernel
+        # (kernels/gemmini/) shares kernels/gemmini_rvv/mb_loopconv_impl.h, which
+        # builds without V (scalar twins of its RVV helpers).
+        "-isystem<repo_root>/kernels/gemmini_rvv",
     ),
     kernel_includes=("\"gemmini.h\"",),
     prj_conf_overlay="gemmini.conf",
@@ -438,7 +442,12 @@ GEMMINI = Backend(
     # libgemmini.so. The modelblaster-flow spike binary doesn't ship that
     # extension; spike_runner.py picks the chipyard spike via
     # MODELBLASTER_GEMMINI_SPIKE env when this backend is selected.
-    spike_args=("--extension=gemmini", "--isa=rv64gc_zicntr"),
+    # racing-opt isolated targets: the float-scale (DefaultGemminiConfig) functional
+    # model, as for gemmini_rvv -- chipyard spike's built-in libgemmini is a Q31
+    # build (RPATH wins over LD_LIBRARY_PATH), so native fp32-scaled stores were
+    # wrong on Spike for this target.
+    spike_args=("--extlib=/scratch/dima/rose-infra/RoSE/experiments/racing_int8/opt/gemmini_fp32_lib/libgemmini.so",
+                "--extension=gemmini", "--isa=rv64gc_zicntr"),
     optimization_guide="optimization_guide_scalar.md",
     verify_method=VERIFY_SPIKE_HARNESS,
     # The gemmini_im2col_full_C algorithm (validated May 2026) drains raw

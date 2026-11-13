@@ -15678,7 +15678,7 @@ def _racing_opt_register():
         description=("GEMV as W x on Gemmini (W streamed as A, x stationary), raw int32 drain, "
                      "RVV per-channel requant."),
         reference_impl=KERNEL_SPECS["linear_s8_pc"].reference_impl,
-        target_affinity=("gemmini_rvv",), accuracy_class=AccuracyClass.BIT_EXACT)
+        target_affinity=("gemmini_rvv", "gemmini"), accuracy_class=AccuracyClass.BIT_EXACT)
     if not any(a.name == lwx.name for a in KERNEL_SPECS["linear_s8_pc"].algorithms):
         KERNEL_SPECS["linear_s8_pc"].algorithms.insert(0, lwx)
     ccopy = AlgorithmCandidate(
@@ -15713,10 +15713,10 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
                            int gscale_bits, int grelu) {
     /* NHWC; weight HWIO [KH][KW][IC][OC] on gemmini-family backends, else OIHW.
      * in_pitch / out_pitch: pixels per buffer row; native: Gemmini fp32 output scaling
-     * (round half to even of float(acc) * gscale, saturate, ReLU if grelu). */
-    union { int32_t i; float f; } gsu; gsu.i = gscale_bits; (void)in_halo;
+     * (round half to even of float(acc) * gscale, saturate, ReLU if grelu).
      * s2d: the input is the 2x2 space-to-depth view of an s2d_ih x s2d_iw x IC/4
      * tensor zero-padded by s2d_p: (i, j, q*IC/4 + c) = X[2i+q/2-p][2j+q%2-p][c]. */
+    union { int32_t i; float f; } gsu; gsu.i = gscale_bits; (void)in_halo;
     int OH = (IH + 2*PH - KH) / SH + 1;
     int OW = (IW + 2*PW - KW) / SW + 1;
     for (int n = 0; n < N; n++)
@@ -15810,7 +15810,7 @@ KERNEL_SPECS["conv2d_s8_pc_x"] = KernelSpec(
         AlgorithmCandidate(
             name="gemmini_loopconv_rawacc",
             description="Gemmini loop_conv_ws + raw int32 drain + RVV requant, strided NHWC slices.",
-            reference_impl=_CONV2D_S8_PC_X_REF, target_affinity=("gemmini_rvv",),
+            reference_impl=_CONV2D_S8_PC_X_REF, target_affinity=("gemmini_rvv", "gemmini"),
             accuracy_class=AccuracyClass.BIT_EXACT, weight_layout="hwio", act_layouts=("nhwc",)),
         AlgorithmCandidate(
             name="direct", description="scalar reference",
@@ -15912,6 +15912,9 @@ KERNEL_SPECS["nhwc_to_nchw_slice_s8"] = KernelSpec(
     algorithms=[
         AlgorithmCandidate(name="rvv_sseg", description="RVV strided segment loads, one unit-stride plane store per channel",
             reference_impl=_NHWC_SLICE_REF, target_affinity=("gemmini_rvv",), accuracy_class=AccuracyClass.BIT_EXACT),
+        # racing-opt isolated targets: Gemmini-only relayout (identity matmul, B through the transposer)
+        AlgorithmCandidate(name="gemmini_tb", description="Gemmini loop_ws: identity A x transposed NHWC B -> NCHW planes, fp32 scale 1.0",
+            reference_impl=_NHWC_SLICE_REF, target_affinity=("gemmini",), accuracy_class=AccuracyClass.BIT_EXACT),
         AlgorithmCandidate(name="direct", description="scalar", reference_impl=_NHWC_SLICE_REF,
             accuracy_class=AccuracyClass.BIT_EXACT)],
 )
