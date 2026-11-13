@@ -677,6 +677,7 @@ static inline void mb_rq_wait(void)
 #define MB_PC_ACC(r)  ((uint32_t)(1u << 31) | (uint32_t)(r))
 #define MB_PC_ACCUM   ((uint32_t)(1u << 30))
 typedef struct { const int8_t *src; uint32_t sp; uint16_t cols, rows; } mb_pc_ld_t;
+typedef struct { int8_t *dst; uint32_t acc; uint16_t cols, rows; } mb_pc_st_t;
 static mb_pc_ld_t mb_pc_lds[2][4096];
 
 /* Path C geometry. Stride 1: one plane per 16-channel block, plane row p = virtual input
@@ -901,6 +902,52 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
         }
         half = m1;
     }
+    /* manual drain, software-pipelined: tile t-1's mvouts are issued between tile t's loop
+     * steps (the loop unit holds two loops, so the CPU cannot run ahead of the compute by
+     * more; issuing the drain after a tile serialized drain and compute). Tile t uses the
+     * other accumulator half: the half-advancing dummy loop (one 1x1 element stored, acc +=
+     * 0 x 0, so undrained rows are untouched) goes BEFORE tile t's loops. */
+    static mb_pc_st_t mb_pc_sts[8192];
+    int nst = 0, st_next = 0;
+#define MB_PC_MKST(OH0, IV, HALF) do {                                                      \
+        const uint32_t _hb = (HALF) * (ACC_ROWS / 2);                                       \
+        nst = 0; st_next = 0;                                                               \
+        for (int i = 0; i * 16 < (IV); i++) {                                               \
+            int q = i * 16;                                                                 \
+            const int qe = q + 16 < (IV) ? q + 16 : (IV);                                   \
+            while (q < qe) {                                                                \
+                const int r = q / Wv, ow = q % Wv;                                          \
+                int seg = Wv - ow; if (seg > qe - q) seg = qe - q;                          \
+                int nv = OW - ow; if (nv > seg) nv = seg;                                   \
+                if (nv > 0)                                                                 \
+                    for (int j = 0; j < nJ; j++) {                                          \
+                        const int Jc = OC - 16 * j < 16 ? OC - 16 * j : 16;                 \
+                        const uint32_t a_ = MB_PC_ACC(_hb + (i * nJ + j) * 16 + (q - i * 16)); \
+                        for (int dy = 0; dy < up; dy++)                                     \
+                            for (int dx = 0; dx < up; dx++) {                               \
+                                mb_pc_st_t *S_ = &mb_pc_sts[nst++];                         \
+                                S_->dst = output + ((((size_t)(OH0) + r) * up + dy) * x->out_pitch \
+                                          + (size_t)ow * up + dx) * x->out_ps + 16 * j;     \
+                                S_->acc = a_; S_->cols = (uint16_t)Jc; S_->rows = (uint16_t)nv; \
+                            }                                                               \
+                    }                                                                       \
+                q += seg;                                                                   \
+            }                                                                               \
+        }                                                                                   \
+    } while (0)
+#define MB_PC_ISSUE_ST(N) do {                                                              \
+        for (int _n = 0; _n < (N) && st_next < nst; _n++, st_next++) {                     \
+            const mb_pc_st_t *S_ = &mb_pc_sts[st_next];                                     \
+            gemmini_extended_mvout(S_->dst, S_->acc, S_->cols, S_->rows);                   \
+        }                                                                                   \
+    } while (0)
+    if (!direct) {   /* worst case per tile must fit the descriptor list */
+        const int ibm = (R * Wv + 15) / 16;
+        if ((size_t)ibm * 2 * nJ * up * up > sizeof(mb_pc_sts) / sizeof(mb_pc_sts[0])) {
+            mb_pc_restore_slots();
+            return 0;
+        }
+    }
     for (int tt = 0; tt < nT; tt++) {
         const int b = tt & 1, nb = b ^ 1;
         const int oh0 = tt * R, rows = OH - oh0 < R ? OH - oh0 : R;
@@ -908,6 +955,12 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
         int ld_next = 0, ld_total = 0;
         if (tt + 1 < nT) { MB_PC_MKLD(tt + 1, nb); ld_total = nld[nb]; }
         const int ld_per = (ld_total + NB - 1) / NB;
+        if (!direct && tt > 0) {
+            /* advance the loop unit's half (tile t-1 stays in the old one until drained) */
+            MB_PC_LOOP(1, 1, 15, 15, 0, zblk, zblk + 16, NULL, mb_pc_dummy, DIM, 1, 1);
+            half ^= 1;
+        }
+        const int st_per = (nst - st_next + NB - 1) / NB;   /* tile t-1's drain, spread */
         for (int kb = 0; kb < NB; kb++) {
             const int t = kb / nC, c = kb % nC, kh = t / KWo, kw = t % KWo;
             const int Kc = C - 16 * c < 16 ? C - 16 * c : 16;
@@ -925,40 +978,20 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
                 const mb_pc_ld_t *L = &mb_pc_lds[nb][ld_next];
                 gemmini_extended_mvin(L->src, L->sp, L->cols, L->rows);
             }
+            MB_PC_ISSUE_ST(st_per);
         }
         for (; ld_next < ld_total; ld_next++) {
             const mb_pc_ld_t *L = &mb_pc_lds[nb][ld_next];
             gemmini_extended_mvin(L->src, L->sp, L->cols, L->rows);
         }
         if (!direct) {
-            /* drain from the loop unit's layout: block (i, j) at half + (i*nJ + j)*16 */
-            const uint32_t hb = half * (ACC_ROWS / 2);
-            for (int i = 0; i < Ib; i++) {
-                int q = i * 16;
-                const int qe = q + 16 < Iv ? q + 16 : Iv;
-                while (q < qe) {
-                    const int r = q / Wv, ow = q % Wv;
-                    int seg = Wv - ow; if (seg > qe - q) seg = qe - q;
-                    int nv = OW - ow; if (nv > seg) nv = seg;
-                    if (nv > 0) {
-                        const int oh = oh0 + r;
-                        for (int j = 0; j < nJ; j++) {
-                            const int Jc = OC - 16 * j < 16 ? OC - 16 * j : 16;
-                            const uint32_t a = MB_PC_ACC(hb + (i * nJ + j) * 16 + (q - i * 16));
-                            for (int dy = 0; dy < up; dy++)
-                                for (int dx = 0; dx < up; dx++)
-                                    gemmini_extended_mvout(output + (((size_t)oh * up + dy) * x->out_pitch
-                                                           + (size_t)ow * up + dx) * x->out_ps + 16 * j, a, Jc, nv);
-                        }
-                    }
-                    q += seg;
-                }
-            }
-            /* advance the loop unit's half: one zero block stored to a dummy buffer */
-            MB_PC_LOOP(1, 1, 0, 0, 0, zblk, zblk + 16, NULL, mb_pc_dummy, DIM, 0, 1);
-            half ^= 1;
+            MB_PC_ISSUE_ST(nst);                 /* rest of tile t-1 */
+            MB_PC_MKST(oh0, Iv, half);           /* tile t: drained during tile t+1 */
         }
     }
+    if (!direct) MB_PC_ISSUE_ST(nst);            /* last tile */
+#undef MB_PC_MKST
+#undef MB_PC_ISSUE_ST
 #ifdef MB_LC_PROF
     _pw = mb_lc_rdcycle();
 #endif
