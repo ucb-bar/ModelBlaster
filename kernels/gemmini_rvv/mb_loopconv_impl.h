@@ -1001,7 +1001,10 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #define MB_PC_MODE 1   /* 0 off; 1 up=2 or OC <= 16 layers; 2 every eligible layer */
 #endif
     if (x->native && MB_PC_MODE
-            && (x->s2d ? IC >= 32 : ((MB_PC_MODE == 2 || x->up == 2 || OC <= 16) && IC >= 8))
+            /* measured on FireSim (round 3, jobs r3d / r3dm2): path C2 wins on s2d layers,
+             * OC <= 16 layers (A-DMA bound under loop_ws) and narrow 2x-upsample layers; loop_ws
+             * stays better on wide upsample layers (d2 OC 48, e3.2 OC 96) and plain 3x3 layers */
+            && (x->s2d ? IC >= 32 : ((MB_PC_MODE == 2 || OC <= 16 || (x->up == 2 && OC <= 32)) && IC >= 8))
             && mb_pc_conv(input, weight, bias, output, IC, IH, IW, OC, KH, KW, PH, PW, x))
         return;
     /* in place: the input buffer already is the (padded) A matrix */
