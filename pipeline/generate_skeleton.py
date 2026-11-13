@@ -3937,6 +3937,10 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{mult}, {shift}, "
                 f"{q['activation_min']}, {q['activation_max']})"
             )
+        elif op["op"] == "nhwc_to_nchw_slice_s8":
+            sh = op["shape"]
+            call = (f"kernel_nhwc_to_nchw_slice_s8({ptr_for(op['inputs'][0], 'in')}, {out_ptr}, "
+                    f"{sh['N']}, {sh['C_total']}, {sh['coff']}, {sh['C']}, {sh['H']}, {sh['W']})")
         elif op["op"] == "pad_s2d_s8":
             sh = op["shape"]
             call = (f"kernel_pad_s2d_s8({ptr_for(op['inputs'][0], 'in')}, {out_ptr}, "

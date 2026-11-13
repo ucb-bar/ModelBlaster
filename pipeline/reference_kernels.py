@@ -15799,4 +15799,28 @@ KERNEL_SPECS["pad_s2d_s8"] = KernelSpec(
 )
 
 
+_NHWC_SLICE_REF = """\
+void kernel_nhwc_to_nchw_slice_s8(const int8_t *input, int8_t *output, int N, int C_total,
+                                  int coff, int C, int H, int W) {
+    for (int n = 0; n < N; n++)
+        for (int c = 0; c < C; c++)
+            for (int p = 0; p < H * W; p++)
+                output[((size_t)n * C + c) * H * W + p] =
+                    input[((size_t)n * H * W + p) * C_total + coff + c];
+}
+"""
+KERNEL_SPECS["nhwc_to_nchw_slice_s8"] = KernelSpec(
+    op="nhwc_to_nchw_slice_s8",
+    signature=("void kernel_nhwc_to_nchw_slice_s8(const int8_t *input, int8_t *output, int N, "
+               "int C_total, int coff, int C, int H, int W)"),
+    semantics="channels [coff, coff+C) of an NHWC tensor with C_total channels -> NCHW",
+    reference_impl=_NHWC_SLICE_REF,
+    algorithms=[
+        AlgorithmCandidate(name="rvv_sseg", description="RVV strided segment loads, one unit-stride plane store per channel",
+            reference_impl=_NHWC_SLICE_REF, target_affinity=("gemmini_rvv",), accuracy_class=AccuracyClass.BIT_EXACT),
+        AlgorithmCandidate(name="direct", description="scalar", reference_impl=_NHWC_SLICE_REF,
+            accuracy_class=AccuracyClass.BIT_EXACT)],
+)
+
+
 _racing_opt_register()

@@ -245,6 +245,84 @@ def s2d_first(g, w):
     return g, log
 
 
+def merge_heads(g, w):
+    """Two (or more) convs that read the same tensor with the same geometry and whose
+    outputs only feed nhwc_to_nchw_s8 model-output relayouts become ONE conv with the
+    output channels concatenated (weights, bias and the per-channel multiplier/shift
+    arrays concatenated at compile time -- per-channel requant makes this exact), and
+    the relayouts become channel-slice relayouts (nhwc_to_nchw_slice_s8). One Gemmini
+    pass with J = sum(OC) instead of several narrow ones."""
+    log = []
+    cons = {}
+    for o in g["ops"]:
+        for t in o.get("inputs") or []:
+            cons.setdefault(t, []).append(o)
+    groups = {}
+    for o in g["ops"]:
+        if o["op"] != "conv2d_s8_pc":
+            continue
+        out = o["outputs"][0]
+        cs = cons.get(out, [])
+        if len(cs) != 1 or cs[0]["op"] != "nhwc_to_nchw_s8":
+            continue
+        sh = o["shape"]; q = o["quant"]
+        key = (o["inputs"][0],) + tuple(sh[k] for k in ("N", "IC", "IH", "IW", "KH", "KW", "SH", "SW", "PH", "PW")) \
+              + tuple(q[k] for k in ("input_offset", "filter_offset", "output_offset", "activation_min", "activation_max"))
+        groups.setdefault(key, []).append((o, cs[0]))
+    removed = set()
+    for key, mem in groups.items():
+        if len(mem) < 2 or any(o.get("bias") is None for o, _ in mem):
+            continue
+        first = mem[0][0]
+        ocs = [o["shape"]["OC"] for o, _ in mem]
+        hws = [(o["shape"]["OH"], o["shape"]["OW"]) for o, _ in mem]
+        name = "_".join(o["name"].replace(".", "_") for o, _ in mem)
+        wk = "merged." + name
+        def cat(keyf):
+            return np.concatenate([w[keyf(o)] for o, _ in mem], axis=0)
+        w[wk + ".weight_q"] = cat(lambda o: o["weight"])
+        w[wk + ".bias_q"] = cat(lambda o: o["bias"])
+        w[wk + ".output_multiplier_per_oc"] = cat(lambda o: o["quant"]["output_multiplier_per_oc_key"])
+        w[wk + ".output_shift_per_oc"] = cat(lambda o: o["quant"]["output_shift_per_oc_key"])
+        OCt = sum(o["shape"]["OC"] for o, _ in mem)
+        t_new = "merged_out." + name
+        tm = dict(g["tensors"][first["outputs"][0]]); sh0 = list(tm["shape"]); sh0[1] = OCt
+        tm["shape"] = sh0; tm["layout"] = "nhwc"; g["tensors"][t_new] = tm
+        first["name"] = name
+        first["weight"] = wk + ".weight_q"; first["bias"] = wk + ".bias_q"
+        first["quant"]["output_multiplier_per_oc_key"] = wk + ".output_multiplier_per_oc"
+        first["quant"]["output_shift_per_oc_key"] = wk + ".output_shift_per_oc"
+        first["shape"] = dict(first["shape"], OC=OCt)
+        first["outputs"] = [t_new]
+        coff = 0
+        for (o, r), C, (H, W_) in zip(mem, ocs, hws):
+            r["op"] = "nhwc_to_nchw_slice_s8"; r["inputs"] = [t_new]
+            r["shape"] = {"N": 1, "C_total": OCt, "coff": coff, "C": C, "H": H, "W": W_}
+            coff += C
+            if o is not first:
+                removed.add(id(o))
+        log.append(f"merged {name}: OC {OCt}")
+    if removed:
+        g["ops"] = [o for o in g["ops"] if id(o) not in removed]
+        nxt = 0
+        for o in g["ops"]:
+            if o.get("dispatch_id") is None:
+                continue
+            o["dispatch_id"] = nxt; nxt += 1
+        prods = {}
+        for o in g["ops"]:
+            for t in o.get("outputs") or []:
+                prods.setdefault(t, []).append(o["dispatch_id"])
+        for o in g["ops"]:
+            if o.get("dispatch_id") is None:
+                continue
+            o["depends_on"] = sorted({p for t in (o.get("inputs") or []) for p in prods.get(t, [])
+                                      if p < o["dispatch_id"]})
+        if isinstance(g.get("dispatches"), list):
+            g["dispatches"] = [o["dispatch_id"] for o in g["ops"] if o.get("dispatch_id") is not None]
+    return g, log
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("inp"); a.add_argument("out")
@@ -255,7 +333,8 @@ def main():
     if a.weights:
         w = dict(np.load(a.weights))
         g, l0 = s2d_first(g, w); log += l0
-        if l0:
+        g, lm = merge_heads(g, w); log += lm
+        if l0 or lm:
             np.savez(a.weights, **w)
     g2, log1 = fuse(g)
     log += log1
