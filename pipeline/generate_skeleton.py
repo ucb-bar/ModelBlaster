@@ -3962,6 +3962,29 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                     f"{ips[1]}, {c1}, {i1}, {m1}, {s1}, {out_ptr}, "
                     f"{sh['N']}, {sh['H']}, {sh['W']}, "
                     f"{q['activation_min']}, {q['activation_max']})")
+        elif op["op"] == "conv2d_s8_pc_n":
+            # racing-opt-rvv (pipeline/rvv_graph.py): NCHW conv with a store-side
+            # upsample; channel-plane offsets folded into the pointers here.
+            q = op["quant"]
+            in_ptr = ptr_for(op["inputs"][0], "in")
+            if q.get("in_off", 0):
+                in_ptr = f"({in_ptr} + {q['in_off']})"
+            _no = out_ptr if not q.get("out_off", 0) else f"({out_ptr} + {q['out_off']})"
+            w = _weight_name(model_name, op["weight"], backend)
+            b = _weight_name(model_name, op["bias"], backend) if op.get("bias") else "NULL"
+            sh = op["shape"]
+            mult = _weight_name(model_name, q["output_multiplier_per_oc_key"], backend)
+            shift = _weight_name(model_name, q["output_shift_per_oc_key"], backend)
+            call = (
+                f"kernel_conv2d_s8_pc_n({in_ptr}, {w}, {b}, {_no}, "
+                f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                f"{q['input_offset']}, {q['filter_offset']}, "
+                f"{q['output_offset']}, "
+                f"{mult}, {shift}, "
+                f"{q['activation_min']}, {q['activation_max']}, {q.get('up', 1)})"
+            )
         elif op["op"] == "conv2d_s8_pc_x":
             # racing-opt (pipeline/fuse_upcat.py): NHWC channel slices. The
             # channel offsets are folded into the pointers here.

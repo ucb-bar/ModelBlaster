@@ -15921,3 +15921,86 @@ KERNEL_SPECS["nhwc_to_nchw_slice_s8"] = KernelSpec(
 
 
 _racing_opt_register()
+
+
+# ---------------------------------------------------------------------------
+# racing-opt-rvv (2026-11-13): Saturn-only (rvv) isolated back end.
+# conv2d_s8_pc_n = conv2d_s8_pc (NCHW, IHWOC weights) + a store-side nearest
+# upsample `up` (pipeline/rvv_graph.py folds upsample + copy-cat into the producer;
+# the caller passes input/output pointers already offset to the channel planes).
+# ---------------------------------------------------------------------------
+_CONV2D_S8_PC_N_REF = """\
+void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
+                           const int32_t *bias, int8_t *output,
+                           int N, int IC, int IH, int IW, int OC,
+                           int KH, int KW, int SH, int SW, int PH, int PW,
+                           int input_offset, int filter_offset, int output_offset,
+                           const int32_t *output_multiplier,
+                           const int32_t *output_shift,
+                           int activation_min, int activation_max, int up) {
+    /* NCHW activations, IHWOC weights [IC][KH][KW][OC]; output plane oc is
+     * (OH*up) x (OW*up), every result written up x up times. */
+    int OH = (IH + 2*PH - KH) / SH + 1;
+    int OW = (IW + 2*PW - KW) / SW + 1;
+    for (int n = 0; n < N; n++)
+    for (int oc = 0; oc < OC; oc++)
+    for (int oh = 0; oh < OH; oh++)
+    for (int ow = 0; ow < OW; ow++) {
+        int32_t acc = bias ? bias[oc] : 0;
+        for (int ic = 0; ic < IC; ic++)
+        for (int kh = 0; kh < KH; kh++)
+        for (int kw = 0; kw < KW; kw++) {
+            int ih = oh * SH - PH + kh, iw = ow * SW - PW + kw;
+            int32_t iv = input_offset;
+            if (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
+                iv += input[(((size_t)n*IC + ic)*IH + ih)*IW + iw];
+            acc += iv * ((int32_t)weight[(((size_t)ic*KH + kh)*KW + kw)*OC + oc] + filter_offset);
+        }
+        int64_t prod = ((int64_t)acc * (int64_t)output_multiplier[oc] + (1LL << 30)) >> 31;
+        int32_t v = (int32_t)prod; int32_t sh = output_shift[oc];
+        if (sh > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (sh - 1))) >> sh);
+        else if (sh < 0) v <<= -sh;
+        v += output_offset;
+        if (v < activation_min) v = activation_min;
+        if (v > activation_max) v = activation_max;
+        for (int dy = 0; dy < up; dy++)
+        for (int dx = 0; dx < up; dx++)
+            output[(((size_t)n*OC + oc)*OH*up + oh*up + dy)*(size_t)(OW*up) + ow*up + dx] = (int8_t)v;
+    }
+}
+"""
+
+
+def _racing_rvv_register():
+    import ctypes
+    KERNEL_SPECS["conv2d_s8_pc_n"] = KernelSpec(
+        op="conv2d_s8_pc_n",
+        signature=(
+            "void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight, "
+            "const int32_t *bias, int8_t *output, "
+            "int N, int IC, int IH, int IW, int OC, "
+            "int KH, int KW, int SH, int SW, int PH, int PW, "
+            "int input_offset, int filter_offset, int output_offset, "
+            "const int32_t *output_multiplier, const int32_t *output_shift, "
+            "int activation_min, int activation_max, int up)"),
+        semantics=("conv2d_s8_pc on NCHW tensors (IHWOC weights) whose output is written "
+                   "up x up times (nearest upsample in the store addressing)."),
+        reference_impl=_CONV2D_S8_PC_N_REF,
+        argtypes_factory=lambda: _conv2d_s8_pc_argtypes() + [ctypes.c_int],
+        algorithms=[
+            AlgorithmCandidate(
+                name="rvv_plane",
+                description=("Pixel-vectorised RVV conv over virtual rows of a zero-padded int16 "
+                             "copy (parity planes for stride 2), OC blocks of vwmacc.vx with "
+                             "scalar weights, exact per-channel requant; OC-vectorised path "
+                             "for small planes."),
+                reference_impl=_CONV2D_S8_PC_N_REF, target_affinity=("rvv",),
+                accuracy_class=AccuracyClass.BIT_EXACT, weight_layout="ihwoc"),
+            AlgorithmCandidate(
+                name="direct", description="scalar reference",
+                reference_impl=_CONV2D_S8_PC_N_REF, accuracy_class=AccuracyClass.BIT_EXACT),
+        ],
+    )
+
+
+_racing_rvv_register()
