@@ -113,6 +113,44 @@ static void mb_pci16_zero(int8_t *d, size_t n)
         }                                                                         \
     }
 
+/* Per-tap MAC block in inline asm: ONE vsetvli per tap for the weight load and
+ * all T widening MACs. With the backend's --param=vsetvl-strategy=simple (needed:
+ * the default fused strategy emits unit-stride accesses under a vtype whose SEW !=
+ * EEW, and the racing planner hung on FireSim with it, job 4144) the compiler
+ * would put a vsetvli before every vwmacc; this keeps the hot loop tight. */
+#define MB_PCI16_MAC_ASM(BLOCK)                                                   \
+    for (int ic = 0; ic < IC; ic++) {                                             \
+        const int8_t *xi = xp + (size_t)ic * plane;                               \
+        const int16_t *wq = mb_pci16_w + (size_t)ic * KH * KW * OC + oc_base;     \
+        for (int kh = 0; kh < KH; kh++) {                                         \
+            const int8_t *xr = xi + (size_t)kh * IWp;                             \
+            for (int kw = 0; kw < KW; kw++, wq += OC, xr++) { BLOCK }             \
+        }                                                                         \
+    }
+#define MB_X(T) ((long)xr[(T) * SW])
+#define MB_PCI16_T4_M4                                                            \
+    { vint16m2_t w_;                                                              \
+      __asm__ volatile("vsetvli zero, %5, e16, m2, ta, ma\n\t"                   \
+                       "vle16.v %4, (%6)\n\t"                                     \
+                       "vwmacc.vx %0, %7, %4\n\t" "vwmacc.vx %1, %8, %4\n\t"      \
+                       "vwmacc.vx %2, %9, %4\n\t" "vwmacc.vx %3, %10, %4\n\t"     \
+                       : "+vr"(a0), "+vr"(a1), "+vr"(a2), "+vr"(a3), "=&vr"(w_)   \
+                       : "r"(vl), "r"(wq), "r"(MB_X(0)), "r"(MB_X(1)),            \
+                         "r"(MB_X(2)), "r"(MB_X(3)) : "memory"); }
+#define MB_PCI16_T8_M2                                                            \
+    { vint16m1_t w_;                                                              \
+      __asm__ volatile("vsetvli zero, %9, e16, m1, ta, ma\n\t"                   \
+                       "vle16.v %8, (%10)\n\t"                                    \
+                       "vwmacc.vx %0, %11, %8\n\t" "vwmacc.vx %1, %12, %8\n\t"    \
+                       "vwmacc.vx %2, %13, %8\n\t" "vwmacc.vx %3, %14, %8\n\t"    \
+                       "vwmacc.vx %4, %15, %8\n\t" "vwmacc.vx %5, %16, %8\n\t"    \
+                       "vwmacc.vx %6, %17, %8\n\t" "vwmacc.vx %7, %18, %8\n\t"    \
+                       : "+vr"(a0), "+vr"(a1), "+vr"(a2), "+vr"(a3),              \
+                         "+vr"(a4), "+vr"(a5), "+vr"(a6), "+vr"(a7), "=&vr"(w_)   \
+                       : "r"(vl), "r"(wq), "r"(MB_X(0)), "r"(MB_X(1)),            \
+                         "r"(MB_X(2)), "r"(MB_X(3)), "r"(MB_X(4)), "r"(MB_X(5)),  \
+                         "r"(MB_X(6)), "r"(MB_X(7)) : "memory"); }
+
 #define MB_PCI16_ACC(A, LM2, T) \
     A = __riscv_vwmacc_vx_i32m##LM2(A, (int16_t)xr[(T) * SW], w16, vl);
 
@@ -198,11 +236,7 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                     const int8_t *xp = mb_pci16_pad + (size_t)oh * SH * IWp + (size_t)ow * SW;
                     vint32m2_t a0 = bias ? __riscv_vle32_v_i32m2(bias + oc_base, vl) : __riscv_vmv_v_x_i32m2(0, vl);
                     vint32m2_t a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
-                    MB_PCI16_MAC(1,
-                        MB_PCI16_ACC(a0, 2, 0) MB_PCI16_ACC(a1, 2, 1)
-                        MB_PCI16_ACC(a2, 2, 2) MB_PCI16_ACC(a3, 2, 3)
-                        MB_PCI16_ACC(a4, 2, 4) MB_PCI16_ACC(a5, 2, 5)
-                        MB_PCI16_ACC(a6, 2, 6) MB_PCI16_ACC(a7, 2, 7))
+                    MB_PCI16_MAC_ASM(MB_PCI16_T8_M2)
                     vint32m2_t vm = __riscv_vle32_v_i32m2(output_multiplier + oc_base, vl);
                     vuint16m1_t vs = __riscv_vle16_v_u16m1(mb_pci16_sh16 + oc_base, vl);
                     int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
@@ -232,9 +266,7 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                         const int8_t *xp = mb_pci16_pad + (size_t)oh * SH * IWp + (size_t)ow * SW;
                         vint32m4_t a0 = bias ? __riscv_vle32_v_i32m4(bias + oc_base, vl) : __riscv_vmv_v_x_i32m4(0, vl);
                         vint32m4_t a1 = a0, a2 = a0, a3 = a0;
-                        MB_PCI16_MAC(2,
-                            MB_PCI16_ACC(a0, 4, 0) MB_PCI16_ACC(a1, 4, 1)
-                            MB_PCI16_ACC(a2, 4, 2) MB_PCI16_ACC(a3, 4, 3))
+                        MB_PCI16_MAC_ASM(MB_PCI16_T4_M4)
                         vint32m4_t vm = __riscv_vle32_v_i32m4(output_multiplier + oc_base, vl);
                         vuint16m2_t vs = __riscv_vle16_v_u16m2(mb_pci16_sh16 + oc_base, vl);
                         int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
@@ -259,5 +291,9 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
     }
 }
 #undef MB_PCI16_MAC
+#undef MB_PCI16_MAC_ASM
+#undef MB_PCI16_T4_M4
+#undef MB_PCI16_T8_M2
+#undef MB_X
 #undef MB_PCI16_ACC
 #undef MB_PCI16_RQ
