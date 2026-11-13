@@ -657,6 +657,35 @@ static inline void mb_rq_wait(void)
 }
 #endif
 
+/* racing-opt round 2: s2d convs read their 2x2 space-to-depth view straight from the
+ * source rows (no staging copy). One s2d kernel row kh with source-row parity dy reads
+ * 4C contiguous source bytes (s2d columns kw=0,1 x parity dx=0,1 x C channels) per output
+ * pixel, consecutive output pixels 2C apart, so the matmul K order must be
+ * (kh, dy, kw, dx, c) instead of the IR's (kh, kw, dy, dx, c): reordered once per layer
+ * (keyed by the weight pointer, weights are constant). NULL when the pool is full. */
+static int8_t mb_s2dw_pool[256 * 1024] __attribute__((aligned(64)));
+static const void *mb_s2dw_key[64];
+static int8_t *mb_s2dw_val[64];
+static size_t mb_s2dw_used; static int mb_s2dw_n;
+static const int8_t *mb_s2d_weights(const int8_t *w, int KH, int KW, int IC, int OC)
+{
+    for (int i = 0; i < mb_s2dw_n; i++) if (mb_s2dw_key[i] == w) return mb_s2dw_val[i];
+    const size_t n = (size_t)KH * KW * IC * OC, C = (size_t)IC / 4;
+    if (mb_s2dw_n >= 64 || mb_s2dw_used + n > sizeof(mb_s2dw_pool)) return NULL;
+    int8_t *d = mb_s2dw_pool + mb_s2dw_used, *d0 = d;
+    for (int kh = 0; kh < KH; kh++)
+        for (int dy = 0; dy < 2; dy++)
+            for (int kw = 0; kw < KW; kw++)
+                for (int dx = 0; dx < 2; dx++) {
+                    const int8_t *s_ = w + (((size_t)kh * KW + kw) * IC + (size_t)(dy * 2 + dx) * C) * OC;
+                    for (size_t i = 0; i < C * OC; i++) d[i] = s_[i];
+                    d += C * OC;
+                }
+    mb_s2dw_used += (n + 63) & ~(size_t)63;
+    mb_s2dw_key[mb_s2dw_n] = w; mb_s2dw_val[mb_s2dw_n++] = d0;
+    return d0;
+}
+
 static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t *bias,
         int8_t *output, int IC, int IH, int IW, int OC, int KH, int KW, int PH, int PW,
         int output_offset, const int32_t *mult, const int32_t *shift, const uint16_t *sh16,
@@ -672,12 +701,25 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
      * write straight into the output buffer */
     int Wp = inplace ? x->in_pitch : IW + 2 * PW;
     if (!inplace && x->native && x->up == 1 && x->out_pitch >= Wp) Wp = x->out_pitch;
+    /* direct s2d read (native path): virtual pitch = the source pitch (one output row
+     * advances two source rows = in_pitch steps of 2 pixels), about half the virtual
+     * columns are discarded; output always via the staging scatter */
+    const int8_t *ws2d = NULL;
+#ifndef MB_LC_NO_S2DD
+    if (x->native && x->s2d && KH == 2 && KW == 2 && PH == 0 && PW == 0 && IC % 4 == 0
+            && x->in_halo && x->s2d_p <= 1 && x->in_ps >= IC / 4
+            && (size_t)OH * x->in_pitch * OC <= 128 * 1024)
+        ws2d = mb_s2d_weights(weight, KH, KW, IC, OC);
+#endif
+    if (ws2d) Wp = x->in_pitch;
 #ifdef MB_LC_PROF
     unsigned long _m0 = mb_lc_rdcycle(), _mst = 0, _mw = 0, _mr = 0, _ma;
 #endif
     /* 1. zero-padded compact NHWC copy (row copies; borders + one slack row zeroed) */
     const elem_t *A0;
-    if (x->s2d) {
+    if (ws2d) {
+        A0 = input - ((size_t)x->s2d_p * x->in_pitch + x->s2d_p) * x->in_ps;
+    } else if (x->s2d) {
         /* stage the 2x2 space-to-depth view: Hp x Wp pixels of IC = 4*C bytes
          * (+ slack), (i, j, q*C + c) = X[2i + q/2 - p][2j + q%2 - p][c] */
         int8_t *P = mb_mm_pad;
@@ -748,7 +790,15 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #endif
 
     const size_t I_all = (size_t)OH * Wp;
-    const size_t K_kh = (size_t)KW * IC;
+    /* K chunks: one per kernel row (A rows IC apart), or per (kernel row, source-row
+     * parity) for the direct s2d read (A rows 2C apart, K = KW*2C each) */
+    /* s2d: a chunk is `run` consecutive source pixels of one row parity: 4 (the
+     * 2 s2d columns x 2 parities, contiguous when the source is unsliced) or 1 (a
+     * channel slice of a wider buffer, e.g. a fused cat: one chunk per pixel) */
+    const int run = (ws2d && x->in_ps == IC / 4) ? 4 : 1;
+    const int NKC = ws2d ? 2 * KH * (4 / run) : KH;
+    const size_t K_kh = ws2d ? (size_t)run * (IC / 4) : (size_t)KW * IC;
+    const size_t strA = ws2d ? (size_t)2 * x->in_ps : (size_t)IC;
     const size_t I_pad = (I_all + DIM - 1) / DIM * DIM, J_pad = ((size_t)OC + DIM - 1) / DIM * DIM;
     const size_t K_pad = (K_kh + DIM - 1) / DIM * DIM;
     /* tile factors: gemmini.h tiled_matmul_auto's double-buffered heuristic,
@@ -814,9 +864,10 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
             ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, ((uint64_t)(act & 3) << 2) | CONFIG_ST,
                                      ((uint64_t)gsb.u << 32) | (uint32_t)(ops_c * sizeof(elem_t)), k_CONFIG);
         }
-        gemmini_extended3_config_ld((size_t)IC * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 0);
+        gemmini_extended3_config_ld(strA * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 0);
         gemmini_extended3_config_ld((size_t)OC * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 1);
         gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);
+        const elem_t *Wb = ws2d ? ws2d : weight;
         for (size_t i0 = 0; i0 < I0; i0++) {
             const size_t _I = i0 < I0 - 1 ? tile_I : (I_pad / DIM) - i0 * tile_I;
             const size_t row0 = i0 * tile_I * DIM;
@@ -824,20 +875,24 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
             for (size_t j0 = 0; j0 < J0; j0++) {
                 const size_t _J = j0 < J0 - 1 ? tile_J : (J_pad / DIM) - j0 * tile_J;
                 const size_t pad_J = (j0 == J0 - 1) ? J_pad - OC : 0;
-                for (int kh = 0; kh < KH; kh++)
+                for (int kh = 0; kh < NKC; kh++)
                     for (size_t k0 = 0; k0 < K0; k0++) {
                         const size_t _K = k0 < K0 - 1 ? tile_K : (K_pad / DIM) - k0 * tile_K;
                         const size_t pad_K = (k0 == K0 - 1) ? K_pad - K_kh : 0;
-                        const elem_t *a = A0 + (row0 + (size_t)kh * Wp) * IC + k0 * tile_K * DIM;
-                        const elem_t *b = weight + ((size_t)kh * K_kh + k0 * tile_K * DIM) * OC + j0 * tile_J * DIM;
+                        /* chunk kh: kernel row kh, or (s2d) source row 2*(kh/2) + kh%2 */
+                        const size_t aoff = ws2d
+                            ? ((size_t)(kh / (4 / run)) * x->in_pitch + (size_t)(kh % (4 / run)) * run) * x->in_ps
+                            : (size_t)kh * Wp * IC;
+                        const elem_t *a = A0 + aoff + row0 * strA + k0 * tile_K * DIM;
+                        const elem_t *b = Wb + ((size_t)kh * K_kh + k0 * tile_K * DIM) * OC + j0 * tile_J * DIM;
                         const void *pre = (kh == 0 && k0 == 0)
                             ? (const void *)((const int8_t *)Dbase + j0 * tile_J * DIM * sizeof(acc_t)) : NULL;
-                        void *out = (kh == KH - 1 && k0 == K0 - 1)
+                        void *out = (kh == NKC - 1 && k0 == K0 - 1)
                             ? (void *)(dstC + row0 * ops_c + j0 * tile_J * DIM) : NULL;
                         sp_tiled_matmul_ws(a, b, pre, out,
                             MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, (scale_acc_t)1,
                             _I, _J, _K, pad_I, pad_J, pad_K,
-                            (size_t)IC, (size_t)OC, (size_t)OC, ops_c,
+                            strA, (size_t)OC, (size_t)OC, ops_c,
                             false, false, false, false, no_bias, true, act, 0, 0);
                     }
             }
@@ -1074,6 +1129,24 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
         return;
     }
 
+#ifndef MB_LC_NO_MM
+    /* path B first: the loop_conv tile heuristic below (iterative shrink/grow over
+     * tiled_conv_total_spad_rows) cost 20-90k cycles per layer and path B ignores it */
+    if (mb_mm_ok(IC, IH, IW, OC, KH, KW, SH, SW, PH, PW)) {
+        static uint16_t sh16b[4096];
+        if (!x->native)
+            for (int oc = 0; oc < OC && oc < 4096; oc++) sh16b[oc] = (uint16_t)output_shift[oc];
+#ifndef MB_UNIT_USERMODE
+        asm volatile("csrs mstatus, %0" : : "r"(0x18000) : "memory");
+#endif
+        gemmini_flush(0);
+        gemmini_extended3_config_ex(WEIGHT_STATIONARY, 0, 0, 0, 1, SH, false, false, false);
+        mb_mm_conv(input, weight, bias, output, IC, IH, IW, OC, KH, KW, PH, PW,
+                   output_offset, output_multiplier, output_shift, sh16b,
+                   activation_min, activation_max, x);
+        return;
+    }
+#endif
     const int kernel_dim = KH, stride = SH, padding = PH;
     const int in_stride = x->in_ps, weight_stride = OC;
 
@@ -1144,18 +1217,6 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
     static int32_t rep_m[MB_LC_REP], rep_s[MB_LC_REP];
     static uint16_t rep_s16[MB_LC_REP], sh16[4096];
     for (int oc = 0; oc < OC && oc < 4096; oc++) sh16[oc] = (uint16_t)output_shift[oc];
-#ifndef MB_LC_NO_MM
-    if (mb_mm_ok(IC, IH, IW, OC, KH, KW, SH, SW, PH, PW)) {
-#ifndef MB_UNIT_USERMODE
-        asm volatile("csrs mstatus, %0" : : "r"(0x18000) : "memory");
-#endif
-        gemmini_flush(0);
-        mb_mm_conv(input, weight, bias, output, IC, IH, IW, OC, KH, KW, PH, PW,
-                   output_offset, output_multiplier, output_shift, sh16,
-                   activation_min, activation_max, x);
-        return;
-    }
-#endif
     int rep_key = -1;
 
     const int ngroups = (int)(num_porow * num_pocol * num_poch);
