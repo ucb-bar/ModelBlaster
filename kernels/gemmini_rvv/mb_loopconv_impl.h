@@ -239,6 +239,14 @@ static int8_t mb_lc_tmp_all[MB_LC_NH][16384] __attribute__((aligned(64)));
  * row (pocols pixels x P channels, contiguous) is requantized as ONE flat run
  * against replicated per-channel tables, then either stored directly (dense
  * output) or scattered with strided stores. */
+/* MEASURED HANG: builds that take this strided-segment-store path (vlseg/vssseg
+ * e32/e64, nf 3-6) hang the fixed3 FireSim U250 bitstream before the first op
+ * finishes (racing-opt v12 / v12nh, jobs 4146 and 4150), while Spike is 0 LSB and
+ * the same store pattern at e32 nf=3 in isolation (MB_LC_MICRO) runs and is the
+ * fastest scatter measured. Off by default until the Saturn RTL is checked. */
+#ifndef MB_LC_SEGSTORE
+#define MB_LC_SEGSTORE 0
+#endif
 /* Strided segment scatter of n pixels of P bytes (src contiguous) to pixel
  * stride ds: P = nf * w with w in {8, 4} and nf <= 8 (or two groups of nf). */
 #define MB_SEG_CASE(W, NF) case NF: { \
@@ -401,7 +409,7 @@ static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0
                     __riscv_vse8_v_i8m2(row_dst + i, b, vl);
                     i += vl;
                 }
-            } else if (mb_lc_segw(P, ops, row_dst)) {
+            } else if (MB_LC_SEGSTORE && mb_lc_segw(P, ops, row_dst)) {
                 /* requant the row flat (resident vectors) into a contiguous
                  * staging row, then scatter it with strided SEGMENT stores
                  * (one instruction moves vl whole pixels; measured fastest of
