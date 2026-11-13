@@ -112,6 +112,10 @@ RVV = Backend(
     description="rv64gcv with vector extension intrinsics (riscv_vector.h).",
     kernel_cflags=(
         "-march=rv64gcv",
+        # racing-opt: one vsetvli per vector instruction (no unit-stride access under a
+        # vtype whose SEW != EEW; see GEMMINI_RVV). Measured: the racing planner on
+        # the rvv target hung on FireSim with the default vsetvl fusion (job 4144).
+        "--param=vsetvl-strategy=simple",
         "-mabi=lp64d",
         # Tells universal (non-target-affined) algorithms that conv2d
         # weights are IHWOC-packed. Target-specific RVV algorithms
