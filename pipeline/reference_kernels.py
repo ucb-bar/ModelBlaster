@@ -15621,6 +15621,14 @@ def _racing_opt_register():
                 algs.pop(i)
                 algs.insert(0, _dc.replace(a, target_affinity=tuple(a.target_affinity) + ("gemmini_rvv",)))
                 break
+    lwx = AlgorithmCandidate(
+        name="gemmini_wx",
+        description=("GEMV as W x on Gemmini (W streamed as A, x stationary), raw int32 drain, "
+                     "RVV per-channel requant."),
+        reference_impl=KERNEL_SPECS["linear_s8_pc"].reference_impl,
+        target_affinity=("gemmini_rvv",), accuracy_class=AccuracyClass.BIT_EXACT)
+    if not any(a.name == lwx.name for a in KERNEL_SPECS["linear_s8_pc"].algorithms):
+        KERNEL_SPECS["linear_s8_pc"].algorithms.insert(0, lwx)
     for op, cand in adds.items():
         algs = KERNEL_SPECS[op].algorithms
         if not any(a.name == cand.name for a in algs):
