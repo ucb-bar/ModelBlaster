@@ -223,7 +223,16 @@ static void mb_lc_scatter2(int8_t *dst, size_t ds, const int8_t *src, size_t P, 
 static inline void mb_lc_scatter(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n)
 { mb_lc_scatter2(dst, ds, src, P, n, P); }
 
-static int8_t mb_lc_tmp[16384] __attribute__((aligned(64)));
+/* staging row, one per hart (the second-hart requant helper runs the same code) */
+#if defined(CONFIG_SMP) && defined(CONFIG_MP_MAX_NUM_CPUS) && CONFIG_MP_MAX_NUM_CPUS > 1 && !defined(MB_UNIT_USERMODE)
+#include <zephyr/kernel.h>
+#define MB_LC_NH CONFIG_MP_MAX_NUM_CPUS
+#define MB_LC_HART ((int)arch_proc_id())
+#else
+#define MB_LC_NH 1
+#define MB_LC_HART 0
+#endif
+static int8_t mb_lc_tmp_all[MB_LC_NH][16384] __attribute__((aligned(64)));
 
 /* Requantize rows [r0, r1) of one drained tile into NHWC output (pixel stride
  * x->out_ps, nearest upsample x->up in the store addressing). The int32 drain
@@ -363,14 +372,19 @@ static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0
         const vuint16m4_t vs = __riscv_vle16_v_u16m4(rep_s16, vlL);
         /* staging-row vectors (whole pixels per vector) for the segment path */
         const size_t L2 = (vlmax / (size_t)P) * (size_t)P;
-        static int32_t rep_m2[256]; static uint16_t rep_s2[256];
-        static int rep2_key = -1;
+        static int32_t rep_m2_all[MB_LC_NH][256]; static uint16_t rep_s2_all[MB_LC_NH][256];
+        static int rep2_key_all[MB_LC_NH];   /* 0 never matches: the key includes the mult pointer */
+        const int hh = MB_LC_HART;
+        int32_t *rep_m2 = rep_m2_all[hh]; uint16_t *rep_s2 = rep_s2_all[hh];
+        int8_t *mb_lc_tmp = mb_lc_tmp_all[hh];
+        int rep2_key = rep2_key_all[hh];
         if (!dense && rep2_key != t->poch * 4096 + (int)L2 + (int)(uintptr_t)mult) {
             for (size_t i = 0; i < L2; i++) {
                 rep_m2[i] = mult[t->poch + i % P];
                 rep_s2[i] = sh16[t->poch + i % P];
             }
             rep2_key = t->poch * 4096 + (int)L2 + (int)(uintptr_t)mult;
+            rep2_key_all[hh] = rep2_key;
         }
         size_t vlL2 = __riscv_vsetvl_e32m8(L2);
         const vint32m8_t vm2 = dense ? vm : __riscv_vle32_v_i32m8(rep_m2, vlL2);
@@ -530,8 +544,8 @@ static void mb_mm_requant(const acc_t *drain, int q0, int rows, int Wp, int OW, 
 
 /* ---------------------------------------------------------------------------
  * Second-hart requant helper (racing-opt). On the dual-hart SoC the model runs
- * pinned to hart 1 (harness main.c); hart 0 has its own Saturn and is idle. A
- * worker thread pinned to CPU 0 takes the second half of every row tile's
+ * on one hart and the other hart (with its own Saturn) is idle. A worker thread
+ * pinned to the other CPU takes the second half of every row tile's
  * requant, so both vector units requantize while hart 1's Gemmini computes.
  * Spin handshake on two sequence numbers with fences (no scheduler on the
  * critical path). Only built when the kernel TU sees CONFIG_SMP with >1 CPU
@@ -591,10 +605,13 @@ static inline int mb_rq_start(void)
 {
     if (mb_rq_started) return mb_rq_ok;
     mb_rq_started = 1;
-    if (arch_proc_id() == 0) { mb_rq_ok = 0; return 0; }   /* model not on hart 1 */
+    /* the worker goes on the OTHER hart (the harness tries to pin main to hart
+     * 1, but Zephyr refuses to re-pin a running thread under PIN_ONLY, so main
+     * usually stays on the boot hart 0) */
+    const int other = arch_proc_id() == 0 ? 1 : 0;
     k_tid_t t = k_thread_create(&mb_rq_thread, mb_rq_stack, K_THREAD_STACK_SIZEOF(mb_rq_stack),
                                 mb_rq_worker, NULL, NULL, NULL, K_PRIO_COOP(2), 0, K_FOREVER);
-    k_thread_cpu_pin(t, 0);
+    k_thread_cpu_pin(t, other);
     k_thread_start(t);
     arch_sched_broadcast_ipi();
     const unsigned long t0 = mb_rq_cycles();
