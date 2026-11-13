@@ -32,7 +32,9 @@
 #endif
 
 #ifdef MB_LC_PROF
+#ifndef MB_UNIT_USERMODE
 #include <zephyr/sys/printk.h>
+#endif
 static inline unsigned long mb_lc_rdcycle(void)
 { unsigned long c; __asm__ volatile("rdcycle %0" : "=r"(c)); return c; }
 #endif
@@ -354,6 +356,9 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 {
     const int OH = IH + 2 * PH - KH + 1, OW = IW + 2 * PW - KW + 1;
     const int Wp = IW + 2 * PW, Hp = IH + 2 * PH;
+#ifdef MB_LC_PROF
+    unsigned long _m0 = mb_lc_rdcycle(), _mst = 0, _mw = 0, _mr = 0, _ma;
+#endif
     /* 1. zero-padded compact NHWC copy (row copies; borders + one slack row zeroed) */
     const elem_t *A0;
     if (x->s2d) {
@@ -394,6 +399,9 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
         A0 = P;
     }
     asm volatile("fence" ::: "memory");
+#ifdef MB_LC_PROF
+    _mst = mb_lc_rdcycle() - _m0;
+#endif
 
     const size_t I_all = (size_t)OH * Wp;
     const size_t K_kh = (size_t)KW * IC;
@@ -471,9 +479,22 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
      * command blocks the CPU while Gemmini's two loop slots are busy, so
      * interleaving is what lets the requant overlap the compute). */
     const int nloops = (int)(J0 * KH * K0);
+#ifdef MB_LC_PROF
+#define MB_MM_PT0 unsigned long _r0 = mb_lc_rdcycle()
+#define MB_MM_PT1 _mr += mb_lc_rdcycle() - _r0
+#else
+#define MB_MM_PT0 (void)0
+#define MB_MM_PT1 (void)0
+#endif
     MB_MM_ISSUE(0, mb_mm_drain[0], nloops, (void)0);
     for (size_t i0 = 0; i0 < I0; i0++) {
+#ifdef MB_LC_PROF
+        _ma = mb_lc_rdcycle();
+#endif
         gemmini_fence();
+#ifdef MB_LC_PROF
+        _mw += mb_lc_rdcycle() - _ma;
+#endif
         const size_t row0 = i0 * tile_I * DIM;
         size_t rows = tile_I * DIM;
         if (row0 + rows > I_all) rows = I_all - row0;
@@ -481,20 +502,32 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #define MB_MM_SLICE(L) do {                                                       \
             int _upto = (int)((rows * (size_t)((L) + 1)) / (size_t)nloops);      \
             if (_upto > done) {                                                  \
+                MB_MM_PT0;                                                       \
                 mb_mm_requant(mb_mm_drain[i0 & 1] + (size_t)done * OC, (int)row0 + done, \
                     _upto - done, Wp, OW, OC, output, mult, shift, sh16,         \
                     rep_m, rep_s, rep_s16, &rep_key, output_offset, lo, hi, x);  \
                 done = _upto;                                                    \
+                MB_MM_PT1;                                                       \
             }                                                                    \
         } while (0)
         if (i0 + 1 < I0) MB_MM_ISSUE(i0 + 1, mb_mm_drain[(i0 + 1) & 1], nloops, MB_MM_SLICE(_l));
-        if (done < (int)rows)
+        if (done < (int)rows) {
+            MB_MM_PT0;
             mb_mm_requant(mb_mm_drain[i0 & 1] + (size_t)done * OC, (int)row0 + done,
                           (int)rows - done, Wp, OW, OC, output, mult, shift, sh16,
                           rep_m, rep_s, rep_s16, &rep_key, output_offset, lo, hi, x);
+            MB_MM_PT1;
+        }
 #undef MB_MM_SLICE
     }
     gemmini_fence();
+#ifdef MB_LC_PROF
+    printk("MB_LC_PROF B IC=%d IH=%d IW=%d OC=%d K=%d s2d=%d tiles(I=%d J=%d K=%d) I0=%d loops/tile=%d total=%lu stage=%lu fence_wait=%lu requant=%lu\n",
+           IC, IH, IW, OC, KH, x->s2d, (int)tile_I, (int)tile_J, (int)tile_K, (int)I0, nloops,
+           mb_lc_rdcycle() - _m0, _mst, _mw, _mr);
+#endif
+#undef MB_MM_PT0
+#undef MB_MM_PT1
 #undef MB_MM_ISSUE
 }
 
