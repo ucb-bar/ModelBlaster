@@ -663,7 +663,7 @@ static inline void mb_rq_wait(void)
  * pixel, consecutive output pixels 2C apart, so the matmul K order must be
  * (kh, dy, kw, dx, c) instead of the IR's (kh, kw, dy, dx, c): reordered once per layer
  * (keyed by the weight pointer, weights are constant). NULL when the pool is full. */
-static int8_t mb_s2dw_pool[256 * 1024] __attribute__((aligned(64)));
+static int8_t mb_s2dw_pool[1024 * 1024] __attribute__((aligned(64)));
 static const void *mb_s2dw_key[64];
 static int8_t *mb_s2dw_val[64];
 static size_t mb_s2dw_used; static int mb_s2dw_n;
@@ -707,8 +707,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
     const int8_t *ws2d = NULL;
 #ifndef MB_LC_NO_S2DD
     if (x->native && x->s2d && KH == 2 && KW == 2 && PH == 0 && PW == 0 && IC % 4 == 0
-            && x->in_halo && x->s2d_p <= 1 && x->in_ps >= IC / 4
-            && (size_t)OH * x->in_pitch * OC <= 128 * 1024)
+            && x->in_halo && x->s2d_p <= 1 && x->in_ps >= IC / 4)
         ws2d = mb_s2d_weights(weight, KH, KW, IC, OC);
 #endif
     if (ws2d) Wp = x->in_pitch;
@@ -846,9 +845,15 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
          * dst + q*ops: straight into the output buffer when its pitch equals the
          * virtual pitch Wp (the zero-ring layouts are chosen so), else into a
          * staging buffer that is then copied (and nearest-upsampled) by RVV. */
-        static int8_t ntmp[128 * 1024] __attribute__((aligned(64)));
+#ifndef MB_LC_NTMP_BYTES
+#define MB_LC_NTMP_BYTES (128 * 1024)
+#endif
+        static int8_t ntmp[MB_LC_NTMP_BYTES] __attribute__((aligned(64)));
         const int direct = (x->up == 1 && x->out_pitch == Wp);
-        if (!direct && (size_t)OH * Wp * OC > sizeof(ntmp)) return;   /* sized for these nets */
+        /* staged outputs go through ntmp in bands of whole output rows (one band for
+         * these nets; larger inputs, e.g. a 240x180 detector, take several) */
+        const int RB = direct ? OH : (int)(sizeof(ntmp) / ((size_t)Wp * OC));
+        if (RB < 1) return;   /* one virtual row > 128 KB: not supported */
         int8_t *dstC = direct ? output : ntmp;
         const size_t ops_c = direct ? (size_t)x->out_ps : (size_t)OC;
         const int act = x->grelu ? RELU : NO_ACTIVATION;
@@ -868,66 +873,73 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
         gemmini_extended3_config_ld((size_t)OC * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 1);
         gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);
         const elem_t *Wb = ws2d ? ws2d : weight;
-        for (size_t i0 = 0; i0 < I0; i0++) {
-            const size_t _I = i0 < I0 - 1 ? tile_I : (I_pad / DIM) - i0 * tile_I;
-            const size_t row0 = i0 * tile_I * DIM;
-            const size_t pad_I = (row0 + _I * DIM > I_all) ? row0 + _I * DIM - I_all : 0;
-            for (size_t j0 = 0; j0 < J0; j0++) {
-                const size_t _J = j0 < J0 - 1 ? tile_J : (J_pad / DIM) - j0 * tile_J;
-                const size_t pad_J = (j0 == J0 - 1) ? J_pad - OC : 0;
-                for (int kh = 0; kh < NKC; kh++)
-                    for (size_t k0 = 0; k0 < K0; k0++) {
-                        const size_t _K = k0 < K0 - 1 ? tile_K : (K_pad / DIM) - k0 * tile_K;
-                        const size_t pad_K = (k0 == K0 - 1) ? K_pad - K_kh : 0;
-                        /* chunk kh: kernel row kh, or (s2d) source row 2*(kh/2) + kh%2 */
-                        const size_t aoff = ws2d
-                            ? ((size_t)(kh / (4 / run)) * x->in_pitch + (size_t)(kh % (4 / run)) * run) * x->in_ps
-                            : (size_t)kh * Wp * IC;
-                        const elem_t *a = A0 + aoff + row0 * strA + k0 * tile_K * DIM;
-                        const elem_t *b = Wb + ((size_t)kh * K_kh + k0 * tile_K * DIM) * OC + j0 * tile_J * DIM;
-                        const void *pre = (kh == 0 && k0 == 0)
-                            ? (const void *)((const int8_t *)Dbase + j0 * tile_J * DIM * sizeof(acc_t)) : NULL;
-                        void *out = (kh == NKC - 1 && k0 == K0 - 1)
-                            ? (void *)(dstC + row0 * ops_c + j0 * tile_J * DIM) : NULL;
-                        sp_tiled_matmul_ws(a, b, pre, out,
-                            MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, (scale_acc_t)1,
-                            _I, _J, _K, pad_I, pad_J, pad_K,
-                            strA, (size_t)OC, (size_t)OC, ops_c,
-                            false, false, false, false, no_bias, true, act, 0, 0);
-                    }
+        for (int b0 = 0; b0 < OH; b0 += RB) {
+          const int nb = OH - b0 < RB ? OH - b0 : RB;
+          const elem_t *A0b = A0 + (size_t)b0 * Wp * strA;
+          const size_t I_all = (size_t)nb * Wp;
+          const size_t I_pad = (I_all + DIM - 1) / DIM * DIM;
+          const size_t I0 = (I_pad / DIM + tile_I - 1) / tile_I;
+            for (size_t i0 = 0; i0 < I0; i0++) {
+                const size_t _I = i0 < I0 - 1 ? tile_I : (I_pad / DIM) - i0 * tile_I;
+                const size_t row0 = i0 * tile_I * DIM;
+                const size_t pad_I = (row0 + _I * DIM > I_all) ? row0 + _I * DIM - I_all : 0;
+                for (size_t j0 = 0; j0 < J0; j0++) {
+                    const size_t _J = j0 < J0 - 1 ? tile_J : (J_pad / DIM) - j0 * tile_J;
+                    const size_t pad_J = (j0 == J0 - 1) ? J_pad - OC : 0;
+                    for (int kh = 0; kh < NKC; kh++)
+                        for (size_t k0 = 0; k0 < K0; k0++) {
+                            const size_t _K = k0 < K0 - 1 ? tile_K : (K_pad / DIM) - k0 * tile_K;
+                            const size_t pad_K = (k0 == K0 - 1) ? K_pad - K_kh : 0;
+                            /* chunk kh: kernel row kh, or (s2d) source row 2*(kh/2) + kh%2 */
+                            const size_t aoff = ws2d
+                                ? ((size_t)(kh / (4 / run)) * x->in_pitch + (size_t)(kh % (4 / run)) * run) * x->in_ps
+                                : (size_t)kh * Wp * IC;
+                            const elem_t *a = A0b + aoff + row0 * strA + k0 * tile_K * DIM;
+                            const elem_t *b = Wb + ((size_t)kh * K_kh + k0 * tile_K * DIM) * OC + j0 * tile_J * DIM;
+                            const void *pre = (kh == 0 && k0 == 0)
+                                ? (const void *)((const int8_t *)Dbase + j0 * tile_J * DIM * sizeof(acc_t)) : NULL;
+                            void *out = (kh == NKC - 1 && k0 == K0 - 1)
+                                ? (void *)(dstC + row0 * ops_c + j0 * tile_J * DIM) : NULL;
+                            sp_tiled_matmul_ws(a, b, pre, out,
+                                MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, (scale_acc_t)1,
+                                _I, _J, _K, pad_I, pad_J, pad_K,
+                                strA, (size_t)OC, (size_t)OC, ops_c,
+                                false, false, false, false, no_bias, true, act, 0, 0);
+                        }
+                }
             }
-        }
-#ifdef MB_LC_PROF
-        _ma = mb_lc_rdcycle();
-#endif
-        gemmini_fence();
-#ifdef MB_LC_PROF
-        _mw += mb_lc_rdcycle() - _ma;
-        _ma = mb_lc_rdcycle();
-#endif
-#ifdef MB_UNIT_DEBUG
-        printf("native dbg: direct=%d Wp=%d I0=%d J0=%d K0=%d tile %d %d %d gscale=%g first=%d %d %d\n", direct, Wp,
-               (int)I0, (int)J0, (int)K0, (int)tile_I, (int)tile_J, (int)tile_K, x->gscale, dstC[0], dstC[1], dstC[2]);
-#endif
-        if (direct) {
-            /* the Wp - OW virtual columns per row landed on the output's zero ring
-             * (right edge of row oh, left edge of row oh+1): restore the zeros */
-            if (Wp > OW) {
-                static int8_t zeros[256];
-                for (int oh = 0; oh < OH; oh++)
-                    mb_lc_scatter2(output + ((size_t)oh * Wp + OW) * x->out_ps, (size_t)x->out_ps,
-                                   zeros, (size_t)OC, (size_t)(Wp - OW), 0);
+    #ifdef MB_LC_PROF
+            _ma = mb_lc_rdcycle();
+    #endif
+            gemmini_fence();
+    #ifdef MB_LC_PROF
+            _mw += mb_lc_rdcycle() - _ma;
+            _ma = mb_lc_rdcycle();
+    #endif
+    #ifdef MB_UNIT_DEBUG
+            printf("native dbg: direct=%d Wp=%d I0=%d J0=%d K0=%d tile %d %d %d gscale=%g first=%d %d %d\n", direct, Wp,
+                   (int)I0, (int)J0, (int)K0, (int)tile_I, (int)tile_J, (int)tile_K, x->gscale, dstC[0], dstC[1], dstC[2]);
+    #endif
+            if (direct) {
+                /* the Wp - OW virtual columns per row landed on the output's zero ring
+                 * (right edge of row oh, left edge of row oh+1): restore the zeros */
+                if (Wp > OW) {
+                    static int8_t zeros[256];
+                    for (int oh = 0; oh < OH; oh++)
+                        mb_lc_scatter2(output + ((size_t)oh * Wp + OW) * x->out_ps, (size_t)x->out_ps,
+                                       zeros, (size_t)OC, (size_t)(Wp - OW), 0);
+                }
+            } else {
+                const int up = x->up;
+                for (int oh = b0; oh < b0 + nb; oh++)
+                    for (int dy = 0; dy < up; dy++)
+                        for (int dx = 0; dx < up; dx++)
+                            mb_lc_scatter2(output + (((size_t)oh * up + dy) * x->out_pitch + dx) * x->out_ps,
+                                           (size_t)up * x->out_ps, ntmp + (size_t)(oh - b0) * Wp * OC,
+                                           (size_t)OC, (size_t)OW, (size_t)OC);
             }
-        } else {
-            const int up = x->up;
-            for (int oh = 0; oh < OH; oh++)
-                for (int dy = 0; dy < up; dy++)
-                    for (int dx = 0; dx < up; dx++)
-                        mb_lc_scatter2(output + (((size_t)oh * up + dy) * x->out_pitch + dx) * x->out_ps,
-                                       (size_t)up * x->out_ps, ntmp + (size_t)oh * Wp * OC,
-                                       (size_t)OC, (size_t)OW, (size_t)OC);
+            asm volatile("fence" ::: "memory");
         }
-        asm volatile("fence" ::: "memory");
 #ifdef MB_LC_PROF
         _mr += mb_lc_rdcycle() - _ma;
         printk("MB_LC_PROF N IC=%d IH=%d IW=%d OC=%d K=%d s2d=%d direct=%d tiles(I=%d J=%d K=%d) I0=%d total=%lu stage=%lu gemmini=%lu fixup=%lu\n",
