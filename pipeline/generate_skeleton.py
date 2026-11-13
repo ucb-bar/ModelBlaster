@@ -3987,7 +3987,10 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{q['in_pstride']}, {q['out_pstride']}, {q['up']}, "
                 f"{q['rq2']}, {q['rq2_mult']}, {q['rq2_shift']}, "
                 f"{q['rq2_min']}, {q['rq2_max']}, "
-                f"{q.get('s2d', 0)}, {q.get('s2d_ih', 0)}, {q.get('s2d_iw', 0)}, {q.get('s2d_p', 0)})"
+                f"{q.get('s2d', 0)}, {q.get('s2d_ih', 0)}, {q.get('s2d_iw', 0)}, {q.get('s2d_p', 0)}, "
+                f"{q.get('in_pitch', sh['IW'])}, {q.get('in_halo', 0)}, "
+                f"{q.get('out_pitch', sh['OW'] * q.get('up', 1))}, {1 if 'gem_scale' in q else 0}, "
+                f"{q.get('gem_scale_bits', 0)}, {q.get('gem_relu', 0)})"
             )
         elif op["op"] == "linear_s8_pc":
             in_ptr = ptr_for(op["inputs"][0], "in")

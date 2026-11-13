@@ -636,7 +636,13 @@ GEMMINI_RVV = Backend(
     kernel_includes=GEMMINI.kernel_includes + ("<riscv_vector.h>",),
     prj_conf_overlay="gemmini_q31.conf",
     curated_aliases=("gemmini",),
-    spike_args=("--extension=gemmini", "--isa=rv64gcv_zicntr"),
+    # The chipyard spike's built-in libgemmini is a Q31 (int32 acc_scale) build and
+    # its RPATH wins over LD_LIBRARY_PATH, so a float-scale (DefaultGemminiConfig)
+    # functional model has to be loaded explicitly. Built from chipyard's
+    # libgemmini sources with the DefaultGemminiConfig params (racing-opt round 2;
+    # needed for the native-scaling conv path, harmless for raw int32 drains).
+    spike_args=("--extlib=/scratch/dima/rose-infra/RoSE/experiments/racing_int8/opt/gemmini_fp32_lib/libgemmini.so",
+                "--extension=gemmini", "--isa=rv64gcv_zicntr"),
     optimization_guide=GEMMINI.optimization_guide,
     verify_method=GEMMINI.verify_method,
     atol_override=0.0,

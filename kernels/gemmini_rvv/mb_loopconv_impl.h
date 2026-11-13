@@ -71,6 +71,15 @@ typedef struct {           /* conv2d_s8_pc_x epilogue / addressing */
      * KxK conv rewritten (pipeline/fuse_upcat.py s2d_stride2) as a stride-1
      * ceil(K/2) conv; the kernel builds the s2d view while staging the input. */
     int s2d, s2d_ih, s2d_iw, s2d_p;
+    /* racing-opt round 2: buffer geometry and Gemmini native output scaling.
+     * in_pitch / out_pitch: pixels per row of the input / output BUFFER (>= the
+     * logical width; the pointers passed in point at logical pixel (0,0) of the
+     * slice). in_halo: the input buffer has a zero ring of width >= PH around the
+     * logical image, so path B reads it in place (no pad copy). native: the
+     * accumulator is scaled to int8 by Gemmini itself (one fp32 factor gscale,
+     * round half to even, ReLU if grelu) and stored by the DMA; no RVV requant. */
+    int in_pitch, in_halo, out_pitch, native, grelu;
+    float gscale;
 } mb_lc_x_t;
 
 
@@ -100,12 +109,12 @@ static void mb_lc_conv_scalar_nhwc(const int8_t *input, const int8_t *weight,
                 for (int ic = 0; ic < IC; ic++) {
                   int32_t v = input_offset;
                   if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
-                    if (!x->s2d) v += input[(((size_t)n*IH + ih)*IW + iw)*x->in_ps + ic];
+                    if (!x->s2d) v += input[(((size_t)n*IH + ih)*x->in_pitch + iw)*x->in_ps + ic];
                     else {
                       const int ic4 = IC / 4, q = ic / ic4, c = ic % ic4;
                       const int r = 2 * ih + q / 2 - x->s2d_p, cc = 2 * iw + q % 2 - x->s2d_p;
                       if (r >= 0 && r < x->s2d_ih && cc >= 0 && cc < x->s2d_iw)
-                        v += input[((size_t)r * x->s2d_iw + cc) * x->in_ps + c];
+                        v += input[((size_t)r * x->in_pitch + cc) * x->in_ps + c];
                     }
                   }
                   acc += v * ((int32_t)weight[((size_t)(kh*KW + kw)*IC + ic)*OC + oc]
@@ -113,11 +122,18 @@ static void mb_lc_conv_scalar_nhwc(const int8_t *input, const int8_t *weight,
                 }
               }
             }
-            const int8_t r = (int8_t)mb_lc_rq2_scalar(mb_lc_requant_scalar(acc, mult[oc],
+            int8_t r;
+            if (x->native) {   /* emulate Gemmini's store (only reached for unsupported shapes) */
+                float f = __builtin_rintf((float)acc * x->gscale);
+                int32_t v2 = f > 127.f ? 127 : (f < -128.f ? -128 : (int32_t)f);
+                if (x->grelu && v2 < 0) v2 = 0;
+                r = (int8_t)v2;
+            } else
+                r = (int8_t)mb_lc_rq2_scalar(mb_lc_requant_scalar(acc, mult[oc],
                                              shift[oc], output_offset, lo, hi), x);
             for (int dy = 0; dy < x->up; dy++)
               for (int dx = 0; dx < x->up; dx++)
-                output[(((size_t)n*OH*x->up + oh*x->up + dy)*OW*x->up + ow*x->up + dx)*x->out_ps + oc] = r;
+                output[(((size_t)n*OH*x->up + oh*x->up + dy)*x->out_pitch + ow*x->up + dx)*x->out_ps + oc] = r;
           }
 }
 
@@ -361,7 +377,7 @@ static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0
     (void)rep_s;
     const int P = t->pochs_;
     const int up = x->up, ops = x->out_ps;
-    const size_t OWu = (size_t)OW * up;
+    const size_t OWu = (size_t)x->out_pitch;   /* output buffer pitch (pixels, full res) */
     const size_t vlmax = __riscv_vsetvlmax_e32m8();
     const int dense = (up == 1 && P == OC && ops == OC);
     const size_t n_row = (size_t)t->pocols_ * P;
@@ -647,7 +663,15 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
         int lo, int hi, const mb_lc_x_t *x)
 {
     const int OH = IH + 2 * PH - KH + 1, OW = IW + 2 * PW - KW + 1;
-    const int Wp = IW + 2 * PW, Hp = IH + 2 * PH;
+    const int Hp = IH + 2 * PH;
+    /* in place: the input buffer already is the (padded) A matrix */
+    const int inplace = !x->s2d && x->in_ps == IC
+        && ((PH == 0 && PW == 0) || (x->in_halo && PW <= 1 && PH <= 1));
+    /* virtual row pitch: the input buffer's pitch when read in place; for a staged
+     * copy we choose it, and pick the output pitch when the native store can then
+     * write straight into the output buffer */
+    int Wp = inplace ? x->in_pitch : IW + 2 * PW;
+    if (!inplace && x->native && x->up == 1 && x->out_pitch >= Wp) Wp = x->out_pitch;
 #ifdef MB_LC_PROF
     unsigned long _m0 = mb_lc_rdcycle(), _mst = 0, _mw = 0, _mr = 0, _ma;
 #endif
@@ -673,7 +697,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
                     if (j1 > Wp - 1) j1 = Wp - 1;
                     if (j1 >= j0)
                         mb_lc_scatter2(P + ((size_t)i * Wp + j0) * IC + (size_t)dy * 2 * C, (size_t)IC,
-                                       input + ((size_t)r * x->s2d_iw + (2 * j0 - x->s2d_p)) * C,
+                                       input + ((size_t)r * x->in_pitch + (2 * j0 - x->s2d_p)) * C,
                                        (size_t)2 * C, (size_t)(j1 - j0 + 1), (size_t)2 * C);
                     /* edge columns (one of the pair outside): single C-byte copies */
                     for (int j = 0; j < Wp; j++) {
@@ -682,7 +706,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
                             const int cc = 2 * j + dx - x->s2d_p;
                             if (cc < 0 || cc >= x->s2d_iw) continue;
                             mb_lc_scatter2(P + ((size_t)i * Wp + j) * IC + (size_t)(dy * 2 + dx) * C, 0,
-                                           input + ((size_t)r * x->s2d_iw + cc) * C, (size_t)C, 1, 0);
+                                           input + ((size_t)r * x->in_pitch + cc) * C, (size_t)C, 1, 0);
                         }
                     }
                 }
@@ -696,12 +720,13 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
                 int j1 = (x->s2d_iw - 1 + x->s2d_p - dx) / 2; if (j1 > Wp - 1) j1 = Wp - 1;
                 if (j1 < j0) continue;
                 mb_lc_scatter2(P + ((size_t)i * Wp + j0) * IC + (size_t)q * C, (size_t)IC,
-                              input + ((size_t)r * x->s2d_iw + (2 * j0 + dx - x->s2d_p)) * x->in_ps,
+                              input + ((size_t)r * x->in_pitch + (2 * j0 + dx - x->s2d_p)) * x->in_ps,
                               (size_t)C, (size_t)(j1 - j0 + 1), (size_t)2 * x->in_ps);
             }
         A0 = P;
-    } else if (PH == 0 && PW == 0 && KH == 1 && KW == 1 && x->in_ps == IC) {
-        A0 = input;   /* 1x1, unpadded: the input already is the A matrix */
+    } else if (inplace) {
+        /* zero ring present (or no padding): A starts at the padded origin */
+        A0 = input - ((size_t)PH * x->in_pitch + PW) * IC;
     } else {
         int8_t *P = mb_mm_pad;
         const size_t row = (size_t)Wp * IC;
@@ -709,10 +734,10 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
         for (int h = 0; h < IH; h++) {
             int8_t *d = P + (size_t)(h + PH) * row;
             if (PW) mb_mm_zero(d, (size_t)PW * IC);
-            if (x->in_ps == IC) mb_mm_copy(d + (size_t)PW * IC, input + (size_t)h * IW * IC, (size_t)IW * IC);
+            if (x->in_ps == IC) mb_mm_copy(d + (size_t)PW * IC, input + (size_t)h * x->in_pitch * IC, (size_t)IW * IC);
             else for (int w = 0; w < IW; w++)
-                mb_mm_copy(d + (size_t)(PW + w) * IC, input + ((size_t)h * IW + w) * x->in_ps, (size_t)IC);
-            if (PW) mb_mm_zero(d + (size_t)(PW + IW) * IC, (size_t)PW * IC);
+                mb_mm_copy(d + (size_t)(PW + w) * IC, input + ((size_t)h * x->in_pitch + w) * x->in_ps, (size_t)IC);
+            if (Wp > PW + IW) mb_mm_zero(d + (size_t)(PW + IW) * IC, (size_t)(Wp - PW - IW) * IC);
         }
         mb_mm_zero(P + (size_t)(PH + IH) * row, (size_t)(Hp - PH - IH + 1) * row + (size_t)KW * IC);
         A0 = P;
@@ -752,7 +777,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #ifndef MB_MM_MIN_TILES
 #define MB_MM_MIN_TILES 4
 #endif
-    {
+    if (!x->native) {
         const size_t rows16 = I_pad / DIM;
         size_t cap = (rows16 + MB_MM_MIN_TILES - 1) / MB_MM_MIN_TILES;
         if (cap < 1) cap = 1;
@@ -764,6 +789,98 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
     const bool no_bias = bias == NULL;
     const void *Dbase = no_bias ? (const void *)1 : (const void *)bias;
 
+    if (x->native) {
+        /* ---- Gemmini native scaling: the hardware loop stores int8 directly ----
+         * C = round_half_even(acc * gscale) (fp32, in the accumulator read-out),
+         * saturated to int8, ReLU if grelu. Virtual row q of the output goes to
+         * dst + q*ops: straight into the output buffer when its pitch equals the
+         * virtual pitch Wp (the zero-ring layouts are chosen so), else into a
+         * staging buffer that is then copied (and nearest-upsampled) by RVV. */
+        static int8_t ntmp[128 * 1024] __attribute__((aligned(64)));
+        const int direct = (x->up == 1 && x->out_pitch == Wp);
+        if (!direct && (size_t)OH * Wp * OC > sizeof(ntmp)) return;   /* sized for these nets */
+        int8_t *dstC = direct ? output : ntmp;
+        const size_t ops_c = direct ? (size_t)x->out_ps : (size_t)OC;
+        const int act = x->grelu ? RELU : NO_ACTIVATION;
+        const bool no_bias = bias == NULL;
+        const void *Dbase = no_bias ? (const void *)1 : (const void *)bias;
+        gemmini_extended_config_ex(WEIGHT_STATIONARY, act & 3, 0, 1, false, false);
+        /* config_st with the fp32 scale BITS: the vendored gemmini_params.h this
+         * target builds against declares acc_scale_t = int32 (Q31 layout), so the
+         * stock macro would cast the float to an integer; the fixed3 bitstream's
+         * DefaultGemminiConfig scale unit takes an IEEE fp32 in rs2[63:32]. */
+        {
+            union { float f; uint32_t u; } gsb = { x->gscale };
+            ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, ((uint64_t)(act & 3) << 2) | CONFIG_ST,
+                                     ((uint64_t)gsb.u << 32) | (uint32_t)(ops_c * sizeof(elem_t)), k_CONFIG);
+        }
+        gemmini_extended3_config_ld((size_t)IC * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 0);
+        gemmini_extended3_config_ld((size_t)OC * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 1);
+        gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);
+        for (size_t i0 = 0; i0 < I0; i0++) {
+            const size_t _I = i0 < I0 - 1 ? tile_I : (I_pad / DIM) - i0 * tile_I;
+            const size_t row0 = i0 * tile_I * DIM;
+            const size_t pad_I = (row0 + _I * DIM > I_all) ? row0 + _I * DIM - I_all : 0;
+            for (size_t j0 = 0; j0 < J0; j0++) {
+                const size_t _J = j0 < J0 - 1 ? tile_J : (J_pad / DIM) - j0 * tile_J;
+                const size_t pad_J = (j0 == J0 - 1) ? J_pad - OC : 0;
+                for (int kh = 0; kh < KH; kh++)
+                    for (size_t k0 = 0; k0 < K0; k0++) {
+                        const size_t _K = k0 < K0 - 1 ? tile_K : (K_pad / DIM) - k0 * tile_K;
+                        const size_t pad_K = (k0 == K0 - 1) ? K_pad - K_kh : 0;
+                        const elem_t *a = A0 + (row0 + (size_t)kh * Wp) * IC + k0 * tile_K * DIM;
+                        const elem_t *b = weight + ((size_t)kh * K_kh + k0 * tile_K * DIM) * OC + j0 * tile_J * DIM;
+                        const void *pre = (kh == 0 && k0 == 0)
+                            ? (const void *)((const int8_t *)Dbase + j0 * tile_J * DIM * sizeof(acc_t)) : NULL;
+                        void *out = (kh == KH - 1 && k0 == K0 - 1)
+                            ? (void *)(dstC + row0 * ops_c + j0 * tile_J * DIM) : NULL;
+                        sp_tiled_matmul_ws(a, b, pre, out,
+                            MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, (scale_acc_t)1,
+                            _I, _J, _K, pad_I, pad_J, pad_K,
+                            (size_t)IC, (size_t)OC, (size_t)OC, ops_c,
+                            false, false, false, false, no_bias, true, act, 0, 0);
+                    }
+            }
+        }
+#ifdef MB_LC_PROF
+        _ma = mb_lc_rdcycle();
+#endif
+        gemmini_fence();
+#ifdef MB_LC_PROF
+        _mw += mb_lc_rdcycle() - _ma;
+        _ma = mb_lc_rdcycle();
+#endif
+#ifdef MB_UNIT_DEBUG
+        printf("native dbg: direct=%d Wp=%d I0=%d J0=%d K0=%d tile %d %d %d gscale=%g first=%d %d %d\n", direct, Wp,
+               (int)I0, (int)J0, (int)K0, (int)tile_I, (int)tile_J, (int)tile_K, x->gscale, dstC[0], dstC[1], dstC[2]);
+#endif
+        if (direct) {
+            /* the Wp - OW virtual columns per row landed on the output's zero ring
+             * (right edge of row oh, left edge of row oh+1): restore the zeros */
+            if (Wp > OW) {
+                static int8_t zeros[256];
+                for (int oh = 0; oh < OH; oh++)
+                    mb_lc_scatter2(output + ((size_t)oh * Wp + OW) * x->out_ps, (size_t)x->out_ps,
+                                   zeros, (size_t)OC, (size_t)(Wp - OW), 0);
+            }
+        } else {
+            const int up = x->up;
+            for (int oh = 0; oh < OH; oh++)
+                for (int dy = 0; dy < up; dy++)
+                    for (int dx = 0; dx < up; dx++)
+                        mb_lc_scatter2(output + (((size_t)oh * up + dy) * x->out_pitch + dx) * x->out_ps,
+                                       (size_t)up * x->out_ps, ntmp + (size_t)oh * Wp * OC,
+                                       (size_t)OC, (size_t)OW, (size_t)OC);
+        }
+        asm volatile("fence" ::: "memory");
+#ifdef MB_LC_PROF
+        _mr += mb_lc_rdcycle() - _ma;
+        printk("MB_LC_PROF N IC=%d IH=%d IW=%d OC=%d K=%d s2d=%d direct=%d tiles(I=%d J=%d K=%d) I0=%d total=%lu stage=%lu gemmini=%lu fixup=%lu\n",
+               IC, IH, IW, OC, KH, x->s2d, direct, (int)tile_I, (int)tile_J, (int)tile_K, (int)I0,
+               mb_lc_rdcycle() - _m0, _mst, _mw, _mr);
+#endif
+        return;
+    }
     gemmini_extended_config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, 0, 1, false, false);
     gemmini_extended_config_st((size_t)OC * sizeof(acc_t), NO_ACTIVATION, ACC_SCALE_IDENTITY);
     gemmini_extended3_config_ld((size_t)IC * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, 0);

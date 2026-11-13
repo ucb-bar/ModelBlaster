@@ -58,7 +58,7 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                          const int32_t *output_shift,
                          int activation_min, int activation_max)
 {
-    const mb_lc_x_t x = { IC, OC, 1, 0, 0, 0, -128, 127, 0, 0, 0, 0 };
+    const mb_lc_x_t x = { IC, OC, 1, 0, 0, 0, -128, 127, 0, 0, 0, 0, IW, 0, (IW + 2*PW - KW) / SW + 1, 0, 0, 0.0f };
     mb_lc_conv(input, weight, bias, output, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW,
                input_offset, filter_offset, output_offset, output_multiplier, output_shift,
                activation_min, activation_max, &x);

@@ -15708,8 +15708,13 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
                            int activation_min, int activation_max,
                            int in_pstride, int out_pstride, int up,
                            int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max,
-                           int s2d, int s2d_ih, int s2d_iw, int s2d_p) {
+                           int s2d, int s2d_ih, int s2d_iw, int s2d_p,
+                           int in_pitch, int in_halo, int out_pitch, int native,
+                           int gscale_bits, int grelu) {
     /* NHWC; weight HWIO [KH][KW][IC][OC] on gemmini-family backends, else OIHW.
+     * in_pitch / out_pitch: pixels per buffer row; native: Gemmini fp32 output scaling
+     * (round half to even of float(acc) * gscale, saturate, ReLU if grelu). */
+    union { int32_t i; float f; } gsu; gsu.i = gscale_bits; (void)in_halo;
      * s2d: the input is the 2x2 space-to-depth view of an s2d_ih x s2d_iw x IC/4
      * tensor zero-padded by s2d_p: (i, j, q*IC/4 + c) = X[2i+q/2-p][2j+q%2-p][c]. */
     int OH = (IH + 2*PH - KH) / SH + 1;
@@ -15726,12 +15731,12 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
                 for (int ic = 0; ic < IC; ic++) {
                     int32_t iv = input_offset;
                     if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
-                        if (!s2d) iv += input[(((size_t)n*IH + ih)*IW + iw)*in_pstride + ic];
+                        if (!s2d) iv += input[(((size_t)n*IH + ih)*in_pitch + iw)*in_pstride + ic];
                         else {
                             int ic4 = IC / 4, q = ic / ic4, c = ic % ic4;
                             int r = 2 * ih + q / 2 - s2d_p, cc = 2 * iw + q % 2 - s2d_p;
                             if (r >= 0 && r < s2d_ih && cc >= 0 && cc < s2d_iw)
-                                iv += input[((size_t)r * s2d_iw + cc) * in_pstride + c];
+                                iv += input[((size_t)r * in_pitch + cc) * in_pstride + c];
                         }
                     }
 #if defined(MODELBLASTER_GEMMINI_HWIO_WEIGHTS)
@@ -15745,6 +15750,12 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
         }
         int64_t prod = ((int64_t)acc * (int64_t)output_multiplier[oc] + (1LL << 30)) >> 31;
         int32_t v = (int32_t)prod; int32_t sh = output_shift[oc];
+        if (native) {
+            float f = __builtin_rintf((float)acc * gsu.f);
+            v = f > 127.f ? 127 : (f < -128.f ? -128 : (int32_t)f);
+            if (grelu && v < 0) v = 0;
+            goto store;
+        }
         if (sh > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (sh - 1))) >> sh);
         else if (sh < 0) v <<= -sh;
         v += output_offset;
@@ -15757,9 +15768,10 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
             if (v < rq2_min) v = rq2_min;
             if (v > rq2_max) v = rq2_max;
         }
+    store:
         for (int dy = 0; dy < up; dy++)
         for (int dx = 0; dx < up; dx++)
-            output[(((size_t)n*OH*up + oh*up + dy)*OW*up + ow*up + dx)*out_pstride + oc] = (int8_t)v;
+            output[(((size_t)n*OH*up + oh*up + dy)*out_pitch + ow*up + dx)*out_pstride + oc] = (int8_t)v;
     }
 }
 """
@@ -15767,7 +15779,7 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
 
 def _conv2d_s8_pc_x_argtypes():
     import ctypes
-    return _conv2d_s8_pc_argtypes() + [ctypes.c_int] * 12
+    return _conv2d_s8_pc_argtypes() + [ctypes.c_int] * 18
 
 
 KERNEL_SPECS["conv2d_s8_pc_x"] = KernelSpec(
@@ -15782,7 +15794,8 @@ KERNEL_SPECS["conv2d_s8_pc_x"] = KernelSpec(
         "int activation_min, int activation_max, "
         "int in_pstride, int out_pstride, int up, "
         "int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max, "
-        "int s2d, int s2d_ih, int s2d_iw, int s2d_p)"
+        "int s2d, int s2d_ih, int s2d_iw, int s2d_p, "
+        "int in_pitch, int in_halo, int out_pitch, int native, int gscale_bits, int grelu)"
     ),
     semantics=("conv2d_s8_pc on NHWC slices: input pixel stride in_pstride, output pixel "
                "stride out_pstride, output written up x up times (nearest upsample), and "

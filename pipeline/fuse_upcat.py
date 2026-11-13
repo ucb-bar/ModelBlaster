@@ -67,6 +67,17 @@ def find_rq2(s_in, s_out, lo, hi, vmin, vmax):
     return None
 
 
+def _to_x(o):
+    if o["op"] == "conv2d_s8_pc":
+        o["op"] = "conv2d_s8_pc_x"
+        q = o["quant"]
+        q.setdefault("in_pstride", o["shape"]["IC"]); q.setdefault("in_coff", 0)
+        q.setdefault("out_pstride", o["shape"]["OC"]); q.setdefault("out_coff", 0)
+        q.setdefault("up", 1); q.setdefault("rq2", 0)
+        q.setdefault("rq2_mult", 0); q.setdefault("rq2_shift", 0)
+        q.setdefault("rq2_min", -128); q.setdefault("rq2_max", 127)
+
+
 def fuse(g):
     g = copy.deepcopy(g)
     ops = g["ops"]
@@ -372,6 +383,80 @@ def s2d_stride2(g, w):
     return g, log
 
 
+def assign_geometry(g):
+    """racing-opt round 2: buffer geometry for the gemmini_rvv conv kernels.
+
+    * Zero-ring ("halo") activations: an NHWC intermediate whose producers and consumers
+      are all conv2d_s8_pc_x gets one zero pixel of border on every side, allocated at
+      compile time (tensor shape -> [1, C, H+3, W+2]: +2 border rows/cols and one slack
+      row for the matmul path's over-read). Producers write the interior; buffers are .bss
+      and the border is never written (the native store's virtual columns that land on it
+      are re-zeroed by the producer), so path B reads 3x3 / pad-1 inputs IN PLACE: no
+      per-layer pad copy.
+    * Every conv becomes conv2d_s8_pc_x and gets in_pitch / out_pitch / in_halo, with the
+      border origin folded into in_coff / out_coff (the kernel gets a pointer to logical
+      pixel (0,0) of its slice).
+    * pad_s2d_s8 outputs get the pitch their consumer's virtual rows need (so a native
+      store can write the consumer's output buffer directly).
+    * Ops with quant.gem_scale (opt/make_native_ir.py) get gem_scale_bits (the float32)."""
+    import struct
+    log = []
+    ops = g["ops"]; T = g["tensors"]
+    prods, cons = {}, {}
+    for o in ops:
+        for t in o.get("outputs") or []:
+            prods.setdefault(t, []).append(o)
+        for t in o.get("inputs") or []:
+            cons.setdefault(t, []).append(o)
+    for o in ops:
+        if o["op"] == "conv2d_s8_pc":
+            _to_x(o)
+    io = set(g["input"].get("tensors") or [g["input"].get("tensor")]) | \
+         set(g["output"].get("tensors") or [g["output"].get("tensor")])
+    geo = {}   # tensor -> (pitch_px, origin_px)
+    for t, meta in T.items():
+        sh = meta.get("shape") or []
+        if len(sh) != 4 or meta.get("layout") != "nhwc" or t in io:
+            continue
+        ps, cs = prods.get(t, []), cons.get(t, [])
+        if not ps or not cs or any(o["op"] != "conv2d_s8_pc_x" for o in ps + cs):
+            continue
+        if any(c["shape"]["PH"] > 1 or c["shape"]["PW"] > 1 for c in cs):
+            continue
+        H, W = sh[2], sh[3]
+        meta["halo"] = 1
+        meta["logical_shape"] = list(sh)
+        meta["shape"] = [1, sh[1], H + 3, W + 2]
+        geo[t] = (W + 2, W + 3)
+        log.append(f"zero ring: {t} {sh[1]}x{H}x{W} -> buffer {H + 3}x{W + 2}")
+    for o in ops:
+        if o["op"] != "pad_s2d_s8":
+            continue
+        t = o["outputs"][0]; c = cons[t][0]
+        need = c["shape"]["OW"] + 2
+        if need > o["shape"]["Ws"]:
+            o["shape"]["Ws"] = need
+        T[t]["shape"] = [1, 4, o["shape"]["Hs"] + 1, o["shape"]["Ws"]]
+        geo[t] = (o["shape"]["Ws"], 0)
+        log.append(f"pad_s2d {t}: pitch {o['shape']['Ws']}")
+    for o in ops:
+        if o["op"] != "conv2d_s8_pc_x":
+            continue
+        q = o["quant"]; sh = o["shape"]
+        ti, to = o["inputs"][0], o["outputs"][0]
+        Ci = T[ti]["shape"][1]; Co = T[to]["shape"][1]
+        pi, oi = geo.get(ti, ((T[ti].get("logical_shape") or T[ti]["shape"])[3], 0))
+        po, oo = geo.get(to, ((T[to].get("logical_shape") or T[to]["shape"])[3], 0))
+        q["in_pitch"] = pi; q["in_halo"] = int(T[ti].get("halo", 0))
+        q["in_coff"] = q.get("in_coff", 0) + oi * Ci
+        q["out_pitch"] = po
+        q["out_coff"] = q.get("out_coff", 0) + oo * Co
+        if "gem_scale" in q:
+            q["gem_scale_bits"] = struct.unpack("<i", struct.pack("<f", q["gem_scale"]))[0]
+            q.setdefault("gem_relu", int(q["activation_min"] == 0))
+    return g, log
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("inp"); a.add_argument("out")
@@ -393,6 +478,9 @@ def main():
             np.savez(a.weights, **w)
     g2, log2 = int_cat(g2)
     log += log2
+    if os.environ.get("MB_ZERO_RING", "1") == "1" and any(
+            (t or {}).get("layout") == "nhwc" for t in g2.get("tensors", {}).values()):
+        g2, l4 = assign_geometry(g2); log += l4
     for l in log:
         print("[fuse_upcat]", l)
     json.dump(g2, open(a.out, "w"), indent=1)

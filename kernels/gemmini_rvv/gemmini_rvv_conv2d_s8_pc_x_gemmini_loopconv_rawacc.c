@@ -22,10 +22,15 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
                            int activation_min, int activation_max,
                            int in_pstride, int out_pstride, int up,
                            int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max,
-                           int s2d, int s2d_ih, int s2d_iw, int s2d_p)
+                           int s2d, int s2d_ih, int s2d_iw, int s2d_p,
+                           int in_pitch, int in_halo, int out_pitch, int native,
+                           int gscale_bits, int grelu)
 {
-    const mb_lc_x_t x = { in_pstride, out_pstride, up, rq2, rq2_mult, rq2_shift, rq2_min, rq2_max,
-                          s2d, s2d_ih, s2d_iw, s2d_p };
+    mb_lc_x_t x = { in_pstride, out_pstride, up, rq2, rq2_mult, rq2_shift, rq2_min, rq2_max,
+                          s2d, s2d_ih, s2d_iw, s2d_p,
+                          in_pitch, in_halo, out_pitch, native, grelu, 0.0f };
+    union { int32_t i; float f; } gs = { gscale_bits };
+    x.gscale = gs.f;
     mb_lc_conv(input, weight, bias, output, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW,
                input_offset, filter_offset, output_offset, output_multiplier, output_shift,
                activation_min, activation_max, &x);
