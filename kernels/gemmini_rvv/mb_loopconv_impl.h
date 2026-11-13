@@ -748,6 +748,46 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #undef MB_MM_ISSUE
 }
 
+#ifdef MB_LC_MICRO
+/* racing-opt store-pattern microbenchmark (profiling builds only): scatter n
+ * pixels of P=12 bytes to pixel stride 36 (e0.0's cat slice) four ways. */
+static int8_t mb_mc_src[5120 * 12] __attribute__((aligned(64)));
+static int8_t mb_mc_dst[5120 * 36] __attribute__((aligned(64)));
+static void mb_lc_micro(void)
+{
+    const size_t n = 5120, P = 12, ds = 36;
+    unsigned long t0, t1, t2, t3, t4, t5;
+    for (size_t i = 0; i < n * P; i++) mb_mc_src[i] = (int8_t)i;
+    t0 = mb_lc_rdcycle();
+    { const size_t vl = __riscv_vsetvl_e8m1(P);      /* A: per-pixel unit-stride copies (4 in flight) */
+      for (size_t p = 0; p + 4 <= n; p += 4) {
+        vint8m1_t a = __riscv_vle8_v_i8m1(mb_mc_src + (p+0)*P, vl), b = __riscv_vle8_v_i8m1(mb_mc_src + (p+1)*P, vl);
+        vint8m1_t c = __riscv_vle8_v_i8m1(mb_mc_src + (p+2)*P, vl), d = __riscv_vle8_v_i8m1(mb_mc_src + (p+3)*P, vl);
+        __riscv_vse8_v_i8m1(mb_mc_dst + (p+0)*ds, a, vl); __riscv_vse8_v_i8m1(mb_mc_dst + (p+1)*ds, b, vl);
+        __riscv_vse8_v_i8m1(mb_mc_dst + (p+2)*ds, c, vl); __riscv_vse8_v_i8m1(mb_mc_dst + (p+3)*ds, d, vl); } }
+    t1 = mb_lc_rdcycle();
+    for (size_t j = 0; j < P / 4; j++)               /* B: strided e32 load/store */
+      for (size_t p = 0; p < n; ) { size_t vl = __riscv_vsetvl_e32m8(n - p);
+        vuint32m8_t v = __riscv_vlse32_v_u32m8((const void *)(mb_mc_src + p*P + 4*j), (ptrdiff_t)P, vl);
+        __riscv_vsse32_v_u32m8((void *)(mb_mc_dst + p*ds + 4*j), (ptrdiff_t)ds, v, vl); p += vl; }
+    t2 = mb_lc_rdcycle();
+    for (size_t p = 0; p < n; ) {                     /* C: unit-stride seg load, strided seg store */
+        size_t vl = __riscv_vsetvl_e32m2(n - p);
+        vuint32m2x3_t v = __riscv_vlseg3e32_v_u32m2x3((const void *)(mb_mc_src + p*P), vl);
+        __riscv_vssseg3e32_v_u32m2x3((void *)(mb_mc_dst + p*ds), (ptrdiff_t)ds, v, vl); p += vl; }
+    t3 = mb_lc_rdcycle();
+    for (size_t p = 0; p < n; p++) {                  /* D: scalar 8 + 4 byte moves */
+        uint64_t a; uint32_t b; __builtin_memcpy(&a, mb_mc_src + p*P, 8); __builtin_memcpy(&b, mb_mc_src + p*P + 8, 4);
+        __builtin_memcpy(mb_mc_dst + p*ds, &a, 8); __builtin_memcpy(mb_mc_dst + p*ds + 8, &b, 4); }
+    t4 = mb_lc_rdcycle();
+    { const size_t vl = __riscv_vsetvl_e8m1(P);      /* E: per-pixel, dependent load->store */
+      for (size_t p = 0; p < n; p++) __riscv_vse8_v_i8m1(mb_mc_dst + p*ds, __riscv_vle8_v_i8m1(mb_mc_src + p*P, vl), vl); }
+    t5 = mb_lc_rdcycle();
+    printk("MB_LC_MICRO n=%d P=12 ds=36: A_unit4=%lu B_strided32=%lu C_seg3_strided=%lu D_scalar=%lu E_unit1=%lu\n",
+           (int)n, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4);
+}
+#endif
+
 static void mb_lc_conv(const int8_t *input, const int8_t *weight,
                          const int32_t *bias, int8_t *output,
                          int N, int IC, int IH, int IW, int OC,
@@ -758,6 +798,9 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
                          int activation_min, int activation_max, const mb_lc_x_t *x)
 {
     __asm__ volatile("csrwi vxrm, 0" ::: "memory");   /* RNU */
+#ifdef MB_LC_MICRO
+    { static int once; if (!once) { once = 1; mb_lc_micro(); } }
+#endif
     const int OH = (IH + 2*PH - KH) / SH + 1;
     const int OW = (IW + 2*PW - KW) / SW + 1;
     int ok = (KH == KW) && (SH == SW) && (PH == PW) && PH < KH
