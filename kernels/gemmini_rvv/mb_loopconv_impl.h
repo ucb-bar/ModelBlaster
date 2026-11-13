@@ -230,6 +230,75 @@ static int8_t mb_lc_tmp[16384] __attribute__((aligned(64)));
  * row (pocols pixels x P channels, contiguous) is requantized as ONE flat run
  * against replicated per-channel tables, then either stored directly (dense
  * output) or scattered with strided stores. */
+/* Strided segment scatter of n pixels of P bytes (src contiguous) to pixel
+ * stride ds: P = nf * w with w in {8, 4} and nf <= 8 (or two groups of nf). */
+#define MB_SEG_CASE(W, NF) case NF: { \
+        vuint##W##m1x##NF##_t v = __riscv_vlseg##NF##e##W##_v_u##W##m1x##NF((const void *)(s_ + p * P), vl); \
+        __riscv_vssseg##NF##e##W##_v_u##W##m1x##NF((void *)(d_ + p * ds), (ptrdiff_t)ds, v, vl); } break;
+static int mb_lc_segw(size_t P, size_t ops, const void *dst)
+{
+    const size_t g = ops | (size_t)(uintptr_t)dst;
+    if (P % 8 == 0 && g % 8 == 0 && P / 8 <= 16) return 8;
+    if (P % 4 == 0 && g % 4 == 0 && P / 4 <= 16) return 4;
+    return 0;
+}
+static void mb_lc_seg_group(int8_t *d_, size_t ds, const int8_t *s_, size_t P, size_t n, int w, int nf)
+{
+    for (size_t p = 0; p < n; ) {
+        size_t vl;
+        if (w == 8) {
+            vl = __riscv_vsetvl_e64m1(n - p);
+            switch (nf) { MB_SEG_CASE(64, 2) MB_SEG_CASE(64, 3) MB_SEG_CASE(64, 4) MB_SEG_CASE(64, 5)
+                          MB_SEG_CASE(64, 6) MB_SEG_CASE(64, 7) MB_SEG_CASE(64, 8)
+                          default: { vuint64m1_t v = __riscv_vlse64_v_u64m1((const void *)(s_ + p * P), (ptrdiff_t)P, vl);
+                                     __riscv_vsse64_v_u64m1((void *)(d_ + p * ds), (ptrdiff_t)ds, v, vl); } }
+        } else {
+            vl = __riscv_vsetvl_e32m1(n - p);
+            switch (nf) { MB_SEG_CASE(32, 2) MB_SEG_CASE(32, 3) MB_SEG_CASE(32, 4) MB_SEG_CASE(32, 5)
+                          MB_SEG_CASE(32, 6) MB_SEG_CASE(32, 7) MB_SEG_CASE(32, 8)
+                          default: { vuint32m1_t v = __riscv_vlse32_v_u32m1((const void *)(s_ + p * P), (ptrdiff_t)P, vl);
+                                     __riscv_vsse32_v_u32m1((void *)(d_ + p * ds), (ptrdiff_t)ds, v, vl); } }
+        }
+        p += vl;
+    }
+}
+static void mb_lc_segscatter(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n)
+{
+    const int w = mb_lc_segw(P, ds, dst);
+    const int nf_all = (int)(P / (size_t)w);
+    /* field groups of <= 8; the source of each group is the same staging row
+     * read with segment stride P (vlseg needs a unit stride, so for split
+     * groups use the strided variant: P bytes per pixel, group offset) */
+    if (nf_all <= 8) { mb_lc_seg_group(dst, ds, src, P, n, w, nf_all); return; }
+    for (int f0 = 0; f0 < nf_all; f0 += 8) {
+        const int nf = nf_all - f0 < 8 ? nf_all - f0 : 8;
+        /* strided segment load (stride P) of fields [f0, f0+nf) */
+        int8_t *d_ = dst + (size_t)f0 * w; const int8_t *s_ = src + (size_t)f0 * w;
+        for (size_t p = 0; p < n; ) {
+            size_t vl;
+#define MB_SEG2_CASE(W, NF) case NF: { \
+        vuint##W##m1x##NF##_t v = __riscv_vlsseg##NF##e##W##_v_u##W##m1x##NF((const void *)(s_ + p * P), (ptrdiff_t)P, vl); \
+        __riscv_vssseg##NF##e##W##_v_u##W##m1x##NF((void *)(d_ + p * ds), (ptrdiff_t)ds, v, vl); } break;
+            if (w == 8) {
+                vl = __riscv_vsetvl_e64m1(n - p);
+                switch (nf) { MB_SEG2_CASE(64, 2) MB_SEG2_CASE(64, 3) MB_SEG2_CASE(64, 4) MB_SEG2_CASE(64, 5)
+                              MB_SEG2_CASE(64, 6) MB_SEG2_CASE(64, 7) MB_SEG2_CASE(64, 8)
+                              default: { vuint64m1_t v = __riscv_vlse64_v_u64m1((const void *)(s_ + p * P), (ptrdiff_t)P, vl);
+                                         __riscv_vsse64_v_u64m1((void *)(d_ + p * ds), (ptrdiff_t)ds, v, vl); } }
+            } else {
+                vl = __riscv_vsetvl_e32m1(n - p);
+                switch (nf) { MB_SEG2_CASE(32, 2) MB_SEG2_CASE(32, 3) MB_SEG2_CASE(32, 4) MB_SEG2_CASE(32, 5)
+                              MB_SEG2_CASE(32, 6) MB_SEG2_CASE(32, 7) MB_SEG2_CASE(32, 8)
+                              default: { vuint32m1_t v = __riscv_vlse32_v_u32m1((const void *)(s_ + p * P), (ptrdiff_t)P, vl);
+                                         __riscv_vsse32_v_u32m1((void *)(d_ + p * ds), (ptrdiff_t)ds, v, vl); } }
+            }
+            p += vl;
+#undef MB_SEG2_CASE
+        }
+    }
+}
+#undef MB_SEG_CASE
+
 /* One requant step on vl lanes, multiplier/shift vectors resident (vm, vs).
  * No rq2: vsmul.vv (RNU) -> vnclip.wv (RNU rounding shift + saturate to int16)
  * -> vnclip.wx 0 (saturate to int8) -> vmax lo [-> vmin hi if hi < 127]: the
@@ -292,6 +361,20 @@ static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0
         size_t vlL = __riscv_vsetvl_e32m8(L);
         const vint32m8_t vm = __riscv_vle32_v_i32m8(rep_m, vlL);
         const vuint16m4_t vs = __riscv_vle16_v_u16m4(rep_s16, vlL);
+        /* staging-row vectors (whole pixels per vector) for the segment path */
+        const size_t L2 = (vlmax / (size_t)P) * (size_t)P;
+        static int32_t rep_m2[256]; static uint16_t rep_s2[256];
+        static int rep2_key = -1;
+        if (!dense && rep2_key != t->poch * 4096 + (int)L2 + (int)(uintptr_t)mult) {
+            for (size_t i = 0; i < L2; i++) {
+                rep_m2[i] = mult[t->poch + i % P];
+                rep_s2[i] = sh16[t->poch + i % P];
+            }
+            rep2_key = t->poch * 4096 + (int)L2 + (int)(uintptr_t)mult;
+        }
+        size_t vlL2 = __riscv_vsetvl_e32m8(L2);
+        const vint32m8_t vm2 = dense ? vm : __riscv_vle32_v_i32m8(rep_m2, vlL2);
+        const vuint16m4_t vs2 = dense ? vs : __riscv_vle16_v_u16m4(rep_s2, vlL2);
         for (int r = r0; r < r1; r++) {
             const acc_t *src = drain + (size_t)r * n_row;
             const size_t oh = (size_t)(t->porow + r);
@@ -304,6 +387,22 @@ static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0
                     __riscv_vse8_v_i8m2(row_dst + i, b, vl);
                     i += vl;
                 }
+            } else if (mb_lc_segw(P, ops, row_dst)) {
+                /* requant the row flat (resident vectors) into a contiguous
+                 * staging row, then scatter it with strided SEGMENT stores
+                 * (one instruction moves vl whole pixels; measured fastest of
+                 * the store patterns on this Saturn build, MB_LC_MICRO) */
+                for (size_t i = 0; i < n_row; ) {
+                    size_t vl = __riscv_vsetvl_e32m8(n_row - i < L2 ? n_row - i : L2);
+                    vint8m2_t b = mb_lc_rq_step(__riscv_vle32_v_i32m8(src + i, vl), vm2, vs2,
+                                                off, lo, hi, x, vl);
+                    __riscv_vse8_v_i8m2(mb_lc_tmp + i, b, vl);
+                    i += vl;
+                }
+                for (int dy = 0; dy < up; dy++)
+                    for (int dx = 0; dx < up; dx++)
+                        mb_lc_segscatter(row_dst + ((size_t)dy * OWu + dx) * ops, (size_t)up * ops,
+                                         mb_lc_tmp, (size_t)P, (size_t)t->pocols_);
             } else {
                 const size_t vl = __riscv_vsetvl_e32m8((size_t)P);
                 for (int p = 0; p < t->pocols_; p++) {
@@ -311,15 +410,9 @@ static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0
                                                 vm, vs, off, lo, hi, x, vl);
                     int8_t *d = row_dst + (size_t)p * up * ops;
                     __riscv_vse8_v_i8m2(d, b, vl);
-                    if (up == 2) {
-                        __riscv_vse8_v_i8m2(d + ops, b, vl);
-                        __riscv_vse8_v_i8m2(d + OWu * ops, b, vl);
-                        __riscv_vse8_v_i8m2(d + OWu * ops + ops, b, vl);
-                    } else {
-                        for (int dy = 0; dy < up; dy++)
-                            for (int dx = 0; dx < up; dx++)
-                                if (dy || dx) __riscv_vse8_v_i8m2(d + ((size_t)dy * OWu + dx) * ops, b, vl);
-                    }
+                    for (int dy = 0; dy < up; dy++)
+                        for (int dx = 0; dx < up; dx++)
+                            if (dy || dx) __riscv_vse8_v_i8m2(d + ((size_t)dy * OWu + dx) * ops, b, vl);
                 }
             }
         }
@@ -457,7 +550,8 @@ typedef struct {
 } mb_rq_job_t;
 static mb_rq_job_t mb_rq_job;
 static volatile unsigned long mb_rq_seq, mb_rq_done;
-static int mb_rq_started;
+static volatile int mb_rq_alive;
+static int mb_rq_started, mb_rq_ok;
 K_THREAD_STACK_DEFINE(mb_rq_stack, 4096);
 static struct k_thread mb_rq_thread;
 static void mb_mm_requant(const acc_t *drain, int q0, int rows, int Wp, int OW, int OC,
@@ -471,6 +565,8 @@ static void mb_rq_worker(void *a, void *b, void *c)
     static uint16_t ws16[MB_LC_REP];
     unsigned long seen = 0;
     __asm__ volatile("csrwi vxrm, 0" ::: "memory");
+    mb_rq_alive = 1;
+    __asm__ volatile("fence rw, rw" ::: "memory");
     for (;;) {
         while (mb_rq_seq == seen) { }
         __asm__ volatile("fence rw, rw" ::: "memory");
@@ -483,14 +579,29 @@ static void mb_rq_worker(void *a, void *b, void *c)
         mb_rq_done = seen;
     }
 }
-static inline void mb_rq_start(void)
+void arch_sched_broadcast_ipi(void);
+static inline unsigned long mb_rq_cycles(void)
+{ unsigned long c; __asm__ volatile("rdcycle %0" : "=r"(c)); return c; }
+/* Start the worker once; returns whether it is running. The thread is made
+ * ready on CPU 0 and an IPI is sent explicitly (the model thread never passes
+ * a scheduling point, so a deferred IPI would never go out and a tickless CPU 0
+ * would sleep through it). If the worker has not checked in within ~2 M cycles
+ * the helper is disabled and everything stays on this hart. */
+static inline int mb_rq_start(void)
 {
-    if (mb_rq_started) return;
+    if (mb_rq_started) return mb_rq_ok;
+    mb_rq_started = 1;
+    if (arch_proc_id() == 0) { mb_rq_ok = 0; return 0; }   /* model not on hart 1 */
     k_tid_t t = k_thread_create(&mb_rq_thread, mb_rq_stack, K_THREAD_STACK_SIZEOF(mb_rq_stack),
                                 mb_rq_worker, NULL, NULL, NULL, K_PRIO_COOP(2), 0, K_FOREVER);
     k_thread_cpu_pin(t, 0);
     k_thread_start(t);
-    mb_rq_started = 1;
+    arch_sched_broadcast_ipi();
+    const unsigned long t0 = mb_rq_cycles();
+    while (!mb_rq_alive && mb_rq_cycles() - t0 < 2000000UL) { }
+    __asm__ volatile("fence rw, rw" ::: "memory");
+    mb_rq_ok = mb_rq_alive;
+    return mb_rq_ok;
 }
 static inline void mb_rq_post(const mb_rq_job_t *job)
 {
@@ -682,7 +793,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #define MB_MM_PT1 (void)0
 #endif
 #ifdef MB_RQ_HELPER
-    mb_rq_start();
+    const int helper_on = mb_rq_start();
     int helper_busy = 0;
 #endif
     MB_MM_ISSUE(0, mb_mm_drain[0], nloops, (void)0);
@@ -704,7 +815,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
         if (row0 + rows > I_all) rows = I_all - row0;
         size_t mine = rows;
 #ifdef MB_RQ_HELPER
-        if (rows >= 32) {
+        if (helper_on && rows >= 32) {
             mine = rows / 2;
             mb_rq_job_t job = { mb_mm_drain[i0 & 1] + mine * OC, (int)(row0 + mine), (int)(rows - mine),
                                 Wp, OW, OC, output, mult, shift, sh16, output_offset, lo, hi, *x };
