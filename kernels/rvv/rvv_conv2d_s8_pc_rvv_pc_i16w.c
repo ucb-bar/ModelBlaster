@@ -33,6 +33,8 @@
 #define __riscv_vssra_vv_i32m4(a, b, rm, vl) __riscv_vssra_vv_i32m4(a, b, vl)
 #define __riscv_vsmul_vv_i32m2(a, b, rm, vl) __riscv_vsmul_vv_i32m2(a, b, vl)
 #define __riscv_vssra_vv_i32m2(a, b, rm, vl) __riscv_vssra_vv_i32m2(a, b, vl)
+#define __riscv_vnclip_wv_i16m1(a, b, rm, vl) __riscv_vnclip_wv_i16m1(a, b, vl)
+#define __riscv_vnclip_wv_i16m2(a, b, rm, vl) __riscv_vnclip_wv_i16m2(a, b, vl)
 #ifndef __RISCV_VXRM_RNU
 #define __RISCV_VXRM_RNU 0
 #endif
@@ -46,6 +48,7 @@
 #endif
 static int16_t mb_pci16_w[MB_PCI16_WMAX] __attribute__((aligned(64)));
 static int8_t mb_pci16_pad[MB_PCI16_PADMAX] __attribute__((aligned(64)));
+static uint16_t mb_pci16_sh16[4096];
 
 static void mb_pci16_scalar(const int8_t *input, const int8_t *weight,
         const int32_t *bias, int8_t *output, int N, int IC, int IH, int IW, int OC,
@@ -113,14 +116,16 @@ static void mb_pci16_zero(int8_t *d, size_t n)
 #define MB_PCI16_ACC(A, LM2, T) \
     A = __riscv_vwmacc_vx_i32m##LM2(A, (int16_t)xr[(T) * SW], w16, vl);
 
+/* requant: vsmul.vv (RNU, e32) then vnclip.wv (RNU rounding shift + saturating
+ * narrow to int16 in one op), clamp at e16, narrow to int8, strided NCHW store. */
 #define MB_PCI16_RQ(A, LM2, LM, LM1, T) do {                                      \
         vint32m##LM2##_t _a = __riscv_vsmul_vv_i32m##LM2(A, vm, __RISCV_VXRM_RNU, vl); \
-        _a = __riscv_vssra_vv_i32m##LM2(_a, vs, __RISCV_VXRM_RNU, vl);            \
-        _a = __riscv_vadd_vx_i32m##LM2(_a, output_offset, vl);                    \
-        _a = __riscv_vmax_vx_i32m##LM2(_a, activation_min, vl);                   \
-        _a = __riscv_vmin_vx_i32m##LM2(_a, activation_max, vl);                   \
+        vint16m##LM##_t _h = __riscv_vnclip_wv_i16m##LM(_a, vs, __RISCV_VXRM_RNU, vl); \
+        if (output_offset) _h = __riscv_vadd_vx_i16m##LM(_h, (int16_t)output_offset, vl); \
+        _h = __riscv_vmax_vx_i16m##LM(_h, (int16_t)activation_min, vl);           \
+        _h = __riscv_vmin_vx_i16m##LM(_h, (int16_t)activation_max, vl);           \
         __riscv_vsse8_v_i8m##LM1(op + (T), (ptrdiff_t)OH * OW,                    \
-            __riscv_vncvt_x_x_w_i8m##LM1(__riscv_vncvt_x_x_w_i16m##LM(_a, vl), vl), vl); \
+            __riscv_vncvt_x_x_w_i8m##LM1(_h, vl), vl);                            \
     } while (0)
 
 void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
@@ -138,8 +143,11 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
     const size_t plane = (size_t)IHp * IWp;
     int ok = input_offset == 0 && filter_offset == 0 && R * (size_t)OC <= MB_PCI16_WMAX
              && plane * IC <= MB_PCI16_PADMAX;
-    for (int oc = 0; ok && oc < OC; oc++)
+    if (OC > 4096) ok = 0;
+    for (int oc = 0; ok && oc < OC; oc++) {
         if (output_shift[oc] < 0 || output_shift[oc] > 31) ok = 0;
+        else mb_pci16_sh16[oc] = (uint16_t)output_shift[oc];
+    }
     if (!ok) {
         mb_pci16_scalar(input, weight, bias, output, N, IC, IH, IW, OC, KH, KW, SH, SW,
                         PH, PW, input_offset, filter_offset, output_offset,
@@ -196,7 +204,7 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                         MB_PCI16_ACC(a4, 2, 4) MB_PCI16_ACC(a5, 2, 5)
                         MB_PCI16_ACC(a6, 2, 6) MB_PCI16_ACC(a7, 2, 7))
                     vint32m2_t vm = __riscv_vle32_v_i32m2(output_multiplier + oc_base, vl);
-                    vuint32m2_t vs = __riscv_vle32_v_u32m2((const uint32_t *)output_shift + oc_base, vl);
+                    vuint16m1_t vs = __riscv_vle16_v_u16m1(mb_pci16_sh16 + oc_base, vl);
                     int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
                     MB_PCI16_RQ(a0, 2, 1, f2, 0); MB_PCI16_RQ(a1, 2, 1, f2, 1);
                     MB_PCI16_RQ(a2, 2, 1, f2, 2); MB_PCI16_RQ(a3, 2, 1, f2, 3);
@@ -208,7 +216,7 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                     vint32m2_t a0 = bias ? __riscv_vle32_v_i32m2(bias + oc_base, vl) : __riscv_vmv_v_x_i32m2(0, vl);
                     MB_PCI16_MAC(1, MB_PCI16_ACC(a0, 2, 0))
                     vint32m2_t vm = __riscv_vle32_v_i32m2(output_multiplier + oc_base, vl);
-                    vuint32m2_t vs = __riscv_vle32_v_u32m2((const uint32_t *)output_shift + oc_base, vl);
+                    vuint16m1_t vs = __riscv_vle16_v_u16m1(mb_pci16_sh16 + oc_base, vl);
                     int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
                     MB_PCI16_RQ(a0, 2, 1, f2, 0);
                 }
@@ -228,7 +236,7 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                             MB_PCI16_ACC(a0, 4, 0) MB_PCI16_ACC(a1, 4, 1)
                             MB_PCI16_ACC(a2, 4, 2) MB_PCI16_ACC(a3, 4, 3))
                         vint32m4_t vm = __riscv_vle32_v_i32m4(output_multiplier + oc_base, vl);
-                        vuint32m4_t vs = __riscv_vle32_v_u32m4((const uint32_t *)output_shift + oc_base, vl);
+                        vuint16m2_t vs = __riscv_vle16_v_u16m2(mb_pci16_sh16 + oc_base, vl);
                         int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
                         MB_PCI16_RQ(a0, 4, 2, 1, 0); MB_PCI16_RQ(a1, 4, 2, 1, 1);
                         MB_PCI16_RQ(a2, 4, 2, 1, 2); MB_PCI16_RQ(a3, 4, 2, 1, 3);
@@ -241,7 +249,7 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                         vint32m4_t a0 = bias ? __riscv_vle32_v_i32m4(bias + oc_base, vl) : __riscv_vmv_v_x_i32m4(0, vl);
                         MB_PCI16_MAC(2, MB_PCI16_ACC(a0, 4, 0))
                         vint32m4_t vm = __riscv_vle32_v_i32m4(output_multiplier + oc_base, vl);
-                        vuint32m4_t vs = __riscv_vle32_v_u32m4((const uint32_t *)output_shift + oc_base, vl);
+                        vuint16m2_t vs = __riscv_vle16_v_u16m2(mb_pci16_sh16 + oc_base, vl);
                         int8_t *op = out_n + (size_t)oc_base * OH * OW + (size_t)oh * OW + ow;
                         MB_PCI16_RQ(a0, 4, 2, 1, 0);
                         oc_base += (int)vl;
