@@ -15649,8 +15649,11 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
                            const int32_t *output_shift,
                            int activation_min, int activation_max,
                            int in_pstride, int out_pstride, int up,
-                           int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max) {
-    /* NHWC; weight HWIO [KH][KW][IC][OC] on gemmini-family backends, else OIHW. */
+                           int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max,
+                           int s2d, int s2d_ih, int s2d_iw, int s2d_p) {
+    /* NHWC; weight HWIO [KH][KW][IC][OC] on gemmini-family backends, else OIHW.
+     * s2d: the input is the 2x2 space-to-depth view of an s2d_ih x s2d_iw x IC/4
+     * tensor zero-padded by s2d_p: (i, j, q*IC/4 + c) = X[2i+q/2-p][2j+q%2-p][c]. */
     int OH = (IH + 2*PH - KH) / SH + 1;
     int OW = (IW + 2*PW - KW) / SW + 1;
     for (int n = 0; n < N; n++)
@@ -15664,8 +15667,15 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
                 int iw = ow * SW - PW + kw;
                 for (int ic = 0; ic < IC; ic++) {
                     int32_t iv = input_offset;
-                    if (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
-                        iv += input[(((size_t)n*IH + ih)*IW + iw)*in_pstride + ic];
+                    if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
+                        if (!s2d) iv += input[(((size_t)n*IH + ih)*IW + iw)*in_pstride + ic];
+                        else {
+                            int ic4 = IC / 4, q = ic / ic4, c = ic % ic4;
+                            int r = 2 * ih + q / 2 - s2d_p, cc = 2 * iw + q % 2 - s2d_p;
+                            if (r >= 0 && r < s2d_ih && cc >= 0 && cc < s2d_iw)
+                                iv += input[((size_t)r * s2d_iw + cc) * in_pstride + c];
+                        }
+                    }
 #if defined(MODELBLASTER_GEMMINI_HWIO_WEIGHTS)
                     int32_t wv = weight[(((size_t)kh*KW + kw)*IC + ic)*OC + oc];
 #else
@@ -15699,7 +15709,7 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
 
 def _conv2d_s8_pc_x_argtypes():
     import ctypes
-    return _conv2d_s8_pc_argtypes() + [ctypes.c_int] * 8
+    return _conv2d_s8_pc_argtypes() + [ctypes.c_int] * 12
 
 
 KERNEL_SPECS["conv2d_s8_pc_x"] = KernelSpec(
@@ -15713,7 +15723,8 @@ KERNEL_SPECS["conv2d_s8_pc_x"] = KernelSpec(
         "const int32_t *output_multiplier, const int32_t *output_shift, "
         "int activation_min, int activation_max, "
         "int in_pstride, int out_pstride, int up, "
-        "int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max)"
+        "int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max, "
+        "int s2d, int s2d_ih, int s2d_iw, int s2d_p)"
     ),
     semantics=("conv2d_s8_pc on NHWC slices: input pixel stride in_pstride, output pixel "
                "stride out_pstride, output written up x up times (nearest upsample), and "

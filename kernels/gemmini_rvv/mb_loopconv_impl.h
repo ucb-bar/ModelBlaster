@@ -62,7 +62,14 @@ static inline int32_t mb_lc_requant_scalar(int32_t acc, int32_t m, int32_t sh,
 /* Scalar NHWC reference path (unsupported shapes only). */
 typedef struct {           /* conv2d_s8_pc_x epilogue / addressing */
     int in_ps, out_ps, up, rq2, m2, sh2, lo2, hi2;
+    /* s2d != 0: the conv's input is the 2x2 space-to-depth of the stored tensor
+     * (s2d_ih x s2d_iw x IC/4, pixel stride in_ps, zero padding s2d_p top/left):
+     * element (i, j, (dy*2+dx)*IC/4 + c) = X[2i+dy-p][2j+dx-p][c]. A stride-2
+     * KxK conv rewritten (pipeline/fuse_upcat.py s2d_stride2) as a stride-1
+     * ceil(K/2) conv; the kernel builds the s2d view while staging the input. */
+    int s2d, s2d_ih, s2d_iw, s2d_p;
 } mb_lc_x_t;
+
 
 static inline int32_t mb_lc_rq2_scalar(int32_t v, const mb_lc_x_t *x)
 {
@@ -89,8 +96,15 @@ static void mb_lc_conv_scalar_nhwc(const int8_t *input, const int8_t *weight,
                 const int iw = ow*SW - PW + kw;
                 for (int ic = 0; ic < IC; ic++) {
                   int32_t v = input_offset;
-                  if (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
-                    v += input[(((size_t)n*IH + ih)*IW + iw)*x->in_ps + ic];
+                  if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
+                    if (!x->s2d) v += input[(((size_t)n*IH + ih)*IW + iw)*x->in_ps + ic];
+                    else {
+                      const int ic4 = IC / 4, q = ic / ic4, c = ic % ic4;
+                      const int r = 2 * ih + q / 2 - x->s2d_p, cc = 2 * iw + q % 2 - x->s2d_p;
+                      if (r >= 0 && r < x->s2d_ih && cc >= 0 && cc < x->s2d_iw)
+                        v += input[((size_t)r * x->s2d_iw + cc) * x->in_ps + c];
+                    }
+                  }
                   acc += v * ((int32_t)weight[((size_t)(kh*KW + kw)*IC + ic)*OC + oc]
                               + filter_offset);
                 }
@@ -155,14 +169,14 @@ enum { MB_LC_REP = 256 };
 /* Strided byte scatter of n pixels of P bytes (src contiguous) to dst with pixel
  * stride `ds`, using the widest element (8/4/2/1 B) that divides P, ds and both
  * base addresses (misaligned vector element accesses fault). */
-static void mb_lc_scatter(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n)
+static void mb_lc_scatter2(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n, size_t ss)
 {
-    const size_t g = P | ds | (size_t)(uintptr_t)dst | (size_t)(uintptr_t)src;
+    const size_t g = P | ds | ss | (size_t)(uintptr_t)dst | (size_t)(uintptr_t)src;
 #define MB_LC_SC(EW, VT, LD, ST, SV)                                              \
     for (size_t j = 0; j < P / EW; j++)                                          \
         for (size_t p = 0; p < n; ) {                                            \
             size_t vl = SV(n - p);                                               \
-            VT v = LD((const void *)(src + p * P + j * EW), (ptrdiff_t)P, vl);   \
+            VT v = LD((const void *)(src + p * ss + j * EW), (ptrdiff_t)ss, vl); \
             ST((void *)(dst + p * ds + j * EW), (ptrdiff_t)ds, v, vl);           \
             p += vl;                                                             \
         }
@@ -172,6 +186,9 @@ static void mb_lc_scatter(int8_t *dst, size_t ds, const int8_t *src, size_t P, s
     else                 { MB_LC_SC(1, vuint8m8_t, __riscv_vlse8_v_u8m8, __riscv_vsse8_v_u8m8, __riscv_vsetvl_e8m8) }
 #undef MB_LC_SC
 }
+/* n pixels of P bytes: src contiguous (stride P) -> dst stride ds */
+static inline void mb_lc_scatter(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n)
+{ mb_lc_scatter2(dst, ds, src, P, n, P); }
 
 static int8_t mb_lc_tmp[16384] __attribute__((aligned(64)));
 
@@ -339,7 +356,27 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
     const int Wp = IW + 2 * PW, Hp = IH + 2 * PH;
     /* 1. zero-padded compact NHWC copy (row copies; borders + one slack row zeroed) */
     const elem_t *A0;
-    if (PH == 0 && PW == 0 && KH == 1 && KW == 1 && x->in_ps == IC) {
+    if (x->s2d) {
+        /* stage the 2x2 space-to-depth view: Hp x Wp pixels of IC = 4*C bytes
+         * (+ slack), (i, j, q*C + c) = X[2i + q/2 - p][2j + q%2 - p][c] */
+        int8_t *P = mb_mm_pad;
+        const int C = IC / 4;
+        const size_t row = (size_t)Wp * IC;
+        mb_mm_zero(P, (size_t)(Hp + 1) * row + (size_t)KW * IC);
+        for (int i = 0; i < Hp; i++)
+            for (int q = 0; q < 4; q++) {
+                const int r = 2 * i + q / 2 - x->s2d_p;
+                if (r < 0 || r >= x->s2d_ih) continue;
+                const int dx = q % 2;
+                int j0 = (x->s2d_p - dx + 1) / 2; if (j0 < 0) j0 = 0;
+                int j1 = (x->s2d_iw - 1 + x->s2d_p - dx) / 2; if (j1 > Wp - 1) j1 = Wp - 1;
+                if (j1 < j0) continue;
+                mb_lc_scatter2(P + ((size_t)i * Wp + j0) * IC + (size_t)q * C, (size_t)IC,
+                              input + ((size_t)r * x->s2d_iw + (2 * j0 + dx - x->s2d_p)) * x->in_ps,
+                              (size_t)C, (size_t)(j1 - j0 + 1), (size_t)2 * x->in_ps);
+            }
+        A0 = P;
+    } else if (PH == 0 && PW == 0 && KH == 1 && KW == 1 && x->in_ps == IC) {
         A0 = input;   /* 1x1, unpadded: the input already is the A matrix */
     } else {
         int8_t *P = mb_mm_pad;
@@ -479,6 +516,11 @@ static void mb_lc_conv(const int8_t *input, const int8_t *weight,
              && (x->up == 1 || x->up == 2) && x->sh2 >= 0 && x->sh2 <= 31 && OC <= 4096;
     for (int oc = 0; ok && oc < OC; oc++)
         if (output_shift[oc] < 0 || output_shift[oc] > 31) ok = 0;
+#ifndef MB_LC_NO_MM
+    if (x->s2d && (IC % 4 || !mb_mm_ok(IC, IH, IW, OC, KH, KW, SH, SW, PH, PW))) ok = 0;
+#else
+    if (x->s2d) ok = 0;
+#endif
     if (!ok) {
         mb_lc_conv_scalar_nhwc(input, weight, bias, output, N, IC, IH, IW, OC,
             KH, KW, SH, SW, PH, PW, input_offset, filter_offset, output_offset,

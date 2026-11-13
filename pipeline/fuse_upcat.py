@@ -24,7 +24,7 @@ Fused convs become `conv2d_s8_pc_x` (signature = conv2d_s8_pc + in/out pixel
 strides, upsample factor, optional second requantize). The model output is
 unchanged byte for byte, so io.npz's golden still applies.
 """
-import argparse, copy, json, sys
+import argparse, copy, json, os, sys
 import numpy as np
 
 
@@ -238,7 +238,8 @@ def s2d_first(g, w):
         r["op"] = "pad_s2d_s8"; r["outputs"] = [t_new]
         r["shape"] = {"N": 1, "H": H, "W": W, "P": P, "Hs": Hs, "Ws": Ws}
         c["inputs"] = [t_new]; c["weight"] = nk
-        c["shape"] = dict(cs_, IC=4, IH=Hs, IW=Ws, KH=K2, KW=K2, SH=1, SW=1, PH=0, PW=0)
+        c["shape"] = dict(cs_, IC=4, IH=Hs, IW=Ws, KH=K2, KW=K2, SH=1, SW=1, PH=0, PW=0,
+                          MACS=cs_["N"] * cs_["OC"] * OH * OW * cs_["IC"] * K * K)
         if "in_pstride" in q:
             q["in_pstride"] = 4
         log.append(f"{c['name']}: {K}x{K}/s2 over C=1 -> {K2}x{K2}/s1 over 4ch s2d ({Hs}x{Ws})")
@@ -323,6 +324,54 @@ def merge_heads(g, w):
     return g, log
 
 
+def s2d_stride2(g, w):
+    """Every remaining stride-2 KxK conv (K odd, IC multiple of 4 or any) becomes a
+    stride-1 ceil(K/2) conv over the 2x2 space-to-depth view of its input (4*IC
+    channels), weights re-laid out here (zero taps where 2*k'+d >= K); the kernel
+    builds the s2d view when it stages the input (no im2col: a permutation of the
+    input bytes). Puts stride-2 layers on the loop_ws matmul path."""
+    log = []
+    for o in g["ops"]:
+        if o["op"] not in ("conv2d_s8_pc", "conv2d_s8_pc_x"):
+            continue
+        sh = o["shape"]
+        if not (sh["SH"] == sh["SW"] == 2 and sh["KH"] == sh["KW"] and sh["KH"] % 2 == 1
+                and sh["KH"] > 1 and sh["PH"] == sh["PW"] and sh["N"] == 1):
+            continue
+        if any(g["tensors"].get(t, {}).get("layout") != "nhwc" for t in o["inputs"] + o["outputs"]):
+            continue
+        q = o["quant"]
+        if q.get("s2d"):
+            continue
+        if o["op"] == "conv2d_s8_pc":
+            o["op"] = "conv2d_s8_pc_x"
+            q.setdefault("in_pstride", sh["IC"]); q.setdefault("in_coff", 0)
+            q.setdefault("out_pstride", sh["OC"]); q.setdefault("out_coff", 0)
+            q.setdefault("up", 1); q.setdefault("rq2", 0)
+            q.setdefault("rq2_mult", 0); q.setdefault("rq2_shift", 0)
+            q.setdefault("rq2_min", -128); q.setdefault("rq2_max", 127)
+        K, P, IC = sh["KH"], sh["PH"], sh["IC"]
+        K2 = (K + 1) // 2
+        Hs, Ws = sh["OH"] + K2 - 1, sh["OW"] + K2 - 1
+        wt = w[o["weight"]]; OC = wt.shape[0]
+        w2 = np.zeros((OC, 4 * IC, K2, K2), dtype=wt.dtype)
+        for kh in range(K2):
+            for kw in range(K2):
+                for dy in range(2):
+                    for dx in range(2):
+                        a, b = 2 * kh + dy, 2 * kw + dx
+                        if a < K and b < K:
+                            qq = dy * 2 + dx
+                            w2[:, qq * IC:(qq + 1) * IC, kh, kw] = wt[:, :, a, b]
+        nk = o["weight"] + ".s2d"
+        w[nk] = w2; o["weight"] = nk
+        q.update(s2d=1, s2d_ih=sh["IH"], s2d_iw=sh["IW"], s2d_p=P)
+        o["shape"] = dict(sh, IC=4 * IC, IH=Hs, IW=Ws, KH=K2, KW=K2, SH=1, SW=1, PH=0, PW=0,
+                          MACS=sh["N"] * sh["OC"] * sh["OH"] * sh["OW"] * IC * K * K)
+        log.append(f"{o['name']}: {K}x{K}/s2 IC={IC} -> {K2}x{K2}/s1 IC={4*IC} on its s2d view")
+    return g, log
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("inp"); a.add_argument("out")
@@ -338,6 +387,10 @@ def main():
             np.savez(a.weights, **w)
     g2, log1 = fuse(g)
     log += log1
+    if a.weights and os.environ.get("MB_S2D_STRIDE2", "1") == "1":
+        g2, l3 = s2d_stride2(g2, w); log += l3
+        if l3:
+            np.savez(a.weights, **w)
     g2, log2 = int_cat(g2)
     log += log2
     for l in log:

@@ -3978,7 +3978,8 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{q['activation_min']}, {q['activation_max']}, "
                 f"{q['in_pstride']}, {q['out_pstride']}, {q['up']}, "
                 f"{q['rq2']}, {q['rq2_mult']}, {q['rq2_shift']}, "
-                f"{q['rq2_min']}, {q['rq2_max']})"
+                f"{q['rq2_min']}, {q['rq2_max']}, "
+                f"{q.get('s2d', 0)}, {q.get('s2d_ih', 0)}, {q.get('s2d_iw', 0)}, {q.get('s2d_p', 0)})"
             )
         elif op["op"] == "linear_s8_pc":
             in_ptr = ptr_for(op["inputs"][0], "in")
