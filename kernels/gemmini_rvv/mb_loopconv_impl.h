@@ -173,20 +173,31 @@ enum { MB_LC_REP = 256 };
  * base addresses (misaligned vector element accesses fault). */
 static void mb_lc_scatter2(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n, size_t ss)
 {
-    const size_t g = P | ds | ss | (size_t)(uintptr_t)dst | (size_t)(uintptr_t)src;
-#define MB_LC_SC(EW, VT, LD, ST, SV)                                              \
-    for (size_t j = 0; j < P / EW; j++)                                          \
-        for (size_t p = 0; p < n; ) {                                            \
-            size_t vl = SV(n - p);                                               \
-            VT v = LD((const void *)(src + p * ss + j * EW), (ptrdiff_t)ss, vl); \
-            ST((void *)(dst + p * ds + j * EW), (ptrdiff_t)ds, v, vl);           \
-            p += vl;                                                             \
+    /* n chunks of P bytes, src stride ss -> dst stride ds. Each chunk is moved with
+     * UNIT-STRIDE vector accesses: measured on this Saturn build (racing-opt v7,
+     * FireSim), strided element accesses (vlse/vsse) cost several cycles per
+     * element, far more than one unit-stride access per chunk. */
+    if (P <= 8 && P == (P & -P)) {
+        /* tiny power-of-two chunks (s2d of 1/2/4/8-byte pixels): scalar moves */
+        for (size_t p = 0; p < n; p++) {
+            const int8_t *s_ = src + p * ss; int8_t *d_ = dst + p * ds;
+            switch (P) {
+            case 1: *d_ = *s_; break;
+            case 2: __builtin_memcpy(d_, s_, 2); break;
+            case 4: __builtin_memcpy(d_, s_, 4); break;
+            default: __builtin_memcpy(d_, s_, 8); break;
+            }
         }
-    if (g % 8 == 0)      { MB_LC_SC(8, vuint64m8_t, __riscv_vlse64_v_u64m8, __riscv_vsse64_v_u64m8, __riscv_vsetvl_e64m8) }
-    else if (g % 4 == 0) { MB_LC_SC(4, vuint32m8_t, __riscv_vlse32_v_u32m8, __riscv_vsse32_v_u32m8, __riscv_vsetvl_e32m8) }
-    else if (g % 2 == 0) { MB_LC_SC(2, vuint16m8_t, __riscv_vlse16_v_u16m8, __riscv_vsse16_v_u16m8, __riscv_vsetvl_e16m8) }
-    else                 { MB_LC_SC(1, vuint8m8_t, __riscv_vlse8_v_u8m8, __riscv_vsse8_v_u8m8, __riscv_vsetvl_e8m8) }
-#undef MB_LC_SC
+        return;
+    }
+    for (size_t p = 0; p < n; p++) {
+        const int8_t *s_ = src + p * ss; int8_t *d_ = dst + p * ds;
+        for (size_t i = 0; i < P; ) {
+            size_t vl = __riscv_vsetvl_e8m8(P - i);
+            __riscv_vse8_v_i8m8(d_ + i, __riscv_vle8_v_i8m8(s_ + i, vl), vl);
+            i += vl;
+        }
+    }
 }
 /* n pixels of P bytes: src contiguous (stride P) -> dst stride ds */
 static inline void mb_lc_scatter(int8_t *dst, size_t ds, const int8_t *src, size_t P, size_t n)
