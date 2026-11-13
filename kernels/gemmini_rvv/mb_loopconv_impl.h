@@ -690,22 +690,54 @@ typedef struct {
     uint32_t plb[2][256];
 } mb_pc_geo_t;
 
+static uint32_t mb_pc_wbase;   /* first scratchpad row of the resident weights */
 static int mb_pc_plan(mb_pc_geo_t *g, int R, int OH, uint32_t wrows)
 {
+    /* bank layout (one read port per bank: the preload of a weight block and the compute
+     * reading A must not share a bank, nor should the next tile's mvins and the current
+     * tile's computes): weights at the top of the scratchpad (bank 3, spilling down),
+     * input buffer 0 in bank 0 and buffer 1 in bank 1 when one buffer fits a bank,
+     * otherwise packed upward without straddling banks. */
     const int rows = R < OH ? R : OH;
     int Pl = (rows + g->halo_rows) * g->Wv + (g->s2 ? 0 : g->K - 1);
     Pl = (Pl + 16 + 15) / 16 * 16;
     if (Pl > BANK_ROWS || g->nP > 256) return 0;
-    uint32_t at = (wrows + 15) / 16 * 16;
-    for (int b = 0; b < 2; b++)
-        for (int c = 0; c < g->nP; c++) {
-            if (at / BANK_ROWS != (at + Pl - 1) / BANK_ROWS) at = (at / BANK_ROWS + 1) * BANK_ROWS;
-            g->plb[b][c] = at; at += Pl;
-        }
-    if (at > (uint32_t)BANK_NUM * BANK_ROWS) return 0;
+    const uint32_t top = (uint32_t)BANK_NUM * BANK_ROWS;
+    const uint32_t wb = (top - (wrows + 15) / 16 * 16) / 16 * 16;
+    if ((uint32_t)g->nP * Pl <= BANK_ROWS && wb >= 2 * BANK_ROWS) {
+        for (int b = 0; b < 2; b++)
+            for (int c = 0; c < g->nP; c++) g->plb[b][c] = (uint32_t)b * BANK_ROWS + (uint32_t)c * Pl;
+    } else {
+        uint32_t at = 0;
+        for (int b = 0; b < 2; b++)
+            for (int c = 0; c < g->nP; c++) {
+                if (at / BANK_ROWS != (at + Pl - 1) / BANK_ROWS) at = (at / BANK_ROWS + 1) * BANK_ROWS;
+                g->plb[b][c] = at; at += Pl;
+            }
+        if (at > wb) return 0;
+    }
     if ((size_t)g->nJ * ((size_t)(rows * g->Wv + 15) / 16) * 16 > ACC_ROWS / 2) return 0;
-    g->R = R; g->Pl = Pl;
+    g->R = R; g->Pl = Pl; mb_pc_wbase = wb;
     return 1;
+}
+
+/* LOOP_WS_CONFIG_SPAD_AB writes the A-start / B-end registers of the loop slot being
+ * configured, and plain loop_ws calls (spad id 0) use them: put both slots back to their
+ * reset values (slot i: A at i*half, B ending at (i+1)*half; which slot gets which does not
+ * matter as long as they differ) with two 1-block loops that load / store nothing. */
+static void mb_pc_restore_slots(void)
+{
+    const uint32_t hs = (uint32_t)BANK_NUM * BANK_ROWS / 2;
+    for (int s_ = 0; s_ < 2; s_++) {
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, ((uint64_t)15 << 32) | ((uint64_t)15 << 16) | 15,
+                                 ((uint64_t)1 << 32) | ((uint64_t)1 << 16) | 1, k_LOOP_WS_CONFIG_BOUNDS);
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, 0, k_LOOP_WS_CONFIG_ADDRS_AB);
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, 0, k_LOOP_WS_CONFIG_ADDRS_DC);
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, 0, k_LOOP_WS_CONFIG_STRIDES_AB);
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, 0, k_LOOP_WS_CONFIG_STRIDES_DC);
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, (uint64_t)(s_ * hs), (uint64_t)((s_ + 1) * hs), 24);
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, ((uint64_t)1 << 3) | ((uint64_t)1 << 4) | ((uint64_t)1 << 5), k_LOOP_WS);
+    }
 }
 
 static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *bias,
@@ -772,7 +804,7 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
             for (int j = 0; j < nJ; j++) {
                 const int Kc = C - 16 * c < 16 ? C - 16 * c : 16, Jc = OC - 16 * j < 16 ? OC - 16 * j : 16;
                 gemmini_extended_mvin2(weight + (wrow + 16 * c) * OC + 16 * j,
-                                       (uint32_t)(((t * nC + c) * nJ + j) * 16), Jc, Kc);
+                                       mb_pc_wbase + (uint32_t)(((t * nC + c) * nJ + j) * 16), Jc, Kc);
             }
     }
     int nld[2] = {0, 0};
@@ -812,17 +844,63 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
         const mb_pc_ld_t *L = &mb_pc_lds[0][n];
         gemmini_extended_mvin(L->src, L->sp, L->cols, L->rows);
     }
+    /* path C2: each (tap, channel block) step is one HARDWARE loop_ws (LoopMatmul) with
+     * K = 1 over this tile's rows: A from the plane at the tap offset, B = the resident
+     * weight blocks (LOOP_WS_CONFIG_SPAD_AB; ldA / ldB marked done, rs2 bits 3/4), bias as D
+     * on the first step, accumulating in the accumulator half the loop unit is on. The CPU
+     * issues 7 words per step instead of 2 per 16x16 block (software issue measured 22-29
+     * cycles per block, job 4182). Output: (a) direct: the last step's loop stores the
+     * tile straight into the output (virtual pitch == output pitch, up 1); its C != 0 also
+     * advances the loop unit's accumulator half (double buffering); (b) otherwise every step
+     * has C = 0, the tile is drained by explicit scaled mvouts (strided, upsampled) from the
+     * known half, and a 1-block dummy loop with C != 0 then advances the half. */
+    const int direct = (!g.s2 && up == 1 && x->out_pitch == Wv);
+    static int8_t mb_pc_dummy[DIM * DIM] __attribute__((aligned(64)));
+    static const int8_t mb_pc_zero[DIM * DIM] __attribute__((aligned(64)));
+    static int32_t mb_pc_pat[DIM] __attribute__((aligned(64)));
+    static int32_t mb_pc_probe[2][DIM] __attribute__((aligned(64)));
+    static int32_t mb_pc_seq;
+    const uint32_t zblk = mb_pc_wbase - 16;     /* 16 zero rows just below the weights */
+#define MB_PC_LOOP(I_, J_, PI_, PJ_, PK_, ASP, BEND, D_, C_, CSTR, ACCUM, SKIPD) do {          \
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, ((uint64_t)(PK_) << 32) | ((uint64_t)(PJ_) << 16) | (uint64_t)(PI_), \
+                                 ((uint64_t)1 << 32) | ((uint64_t)(J_) << 16) | (uint64_t)(I_), k_LOOP_WS_CONFIG_BOUNDS); \
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, 0, k_LOOP_WS_CONFIG_ADDRS_AB);                 \
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, (uint64_t)(uintptr_t)(D_), (uint64_t)(uintptr_t)(C_), k_LOOP_WS_CONFIG_ADDRS_DC); \
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, 0, k_LOOP_WS_CONFIG_STRIDES_AB);               \
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, 0, (uint64_t)(CSTR), k_LOOP_WS_CONFIG_STRIDES_DC); \
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, (uint64_t)(ASP), (uint64_t)(BEND), 24);           \
+        ROCC_INSTRUCTION_RS1_RS2(XCUSTOM_ACC, ((uint64_t)(act & 3) << 8) | (uint64_t)(ACCUM),   \
+                                 ((uint64_t)1 << 3) | ((uint64_t)1 << 4) | ((uint64_t)(SKIPD) << 5), k_LOOP_WS); \
+    } while (0)
+    gemmini_extended3_config_ld(16, MVIN_SCALE_IDENTITY, false, 1);   /* weights are in; zero block rows are 16 B */
+    gemmini_extended_mvin2(mb_pc_zero, zblk, 16, 16);
+    uint32_t half = 0;
+    if (!direct) {
+        /* which accumulator half is the loop unit on? bias-only loop (A = zero rows) with
+         * a fresh pattern as D, C = 0 (no advance), then read both candidates back */
+        mb_pc_seq++;
+        for (int c = 0; c < DIM; c++) mb_pc_pat[c] = mb_pc_seq * 64 + c + 1;
+        gemmini_extended3_config_ld(0, MVIN_SCALE_IDENTITY, false, 2);
+        MB_PC_LOOP(1, 1, 15, 0, 0, zblk, zblk + 16, mb_pc_pat, 0, 0, 1, 0);
+        for (int hh = 0; hh < 2; hh++)
+            gemmini_extended_mvout(mb_pc_probe[hh], (uint32_t)(1u << 31) | (1u << 29) | (uint32_t)(hh * (ACC_ROWS / 2)), DIM, 1);
+        gemmini_fence();
+        const int m0 = !__builtin_memcmp(mb_pc_probe[0], mb_pc_pat, sizeof(mb_pc_pat));
+        const int m1 = !__builtin_memcmp(mb_pc_probe[1], mb_pc_pat, sizeof(mb_pc_pat));
+#ifdef MB_UNIT_DEBUG
+        printf("pc probe: pat %d %d | h0 %d %d | h1 %d %d\n", (int)mb_pc_pat[0], (int)mb_pc_pat[1],
+               (int)mb_pc_probe[0][0], (int)mb_pc_probe[0][1], (int)mb_pc_probe[1][0], (int)mb_pc_probe[1][1]);
+#endif
+        if (m0 == m1) {     /* cannot tell: give up (caller falls back to loop_ws) */
+            mb_pc_restore_slots();
+            return 0;
+        }
+        half = m1;
+    }
     for (int tt = 0; tt < nT; tt++) {
         const int b = tt & 1, nb = b ^ 1;
         const int oh0 = tt * R, rows = OH - oh0 < R ? OH - oh0 : R;
         const int Iv = rows * Wv, Ib = (Iv + 15) / 16;
-        const uint32_t accb = (uint32_t)(b * (ACC_ROWS / 2));
-        if (bias)
-            for (int j = 0; j < nJ; j++) {
-                const int Jc = OC - 16 * j < 16 ? OC - 16 * j : 16;
-                for (int i = 0; i < Ib; i++)
-                    gemmini_extended_mvin3(bias + 16 * j, MB_PC_ACC(accb + (j * Ib + i) * 16), Jc, 16);
-            }
         int ld_next = 0, ld_total = 0;
         if (tt + 1 < nT) { MB_PC_MKLD(tt + 1, nb); ld_total = nld[nb]; }
         const int ld_per = (ld_total + NB - 1) / NB;
@@ -832,18 +910,13 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
             const uint32_t abase = g.s2
                 ? g.plb[b][((kh & 1) * 2 + (kw & 1)) * nC + c] + (uint32_t)((kh >> 1) * Wv + (kw >> 1))
                 : g.plb[b][c] + (uint32_t)(kh * Wv + kw);
-            for (int j = 0; j < nJ; j++) {
-                const int Jc = OC - 16 * j < 16 ? OC - 16 * j : 16;
-                const uint32_t wsp = (uint32_t)(((t * nC + c) * nJ + j) * 16);
-                const uint32_t cflag = (bias || kb > 0) ? MB_PC_ACCUM : 0;
-                for (int i = 0; i < Ib; i++) {
-                    const int Ar = Iv - i * 16 < 16 ? Iv - i * 16 : 16;
-                    gemmini_extended_preload(i == 0 ? wsp : GARBAGE_ADDR,
-                                             MB_PC_ACC(accb + (j * Ib + i) * 16) | cflag, Jc, Kc, Jc, Ar);
-                    if (i == 0) { gemmini_extended_compute_preloaded(abase, GARBAGE_ADDR, Kc, Ar, 16, 16); }
-                    else { gemmini_extended_compute_accumulated(abase + i * 16, GARBAGE_ADDR, Kc, Ar, 16, 16); }
-                }
-            }
+            const uint32_t bend = mb_pc_wbase + (uint32_t)(((t * nC + c) * nJ + nJ) * 16);
+            const int first = (kb == 0), last = (kb == NB - 1);
+            const void *D = (first && bias) ? (const void *)bias : NULL;
+            void *Cp = (last && direct) ? (void *)(output + (size_t)oh0 * Wv * x->out_ps) : NULL;
+            /* accumulate onto the loaded bias (first step) or the previous steps */
+            MB_PC_LOOP(Ib, nJ, Ib * 16 - Iv, nJ * 16 - OC, 16 - Kc, abase, bend, D, Cp,
+                       x->out_ps, (!first || D != NULL), D == NULL);
             for (int n = 0; n < ld_per && ld_next < ld_total; n++, ld_next++) {
                 const mb_pc_ld_t *L = &mb_pc_lds[nb][ld_next];
                 gemmini_extended_mvin(L->src, L->sp, L->cols, L->rows);
@@ -853,42 +926,60 @@ static int mb_pc_conv(const int8_t *input, const int8_t *weight, const int32_t *
             const mb_pc_ld_t *L = &mb_pc_lds[nb][ld_next];
             gemmini_extended_mvin(L->src, L->sp, L->cols, L->rows);
         }
-        for (int i = 0; i < Ib; i++) {
-            int q = i * 16;
-            const int qe = q + 16 < Iv ? q + 16 : Iv;
-            while (q < qe) {
-                const int r = q / Wv, ow = q % Wv;
-                int seg = Wv - ow; if (seg > qe - q) seg = qe - q;
-                int nv = OW - ow; if (nv > seg) nv = seg;
-                if (nv > 0) {
-                    const int oh = oh0 + r;
-                    for (int j = 0; j < nJ; j++) {
-                        const int Jc = OC - 16 * j < 16 ? OC - 16 * j : 16;
-                        const uint32_t a = MB_PC_ACC(accb + (j * Ib + i) * 16 + (q - i * 16));
-                        for (int dy = 0; dy < up; dy++)
-                            for (int dx = 0; dx < up; dx++)
-                                gemmini_extended_mvout(output + (((size_t)oh * up + dy) * x->out_pitch
-                                                       + (size_t)ow * up + dx) * x->out_ps + 16 * j, a, Jc, nv);
+        if (!direct) {
+            /* drain from the loop unit's layout: block (i, j) at half + (i*nJ + j)*16 */
+            const uint32_t hb = half * (ACC_ROWS / 2);
+            for (int i = 0; i < Ib; i++) {
+                int q = i * 16;
+                const int qe = q + 16 < Iv ? q + 16 : Iv;
+                while (q < qe) {
+                    const int r = q / Wv, ow = q % Wv;
+                    int seg = Wv - ow; if (seg > qe - q) seg = qe - q;
+                    int nv = OW - ow; if (nv > seg) nv = seg;
+                    if (nv > 0) {
+                        const int oh = oh0 + r;
+                        for (int j = 0; j < nJ; j++) {
+                            const int Jc = OC - 16 * j < 16 ? OC - 16 * j : 16;
+                            const uint32_t a = MB_PC_ACC(hb + (i * nJ + j) * 16 + (q - i * 16));
+                            for (int dy = 0; dy < up; dy++)
+                                for (int dx = 0; dx < up; dx++)
+                                    gemmini_extended_mvout(output + (((size_t)oh * up + dy) * x->out_pitch
+                                                           + (size_t)ow * up + dx) * x->out_ps + 16 * j, a, Jc, nv);
+                        }
                     }
+                    q += seg;
                 }
-                q += seg;
             }
+            /* advance the loop unit's half: one zero block stored to a dummy buffer */
+            MB_PC_LOOP(1, 1, 0, 0, 0, zblk, zblk + 16, NULL, mb_pc_dummy, DIM, 0, 1);
+            half ^= 1;
         }
     }
-#undef MB_PC_MKLD
 #ifdef MB_LC_PROF
     _pw = mb_lc_rdcycle();
 #endif
+    mb_pc_restore_slots();
     gemmini_fence();
+    if (direct && Wv > OW) {
+        /* the virtual columns past OW landed on the output's zero ring: restore it */
+        static int8_t zeros[256];
+        for (int oh = 0; oh < OH; oh++)
+            mb_lc_scatter2(output + ((size_t)oh * Wv + OW) * x->out_ps, (size_t)x->out_ps,
+                           zeros, (size_t)OC, (size_t)(Wv - OW), 0);
+        asm volatile("fence" ::: "memory");
+    }
 #ifdef MB_UNIT_USERMODE
     { extern int mb_pc_calls; mb_pc_calls++; }
 #endif
 #ifdef MB_LC_PROF
-    printk("MB_LC_PROF C IC=%d IH=%d IW=%d OC=%d K=%d s2=%d up=%d R=%d tiles=%d total=%lu fence_wait=%lu\n",
-           IC, IH, IW, OC, KH, g.s2, up, R, nT, mb_lc_rdcycle() - _p0, mb_lc_rdcycle() - _pw);
+    printk("MB_LC_PROF C IC=%d IH=%d IW=%d OC=%d K=%d s2=%d up=%d R=%d tiles=%d direct=%d total=%lu fence_wait=%lu\n",
+           IC, IH, IW, OC, KH, g.s2, up, R, nT, direct, mb_lc_rdcycle() - _p0, mb_lc_rdcycle() - _pw);
 #endif
+#undef MB_PC_LOOP
+#undef MB_PC_MKLD
     return 1;
 }
+
 
 /* racing-opt round 2: s2d == 2 convs read their 2x2 space-to-depth view straight from the
  * (unsliced, zero-ring) source rows, no staging copy. One s2d kernel row kh with source-row
