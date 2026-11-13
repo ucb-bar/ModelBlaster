@@ -117,7 +117,9 @@ static void mb_lc_conv_scalar_nhwc(const int8_t *input, const int8_t *weight,
                         v += input[((size_t)r * x->in_pitch + cc) * x->in_ps + c];
                     }
                   }
-                  acc += v * ((int32_t)weight[((size_t)(kh*KW + kw)*IC + ic)*OC + oc]
+                  int wkw = kw, wic = ic;   /* s2d == 2: direct-read weight order */
+                  if (x->s2d == 2) { const int c4 = IC / 4, q = ic / c4; wkw = q / 2; wic = kw * 2 * c4 + (q % 2) * c4 + ic % c4; }
+                  acc += v * ((int32_t)weight[((size_t)(kh*KW + wkw)*IC + wic)*OC + oc]
                               + filter_offset);
                 }
               }
@@ -657,35 +659,11 @@ static inline void mb_rq_wait(void)
 }
 #endif
 
-/* racing-opt round 2: s2d convs read their 2x2 space-to-depth view straight from the
- * source rows (no staging copy). One s2d kernel row kh with source-row parity dy reads
- * 4C contiguous source bytes (s2d columns kw=0,1 x parity dx=0,1 x C channels) per output
- * pixel, consecutive output pixels 2C apart, so the matmul K order must be
- * (kh, dy, kw, dx, c) instead of the IR's (kh, kw, dy, dx, c): reordered once per layer
- * (keyed by the weight pointer, weights are constant). NULL when the pool is full. */
-static int8_t mb_s2dw_pool[1024 * 1024] __attribute__((aligned(64)));
-static const void *mb_s2dw_key[64];
-static int8_t *mb_s2dw_val[64];
-static size_t mb_s2dw_used; static int mb_s2dw_n;
-static const int8_t *mb_s2d_weights(const int8_t *w, int KH, int KW, int IC, int OC)
-{
-    for (int i = 0; i < mb_s2dw_n; i++) if (mb_s2dw_key[i] == w) return mb_s2dw_val[i];
-    const size_t n = (size_t)KH * KW * IC * OC, C = (size_t)IC / 4;
-    if (mb_s2dw_n >= 64 || mb_s2dw_used + n > sizeof(mb_s2dw_pool)) return NULL;
-    int8_t *d = mb_s2dw_pool + mb_s2dw_used, *d0 = d;
-    for (int kh = 0; kh < KH; kh++)
-        for (int dy = 0; dy < 2; dy++)
-            for (int kw = 0; kw < KW; kw++)
-                for (int dx = 0; dx < 2; dx++) {
-                    const int8_t *s_ = w + (((size_t)kh * KW + kw) * IC + (size_t)(dy * 2 + dx) * C) * OC;
-                    for (size_t i = 0; i < C * OC; i++) d[i] = s_[i];
-                    d += C * OC;
-                }
-    mb_s2dw_used += (n + 63) & ~(size_t)63;
-    mb_s2dw_key[mb_s2dw_n] = w; mb_s2dw_val[mb_s2dw_n++] = d0;
-    return d0;
-}
-
+/* racing-opt round 2: s2d == 2 convs read their 2x2 space-to-depth view straight from the
+ * (unsliced, zero-ring) source rows, no staging copy. One s2d kernel row kh with source-row
+ * parity dy reads 4C contiguous source bytes (s2d columns kw = 0,1 x parity dx = 0,1 x C)
+ * per output pixel, consecutive output pixels 2C apart; the compiler (fuse_upcat
+ * assign_geometry) stores the weights in the matching (kh, dy, kw, dx, c) K order. */
 static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t *bias,
         int8_t *output, int IC, int IH, int IW, int OC, int KH, int KW, int PH, int PW,
         int output_offset, const int32_t *mult, const int32_t *shift, const uint16_t *sh16,
@@ -704,12 +682,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
     /* direct s2d read (native path): virtual pitch = the source pitch (one output row
      * advances two source rows = in_pitch steps of 2 pixels), about half the virtual
      * columns are discarded; output always via the staging scatter */
-    const int8_t *ws2d = NULL;
-#ifndef MB_LC_NO_S2DD
-    if (x->native && x->s2d && KH == 2 && KW == 2 && PH == 0 && PW == 0 && IC % 4 == 0
-            && x->in_halo && x->s2d_p <= 1 && x->in_ps >= IC / 4)
-        ws2d = mb_s2d_weights(weight, KH, KW, IC, OC);
-#endif
+    const int8_t *ws2d = (x->s2d == 2) ? weight : NULL;
     if (ws2d) Wp = x->in_pitch;
 #ifdef MB_LC_PROF
     unsigned long _m0 = mb_lc_rdcycle(), _mst = 0, _mw = 0, _mr = 0, _ma;
@@ -794,7 +767,7 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
     /* s2d: a chunk is `run` consecutive source pixels of one row parity: 4 (the
      * 2 s2d columns x 2 parities, contiguous when the source is unsliced) or 1 (a
      * channel slice of a wider buffer, e.g. a fused cat: one chunk per pixel) */
-    const int run = (ws2d && x->in_ps == IC / 4) ? 4 : 1;
+    const int run = 4;   /* (a per-pixel run of 1 for sliced sources measured slower than staging) */
     const int NKC = ws2d ? 2 * KH * (4 / run) : KH;
     const size_t K_kh = ws2d ? (size_t)run * (IC / 4) : (size_t)KW * IC;
     const size_t strA = ws2d ? (size_t)2 * x->in_ps : (size_t)IC;

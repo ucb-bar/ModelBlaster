@@ -383,7 +383,7 @@ def s2d_stride2(g, w):
     return g, log
 
 
-def assign_geometry(g):
+def assign_geometry(g, w=None):
     """racing-opt round 2: buffer geometry for the gemmini_rvv conv kernels.
 
     * Zero-ring ("halo") activations: an NHWC intermediate whose producers and consumers
@@ -451,6 +451,23 @@ def assign_geometry(g):
         q["in_coff"] = q.get("in_coff", 0) + oi * Ci
         q["out_pitch"] = po
         q["out_coff"] = q.get("out_coff", 0) + oo * Co
+        if (w is not None and q.get("s2d") == 1 and "gem_scale" in q and sh["KH"] == sh["KW"] == 2
+                and q["in_halo"] and q.get("s2d_p", 0) <= 1 and q.get("in_pstride") == sh["IC"] // 4):
+            # native s2d conv over an unsliced zero-ring source: the kernel reads the s2d view
+            # straight from the source rows, K chunk per (kh, dy) = (kw, dx, c), 4C contiguous
+            # bytes; store the weights in that order (s2d = 2), stored as a (OC, 4C, KH, KW')
+            # tensor with KW' = dy and IC' = kw*2C + dx*C + c, so the HWIO flattening is direct
+            w2 = w[o["weight"]]; C = sh["IC"] // 4
+            w3 = np.zeros_like(w2)
+            for kh in range(2):
+                for kw in range(2):
+                    for dy in range(2):
+                        for dx in range(2):
+                            w3[:, kw * 2 * C + dx * C:kw * 2 * C + (dx + 1) * C, kh, dy] = \
+                                w2[:, (dy * 2 + dx) * C:(dy * 2 + dx + 1) * C, kh, kw]
+            nk = o["weight"] + ".d"
+            w[nk] = w3; o["weight"] = nk; q["s2d"] = 2
+            log.append(f"{o['name']}: s2d direct read (weights in (kh, dy, kw, dx, c) order)")
         if "gem_scale" in q:
             q["gem_scale_bits"] = struct.unpack("<i", struct.pack("<f", q["gem_scale"]))[0]
             q.setdefault("gem_relu", int(q["activation_min"] == 0))
@@ -480,7 +497,9 @@ def main():
     log += log2
     if os.environ.get("MB_ZERO_RING", "1") == "1" and any(
             (t or {}).get("layout") == "nhwc" for t in g2.get("tensors", {}).values()):
-        g2, l4 = assign_geometry(g2); log += l4
+        g2, l4 = assign_geometry(g2, w if a.weights else None); log += l4
+        if a.weights and any("s2d direct" in l for l in l4):
+            np.savez(a.weights, **w)
     for l in log:
         print("[fuse_upcat]", l)
     json.dump(g2, open(a.out, "w"), indent=1)

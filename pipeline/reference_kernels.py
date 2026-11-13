@@ -15739,10 +15739,14 @@ void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
                                 iv += input[((size_t)r * in_pitch + cc) * in_pstride + c];
                         }
                     }
+                    /* s2d == 2: weights stored in the direct-read order (fuse_upcat
+                     * assign_geometry): logical (kh, kw, q*C + c) at (kh, q/2, kw*2C + (q%2)*C + c) */
+                    int wkw = kw, wic = ic;
+                    if (s2d == 2) { int c4 = IC / 4, q = ic / c4; wkw = q / 2; wic = kw * 2 * c4 + (q % 2) * c4 + ic % c4; }
 #if defined(MODELBLASTER_GEMMINI_HWIO_WEIGHTS)
-                    int32_t wv = weight[(((size_t)kh*KW + kw)*IC + ic)*OC + oc];
+                    int32_t wv = weight[(((size_t)kh*KW + wkw)*IC + wic)*OC + oc];
 #else
-                    int32_t wv = weight[(((size_t)oc*IC + ic)*KH + kh)*KW + kw];
+                    int32_t wv = weight[(((size_t)oc*IC + wic)*KH + kh)*KW + wkw];
 #endif
                     acc += iv * (wv + filter_offset);
                 }
