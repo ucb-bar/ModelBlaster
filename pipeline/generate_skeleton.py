@@ -3937,6 +3937,10 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{mult}, {shift}, "
                 f"{q['activation_min']}, {q['activation_max']})"
             )
+        elif op["op"] == "pad_s2d_s8":
+            sh = op["shape"]
+            call = (f"kernel_pad_s2d_s8({ptr_for(op['inputs'][0], 'in')}, {out_ptr}, "
+                    f"{sh['H']}, {sh['W']}, {sh['P']}, {sh['Hs']}, {sh['Ws']})")
         elif op["op"] == "cat2_c1_s8_i":
             q = op["quant"]; sh = op["shape"]
             ips = [ptr_for(t, "in") for t in op["inputs"]]

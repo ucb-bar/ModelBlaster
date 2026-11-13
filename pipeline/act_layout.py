@@ -30,6 +30,9 @@ NHWC = "nhwc"
 RELAYOUT_OPS = {
     "nchw_to_nhwc_s8": (NCHW, NHWC),   # (input layout, output layout)
     "nhwc_to_nchw_s8": (NHWC, NCHW),
+    # racing-opt: zero-pad + 2x2 space-to-depth of a C=1 NCHW model input into
+    # an NHWC tensor of 4 channels (pipeline/fuse_upcat.py s2d_first).
+    "pad_s2d_s8": (NCHW, NHWC),
 }
 
 #: The relayout op that converts FROM a layout TO nchw / TO nhwc.

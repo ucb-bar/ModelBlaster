@@ -195,12 +195,70 @@ def int_cat(g):
     return g, log
 
 
+def s2d_first(g, w):
+    """relayout(C=1 model input) -> stride-2 KxK conv  ==>  pad_s2d_s8 -> stride-1
+    ceil(K/2) conv over 4 channels, weights re-laid out here (zero taps where
+    2*kh'+dy >= K). Same products, same sums: bit-identical output. Raises the
+    first layer's Gemmini K utilisation (IC 1 -> 4) and removes its stride."""
+    log = []
+    prod = {t: o for o in g["ops"] for t in (o.get("outputs") or [])}
+    cons = {}
+    for o in g["ops"]:
+        for t in o.get("inputs") or []:
+            cons.setdefault(t, []).append(o)
+    for r in [o for o in g["ops"] if o["op"] == "nchw_to_nhwc_s8"]:
+        src, dst = r["inputs"][0], r["outputs"][0]
+        sh = g["tensors"][src]["shape"]
+        cs = cons.get(dst, [])
+        if sh[1] != 1 or sh[0] != 1 or len(cs) != 1 or cs[0]["op"] not in ("conv2d_s8_pc", "conv2d_s8_pc_x"):
+            continue
+        c = cs[0]; q = c["quant"]; cs_ = c["shape"]
+        if not (cs_["SH"] == cs_["SW"] == 2 and cs_["KH"] == cs_["KW"] and cs_["PH"] == cs_["PW"]
+                and cs_["IC"] == 1 and q.get("in_pstride", 1) == 1 and q.get("in_coff", 0) == 0):
+            continue
+        K, P, H, W = cs_["KH"], cs_["PH"], cs_["IH"], cs_["IW"]
+        OH, OW = cs_["OH"], cs_["OW"]
+        K2 = (K + 1) // 2
+        Hs, Ws = OH + K2 - 1, OW + K2 - 1
+        wk = c["weight"]; wt = w[wk]
+        OC = wt.shape[0]
+        w2 = np.zeros((OC, 4, K2, K2), dtype=wt.dtype)
+        for kh in range(K2):
+            for kw in range(K2):
+                for dy in range(2):
+                    for dx in range(2):
+                        a, b = 2 * kh + dy, 2 * kw + dx
+                        if a < K and b < K:
+                            w2[:, dy * 2 + dx, kh, kw] = wt[:, 0, a, b]
+        nk = wk + ".s2d"
+        w[nk] = w2
+        t_new = dst + ".s2d"
+        g["tensors"][t_new] = dict(g["tensors"][dst]); g["tensors"][t_new]["shape"] = [1, 4, Hs, Ws]
+        g["tensors"][t_new]["layout"] = "nhwc"
+        r["op"] = "pad_s2d_s8"; r["outputs"] = [t_new]
+        r["shape"] = {"N": 1, "H": H, "W": W, "P": P, "Hs": Hs, "Ws": Ws}
+        c["inputs"] = [t_new]; c["weight"] = nk
+        c["shape"] = dict(cs_, IC=4, IH=Hs, IW=Ws, KH=K2, KW=K2, SH=1, SW=1, PH=0, PW=0)
+        if "in_pstride" in q:
+            q["in_pstride"] = 4
+        log.append(f"{c['name']}: {K}x{K}/s2 over C=1 -> {K2}x{K2}/s1 over 4ch s2d ({Hs}x{Ws})")
+    return g, log
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("inp"); a.add_argument("out")
+    a.add_argument("--weights", default=None, help="weights.npz (rewritten in place by s2d_first)")
     a = a.parse_args()
     g = json.load(open(a.inp))
-    g2, log = fuse(g)
+    log = []
+    if a.weights:
+        w = dict(np.load(a.weights))
+        g, l0 = s2d_first(g, w); log += l0
+        if l0:
+            np.savez(a.weights, **w)
+    g2, log1 = fuse(g)
+    log += log1
     g2, log2 = int_cat(g2)
     log += log2
     for l in log:

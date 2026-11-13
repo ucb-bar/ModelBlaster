@@ -15773,4 +15773,30 @@ KERNEL_SPECS["cat2_c1_s8_i"] = KernelSpec(
 )
 
 
+# racing-opt: pad_s2d_s8 -- zero-pad a C=1 image by P (top/left; zeros past the
+# bottom/right edge) and 2x2 space-to-depth it into NHWC [Hs][Ws][4]:
+# out[i][j][dy*2+dx] = Xpad[2i+dy][2j+dx]. Lets a stride-2 first conv run as a
+# stride-1 conv over 4 channels (pipeline/fuse_upcat.py s2d_first).
+_PAD_S2D_REF = """\
+void kernel_pad_s2d_s8(const int8_t *input, int8_t *output, int H, int W, int P, int Hs, int Ws) {
+    for (int i = 0; i < Hs; i++)
+        for (int j = 0; j < Ws; j++)
+            for (int dy = 0; dy < 2; dy++)
+                for (int dx = 0; dx < 2; dx++) {
+                    int r = 2 * i + dy - P, c = 2 * j + dx - P;
+                    output[((size_t)i * Ws + j) * 4 + dy * 2 + dx] =
+                        (r >= 0 && r < H && c >= 0 && c < W) ? input[(size_t)r * W + c] : 0;
+                }
+}
+"""
+KERNEL_SPECS["pad_s2d_s8"] = KernelSpec(
+    op="pad_s2d_s8",
+    signature="void kernel_pad_s2d_s8(const int8_t *input, int8_t *output, int H, int W, int P, int Hs, int Ws)",
+    semantics="zero pad by P then 2x2 space-to-depth of a C=1 image into NHWC 4 channels",
+    reference_impl=_PAD_S2D_REF,
+    algorithms=[AlgorithmCandidate(name="direct", description="scalar",
+        reference_impl=_PAD_S2D_REF, accuracy_class=AccuracyClass.BIT_EXACT)],
+)
+
+
 _racing_opt_register()
