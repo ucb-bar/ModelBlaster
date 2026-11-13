@@ -20,6 +20,29 @@ In NCHW a channel concat is plane placement, so:
 Same arithmetic, same bytes: the model output (io.npz golden) is unchanged.
 """
 import argparse, copy, json, sys
+import numpy as np
+
+PK = 6   # OC block of the rvv_plane kernel
+
+
+def pack_weights(g, w):
+    """Store every conv2d_s8_pc_n weight in the rvv_plane kernel's order at compile time:
+    OC blocks of PK, per block [ic][kh][kw][PK] (tail block zero-padded). Encoded as an
+    OIHW tensor of shape (PK, nblk*IC, KH, KW) so the backend's IHWOC packing of it is
+    exactly that byte order; quant.wpk = PK tells the kernel (and the reference)."""
+    log = []
+    for o in g["ops"]:
+        if o["op"] != "conv2d_s8_pc_n" or o["quant"].get("wpk"):
+            continue
+        wt = w[o["weight"]]
+        OC, IC, KH, KW = wt.shape
+        nb = (OC + PK - 1) // PK
+        wp = np.zeros((nb * PK, IC, KH, KW), dtype=wt.dtype); wp[:OC] = wt
+        w2 = wp.reshape(nb, PK, IC, KH, KW).transpose(1, 0, 2, 3, 4).reshape(PK, nb * IC, KH, KW)
+        nk = o["weight"] + ".pk6"
+        w[nk] = np.ascontiguousarray(w2); o["weight"] = nk; o["quant"]["wpk"] = PK
+        log.append(f"{o['name']}: weights packed in OC blocks of {PK} ({nb} blocks)")
+    return g, log
 
 
 def _to_n(o):
@@ -95,8 +118,14 @@ def rewrite(g):
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("inp"); a.add_argument("out")
+    a.add_argument("--weights", default=None, help="weights.npz, rewritten in place (packed conv weights)")
     a = a.parse_args()
     g, log = rewrite(json.load(open(a.inp)))
+    if a.weights:
+        w = dict(np.load(a.weights))
+        g, l2 = pack_weights(g, w); log += l2
+        if l2:
+            np.savez(a.weights, **w)
     for l in log:
         print("[rvv_graph]", l)
     json.dump(g, open(a.out, "w"), indent=1)

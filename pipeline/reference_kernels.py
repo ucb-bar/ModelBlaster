@@ -15937,9 +15937,10 @@ void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
                            int input_offset, int filter_offset, int output_offset,
                            const int32_t *output_multiplier,
                            const int32_t *output_shift,
-                           int activation_min, int activation_max, int up) {
-    /* NCHW activations, IHWOC weights [IC][KH][KW][OC]; output plane oc is
-     * (OH*up) x (OW*up), every result written up x up times. */
+                           int activation_min, int activation_max, int up, int wpk) {
+    /* NCHW activations, IHWOC weights [IC][KH][KW][OC] (wpk == 0) or packed in OC
+     * blocks of wpk, [OC/wpk][IC][KH][KW][wpk] (pipeline/rvv_graph.py); output plane
+     * oc is (OH*up) x (OW*up), every result written up x up times. */
     int OH = (IH + 2*PH - KH) / SH + 1;
     int OW = (IW + 2*PW - KW) / SW + 1;
     for (int n = 0; n < N; n++)
@@ -15954,7 +15955,9 @@ void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
             int32_t iv = input_offset;
             if (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
                 iv += input[(((size_t)n*IC + ic)*IH + ih)*IW + iw];
-            acc += iv * ((int32_t)weight[(((size_t)ic*KH + kh)*KW + kw)*OC + oc] + filter_offset);
+            size_t wi = wpk ? (((((size_t)(oc / wpk)*IC + ic)*KH + kh)*KW + kw)*wpk + oc % wpk)
+                            : ((((size_t)ic*KH + kh)*KW + kw)*OC + oc);
+            acc += iv * ((int32_t)weight[wi] + filter_offset);
         }
         int64_t prod = ((int64_t)acc * (int64_t)output_multiplier[oc] + (1LL << 30)) >> 31;
         int32_t v = (int32_t)prod; int32_t sh = output_shift[oc];
@@ -15982,11 +15985,11 @@ def _racing_rvv_register():
             "int KH, int KW, int SH, int SW, int PH, int PW, "
             "int input_offset, int filter_offset, int output_offset, "
             "const int32_t *output_multiplier, const int32_t *output_shift, "
-            "int activation_min, int activation_max, int up)"),
+            "int activation_min, int activation_max, int up, int wpk)"),
         semantics=("conv2d_s8_pc on NCHW tensors (IHWOC weights) whose output is written "
                    "up x up times (nearest upsample in the store addressing)."),
         reference_impl=_CONV2D_S8_PC_N_REF,
-        argtypes_factory=lambda: _conv2d_s8_pc_argtypes() + [ctypes.c_int],
+        argtypes_factory=lambda: _conv2d_s8_pc_argtypes() + [ctypes.c_int, ctypes.c_int],
         algorithms=[
             AlgorithmCandidate(
                 name="rvv_plane",
@@ -16001,6 +16004,14 @@ def _racing_rvv_register():
                 reference_impl=_CONV2D_S8_PC_N_REF, accuracy_class=AccuracyClass.BIT_EXACT),
         ],
     )
+
+    l4 = AlgorithmCandidate(
+        name="rvv4", description=("M=1 GEMV, four weight rows per input-vector load "
+                                  "(vwmul.vv + vwadd.wv into int32), scalar per-channel requant."),
+        reference_impl=KERNEL_SPECS["linear_s8_pc"].reference_impl,
+        target_affinity=("rvv",), accuracy_class=AccuracyClass.BIT_EXACT)
+    if not any(a.name == l4.name for a in KERNEL_SPECS["linear_s8_pc"].algorithms):
+        KERNEL_SPECS["linear_s8_pc"].algorithms.insert(0, l4)
 
 
 _racing_rvv_register()

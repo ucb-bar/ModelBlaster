@@ -65,7 +65,7 @@ static int8_t mb_pl_row[4096] __attribute__((aligned(64)));
 static void mb_pl_scalar(const int8_t *input, const int8_t *weight,
         const int32_t *bias, int8_t *output, int N, int IC, int IH, int IW, int OC,
         int KH, int KW, int SH, int SW, int PH, int PW, int ioff, int foff, int ooff,
-        const int32_t *mult, const int32_t *shift, int lo, int hi, int up)
+        const int32_t *mult, const int32_t *shift, int lo, int hi, int up, int wpk)
 {
     const int OH = (IH + 2*PH - KH) / SH + 1, OW = (IW + 2*PW - KW) / SW + 1;
     for (int n = 0; n < N; n++)
@@ -80,7 +80,9 @@ static void mb_pl_scalar(const int8_t *input, const int8_t *weight,
                   int32_t v = ioff;
                   if (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
                     v += input[(((size_t)n*IC + ic)*IH + ih)*IW + iw];
-                  acc += v * ((int32_t)weight[(((size_t)ic*KH + kh)*KW + kw)*OC + oc] + foff);
+                  const size_t wi = wpk ? (((((size_t)(oc / wpk)*IC + ic)*KH + kh)*KW + kw)*wpk + oc % wpk)
+                                        : ((((size_t)ic*KH + kh)*KW + kw)*OC + oc);
+                  acc += v * ((int32_t)weight[wi] + foff);
                 }
             int64_t p = (int64_t)acc * mult[oc];
             p = (p + ((int64_t)1 << 30)) >> 31;
@@ -237,7 +239,7 @@ void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
                            int input_offset, int filter_offset, int output_offset,
                            const int32_t *output_multiplier,
                            const int32_t *output_shift,
-                           int activation_min, int activation_max, int up)
+                           int activation_min, int activation_max, int up, int wpk)
 {
     __asm__ volatile("csrwi vxrm, 0" ::: "memory");   /* RNU */
     const int OH = (IH + 2*PH - KH) / SH + 1, OW = (IW + 2*PW - KW) / SW + 1;
@@ -259,6 +261,7 @@ void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
     const int nplanes = IC * (s2 ? 4 : 1);
     const int ntap = IC * KH * KW;
     const int nOCB = (OC + MB_PL_OCB - 1) / MB_PL_OCB;
+    if (wpk && wpk != MB_PL_OCB) ok = 0;
     if ((size_t)nplanes * PS > MB_PL_XMAX || (size_t)nOCB * MB_PL_OCB * ntap > MB_PL_WMAX
         || (size_t)MB_PL_OCB * Qp > MB_PL_OMAX || ntap > 8192 || 2 * (size_t)Wv + 2 > sizeof(mb_pl_row)
         || (size_t)IW + 2 * PW > sizeof(mb_pl_row) || N != 1)
@@ -266,7 +269,7 @@ void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
     if (!ok) {
         mb_pl_scalar(input, weight, bias, output, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW,
                      input_offset, filter_offset, output_offset, output_multiplier, output_shift,
-                     activation_min, activation_max, up);
+                     activation_min, activation_max, up, wpk);
         return;
     }
     /* 1. int16 planes with the zero padding built in */
@@ -300,13 +303,18 @@ void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
                 mb_pl_toff[t] = s2 ? (long)(ic * 4 + (kh & 1) * 2 + (kw & 1)) * (long)PS
                                        + (long)(kh >> 1) * Wv + (kw >> 1)
                                    : (long)ic * (long)PS + (long)kh * Wv + kw;
-    /* 3. weights: per OC block of nb channels, [tap][nb] int16 */
-    for (int b = 0; b < nOCB; b++) {
-        const int oc0 = b * MB_PL_OCB, nb = OC - oc0 < MB_PL_OCB ? OC - oc0 : MB_PL_OCB;
-        int16_t *wb = mb_pl_w + (size_t)b * MB_PL_OCB * ntap;
-        for (int t = 0; t < ntap; t++)
-            for (int j = 0; j < nb; j++)
-                wb[(size_t)t * nb + j] = weight[(size_t)t * OC + oc0 + j];
+    /* 3. weights as int16, per OC block [tap][MB_PL_OCB] (tail block zero-padded): packed
+     * at compile time (wpk, pipeline/rvv_graph.py) -> one widening copy; else repacked */
+    if (wpk) {
+        mb_pl_widen(mb_pl_w, weight, (size_t)nOCB * MB_PL_OCB * ntap);
+    } else {
+        for (int b = 0; b < nOCB; b++) {
+            const int oc0 = b * MB_PL_OCB;
+            int16_t *wb = mb_pl_w + (size_t)b * MB_PL_OCB * ntap;
+            for (int t = 0; t < ntap; t++)
+                for (int j = 0; j < MB_PL_OCB; j++)
+                    wb[(size_t)t * MB_PL_OCB + j] = oc0 + j < OC ? weight[(size_t)t * OC + oc0 + j] : 0;
+        }
     }
     /* 4. MAC + requant per OC block and pixel chunk, then copy rows out */
     const size_t oplane = (size_t)OH * up * OW * up;
@@ -332,13 +340,13 @@ void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
                     MB_PL_INIT(a0, 0); MB_PL_INIT(a1, 1); MB_PL_INIT(a2, 2); MB_PL_INIT(a3, 3);
                     const int16_t *wb0 = wblk;
                     { const int16_t *wp = wb0;
-                      for (int t = 0; t < ntap; t++, wp += nb) { const int16_t *xp = xb + mb_pl_toff[t]; MB_PL_MAC4 } }
+                      for (int t = 0; t < ntap; t++, wp += MB_PL_OCB) { const int16_t *xp = xb + mb_pl_toff[t]; MB_PL_MAC4 } }
                     MB_PL_RQ(a0, 0); MB_PL_RQ(a1, 1); MB_PL_RQ(a2, 2); MB_PL_RQ(a3, 3);
                 }
                 if (nb == 5) {
                     MB_PL_INIT(a0, 4);
                     { const int16_t *wp = wblk + 4;
-                      for (int t = 0; t < ntap; t++, wp += nb) { const int16_t *xp = xb + mb_pl_toff[t]; MB_PL_MAC1 } }
+                      for (int t = 0; t < ntap; t++, wp += MB_PL_OCB) { const int16_t *xp = xb + mb_pl_toff[t]; MB_PL_MAC1 } }
                     MB_PL_RQ(a0, 4);
                 }
             } else {
@@ -346,13 +354,13 @@ void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
                 for (; j + 2 <= nb; j += 2) {
                     MB_PL_INIT(a0, j); MB_PL_INIT(a1, j + 1);
                     { const int16_t *wp = wblk + j;
-                      for (int t = 0; t < ntap; t++, wp += nb) { const int16_t *xp = xb + mb_pl_toff[t]; MB_PL_MAC2 } }
+                      for (int t = 0; t < ntap; t++, wp += MB_PL_OCB) { const int16_t *xp = xb + mb_pl_toff[t]; MB_PL_MAC2 } }
                     MB_PL_RQ(a0, j); MB_PL_RQ(a1, j + 1);
                 }
                 if (j < nb) {
                     MB_PL_INIT(a0, j);
                     { const int16_t *wp = wblk + j;
-                      for (int t = 0; t < ntap; t++, wp += nb) { const int16_t *xp = xb + mb_pl_toff[t]; MB_PL_MAC1 } }
+                      for (int t = 0; t < ntap; t++, wp += MB_PL_OCB) { const int16_t *xp = xb + mb_pl_toff[t]; MB_PL_MAC1 } }
                     MB_PL_RQ(a0, j);
                 }
             }

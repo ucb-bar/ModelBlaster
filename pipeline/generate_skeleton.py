@@ -3983,7 +3983,7 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{q['input_offset']}, {q['filter_offset']}, "
                 f"{q['output_offset']}, "
                 f"{mult}, {shift}, "
-                f"{q['activation_min']}, {q['activation_max']}, {q.get('up', 1)})"
+                f"{q['activation_min']}, {q['activation_max']}, {q.get('up', 1)}, {q.get('wpk', 0)})"
             )
         elif op["op"] == "conv2d_s8_pc_x":
             # racing-opt (pipeline/fuse_upcat.py): NHWC channel slices. The
