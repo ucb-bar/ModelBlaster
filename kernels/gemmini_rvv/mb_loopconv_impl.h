@@ -435,6 +435,76 @@ static void mb_mm_requant(const acc_t *drain, int q0, int rows, int Wp, int OW, 
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Second-hart requant helper (racing-opt). On the dual-hart SoC the model runs
+ * pinned to hart 1 (harness main.c); hart 0 has its own Saturn and is idle. A
+ * worker thread pinned to CPU 0 takes the second half of every row tile's
+ * requant, so both vector units requantize while hart 1's Gemmini computes.
+ * Spin handshake on two sequence numbers with fences (no scheduler on the
+ * critical path). Only built when the kernel TU sees CONFIG_SMP with >1 CPU
+ * (FireSim overlay); single-hart builds (the spike verify harness) take the
+ * one-hart path, which computes identical bytes (requant is per element).
+ * Disable with -DMB_RQ_NO_HELPER.
+ * ------------------------------------------------------------------------ */
+#if defined(CONFIG_SMP) && defined(CONFIG_MP_MAX_NUM_CPUS) && CONFIG_MP_MAX_NUM_CPUS > 1 \
+    && !defined(MB_RQ_NO_HELPER) && !defined(MB_UNIT_USERMODE)
+#define MB_RQ_HELPER 1
+#include <zephyr/kernel.h>
+typedef struct {
+    const acc_t *drain; int q0, rows, Wp, OW, OC; int8_t *output;
+    const int32_t *mult, *shift; const uint16_t *sh16;
+    int off, lo, hi; mb_lc_x_t x;
+} mb_rq_job_t;
+static mb_rq_job_t mb_rq_job;
+static volatile unsigned long mb_rq_seq, mb_rq_done;
+static int mb_rq_started;
+K_THREAD_STACK_DEFINE(mb_rq_stack, 4096);
+static struct k_thread mb_rq_thread;
+static void mb_mm_requant(const acc_t *drain, int q0, int rows, int Wp, int OW, int OC,
+        int8_t *output, const int32_t *mult, const int32_t *shift, const uint16_t *sh16,
+        int32_t *rep_m, int32_t *rep_s, uint16_t *rep_s16, int *rep_key,
+        int off, int lo, int hi, const mb_lc_x_t *x);
+static void mb_rq_worker(void *a, void *b, void *c)
+{
+    (void)a; (void)b; (void)c;
+    static int32_t wm[MB_LC_REP], ws[MB_LC_REP];
+    static uint16_t ws16[MB_LC_REP];
+    unsigned long seen = 0;
+    __asm__ volatile("csrwi vxrm, 0" ::: "memory");
+    for (;;) {
+        while (mb_rq_seq == seen) { }
+        __asm__ volatile("fence rw, rw" ::: "memory");
+        seen = mb_rq_seq;
+        int key = -1;
+        mb_rq_job_t *j = &mb_rq_job;
+        mb_mm_requant(j->drain, j->q0, j->rows, j->Wp, j->OW, j->OC, j->output, j->mult,
+                      j->shift, j->sh16, wm, ws, ws16, &key, j->off, j->lo, j->hi, &j->x);
+        __asm__ volatile("fence rw, rw" ::: "memory");
+        mb_rq_done = seen;
+    }
+}
+static inline void mb_rq_start(void)
+{
+    if (mb_rq_started) return;
+    k_tid_t t = k_thread_create(&mb_rq_thread, mb_rq_stack, K_THREAD_STACK_SIZEOF(mb_rq_stack),
+                                mb_rq_worker, NULL, NULL, NULL, K_PRIO_COOP(2), 0, K_FOREVER);
+    k_thread_cpu_pin(t, 0);
+    k_thread_start(t);
+    mb_rq_started = 1;
+}
+static inline void mb_rq_post(const mb_rq_job_t *job)
+{
+    mb_rq_job = *job;
+    __asm__ volatile("fence rw, rw" ::: "memory");
+    mb_rq_seq = mb_rq_seq + 1;
+}
+static inline void mb_rq_wait(void)
+{
+    while (mb_rq_done != mb_rq_seq) { }
+    __asm__ volatile("fence rw, rw" ::: "memory");
+}
+#endif
+
 static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t *bias,
         int8_t *output, int IC, int IH, int IW, int OC, int KH, int KW, int PH, int PW,
         int output_offset, const int32_t *mult, const int32_t *shift, const uint16_t *sh16,
@@ -540,6 +610,18 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
     }
     /* the drain of one row tile must fit a drain buffer */
     while (tile_I > 1 && tile_I * DIM * (size_t)OC > MB_MM_DRAIN_ELEMS) tile_I--;
+    /* at least MB_MM_MIN_TILES row tiles when the layer is big enough, so the RVV
+     * requant of tile i overlaps Gemmini on tile i+1 (a single tile cannot
+     * overlap at all); costs a re-load of the weights per extra tile. */
+#ifndef MB_MM_MIN_TILES
+#define MB_MM_MIN_TILES 4
+#endif
+    {
+        const size_t rows16 = I_pad / DIM;
+        size_t cap = (rows16 + MB_MM_MIN_TILES - 1) / MB_MM_MIN_TILES;
+        if (cap < 1) cap = 1;
+        if (tile_I > cap) tile_I = cap;
+    }
     const size_t I0 = (I_pad / DIM + tile_I - 1) / tile_I;
     const size_t J0 = (J_pad / DIM + tile_J - 1) / tile_J;
     const size_t K0 = (K_pad / DIM + tile_K - 1) / tile_K;
@@ -599,21 +681,40 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #define MB_MM_PT0 (void)0
 #define MB_MM_PT1 (void)0
 #endif
+#ifdef MB_RQ_HELPER
+    mb_rq_start();
+    int helper_busy = 0;
+#endif
     MB_MM_ISSUE(0, mb_mm_drain[0], nloops, (void)0);
     for (size_t i0 = 0; i0 < I0; i0++) {
 #ifdef MB_LC_PROF
         _ma = mb_lc_rdcycle();
 #endif
         gemmini_fence();
+#ifdef MB_RQ_HELPER
+        /* the helper's previous job read drain[(i0+1)&1]: it must be done before
+         * the next row tile's mvouts overwrite that buffer */
+        if (helper_busy) { mb_rq_wait(); helper_busy = 0; }
+#endif
 #ifdef MB_LC_PROF
         _mw += mb_lc_rdcycle() - _ma;
 #endif
         const size_t row0 = i0 * tile_I * DIM;
         size_t rows = tile_I * DIM;
         if (row0 + rows > I_all) rows = I_all - row0;
+        size_t mine = rows;
+#ifdef MB_RQ_HELPER
+        if (rows >= 32) {
+            mine = rows / 2;
+            mb_rq_job_t job = { mb_mm_drain[i0 & 1] + mine * OC, (int)(row0 + mine), (int)(rows - mine),
+                                Wp, OW, OC, output, mult, shift, sh16, output_offset, lo, hi, *x };
+            mb_rq_post(&job);
+            helper_busy = 1;
+        }
+#endif
         int done = 0;
 #define MB_MM_SLICE(L) do {                                                       \
-            int _upto = (int)((rows * (size_t)((L) + 1)) / (size_t)nloops);      \
+            int _upto = (int)((mine * (size_t)((L) + 1)) / (size_t)nloops);      \
             if (_upto > done) {                                                  \
                 MB_MM_PT0;                                                       \
                 mb_mm_requant(mb_mm_drain[i0 & 1] + (size_t)done * OC, (int)row0 + done, \
@@ -624,16 +725,19 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
             }                                                                    \
         } while (0)
         if (i0 + 1 < I0) MB_MM_ISSUE(i0 + 1, mb_mm_drain[(i0 + 1) & 1], nloops, MB_MM_SLICE(_l));
-        if (done < (int)rows) {
+        if (done < (int)mine) {
             MB_MM_PT0;
             mb_mm_requant(mb_mm_drain[i0 & 1] + (size_t)done * OC, (int)row0 + done,
-                          (int)rows - done, Wp, OW, OC, output, mult, shift, sh16,
+                          (int)mine - done, Wp, OW, OC, output, mult, shift, sh16,
                           rep_m, rep_s, rep_s16, &rep_key, output_offset, lo, hi, x);
             MB_MM_PT1;
         }
 #undef MB_MM_SLICE
     }
     gemmini_fence();
+#ifdef MB_RQ_HELPER
+    if (helper_busy) mb_rq_wait();
+#endif
 #ifdef MB_LC_PROF
     printk("MB_LC_PROF B IC=%d IH=%d IW=%d OC=%d K=%d s2d=%d tiles(I=%d J=%d K=%d) I0=%d loops/tile=%d total=%lu stage=%lu fence_wait=%lu requant=%lu\n",
            IC, IH, IW, OC, KH, x->s2d, (int)tile_I, (int)tile_J, (int)tile_K, (int)I0, nloops,
