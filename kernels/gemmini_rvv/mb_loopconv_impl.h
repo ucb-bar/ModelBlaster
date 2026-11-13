@@ -19,6 +19,7 @@
 #define __riscv_vssra_vv_i32m4(a, b, rm, vl) __riscv_vssra_vv_i32m4(a, b, vl)
 #define __riscv_vsmul_vx_i32m8(a, b, rm, vl) __riscv_vsmul_vx_i32m8(a, b, vl)
 #define __riscv_vnclip_wv_i16m4(a, b, rm, vl) __riscv_vnclip_wv_i16m4(a, b, vl)
+#define __riscv_vnclip_wx_i8m2(a, b, rm, vl) __riscv_vnclip_wx_i8m2(a, b, vl)
 #define __riscv_vssra_vx_i32m8(a, b, rm, vl) __riscv_vssra_vx_i32m8(a, b, vl)
 #ifndef __RISCV_VXRM_RNU
 #define __RISCV_VXRM_RNU 0
@@ -210,63 +211,118 @@ static int8_t mb_lc_tmp[16384] __attribute__((aligned(64)));
  * row (pocols pixels x P channels, contiguous) is requantized as ONE flat run
  * against replicated per-channel tables, then either stored directly (dense
  * output) or scattered with strided stores. */
+/* One requant step on vl lanes, multiplier/shift vectors resident (vm, vs).
+ * No rq2: vsmul.vv (RNU) -> vnclip.wv (RNU rounding shift + saturate to int16)
+ * -> vnclip.wx 0 (saturate to int8) -> vmax lo [-> vmin hi if hi < 127]: the
+ * int16/int8 saturations cannot change a value inside [lo, hi] (+offset == 0
+ * path; a nonzero output_offset is added at e16 before the narrow).
+ * rq2 (fused cat requant): clamp at e32, then the second integer requant. */
+static inline vint8m2_t mb_lc_rq_step(vint32m8_t a, vint32m8_t vm, vuint16m4_t vs,
+        int off, int lo, int hi, const mb_lc_x_t *x, size_t vl)
+{
+    a = __riscv_vsmul_vv_i32m8(a, vm, __RISCV_VXRM_RNU, vl);
+    if (x->rq2) {
+        vint16m4_t h0 = __riscv_vnclip_wv_i16m4(a, vs, __RISCV_VXRM_RNU, vl);
+        if (off) h0 = __riscv_vadd_vx_i16m4(h0, (int16_t)off, vl);
+        h0 = __riscv_vmin_vx_i16m4(__riscv_vmax_vx_i16m4(h0, (int16_t)lo, vl), (int16_t)hi, vl);
+        a = __riscv_vwadd_vx_i32m8(h0, 0, vl);
+        a = __riscv_vsmul_vx_i32m8(a, x->m2, __RISCV_VXRM_RNU, vl);
+        if (x->sh2) a = __riscv_vssra_vx_i32m8(a, (size_t)x->sh2, __RISCV_VXRM_RNU, vl);
+        a = __riscv_vmax_vx_i32m8(a, x->lo2, vl);
+        a = __riscv_vmin_vx_i32m8(a, x->hi2, vl);
+        return __riscv_vncvt_x_x_w_i8m2(__riscv_vncvt_x_x_w_i16m4(a, vl), vl);
+    }
+    vint16m4_t h = __riscv_vnclip_wv_i16m4(a, vs, __RISCV_VXRM_RNU, vl);
+    if (off) h = __riscv_vadd_vx_i16m4(h, (int16_t)off, vl);
+    vint8m2_t b = __riscv_vnclip_wx_i8m2(h, 0, __RISCV_VXRM_RNU, vl);
+    if (lo > -128) b = __riscv_vmax_vx_i8m2(b, (int8_t)lo, vl);
+    if (hi < 127) b = __riscv_vmin_vx_i8m2(b, (int8_t)hi, vl);
+    return b;
+}
+
+/* Requantize rows [r0, r1) of one drained tile (pocols pixels x P channels of
+ * int32, contiguous) into NHWC output with pixel stride x->out_ps and a nearest
+ * upsample x->up in the store addressing. The per-channel multiplier / shift
+ * vectors are loaded ONCE per call (replicated to a whole number of pixels per
+ * vector) and stay in registers; every store goes straight to its destination
+ * (unit-stride, no staging copy: a dependent load->store pair per small chunk
+ * is latency-bound on this vector unit). */
 static void mb_lc_requant_rows(const acc_t *drain, const mb_lc_tile_t *t, int r0, int r1,
         int8_t *output, int OW, int OC,
         const int32_t *mult, const int32_t *shift,
         int32_t *rep_m, int32_t *rep_s, uint16_t *rep_s16, const uint16_t *sh16, int *rep_key,
         int off, int lo, int hi, const mb_lc_x_t *x)
 {
+    (void)rep_s;
     const int P = t->pochs_;
     const int up = x->up, ops = x->out_ps;
     const size_t OWu = (size_t)OW * up;
+    const size_t vlmax = __riscv_vsetvlmax_e32m8();
     const int dense = (up == 1 && P == OC && ops == OC);
     const size_t n_row = (size_t)t->pocols_ * P;
-    const int flat = P <= MB_LC_REP / 2 && n_row <= sizeof(mb_lc_tmp);
-    int L = 0;
-    if (flat) {
-        L = (MB_LC_REP / P) * P;
-        if (*rep_key != t->poch * 4096 + P) {
-            for (int i = 0; i < L; i++) {
+    if ((size_t)P <= vlmax) {
+        /* L = whole pixels per vector (dense) or one pixel (scatter) */
+        const size_t L = dense ? (vlmax / (size_t)P) * (size_t)P : (size_t)P;
+        if (*rep_key != t->poch * 4096 + (int)L) {
+            for (size_t i = 0; i < L; i++) {
                 rep_m[i] = mult[t->poch + i % P];
-                rep_s[i] = shift[t->poch + i % P];
                 rep_s16[i] = sh16[t->poch + i % P];
             }
-            *rep_key = t->poch * 4096 + P;
+            *rep_key = t->poch * 4096 + (int)L;
         }
+        size_t vlL = __riscv_vsetvl_e32m8(L);
+        const vint32m8_t vm = __riscv_vle32_v_i32m8(rep_m, vlL);
+        const vuint16m4_t vs = __riscv_vle16_v_u16m4(rep_s16, vlL);
+        for (int r = r0; r < r1; r++) {
+            const acc_t *src = drain + (size_t)r * n_row;
+            const size_t oh = (size_t)(t->porow + r);
+            int8_t *row_dst = output + ((oh * up) * OWu + (size_t)t->pocol * up) * ops + t->poch;
+            if (dense) {
+                for (size_t i = 0; i < n_row; ) {
+                    size_t vl = __riscv_vsetvl_e32m8(n_row - i < L ? n_row - i : L);
+                    vint8m2_t b = mb_lc_rq_step(__riscv_vle32_v_i32m8(src + i, vl), vm, vs,
+                                                off, lo, hi, x, vl);
+                    __riscv_vse8_v_i8m2(row_dst + i, b, vl);
+                    i += vl;
+                }
+            } else {
+                const size_t vl = __riscv_vsetvl_e32m8((size_t)P);
+                for (int p = 0; p < t->pocols_; p++) {
+                    vint8m2_t b = mb_lc_rq_step(__riscv_vle32_v_i32m8(src + (size_t)p * P, vl),
+                                                vm, vs, off, lo, hi, x, vl);
+                    int8_t *d = row_dst + (size_t)p * up * ops;
+                    __riscv_vse8_v_i8m2(d, b, vl);
+                    if (up == 2) {
+                        __riscv_vse8_v_i8m2(d + ops, b, vl);
+                        __riscv_vse8_v_i8m2(d + OWu * ops, b, vl);
+                        __riscv_vse8_v_i8m2(d + OWu * ops + ops, b, vl);
+                    } else {
+                        for (int dy = 0; dy < up; dy++)
+                            for (int dx = 0; dx < up; dx++)
+                                if (dy || dx) __riscv_vse8_v_i8m2(d + ((size_t)dy * OWu + dx) * ops, b, vl);
+                    }
+                }
+            }
+        }
+        return;
     }
+    /* P > VLMAX(e32m8) (OC > 64 at VLEN 256): per pixel, channel blocks of VLMAX */
     for (int r = r0; r < r1; r++) {
         const acc_t *src = drain + (size_t)r * n_row;
         const size_t oh = (size_t)(t->porow + r);
         int8_t *row_dst = output + ((oh * up) * OWu + (size_t)t->pocol * up) * ops + t->poch;
-        int8_t *rq_dst = dense ? row_dst : mb_lc_tmp;
-        if (flat) {
-            size_t n = n_row; const acc_t *s2 = src; int8_t *d2 = rq_dst;
-            while (n > 0) {
-                size_t c = n < (size_t)L ? n : (size_t)L;
-                mb_lc_rq_vec(s2, d2, rep_m, rep_s, rep_s16, off, lo, hi, c, x);
-                s2 += c; d2 += c; n -= c;
-            }
-            if (dense) continue;
-            for (int dy = 0; dy < up; dy++)
-                for (int dx = 0; dx < up; dx++)
-                    mb_lc_scatter(row_dst + ((size_t)dy * OWu + dx) * ops, (size_t)up * ops,
-                                  mb_lc_tmp, (size_t)P, (size_t)t->pocols_);
-        } else {
-            /* wide channel blocks: per pixel (P > 128 or a very long row) */
+        for (int c0 = 0; c0 < P; ) {
+            const size_t vl = __riscv_vsetvl_e32m8((size_t)(P - c0));
+            const vint32m8_t vm = __riscv_vle32_v_i32m8(mult + t->poch + c0, vl);
+            const vuint16m4_t vs = __riscv_vle16_v_u16m4(sh16 + t->poch + c0, vl);
             for (int p = 0; p < t->pocols_; p++) {
-                int8_t *pix = mb_lc_tmp;
-                mb_lc_rq_vec(src + (size_t)p * P, pix, mult + t->poch, shift + t->poch,
-                             sh16 + t->poch, off, lo, hi, (size_t)P, x);
+                vint8m2_t b = mb_lc_rq_step(__riscv_vle32_v_i32m8(src + (size_t)p * P + c0, vl),
+                                            vm, vs, off, lo, hi, x, vl);
                 for (int dy = 0; dy < up; dy++)
-                    for (int dx = 0; dx < up; dx++) {
-                        int8_t *d = row_dst + (((size_t)dy * OWu) + (size_t)p * up + dx) * ops;
-                        for (size_t i = 0; i < (size_t)P; ) {
-                            size_t vl = __riscv_vsetvl_e8m8((size_t)P - i);
-                            __riscv_vse8_v_i8m8(d + i, __riscv_vle8_v_i8m8(pix + i, vl), vl);
-                            i += vl;
-                        }
-                    }
+                    for (int dx = 0; dx < up; dx++)
+                        __riscv_vse8_v_i8m2(row_dst + (((size_t)dy * OWu) + (size_t)p * up + dx) * ops + c0, b, vl);
             }
+            c0 += (int)vl;
         }
     }
 }
