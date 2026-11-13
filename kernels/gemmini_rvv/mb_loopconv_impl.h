@@ -191,6 +191,25 @@ static void mb_lc_scatter2(int8_t *dst, size_t ds, const int8_t *src, size_t P, 
         }
         return;
     }
+    if (P <= __riscv_vsetvlmax_e8m2()) {
+        /* 4 independent chunks in flight: loads issue back to back into distinct
+         * registers before the stores, so the load latency overlaps */
+        const size_t vl = __riscv_vsetvl_e8m2(P);
+        size_t p = 0;
+        for (; p + 4 <= n; p += 4) {
+            vint8m2_t a = __riscv_vle8_v_i8m2(src + (p + 0) * ss, vl);
+            vint8m2_t b = __riscv_vle8_v_i8m2(src + (p + 1) * ss, vl);
+            vint8m2_t c = __riscv_vle8_v_i8m2(src + (p + 2) * ss, vl);
+            vint8m2_t d = __riscv_vle8_v_i8m2(src + (p + 3) * ss, vl);
+            __riscv_vse8_v_i8m2(dst + (p + 0) * ds, a, vl);
+            __riscv_vse8_v_i8m2(dst + (p + 1) * ds, b, vl);
+            __riscv_vse8_v_i8m2(dst + (p + 2) * ds, c, vl);
+            __riscv_vse8_v_i8m2(dst + (p + 3) * ds, d, vl);
+        }
+        for (; p < n; p++)
+            __riscv_vse8_v_i8m2(dst + p * ds, __riscv_vle8_v_i8m2(src + p * ss, vl), vl);
+        return;
+    }
     for (size_t p = 0; p < n; p++) {
         const int8_t *s_ = src + p * ss; int8_t *d_ = dst + p * ds;
         for (size_t i = 0; i < P; ) {
@@ -435,6 +454,33 @@ static void mb_mm_conv(const int8_t *input, const int8_t *weight, const int32_t 
         const int C = IC / 4;
         const size_t row = (size_t)Wp * IC;
         mb_mm_zero(P, (size_t)(Hp + 1) * row + (size_t)KW * IC);
+        if (x->in_ps == C && (x->s2d_p % 2 == 0 || 1)) {
+            /* pixels (2j+0-p, 2j+1-p) are 2C contiguous bytes in the source and land
+             * contiguously at channels [dy*2C, dy*2C+2C) of s2d pixel (i, j) */
+            for (int i = 0; i < Hp; i++)
+                for (int dy = 0; dy < 2; dy++) {
+                    const int r = 2 * i + dy - x->s2d_p;
+                    if (r < 0 || r >= x->s2d_ih) continue;
+                    /* full pairs: both columns 2j-p and 2j+1-p inside [0, iw) */
+                    int j0 = (x->s2d_p + 1) / 2;               /* 2j - p >= 0 */
+                    int j1 = (x->s2d_iw - 2 + x->s2d_p) / 2;    /* 2j + 1 - p <= iw - 1 */
+                    if (j1 > Wp - 1) j1 = Wp - 1;
+                    if (j1 >= j0)
+                        mb_lc_scatter2(P + ((size_t)i * Wp + j0) * IC + (size_t)dy * 2 * C, (size_t)IC,
+                                       input + ((size_t)r * x->s2d_iw + (2 * j0 - x->s2d_p)) * C,
+                                       (size_t)2 * C, (size_t)(j1 - j0 + 1), (size_t)2 * C);
+                    /* edge columns (one of the pair outside): single C-byte copies */
+                    for (int j = 0; j < Wp; j++) {
+                        if (j >= j0 && j <= j1) continue;
+                        for (int dx = 0; dx < 2; dx++) {
+                            const int cc = 2 * j + dx - x->s2d_p;
+                            if (cc < 0 || cc >= x->s2d_iw) continue;
+                            mb_lc_scatter2(P + ((size_t)i * Wp + j) * IC + (size_t)(dy * 2 + dx) * C, 0,
+                                           input + ((size_t)r * x->s2d_iw + cc) * C, (size_t)C, 1, 0);
+                        }
+                    }
+                }
+        } else
         for (int i = 0; i < Hp; i++)
             for (int q = 0; q < 4; q++) {
                 const int r = 2 * i + q / 2 - x->s2d_p;
