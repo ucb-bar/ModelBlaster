@@ -94,7 +94,7 @@ def fuse(g):
             q.setdefault("rq2_mult", 0); q.setdefault("rq2_shift", 0)
             q.setdefault("rq2_min", -128); q.setdefault("rq2_max", 127)
 
-    for c in [o for o in ops if o["op"] == "cat2_c1_s8"]:
+    for c in [o for o in ops if o["op"] in ("cat2_c1_s8", "cat2_c1_s8_copy")]:
         u_t, s_t = c["inputs"]
         U = prod.get(u_t)
         if U is None or U["op"] != "upsample_nearest_s8" or U["shape"].get("scale") != 2:

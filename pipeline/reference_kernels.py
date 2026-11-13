@@ -15681,6 +15681,12 @@ def _racing_opt_register():
         target_affinity=("gemmini_rvv",), accuracy_class=AccuracyClass.BIT_EXACT)
     if not any(a.name == lwx.name for a in KERNEL_SPECS["linear_s8_pc"].algorithms):
         KERNEL_SPECS["linear_s8_pc"].algorithms.insert(0, lwx)
+    ccopy = AlgorithmCandidate(
+        name="rvv", description="RVV block copies (NCHW: one contiguous run per input)",
+        reference_impl=KERNEL_SPECS["cat2_c1_s8_copy"].reference_impl,
+        target_affinity=("rvv", "gemmini_rvv"), accuracy_class=AccuracyClass.BIT_EXACT)
+    if not any(a.name == "rvv" for a in KERNEL_SPECS["cat2_c1_s8_copy"].algorithms):
+        KERNEL_SPECS["cat2_c1_s8_copy"].algorithms.insert(0, ccopy)
     for op, cand in adds.items():
         algs = KERNEL_SPECS[op].algorithms
         if not any(a.name == cand.name for a in algs):
