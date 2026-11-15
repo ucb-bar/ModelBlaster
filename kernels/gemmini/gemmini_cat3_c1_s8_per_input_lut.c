@@ -21,6 +21,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifndef MB_CAT_LUT_HELPERS_DEFINED
+#define MB_CAT_LUT_HELPERS_DEFINED
 static int _mb_cat_lut_build(int8_t lut[256], float scale_in, float scale_out,
                              int activation_min, int activation_max)
 {
@@ -48,6 +50,8 @@ static void _mb_cat_lut_copy(int8_t *dst, const int8_t *src, size_t n,
     }
     for (; i < n; i++) dst[i] = lut[(int)src[i] + 128];
 }
+
+#endif /* MB_CAT_LUT_HELPERS_DEFINED */
 
 void kernel_cat3_c1_s8(const int8_t *in0, int c0, float scale0, const int8_t *in1, int c1, float scale1, const int8_t *in2, int c2, float scale2,
                        int8_t *output,

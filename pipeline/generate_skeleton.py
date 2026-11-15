@@ -4139,6 +4139,15 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{_weight_name(model_name, op['ratios'], backend)}, {out_ptr}, "
                 f"{sh['N']}, {sh['OC']}, {sh['OH'] * sh['OW']}, {sh['G']}, {sh['R']})"
             )
+        elif op["op"] == "lut_s8":
+            in_ptr = ptr_for(op["inputs"][0], "in")
+            call = (f"kernel_lut_s8({in_ptr}, {_weight_name(model_name, op['table'], backend)}, "
+                    f"{out_ptr}, {op['shape']['n']})")
+        elif op["op"] == "softmax_lut_s8":
+            in_ptr = ptr_for(op["inputs"][0], "in")
+            sh = op["shape"]
+            call = (f"kernel_softmax_lut_s8({in_ptr}, {_weight_name(model_name, op['table'], backend)}, "
+                    f"{out_ptr}, {sh['M']}, {sh['K']}, {_f32(op['quant']['scale_out'])})")
         elif op["op"] == "lut16_s16":
             in_ptr = ptr_for(op["inputs"][0], "in")
             call = (f"kernel_lut16_s16({in_ptr}, {_weight_name(model_name, op['weight'], backend)}, "
