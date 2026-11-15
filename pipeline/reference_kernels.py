@@ -10088,6 +10088,68 @@ void kernel_lut16_pc_s8(const int16_t *input, const int32_t *table, const int64_
 )
 
 
+
+LUT_S8 = KernelSpec(
+    op="lut_s8",
+    signature="void kernel_lut_s8(const int8_t *input, const int8_t *table, int8_t *output, int n)",
+    semantics=(
+        "A pointwise int8 -> int8 map through a 256-entry table baked at extraction (the\n"
+        "op's own float function, e.g. tanh-GELU, sigmoid or SiLU, evaluated in float64 at\n"
+        "x*scale_in, divided by scale_out, rounded half away from zero, clamped):\n"
+        "  output[i] = table[input[i] + 128]\n"
+        "No libm on the device, so the host model reads the same table and is bit-exact."
+    ),
+    reference_impl="""\
+#include <stdint.h>
+
+void kernel_lut_s8(const int8_t *input, const int8_t *table, int8_t *output, int n) {
+    for (int i = 0; i < n; i++)
+        output[i] = table[(int32_t)input[i] + 128];
+}
+""",
+    argtypes_factory=_pointwise2_f16_argtypes,  # placeholder; verified end to end against the host model
+)
+
+
+SOFTMAX_LUT_S8 = KernelSpec(
+    op="softmax_lut_s8",
+    signature=(
+        "void kernel_softmax_lut_s8(const int8_t *input, const float *exp_table, int8_t *output, "
+        "int M, int K, float scale_out)"
+    ),
+    semantics=(
+        "Row softmax over the last axis of an int8 [M, K] tensor, with the exponential read\n"
+        "from a 256-entry float32 table baked at extraction, exp_table[d] = exp(-d*scale_in)\n"
+        "(d = rowmax - x in 0..255). Same arithmetic as softmax_s8 otherwise: a sequential\n"
+        "float32 sum, p = e / sum, roundf(p / scale_out), clamp to int8. No libm, so the host\n"
+        "model (same table, same sequential sum) is bit-exact."
+    ),
+    reference_impl="""\
+#include <stdint.h>
+#include <math.h>
+
+void kernel_softmax_lut_s8(const int8_t *input, const float *exp_table, int8_t *output,
+                           int M, int K, float scale_out) {
+    for (int m = 0; m < M; m++) {
+        const int8_t *row_in  = input  + (long)m * K;
+        int8_t       *row_out = output + (long)m * K;
+        int32_t mx = row_in[0];
+        for (int k = 1; k < K; k++) if (row_in[k] > mx) mx = row_in[k];
+        float sum = 0.0f;
+        for (int k = 0; k < K; k++) sum += exp_table[mx - (int32_t)row_in[k]];
+        for (int k = 0; k < K; k++) {
+            float p = exp_table[mx - (int32_t)row_in[k]] / sum;
+            int32_t v = (int32_t)roundf(p / scale_out);
+            if (v < -128) v = -128;
+            if (v >  127) v =  127;
+            row_out[k] = (int8_t)v;
+        }
+    }
+}
+""",
+    argtypes_factory=_pointwise2_f16_argtypes,  # placeholder; verified end to end against the host model
+)
+
 GROUPNORM_S16 = KernelSpec(
     op="groupnorm_s16",
     signature=(
@@ -15623,6 +15685,8 @@ KERNEL_SPECS: dict[str, KernelSpec] = {
     'split16_s8': SPLIT16_S8,
     'mrcombine_s16': MRCOMBINE_S16,
     'lut16_s16': LUT16_S16,
+    'lut_s8': LUT_S8,
+    'softmax_lut_s8': SOFTMAX_LUT_S8,
     'lut16_pc_s8': LUT16_PC_S8,
     'groupnorm_s16': GROUPNORM_S16,
     'layernorm_pc_s8': LAYERNORM_PC_S8,
