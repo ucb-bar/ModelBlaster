@@ -16,7 +16,7 @@
 void kernel_pad_s8(const int8_t *input, int8_t *output,
                    int N, int C, int IH, int IW,
                    int pad_left, int pad_right, int pad_top, int pad_bottom,
-                   int pad_value) {
+                   int pad_value, int32_t rq_mult, int rq_shift) {
     const int OH = IH + pad_top + pad_bottom;
     const int OW = IW + pad_left + pad_right;
     const int8_t pv = (int8_t)pad_value;
@@ -68,6 +68,28 @@ void kernel_pad_s8(const int8_t *input, int8_t *output,
                         vl = __riscv_vsetvl_e8m8(pad_right - i);
                         __riscv_vse8_v_i8m8(o + i,
                                             __riscv_vmv_v_x_i8m8(pv, vl), vl);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Differing scales: the body was copied as raw codes above; requantise it
+     * in place, integer-only, ties away from zero (pipeline/pad_requant.py).
+     * The border is the code of real zero and is left alone. Scalar on
+     * purpose: only taken when scale_in != scale_out, and bit-exactness
+     * against the reference is the point. */
+    if (rq_mult) {
+        const int64_t rq_half = 1LL << (rq_shift - 1);
+        for (int n = 0; n < N; n++) {
+            for (int c = 0; c < C; c++) {
+                for (int h = 0; h < IH; h++) {
+                    int8_t *row = output + (((size_t)(n*C + c)) * OH + (size_t)(h + pad_top)) * OW + pad_left;
+                    for (int w = 0; w < IW; w++) {
+                        int64_t p = (int64_t)row[w] * (int64_t)rq_mult;
+                        int64_t m = ((p < 0 ? -p : p) + rq_half) >> rq_shift;
+                        int32_t r = (int32_t)(p < 0 ? -m : m);
+                        row[w] = (int8_t)(r > 127 ? 127 : (r < -128 ? -128 : r));
                     }
                 }
             }

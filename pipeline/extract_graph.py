@@ -4339,6 +4339,11 @@ def extract_int8(
                 scaled = _requantize_int_per_oc(acc, mult, shift, oc_axis=1)
                 scaled = np.clip(scaled, q["activation_min"], q["activation_max"])
                 activations[out_name] = scaled.astype(np.int8)
+            elif op["op"] == "pad_s8":
+                # Constant pad AND the scale_in -> scale_out requantise (integer-only,
+                # ties away from zero). Shared with codegen and the tests.
+                from modelblaster.pipeline.pad_requant import sim_pad_s8
+                activations[out_name] = sim_pad_s8(in_arr, op["shape"], op["quant"])
             elif op["op"] == "relu_s8":
                 activations[out_name] = np.maximum(in_arr, 0).astype(np.int8)
             elif op["op"] == "relu6_s8":

@@ -10795,11 +10795,12 @@ void kernel_permute4_s16(const int16_t *input, int16_t *output,
 def _pad_s8_argtypes():
     import ctypes
     i8p = ctypes.POINTER(ctypes.c_int8)
-    # input, output, N, C, IH, IW, pad_left, pad_right, pad_top, pad_bottom, pad_value
+    # input, output, N, C, IH, IW, pad_left, pad_right, pad_top, pad_bottom,
+    # pad_value, rq_mult, rq_shift
     return [i8p, i8p,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_int]
+            ctypes.c_int, ctypes.c_int32, ctypes.c_int]
 
 
 PAD_S8 = KernelSpec(
@@ -10808,7 +10809,7 @@ PAD_S8 = KernelSpec(
         "void kernel_pad_s8(const int8_t *input, int8_t *output, "
         "int N, int C, int IH, int IW, "
         "int pad_left, int pad_right, int pad_top, int pad_bottom, "
-        "int pad_value)"
+        "int pad_value, int32_t rq_mult, int rq_shift)"
     ),
     semantics=(
         "Constant-value spatial pad for NCHW int8 tensors. Output shape:\n"
@@ -10816,9 +10817,16 @@ PAD_S8 = KernelSpec(
         "  OW = IW + pad_left + pad_right\n"
         "Copies input[n, c, ih, iw] into output[n, c, ih + pad_top,\n"
         "iw + pad_left] and fills the surrounding border with pad_value\n"
-        "(cast to int8). No quant rescaling: input and output share the\n"
-        "same scale (per-tensor symmetric quant; zero_point = 0 → pad with\n"
-        "the int8 representation of zero, which is 0).\n"
+        "(cast to int8; per-tensor symmetric quant, zero_point = 0, so the\n"
+        "border is the code of real zero at every scale and is NOT rescaled).\n"
+        "The pad node carries scale_in and scale_out and they are NOT always\n"
+        "equal (ViNT: 8 of 10 pads). When they differ the copied body is\n"
+        "requantised, integer-only, by the ratio scale_in/scale_out, which\n"
+        "codegen folds into (rq_mult, rq_shift) (pipeline/pad_requant.py):\n"
+        "  out = clamp(round_half_away(in * rq_mult / 2^rq_shift), -128, 127)\n"
+        "with ties rounded AWAY from zero (roundf's convention, not\n"
+        "numpy.round's). rq_mult == 0 means the scales are equal and the body\n"
+        "is a plain copy; rq_mult != 0 has 1 <= rq_shift <= 62.\n"
         "Used by EfficientNet's same-padding-with-stride pattern where\n"
         "the pad is asymmetric and can't fold into a Conv2D's padding."
     ),
@@ -10826,10 +10834,11 @@ PAD_S8 = KernelSpec(
 void kernel_pad_s8(const int8_t *input, int8_t *output,
                    int N, int C, int IH, int IW,
                    int pad_left, int pad_right, int pad_top, int pad_bottom,
-                   int pad_value) {
+                   int pad_value, int32_t rq_mult, int rq_shift) {
     int OH = IH + pad_top + pad_bottom;
     int OW = IW + pad_left + pad_right;
     int8_t pad_v = (int8_t)pad_value;
+    const int64_t rq_half = rq_mult ? (1LL << (rq_shift - 1)) : 0;
     for (int n = 0; n < N; n++) {
         for (int c = 0; c < C; c++) {
             for (int oh = 0; oh < OH; oh++) {
@@ -10839,6 +10848,12 @@ void kernel_pad_s8(const int8_t *input, int8_t *output,
                     int8_t v = pad_v;
                     if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
                         v = input[((n*C+c)*IH+ih)*IW+iw];
+                        if (rq_mult) {
+                            int64_t p = (int64_t)v * (int64_t)rq_mult;
+                            int64_t m = ((p < 0 ? -p : p) + rq_half) >> rq_shift;
+                            int32_t r = (int32_t)(p < 0 ? -m : m);
+                            v = (int8_t)(r > 127 ? 127 : (r < -128 ? -128 : r));
+                        }
                     }
                     output[((n*C+c)*OH+oh)*OW+ow] = v;
                 }
@@ -10852,6 +10867,14 @@ void kernel_pad_s8(const int8_t *input, int8_t *output,
          "pad_left": 0, "pad_right": 1, "pad_top": 0, "pad_bottom": 1, "pad_value": 0},
         {"N": 1, "C": 32, "IH": 32, "IW": 32,
          "pad_left": 1, "pad_right": 1, "pad_top": 1, "pad_bottom": 1, "pad_value": 0},
+        # Differing scales (verify_kernel derives rq_mult/rq_shift from these):
+        # ViNT's pad_2 (0.0722 -> 0.0859) and pad_19 (0.0194 -> 0.0565, ratio < 1/2).
+        {"N": 1, "C": 8, "IH": 8, "IW": 8,
+         "pad_left": 0, "pad_right": 1, "pad_top": 0, "pad_bottom": 1, "pad_value": 0,
+         "scale_in": 0.07222919013556534, "scale_out": 0.08586319600503275},
+        {"N": 2, "C": 4, "IH": 5, "IW": 6,
+         "pad_left": 1, "pad_right": 2, "pad_top": 1, "pad_bottom": 2, "pad_value": 0,
+         "scale_in": 0.0836, "scale_out": 0.02},
     ],
     argtypes_factory=_pad_s8_argtypes,
 )
@@ -11560,7 +11583,15 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                                 int iw = ow * SW - PW + kw;
                                 if (iw < 0 || iw >= IW) continue;
                                 int32_t iv = (int32_t)input[((n*IC + ic)*IH + ih)*IW + iw] + input_offset;
+#if defined(MODELBLASTER_GEMMINI_HWIO_WEIGHTS)
+                                /* The gemmini backends pack this op's weights to flat HWIO
+                                 * (H,W,I,O) at codegen (gemmini_im2col_full_C declares it),
+                                 * whichever kernel ends up selected, so the reference that
+                                 * can be selected instead must read the same blob. */
+                                int32_t wv = (int32_t)weight[((kh*KW + kw)*IC + ic)*OC + oc] + filter_offset;
+#else
                                 int32_t wv = (int32_t)weight[((oc*IC + ic)*KH + kh)*KW + kw] + filter_offset;
+#endif
                                 acc += iv * wv;
                             }
                         }
@@ -16581,6 +16612,12 @@ def shapes_from_ir(ir: dict, op: str) -> list[dict[str, int]]:
         if node["op"] != op:
             continue
         shape = node.get("shape", {})
+        if op == "pad_s8":
+            # The pad rescales when its two scales differ, so the scales are
+            # part of what a verify shape has to exercise.
+            q = node.get("quant", {})
+            shape = {**shape, "scale_in": q.get("scale_in"),
+                     "scale_out": q.get("scale_out")}
         key = tuple(sorted(
             (k, tuple(v) if isinstance(v, list) else v)
             for k, v in shape.items()

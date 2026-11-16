@@ -2083,11 +2083,27 @@ _BACKEND_PACK_MACROS = (
 )
 
 
-def _op_follows_backend_conv_layout(spec) -> bool:
-    """True if this op's reference code branches on the backend pack macros."""
+#: The macro a reference impl must test to read a given packed layout.
+_LAYOUT_PACK_MACRO = {
+    "hwio": "MODELBLASTER_GEMMINI_HWIO_WEIGHTS",
+    "ihwoc": "MODELBLASTER_RVV_IHWOC_WEIGHTS",
+}
+
+
+def _op_follows_backend_conv_layout(spec, layout: Optional[str] = None) -> bool:
+    """True if this op's reference code branches on the backend pack macros.
+
+    With `layout` given, true only if the reference can READ that layout, i.e.
+    it tests the macro the backend defines for it. Mere presence of some pack
+    macro is not enough: conv2d_s8_pc's reference branches on the Gemmini macro
+    only (its rvv kernels are OIHW), and packing it IHWOC on an rvv backend
+    because "it mentions a pack macro" would hand an OIHW kernel an IHWOC blob.
+    """
     sources = [spec.reference_impl or ""]
     sources += [a.reference_impl or "" for a in spec.algorithms]
-    return any(m in s for s in sources for m in _BACKEND_PACK_MACROS)
+    macros = (_BACKEND_PACK_MACROS if layout is None
+              else (_LAYOUT_PACK_MACRO.get(layout, ""),))
+    return any(m and m in s for s in sources for m in macros)
 
 
 def _conv_weight_layout_for_op(op_name: Optional[str],
@@ -2132,8 +2148,9 @@ def _conv_weight_layout_for_op(op_name: Optional[str],
     if declared:
         layout = declared.pop()
         return None if layout == "oihw" else layout
-    if _op_follows_backend_conv_layout(spec):
-        return _conv_weight_layout_for_backend(backend)
+    backend_layout = _conv_weight_layout_for_backend(backend)
+    if backend_layout and _op_follows_backend_conv_layout(spec, backend_layout):
+        return backend_layout
     return None
 
 
@@ -5506,12 +5523,17 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
             in_ptr = ptr_for(op["inputs"][0], "in")
             sh = op["shape"]
             q = op["quant"]
+            # scale_in != scale_out is the normal case (8 of ViNT's 10 pads);
+            # a bare copy of the codes would silently re-scale the whole map.
+            from modelblaster.pipeline.pad_requant import pad_requant_params
+            rq_mult, rq_shift = pad_requant_params(
+                q.get("scale_in"), q.get("scale_out"))
             call = (
                 f"kernel_pad_s8({in_ptr}, {out_ptr}, "
                 f"{sh['N']}, {sh['C']}, {sh['IH']}, {sh['IW']}, "
                 f"{sh['pad_left']}, {sh['pad_right']}, "
                 f"{sh['pad_top']}, {sh['pad_bottom']}, "
-                f"{q.get('pad_value', 0)})"
+                f"{q.get('pad_value', 0)}, {rq_mult}, {rq_shift})"
             )
         elif op["op"] == "adaptive_avg_pool2d_s8":
             in_ptr = ptr_for(op["inputs"][0], "in")

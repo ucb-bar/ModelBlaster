@@ -479,6 +479,12 @@ def _gen_inputs_rope_s8(shape: dict, rng: np.random.Generator):
     return inp, cos, sin, out
 
 
+def _pad_rq(shape: dict) -> tuple[int, int]:
+    """(rq_mult, rq_shift) for a pad_s8 verify shape; (0, 0) = plain copy."""
+    from modelblaster.pipeline.pad_requant import pad_requant_params
+    return pad_requant_params(shape.get("scale_in"), shape.get("scale_out"))
+
+
 def _gen_inputs_pad_s8(shape: dict, rng: np.random.Generator):
     N, C, IH, IW = shape["N"], shape["C"], shape["IH"], shape["IW"]
     pl, pr = shape["pad_left"], shape["pad_right"]
@@ -809,7 +815,7 @@ def _run_kernel(fn, op: str, shape: dict, inputs):
            shape["N"], shape["C"], shape["IH"], shape["IW"],
            shape["pad_left"], shape["pad_right"],
            shape["pad_top"], shape["pad_bottom"],
-           shape.get("pad_value", 0))
+           shape.get("pad_value", 0), *_pad_rq(shape))
         return out
     if op == "adaptive_avg_pool2d_s8":
         inp, out = inputs
