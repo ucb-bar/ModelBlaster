@@ -406,7 +406,10 @@ class StaticWalker(unittest.TestCase):
 
     def test_random_workloads_all_switches(self):
         modes = [dict(), dict(XPURT_SKIP="0"), dict(XPURT_GATE_ALL="1"), dict(XPURT_WAIT="spin"),
-                 dict(XPURT_WAIT="sleep", XPURT_STALL_US="50"), dict(XPURT_GATE="spin", XPURT_SKIP="0")]
+                 dict(XPURT_WAIT="sleep", XPURT_STALL_US="50"), dict(XPURT_GATE="spin", XPURT_SKIP="0"),
+                 dict(XPURT_WAKE="all"), dict(XPURT_RUNAHEAD_WAIT="poll"),
+                 dict(XPURT_WAKE="all", XPURT_RUNAHEAD_WAIT="poll", XPURT_WAIT="sleep"),
+                 dict(XPURT_WAIT="sleep")]
         for wseed in range(4):
             rng = random.Random(2000 + wseed)
             nets = _random_workload(rng)
@@ -423,6 +426,10 @@ class StaticWalker(unittest.TestCase):
                         self._ok(p)
                         _check_trace(self, trace, entries, 3, hyper, static=True,
                                      gate_all=env.get("XPURT_GATE_ALL") == "1", gang=gang)
+                        # S7: no sleep may end on the safety timeout with its need already met (a lost wake)
+                        to = [int(x) for x in re.findall(r"ev_timeouts=(\d+)", p.stdout)]
+                        self.assertTrue(to, "walker printed no ev_timeouts counters")
+                        self.assertEqual(sum(to), 0, "lost-wake suspect: a sleep timed out with its need met")
 
     def test_overlapping_instances_are_refused_at_build(self):
         rng = random.Random(42)

@@ -664,6 +664,25 @@ def _static_blocks(upper: str, dispatch_branch: str, program: dict,
     finished in order by every worker, so the same argument applies with
     (epoch, index) ordered lexicographically.
 
+    TARGETED WAKES AND EVENT-DRIVEN RUN-AHEAD (S7a/S7b, 2026-11-26). A
+    waiter registers the progress value it needs in the producer's block
+    (need[self], then bit self of wmask) and sleeps on its OWN futex word; the
+    producer wakes only registered consumers whose need its publish meets.
+    The register-then-recheck and publish-then-read-mask pairs are seq_cst,
+    so either the waiter sees the progress or the producer sees the
+    registration: no wake is lost, and the deadlock-freedom argument above
+    holds with "wake cannot be lost" read for this protocol. A worker whose
+    head is blocked and that has alternatives registers on the head's
+    blocking producer (so the head's wake is never missed) and on the
+    producers of the alternatives' first unmet cross-worker dependencies, and
+    re-scans when any of them advances instead of every XPURT_STALL_US. Every
+    sleep also carries a 2 ms safety timeout; one that ends with the
+    registered need already met, and met more than 200 us earlier (the
+    producer's last publish is older), is counted (ev_timeouts, a lost-wake
+    suspect). XPURT_WAKE=all restores the broadcast eventcount for dependency
+    waits (S7b registrations are still served by the targeted path), and
+    XPURT_RUNAHEAD_WAIT=poll the periodic re-scan.
+
     Run-time switches: XPURT_CYCLES, XPURT_SKIP (1/0 run-ahead),
     XPURT_STALL_US (re-scan period while blocked with alternatives, 250),
     XPURT_GATE_ALL (1 = gate every item at its scheduled start),
@@ -798,14 +817,23 @@ struct xs_wstate {
     _Atomic uint32_t waiters;
     _Alignas(64) struct xs_slot *trace;     /* [epoch][pos], owner only */
     struct xpurt_trace_slot *last;          /* [pos], owner only */
-    uint64_t skips, sleeps, spins_ok, futex_waits, wakes_sent, stall_scans;
+    uint64_t skips, sleeps, spins_ok, futex_waits, wakes_sent, stall_scans, ev_timeouts;
     struct xpurt_hart_acc acc;
+    /* S7a targeted wakes (2026-11-26): consumers register here the progress
+     * they need (need[c], then bit c of wmask); the owner wakes only those
+     * whose need its publish meets, each on the consumer's own word. */
+    _Alignas(64) _Atomic uint64_t wmask;
+    _Atomic uint64_t need[XS_N_WORKERS];
+    _Atomic uint64_t pub_t;                  /* tick of the last publish (lost-wake check) */
+    _Alignas(64) _Atomic uint32_t wword;     /* this worker's own futex word */
 };
 static struct xs_wstate g_xs[XS_N_WORKERS];
 static int g_xs_of_worker[XPURT_MAX_WORKERS];   /* g_workers index -> program worker */
 static int g_cycles = 1;
 static uint64_t g_cycle_ticks;
 static int g_xs_skip = 1, g_xs_gate_all, g_xs_gate_sleep = 1, g_xs_wait_mode;  /* 0 auto 1 spin 2 sleep */
+static int g_xs_wake_all, g_xs_ra_poll;  /* XPURT_WAKE=all, XPURT_RUNAHEAD_WAIT=poll: the pre-S7 behaviour */
+_Static_assert(XS_N_WORKERS <= 64, "S7a wake mask is 64 bits");
 static uint64_t g_xs_gate_spin_ticks, g_xs_spin_ticks, g_xs_stall_ticks;
 static int g_rt_prio = XS_RT_PRIO_DEFAULT, g_rt_active;
 static uint64_t g_xs_gate_ticks[@N@];
@@ -826,12 +854,63 @@ static inline int xs_dep_ok(const xs_dep_t *d, uint64_t epoch)
 /* Publish the owner's progress and wake waiters, if any. */
 static inline void xs_publish(struct xs_wstate *me, uint64_t prog)
 {
-    atomic_store(&me->prog, prog);
-    atomic_fetch_add(&me->evt, 1);
-    if (atomic_load(&me->waiters) != 0) {
-        syscall(SYS_futex, &me->evt, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-        me->wakes_sent++;
+    atomic_store_explicit(&me->pub_t, (uint64_t)k_cycle_get_64(), memory_order_relaxed);
+    atomic_store(&me->prog, prog);                /* seq_cst: pairs with xs_reg */
+    if (g_xs_wake_all) {                          /* pre-S7: broadcast eventcount */
+        atomic_fetch_add(&me->evt, 1);
+        if (atomic_load(&me->waiters) != 0) {
+            syscall(SYS_futex, &me->evt, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+            me->wakes_sent++;
+        }
+        /* fall through: S7b run-ahead registrations are still served */
     }
+    uint64_t m = atomic_load(&me->wmask);         /* seq_cst */
+    while (m) {
+        int c = __builtin_ctzll(m);
+        uint64_t bit = 1ull << c;
+        m &= m - 1;
+        if (atomic_load(&me->need[c]) > prog) continue;
+        if (atomic_fetch_and(&me->wmask, ~bit) & bit) {
+            atomic_fetch_add(&g_xs[c].wword, 1);
+            syscall(SYS_futex, &g_xs[c].wword, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+            me->wakes_sent++;
+        }
+    }
+}
+
+/* S7a: register consumer `self` on producer `prod` for progress `need`. The
+ * need is stored before the mask bit (the producer reads need only for a set
+ * bit); register (seq_cst RMW) then re-check the counter, against the
+ * producer's publish (seq_cst store) then mask load: one of the two sees the
+ * other, so a wake cannot be lost. */
+static inline void xs_reg(int self, int prod, uint64_t need)
+{
+    atomic_store(&g_xs[prod].need[self], need);
+    atomic_fetch_or(&g_xs[prod].wmask, 1ull << self);
+}
+static inline void xs_unreg(int self, int prod)
+{
+    atomic_fetch_and(&g_xs[prod].wmask, ~(1ull << self));
+}
+static inline uint64_t xs_need_of(const xs_dep_t *d, uint64_t epoch)
+{
+    return (epoch - d->eoff) * (uint64_t)XS_WORKERS[d->worker].n + d->pos + 1u;
+}
+static inline struct timespec *xs_rel_ts(struct timespec *ts, uint64_t ticks)
+{
+    uint64_t ns = ticks * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
+    ts->tv_sec = (time_t)(ns / 1000000000ull);
+    ts->tv_nsec = (long)(ns % 1000000000ull);
+    return ts;
+}
+#define XS_SAFETY_TICKS ((uint64_t)XPURT_TICKS_PER_SEC / 500u)   /* 2 ms: a lost wake shows as ev_timeouts */
+/* A safety timeout is a lost-wake suspect only if the producer's last publish
+ * (which is at or after the one that met the need) is older than 200 us: a
+ * publish racing the timeout itself is not a lost wake. */
+static inline int xs_stale(int prod)
+{
+    return (uint64_t)k_cycle_get_64() - atomic_load_explicit(&g_xs[prod].pub_t, memory_order_relaxed)
+           > (uint64_t)XPURT_TICKS_PER_SEC / 5000u;
 }
 
 /* Wait for one edge. spin_ticks: bounded spin first. timeout_ticks: 0 = none.
@@ -845,6 +924,29 @@ static int xs_wait_dep(struct xs_wstate *me, const xs_dep_t *d, uint64_t epoch,
         do {
             if (xs_dep_ok(d, epoch)) { me->spins_ok++; return 1; }
         } while ((uint64_t)k_cycle_get_64() - t0 < spin_ticks);
+    }
+    if (!g_xs_wake_all) {                     /* S7a: own word, registered need */
+        const int self = (int)(me - g_xs);
+        const uint64_t need = xs_need_of(d, epoch);
+        for (;;) {
+            uint32_t s = atomic_load(&me->wword);
+            xs_reg(self, d->worker, need);
+            if (xs_dep_ok(d, epoch)) { xs_unreg(self, d->worker); return 1; }
+            struct timespec ts_;
+            uint64_t el = (uint64_t)k_cycle_get_64() - t0;
+            if (timeout_ticks && el >= timeout_ticks) { xs_unreg(self, d->worker); return 0; }
+            uint64_t left = timeout_ticks ? timeout_ticks - el : XS_SAFETY_TICKS;
+            if (left > XS_SAFETY_TICKS) left = XS_SAFETY_TICKS;
+            long r_ = syscall(SYS_futex, &me->wword, FUTEX_WAIT_PRIVATE, s, xs_rel_ts(&ts_, left), NULL, 0);
+            xs_unreg(self, d->worker);
+            me->futex_waits++;
+            if (xs_dep_ok(d, epoch)) {
+                /* woke by the safety timeout although the need is met: a lost-wake suspect */
+                if (r_ != 0 && errno == ETIMEDOUT && xs_stale(d->worker)) me->ev_timeouts++;
+                return 1;
+            }
+            if (timeout_ticks && (uint64_t)k_cycle_get_64() - t0 >= timeout_ticks) return 0;
+        }
     }
     for (;;) {
         uint32_t s = atomic_load(&p->evt);
@@ -891,6 +993,90 @@ static void xs_sleep_until(uint64_t target, uint64_t *slept_ticks, uint64_t *spu
         while ((uint64_t)k_cycle_get_64() < target) k_yield();
     }
     *spun_ticks += (uint64_t)k_cycle_get_64() - now;
+}
+
+/* S7b: the head is blocked and no alternative is ready. Register on the
+ * producer of the head's blocking edge and on the producer of the first unmet
+ * cross-worker dependency of every alternative in the window (minimum need per
+ * producer), then sleep on this worker's own word until one of them reaches
+ * its need, or until the head's gate (minus the spin margin). Returns at once
+ * if something became ready meanwhile. The caller re-scans. */
+static void xs_event_wait(struct xs_wstate *me, const xs_worker_t *pw, const xs_item_t *it,
+                          const xs_dep_t *blk, uint64_t gate, uint64_t epoch,
+                          const uint8_t *done, uint64_t cyc_base, struct xpurt_hart_acc *acc)
+{
+    const int self = (int)(me - g_xs);
+    uint64_t t0 = (uint64_t)k_cycle_get_64();
+    if (!blk && gate) {                         /* gate only, and close: sleep+spin to it */
+        if (gate <= t0 + g_xs_gate_spin_ticks) {
+            uint64_t sl_ = 0, sp_ = 0;
+            xs_sleep_until(gate, &sl_, &sp_);
+            acc->hart_idle += sl_; acc->target_gate_spin += sp_;
+            return;
+        }
+    }
+    if (blk) {                                  /* bounded spin on a SPIN head edge first */
+        uint64_t spin_ = g_xs_wait_mode == 1 ? g_xs_spin_ticks :
+                         g_xs_wait_mode == 2 ? 0 : (blk->flag ? g_xs_spin_ticks : 0);
+        while (spin_ && (uint64_t)k_cycle_get_64() - t0 < spin_) {
+            if (xs_dep_ok(blk, epoch)) { me->spins_ok++; acc->dep_wait += (uint64_t)k_cycle_get_64() - t0; return; }
+        }
+    }
+    uint64_t needv[XS_N_WORKERS];
+    uint64_t pm = 0;                            /* producers to register on */
+#define XS_WATCH(d_) do { const xs_dep_t *w_ = (d_); \
+        if (epoch >= w_->eoff) { uint64_t n_ = xs_need_of(w_, epoch); uint64_t b_ = 1ull << w_->worker; \
+            if (!(pm & b_) || n_ < needv[w_->worker]) needv[w_->worker] = n_; pm |= b_; } } while (0)
+    if (blk) XS_WATCH(blk);
+    uint64_t tnow = (uint64_t)k_cycle_get_64();
+    for (int a_ = 0; a_ < it->n_alt; a_++) {
+        int q_ = it->alts[a_];
+        if (done[q_]) continue;
+        const xs_item_t *c_ = &pw->items[q_];
+        if (g_xs_gate_all && cyc_base + g_xs_gate_ticks[c_->entry] > tnow) continue;
+        const xs_dep_t *miss_ = NULL; int own_ = 0;
+        for (int d_ = 0; d_ < c_->n_full; d_++) {
+            const xs_dep_t *fd_ = &c_->full[d_];
+            if (fd_->flag) { if (!fd_->eoff && !done[fd_->pos]) { own_ = 1; break; } continue; }
+            if (!xs_dep_ok(fd_, epoch)) { miss_ = fd_; break; }
+        }
+        if (own_) continue;                     /* waits on this worker itself: no event while asleep */
+        if (!miss_) return;                     /* became ready: re-scan now */
+        XS_WATCH(miss_);
+    }
+#undef XS_WATCH
+    uint32_t s = atomic_load(&me->wword);
+    for (uint64_t m_ = pm; m_; m_ &= m_ - 1) { int p_ = __builtin_ctzll(m_); xs_reg(self, p_, needv[p_]); }
+    int ready_ = 0;
+    for (uint64_t m_ = pm; m_ && !ready_; m_ &= m_ - 1) {
+        int p_ = __builtin_ctzll(m_);
+        if (atomic_load_explicit(&g_xs[p_].prog, memory_order_seq_cst) >= needv[p_]) ready_ = 1;
+    }
+    if (!ready_) {
+        uint64_t left = XS_SAFETY_TICKS; int timed_gate_ = 0;
+        uint64_t tn = (uint64_t)k_cycle_get_64();
+        if (!blk && gate) {
+            uint64_t g2 = gate - g_xs_gate_spin_ticks;
+            left = g2 > tn ? g2 - tn : 0; timed_gate_ = 1;
+        }
+        if (left > XS_SAFETY_TICKS) { left = XS_SAFETY_TICKS; timed_gate_ = 0; }
+        if (left) {
+            struct timespec ts_;
+            long r_ = syscall(SYS_futex, &me->wword, FUTEX_WAIT_PRIVATE, s, xs_rel_ts(&ts_, left), NULL, 0);
+            me->futex_waits++;
+            if (r_ != 0 && errno == ETIMEDOUT && !timed_gate_) {
+                /* safety timeout with a registered need already met: lost-wake suspect */
+                for (uint64_t m_ = pm; m_; m_ &= m_ - 1) {
+                    int p_ = __builtin_ctzll(m_);
+                    if (atomic_load(&g_xs[p_].prog) >= needv[p_] && xs_stale(p_)) { me->ev_timeouts++; break; }
+                }
+            }
+        }
+    }
+    for (uint64_t m_ = pm; m_; m_ &= m_ - 1) xs_unreg(self, __builtin_ctzll(m_));
+    uint64_t el = (uint64_t)k_cycle_get_64() - t0;
+    if (blk) acc->dep_wait += el; else acc->hart_idle += el;
+    me->sleeps++;
 }
 
 static int xs_init_locks_only(void)
@@ -976,8 +1162,12 @@ static int xs_init_locks_only(void)
                     }
                 }
                 if (alt_ < 0) {
-                    uint64_t stall_ = (g_xs_skip && it_->kind == 0 && it_->n_alt) ? g_xs_stall_ticks : 0;
-                    if (blk_) {
+                    const int can_alt_ = g_xs_skip && it_->kind == 0 && it_->n_alt;
+                    uint64_t stall_ = (can_alt_ && g_xs_ra_poll) ? g_xs_stall_ticks : 0;
+                    if (can_alt_ && !g_xs_ra_poll) {
+                        /* S7b: event-driven run-ahead */
+                        xs_event_wait(me_, pw_, it_, blk_, gate_, epoch_, done_, cyc_base_, &acc_);
+                    } else if (blk_) {
                         uint64_t spin_ = g_xs_wait_mode == 1 ? g_xs_spin_ticks :
                                          g_xs_wait_mode == 2 ? 0 :
                                          (blk_->flag ? g_xs_spin_ticks : 0);
@@ -992,7 +1182,7 @@ static int xs_init_locks_only(void)
                         acc_.target_gate_spin += sp_;
                         me_->sleeps += (sl_ != 0);
                     }
-                    if (!stall_) continue;
+                    if (g_xs_ra_poll ? !stall_ : !can_alt_) continue;
                     /* stalled with alternatives: one unbounded scan */
                     me_->stall_scans++;
                     for (int q_ = head_ + 1; q_ < n_ && alt_ < 0; q_++) {
@@ -1078,6 +1268,10 @@ static int xs_init_locks_only(void)
             g_xs_gate_sleep = !(g_ && strcmp(g_, "spin") == 0);
             const char *w_ = getenv("XPURT_WAIT");
             g_xs_wait_mode = (w_ && strcmp(w_, "spin") == 0) ? 1 : (w_ && strcmp(w_, "sleep") == 0) ? 2 : 0;
+            const char *k_ = getenv("XPURT_WAKE");
+            g_xs_wake_all = (k_ && strcmp(k_, "all") == 0);
+            const char *r_ = getenv("XPURT_RUNAHEAD_WAIT");
+            g_xs_ra_poll = (r_ && strcmp(r_, "poll") == 0);
         }
         const uint64_t tpus_ = (uint64_t)XPURT_TICKS_PER_SEC / 1000000ull;
         g_xs_gate_spin_ticks = (uint64_t)xs_env_long("XPURT_GATE_SPIN_US", 50) * tpus_;
@@ -1130,9 +1324,10 @@ static int xs_init_locks_only(void)
             if (!g_xs_gang_pool[g]) { printf("FATAL: gang %d create\n", g); return -1; }
         }
         printf("xpurt: static walker cycles=%d hyper_ms=%.6f entries=%d workers=%d gangs=%d "
-               "use_gang=%d skip=%d gate_all=%d gate=%s wait=%d rt=%d\n",
+               "use_gang=%d skip=%d gate_all=%d gate=%s wait=%d rt=%d wake=%s runahead_wait=%s\n",
                g_cycles, (double)XS_HYPER_MS, @N@, XS_N_WORKERS, XS_N_GANGS, XS_USE_GANG,
-               g_xs_skip, g_xs_gate_all, g_xs_gate_sleep ? "sleep" : "spin", g_xs_wait_mode, g_rt_active);
+               g_xs_skip, g_xs_gate_all, g_xs_gate_sleep ? "sleep" : "spin", g_xs_wait_mode, g_rt_active,
+               g_xs_wake_all ? "all" : "targeted", g_xs_ra_poll ? "poll" : "event");
         printf("xpurt: static edges @STATS@\n");
     }
 '''.replace("@N@", N).replace("@T@", T).replace(
@@ -1149,11 +1344,12 @@ static int xs_init_locks_only(void)
             const struct xs_wstate *s_ = &g_xs[g_xs_of_worker[w]];
             g_hart_acc[w] = s_->acc;
             printf("xpurt: static worker[%d] %s/%d items=%d skips=%llu sleeps=%llu spins_ok=%llu "
-                   "futex_waits=%llu wakes_sent=%llu stall_scans=%llu\n", w, g_workers[w].kind,
+                   "futex_waits=%llu wakes_sent=%llu stall_scans=%llu ev_timeouts=%llu\n", w, g_workers[w].kind,
                    g_workers[w].hart, XS_WORKERS[g_xs_of_worker[w]].n,
                    (unsigned long long)s_->skips, (unsigned long long)s_->sleeps,
                    (unsigned long long)s_->spins_ok, (unsigned long long)s_->futex_waits,
-                   (unsigned long long)s_->wakes_sent, (unsigned long long)s_->stall_scans);
+                   (unsigned long long)s_->wakes_sent, (unsigned long long)s_->stall_scans,
+                   (unsigned long long)s_->ev_timeouts);
         }
 #ifdef MODELBLASTER_XPURT_TRACE
         for (int x = 0; x < XS_N_WORKERS; x++)
