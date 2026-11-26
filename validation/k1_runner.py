@@ -112,9 +112,21 @@ def deploy_and_run(host: str, elf: str, remote_root: str, *,
     _flock = f"flock {shlex.quote(_fl)} " if _fl else ""
     cmd = (f"chmod +x {shlex.quote(remote_bin)} && "
            f"{prefix}{_flock}{launcher}{shlex.quote(remote_bin)}")
+    # MODELBLASTER_BOARD_IDLE=<script on the board>: run it right before and after the harness, inside the
+    # board flock, its output appended to <remote_root>/idle.log (per-CPU idle record of each measurement).
+    _idle = os.environ.get("MODELBLASTER_BOARD_IDLE")
+    if _idle:
+        log = shlex.quote(f"{remote_root}/idle.log")
+        inner = (f"echo \"== {name} cpu={cpu}\" >> {log}; {shlex.quote(_idle)} >> {log} 2>&1; "
+                 f"{prefix}{launcher}{shlex.quote(remote_bin)}; rc=$?; {shlex.quote(_idle)} >> {log} 2>&1; exit $rc")
+        cmd = (f"chmod +x {shlex.quote(remote_bin)} && "
+               f"{_flock}bash -c {shlex.quote(inner)}")
+    # MODELBLASTER_LOCAL_FLOCK=<local file>: queue on a local lock first (one board waiter per session).
+    _lfl = os.environ.get("MODELBLASTER_LOCAL_FLOCK")
+    argv = (["flock", _lfl] if _lfl else []) + ["ssh", *opts, host, cmd]
     # A retry here would re-RUN the harness, so only the setup steps above
     # retry; the run itself is a single attempt on every board.
-    proc = subprocess.run(["ssh", *opts, host, cmd], capture_output=True,
+    proc = subprocess.run(argv, capture_output=True,
                           text=True, timeout=timeout)
     if proc.returncode != 0:
         # Print rather than raise: a harness that ran and then failed its own
