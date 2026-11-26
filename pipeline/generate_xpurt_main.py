@@ -764,6 +764,24 @@ def _static_blocks(upper: str, dispatch_branch: str, program: dict,
                 len(it["alts"]), wref, fref, aref))
         tabs.append(f"static const xs_item_t xs_items_{w}[] = {{\n" + "\n".join(rows) + "\n};")
         wrows.append('    { "%s", %d, %d, xs_items_%d },' % (wk["kind"], wk["hart"], len(items), w))
+    # A (doorbell): per producer, the workers that can ever wait on it (a wait
+    # edge, or a cross-worker `full` dependency checked by run-ahead).
+    waiters: list[set] = [set() for _ in workers]
+    for w, wk in enumerate(workers):
+        for it in wk["items"]:
+            for d in it["wait"]:
+                if d["worker"] != w:
+                    waiters[d["worker"]].add(w)
+            for d in it["full"]:
+                if not d.get("own", 0) and d["worker"] != w:
+                    waiters[d["worker"]].add(w)
+    wlrows = []
+    for p_, ws in enumerate(waiters):
+        if ws:
+            tabs.append(f"static const uint8_t xs_wl_{p_}[] = {{ " + ", ".join(str(x) for x in sorted(ws)) + " };")
+            wlrows.append("    { %d, xs_wl_%d }," % (len(ws), p_))
+        else:
+            wlrows.append("    { 0, NULL },")
     grows = []
     for g in program["gangs"]:
         grows.append("    { %d, { %s } }," % (len(g["harts"]), ", ".join(str(h) for h in g["harts"])))
@@ -803,6 +821,10 @@ typedef struct { int n; int harts[XPURT_MAX_POOL_WIDTH]; } xs_gang_t;
 static const xs_worker_t XS_WORKERS[XS_N_WORKERS] = {
 @WROWS@
 };
+typedef struct { int n; const uint8_t *w; } xs_wl_t;
+static const xs_wl_t XS_WAITERS[XS_N_WORKERS] = {
+@WLROWS@
+};
 static const xs_gang_t XS_GANGS[] = {
 @GROWS@
 };
@@ -826,6 +848,12 @@ struct xs_wstate {
     _Atomic uint64_t need[XS_N_WORKERS];
     _Atomic uint64_t pub_t;                  /* tick of the last publish (lost-wake check) */
     _Alignas(64) _Atomic uint32_t wword;     /* this worker's own futex word */
+    /* A doorbell (2026-11-26): dneed[p] = progress this worker needs from
+     * producer p (0 = none), written by this worker, claimed (CAS to 0) by p,
+     * which then rings this worker's doorbell: a semaphore or a futex count. */
+    _Alignas(64) _Atomic uint64_t dneed[XS_N_WORKERS];
+    _Alignas(64) _Atomic uint32_t dcnt;
+    sem_t dsem;
 };
 static struct xs_wstate g_xs[XS_N_WORKERS];
 static int g_xs_of_worker[XPURT_MAX_WORKERS];   /* g_workers index -> program worker */
@@ -833,6 +861,7 @@ static int g_cycles = 1;
 static uint64_t g_cycle_ticks;
 static int g_xs_skip = 1, g_xs_gate_all, g_xs_gate_sleep = 1, g_xs_wait_mode;  /* 0 auto 1 spin 2 sleep */
 static int g_xs_wake_all, g_xs_ra_poll;  /* XPURT_WAKE=all, XPURT_RUNAHEAD_WAIT=poll: the pre-S7 behaviour */
+static int g_xs_db;                      /* XPURT_WAKE=doorbell_sem (1) | doorbell_futex (2); 0 = S7a mask */
 _Static_assert(XS_N_WORKERS <= 64, "S7a wake mask is 64 bits");
 static uint64_t g_xs_gate_spin_ticks, g_xs_spin_ticks, g_xs_stall_ticks;
 static int g_rt_prio = XS_RT_PRIO_DEFAULT, g_rt_active;
@@ -856,6 +885,23 @@ static inline void xs_publish(struct xs_wstate *me, uint64_t prog)
 {
     atomic_store_explicit(&me->pub_t, (uint64_t)k_cycle_get_64(), memory_order_relaxed);
     atomic_store(&me->prog, prog);                /* seq_cst: pairs with xs_reg */
+    if (g_xs_db) {                                /* A: scan this producer's possible waiters */
+        const int self_ = (int)(me - g_xs);
+        const xs_wl_t *wl_ = &XS_WAITERS[self_];
+        for (int k_ = 0; k_ < wl_->n; k_++) {
+            struct xs_wstate *c_ = &g_xs[wl_->w[k_]];
+            uint64_t v_ = atomic_load(&c_->dneed[self_]);
+            if (v_ && v_ <= prog && atomic_compare_exchange_strong(&c_->dneed[self_], &v_, 0)) {
+                if (g_xs_db == 1) sem_post(&c_->dsem);
+                else {
+                    atomic_fetch_add(&c_->dcnt, 1);
+                    syscall(SYS_futex, &c_->dcnt, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+                }
+                me->wakes_sent++;
+            }
+        }
+        return;
+    }
     if (g_xs_wake_all) {                          /* pre-S7: broadcast eventcount */
         atomic_fetch_add(&me->evt, 1);
         if (atomic_load(&me->waiters) != 0) {
@@ -913,6 +959,55 @@ static inline int xs_stale(int prod)
            > (uint64_t)XPURT_TICKS_PER_SEC / 5000u;
 }
 
+/* A: take one doorbell token; left_ticks 0 = block. Returns 1 if a token was taken. */
+static int xs_db_take(struct xs_wstate *me, uint64_t left_ticks)
+{
+    if (g_xs_db == 1) {
+        if (!left_ticks) { while (sem_wait(&me->dsem) != 0) { } return 1; }
+        struct timespec ts_; clock_gettime(CLOCK_MONOTONIC, &ts_);
+        uint64_t ns = (uint64_t)ts_.tv_nsec + left_ticks * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
+        ts_.tv_sec += (time_t)(ns / 1000000000ull); ts_.tv_nsec = (long)(ns % 1000000000ull);
+        for (;;) {
+            if (sem_clockwait(&me->dsem, CLOCK_MONOTONIC, &ts_) == 0) return 1;
+            if (errno == ETIMEDOUT) return 0;
+        }
+    }
+    uint64_t t0 = (uint64_t)k_cycle_get_64();
+    for (;;) {
+        uint32_t c = atomic_load(&me->dcnt);
+        while (c) { if (atomic_compare_exchange_weak(&me->dcnt, &c, c - 1)) return 1; }
+        struct timespec ts_, *tp_ = NULL;
+        if (left_ticks) {
+            uint64_t el = (uint64_t)k_cycle_get_64() - t0;
+            if (el >= left_ticks) return 0;
+            tp_ = xs_rel_ts(&ts_, left_ticks - el);
+        }
+        syscall(SYS_futex, &me->dcnt, FUTEX_WAIT_PRIVATE, 0, tp_, NULL, 0);
+    }
+}
+/* A: register on every producer in `pm` for needv[p], re-check, take the
+ * doorbell unless something is already met (or left_ticks runs out), then
+ * cancel every registration; a cancel that finds its slot claimed owes one
+ * token, taken here so the count stays exact. Returns 1 if woken by a token. */
+static int xs_db_wait(struct xs_wstate *me, uint64_t pm, const uint64_t *needv, uint64_t left_ticks)
+{
+    for (uint64_t m_ = pm; m_; m_ &= m_ - 1) { int p_ = __builtin_ctzll(m_); atomic_store(&me->dneed[p_], needv[p_]); }
+    int ready_ = 0;
+    for (uint64_t m_ = pm; m_ && !ready_; m_ &= m_ - 1) {
+        int p_ = __builtin_ctzll(m_);
+        if (atomic_load(&g_xs[p_].prog) >= needv[p_]) ready_ = 1;
+    }
+    int got_ = 0;
+    if (!ready_) { got_ = xs_db_take(me, left_ticks); me->futex_waits++; }
+    int owed_ = 0;
+    for (uint64_t m_ = pm; m_; m_ &= m_ - 1) {
+        int p_ = __builtin_ctzll(m_);
+        if (atomic_exchange(&me->dneed[p_], 0) == 0) owed_++;
+    }
+    for (owed_ -= got_; owed_ > 0; owed_--) (void)xs_db_take(me, 0);
+    return got_;
+}
+
 /* Wait for one edge. spin_ticks: bounded spin first. timeout_ticks: 0 = none.
  * Returns 1 when the dependency is met, 0 on timeout. */
 static int xs_wait_dep(struct xs_wstate *me, const xs_dep_t *d, uint64_t epoch,
@@ -924,6 +1019,22 @@ static int xs_wait_dep(struct xs_wstate *me, const xs_dep_t *d, uint64_t epoch,
         do {
             if (xs_dep_ok(d, epoch)) { me->spins_ok++; return 1; }
         } while ((uint64_t)k_cycle_get_64() - t0 < spin_ticks);
+    }
+    if (g_xs_db) {                            /* A: doorbell */
+        uint64_t needv[XS_N_WORKERS];
+        needv[d->worker] = xs_need_of(d, epoch);
+        for (;;) {
+            if (xs_dep_ok(d, epoch)) return 1;
+            uint64_t el = (uint64_t)k_cycle_get_64() - t0;
+            if (timeout_ticks && el >= timeout_ticks) return 0;
+            uint64_t left = timeout_ticks ? timeout_ticks - el : XS_SAFETY_TICKS;
+            if (left > XS_SAFETY_TICKS) left = XS_SAFETY_TICKS;
+            int got_ = xs_db_wait(me, 1ull << d->worker, needv, left);
+            if (xs_dep_ok(d, epoch)) {
+                if (!got_ && xs_stale(d->worker)) me->ev_timeouts++;
+                return 1;
+            }
+        }
     }
     if (!g_xs_wake_all) {                     /* S7a: own word, registered need */
         const int self = (int)(me - g_xs);
@@ -1045,6 +1156,29 @@ static void xs_event_wait(struct xs_wstate *me, const xs_worker_t *pw, const xs_
         XS_WATCH(miss_);
     }
 #undef XS_WATCH
+    if (g_xs_db) {                              /* A: doorbell */
+        uint64_t left = XS_SAFETY_TICKS; int timed_gate_ = 0;
+        uint64_t tn = (uint64_t)k_cycle_get_64();
+        if (!blk && gate) {
+            uint64_t g2 = gate - g_xs_gate_spin_ticks;
+            left = g2 > tn ? g2 - tn : 0; timed_gate_ = 1;
+        }
+        if (left > XS_SAFETY_TICKS) { left = XS_SAFETY_TICKS; timed_gate_ = 0; }
+        if (left) {
+            int got_ = xs_db_wait(me, pm, needv, left);
+            if (!got_ && !timed_gate_) {
+                for (uint64_t m_ = pm; m_; m_ &= m_ - 1) {
+                    int p_ = __builtin_ctzll(m_);
+                    if (atomic_load(&g_xs[p_].prog) >= needv[p_] && xs_stale(p_)) { me->ev_timeouts++; break; }
+                }
+            }
+        }
+        uint64_t el = (uint64_t)k_cycle_get_64() - t0;
+        if (blk) acc->dep_wait += el; else acc->hart_idle += el;
+        me->sleeps++;
+        (void)self;
+        return;
+    }
     uint32_t s = atomic_load(&me->wword);
     for (uint64_t m_ = pm; m_; m_ &= m_ - 1) { int p_ = __builtin_ctzll(m_); xs_reg(self, p_, needv[p_]); }
     int ready_ = 0;
@@ -1090,7 +1224,7 @@ static int xs_init_locks_only(void)
 ''').replace("@HYPER@", hyper).replace("@RTPRIO@", str(int(rt_prio_default))) \
         .replace("@NW@", str(len(workers))).replace("@NG@", str(len(program["gangs"]))) \
         .replace("@USEGANG@", "1" if use_gang else "0").replace("@MAXLEN@", str(max_len)) \
-        .replace("@TABS@", "\n".join(tabs)).replace("@WROWS@", "\n".join(wrows)) \
+        .replace("@TABS@", "\n".join(tabs)).replace("@WROWS@", "\n".join(wrows)).replace("@WLROWS@", "\n".join(wlrows)) \
         .replace("@GROWS@", "\n".join(grows)).replace("@N@", N) \
         .replace("@STATS@", "edges total %d, elided same-worker %d, removed by reduction %d, "
                  "remaining cross-worker %d (+%d epoch)" % (
@@ -1270,6 +1404,9 @@ static int xs_init_locks_only(void)
             g_xs_wait_mode = (w_ && strcmp(w_, "spin") == 0) ? 1 : (w_ && strcmp(w_, "sleep") == 0) ? 2 : 0;
             const char *k_ = getenv("XPURT_WAKE");
             g_xs_wake_all = (k_ && strcmp(k_, "all") == 0);
+            g_xs_db = (k_ && strcmp(k_, "doorbell_sem") == 0) ? 1 :
+                      (k_ && strcmp(k_, "doorbell_futex") == 0) ? 2 : 0;
+            for (int x_ = 0; x_ < XS_N_WORKERS; x_++) sem_init(&g_xs[x_].dsem, 0, 0);
             const char *r_ = getenv("XPURT_RUNAHEAD_WAIT");
             g_xs_ra_poll = (r_ && strcmp(r_, "poll") == 0);
         }
@@ -1327,7 +1464,8 @@ static int xs_init_locks_only(void)
                "use_gang=%d skip=%d gate_all=%d gate=%s wait=%d rt=%d wake=%s runahead_wait=%s\n",
                g_cycles, (double)XS_HYPER_MS, @N@, XS_N_WORKERS, XS_N_GANGS, XS_USE_GANG,
                g_xs_skip, g_xs_gate_all, g_xs_gate_sleep ? "sleep" : "spin", g_xs_wait_mode, g_rt_active,
-               g_xs_wake_all ? "all" : "targeted", g_xs_ra_poll ? "poll" : "event");
+               g_xs_wake_all ? "all" : g_xs_db == 1 ? "doorbell_sem" : g_xs_db == 2 ? "doorbell_futex" : "targeted",
+               g_xs_ra_poll ? "poll" : "event");
         printf("xpurt: static edges @STATS@\n");
     }
 '''.replace("@N@", N).replace("@T@", T).replace(

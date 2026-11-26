@@ -409,7 +409,9 @@ class StaticWalker(unittest.TestCase):
                  dict(XPURT_WAIT="sleep", XPURT_STALL_US="50"), dict(XPURT_GATE="spin", XPURT_SKIP="0"),
                  dict(XPURT_WAKE="all"), dict(XPURT_RUNAHEAD_WAIT="poll"),
                  dict(XPURT_WAKE="all", XPURT_RUNAHEAD_WAIT="poll", XPURT_WAIT="sleep"),
-                 dict(XPURT_WAIT="sleep")]
+                 dict(XPURT_WAIT="sleep"), dict(XPURT_WAKE="doorbell_sem"), dict(XPURT_WAKE="doorbell_futex"),
+                 dict(XPURT_WAKE="doorbell_sem", XPURT_WAIT="sleep"), dict(XPURT_WAKE="doorbell_futex", XPURT_WAIT="sleep"),
+                 dict(XPURT_WAKE="doorbell_futex", XPURT_RUNAHEAD_WAIT="poll", XPURT_WAIT="sleep")]
         for wseed in range(4):
             rng = random.Random(2000 + wseed)
             nets = _random_workload(rng)
