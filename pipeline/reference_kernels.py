@@ -15868,3 +15868,8 @@ def shapes_from_ir(ir: dict, op: str) -> list[dict[str, int]]:
         seen.add(key)
         out.append(dict(shape))
     return out
+
+
+# octo-numerics: dtype-generic int8/int16 q ops (pipeline/q_kernels.py).
+from .q_kernels import register as _register_q_kernels  # noqa: E402
+_register_q_kernels(KernelSpec, KERNEL_SPECS, _pointwise2_f16_argtypes)

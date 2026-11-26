@@ -1805,6 +1805,12 @@ class _ExportWalker:
         in_name = self._resolve_input(n.args[0])
         out_name = n.name
         q = self._quant_for(n)
+        if q == "int8" and in_name in self.scales and os.environ.get("MB_RELU_KEEP_SCALE", "1") == "1":
+            # relu_s8 is max(0, x) on the codes and never rescales, so its output
+            # tensor IS at the input scale. A separately calibrated output scale
+            # (the relu distribution's percentile) made every consumer's
+            # requantise off by scale_in/scale_out (Octo stem: 1.10-1.55x).
+            self.scales[out_name] = self.scales[in_name]
         self._record_tensor(out_name, dtype=self._dtype_for_quant(q))
         rec = {
             "name": str(n.name), "op": f"relu{self._op_suffix_for(q)}",
