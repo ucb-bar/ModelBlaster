@@ -195,6 +195,18 @@ int main(void)
     __asm__ volatile("fence" ::: "memory");
 #endif
 
+#if defined(MODELBLASTER_PRESPIN_CYCLES) && defined(__riscv)
+    /* Diagnostic: burn N core cycles before the inference so every dispatch
+     * starts at a shifted mcycle (separates a cycle-count-triggered board fault
+     * from one tied to a kernel or an address). Off unless defined. */
+    {
+        unsigned long c0, c1;
+        __asm__ volatile("rdcycle %0" : "=r"(c0));
+        do { __asm__ volatile("rdcycle %0" : "=r"(c1)); }
+        while (c1 - c0 < (unsigned long)(MODELBLASTER_PRESPIN_CYCLES));
+        printf("MB_PRESPIN %lu -> %lu\n", c0, c1);
+    }
+#endif
     model_run_test(model_output, NULL);
 
 #if defined(MB_TACIT_HW)

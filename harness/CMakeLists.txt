@@ -127,6 +127,18 @@ if(MB_CONV_PIN)
     message(STATUS "modelblaster harness: conv0 I-cache PIN active, offset=${MB_CONV_PIN_OFFSET}")
 endif()
 
+# Opt-in: one flushed "MBP <dispatch> <start> <end>" line per dispatch (model.c's
+# MB_PROGRESS_HOOK), to locate where a board run stalls. Pass -DMODELBLASTER_PROGRESS=1
+# (examples/_run_lib.sh: MB_PROGRESS=1).
+if(MODELBLASTER_PROGRESS)
+    target_compile_definitions(app PRIVATE MODELBLASTER_PROGRESS=1)
+    message(STATUS "modelblaster harness: per-dispatch progress lines enabled")
+endif()
+
+if(DEFINED MODELBLASTER_PRESPIN_CYCLES)
+    target_compile_definitions(app PRIVATE MODELBLASTER_PRESPIN_CYCLES=${MODELBLASTER_PRESPIN_CYCLES})
+endif()
+
 # Opt-in: TACIT / L-Trace of just the model inference (brackets run_model with
 # the encoder start/stop). Pass -DMB_TACIT_TRACE_MODEL=1 and run on the
 # TACIT-enabled spike with `--trace=l`. See samples/tacit/TACIT_TRACING.md.

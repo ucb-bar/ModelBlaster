@@ -331,6 +331,11 @@ fi
 if [[ -n "${MAX_ACCURACY_CLASS:-}" ]]; then
     GEN_KERNELS_ARGS+=(--max-accuracy-class "${MAX_ACCURACY_CLASS}")
 fi
+# KEEP_REFERENCE_OPS=op1,op2: ship the scalar reference for these op kinds even
+# where a curated kernel exists (bisecting a board fault to one kernel).
+if [[ -n "${KEEP_REFERENCE_OPS:-}" ]]; then
+    GEN_KERNELS_ARGS+=(--keep-reference-ops "${KEEP_REFERENCE_OPS}")
+fi
 if [[ "${OPTIMIZE}" == "1" ]]; then
     GEN_KERNELS_ARGS+=(
         --optimize
@@ -439,6 +444,12 @@ WEST_CMAKE_ARGS=(
 if [[ -n "${KERNEL_CFLAGS}" ]]; then
     WEST_CMAKE_ARGS+=(-DMODELBLASTER_KERNEL_CFLAGS="${KERNEL_CFLAGS}")
 fi
+if [[ "${MB_PROGRESS:-0}" == "1" ]]; then
+    WEST_CMAKE_ARGS+=(-DMODELBLASTER_PROGRESS=1)
+fi
+if [[ -n "${MB_PRESPIN_CYCLES:-}" ]]; then
+    WEST_CMAKE_ARGS+=(-DMODELBLASTER_PRESPIN_CYCLES="${MB_PRESPIN_CYCLES}")
+fi
 WEST_BUILD_EXTRA=()
 # Auto-size the Zephyr ram0 region from the actual baked-io footprint so the
 # default (256 MB target) sizing runs on-target without anyone remembering a
@@ -484,6 +495,19 @@ if [[ "${RUNNER}" == "firesim" ]]; then
     WEST_BUILD_EXTRA+=(
         -DEXTRA_CONF_FILE="${FS_CONF}"
     )
+    # fp16 on a FireSim SoC: keep Zfh/Zvfh on the KERNEL objects only. The
+    # rvv_f16.conf Kconfigs (RISCV_ISA_EXT_ZFH/ZVFH) widen -march for EVERY
+    # translation unit (Zephyr, libc, main.c: measured 113 TUs at
+    # rv64imafdc_zicsr_zifencei_zfh_zvfh, the last without `v`), so half-precision
+    # instructions land in code that may run on a hart without Zfh (octo_port
+    # NOTES section 16: the quad-hetero bitstream's boot hart). kernels.c already
+    # gets -march=rv64gcv_zfh_zvfh from the backend's kernel_cflags; everything
+    # else handles _Float16 in software. MB_F16_GLOBAL_MARCH=1 restores the old
+    # global march.
+    if [[ "${GEN_TARGET}" == *_f16 && "${MB_F16_GLOBAL_MARCH:-0}" != "1" ]]; then
+        WEST_BUILD_EXTRA+=(-DCONFIG_RISCV_ISA_EXT_ZFH=n -DCONFIG_RISCV_ISA_EXT_ZVFH=n)
+        echo "[fp16] FireSim build: Zfh/Zvfh confined to kernels.c (MB_F16_GLOBAL_MARCH=0)" >&2
+    fi
 elif [[ "${RUNNER}" == "spike" && "${ET_SMP:-0}" != "1" ]]; then
     # Default spike to a 1-core, 1-thread INLINE pthreadpool (+ unbuffered HTIF for
     # live markers). The harness prj.conf is MP_MAX_NUM_CPUS=4, which on spike is
