@@ -51,7 +51,7 @@ NOKERNEL = ("view",)
 CASTS = ("cast_f32_to_f16", "cast_f16_to_f32")
 WKEYS = ("weight", "bias", "gamma_key", "beta_key")
 # inputs that are not float activations of the op (left alone): gather indices
-NONFLOAT_INPUTS = {"index_select": (1,)}
+NONFLOAT_INPUTS = {"index_select": (1,), "gather": (1,)}
 LIMIT = 65504.0 / 2
 
 
@@ -98,9 +98,11 @@ def int8(fused_dir: str, out: str, calib: list[str], policy: dict) -> dict:
 
 def lower_cnn(fp32_dir: str, out: str) -> dict:
     """Classic-extract CNN IR (YOLOv8: conv2d + batchnorm2d + silu, chunk2_c1, cat{2,3,4}_c1, maxpool2d,
-    upsample_nearest) -> the runtime's kinds: inference BN folded into the conv before it (W' = W * scale[oc],
-    b' = b * scale + shift, in float64, stored fp32), chunk2_c1 -> two views, channel cats (N = 1) -> catn,
-    upsample_nearest with its output size. Like `fused`, the IR's golden is its own fp32 walk."""
+    upsample_nearest; ViNT's EfficientNet: conv2d_grouped + batchnorm2d, adaptive_avg_pool2d) -> the runtime's
+    kinds: inference BN folded into the conv before it (W' = W * scale[oc], b' = b * scale + shift, in float64,
+    stored fp32), grouped convs with G = 1 -> conv2d, chunk2_c1 -> two views, channel cats (N = 1) -> catn,
+    upsample_nearest with its output size, global average pools -> mean_dim. Like `fused`, the IR's golden is
+    its own fp32 walk; a graph with bmm etc. then goes through `fused` for the transformer fusions."""
     ir = load_ir(fp32_dir)
     g = copy.deepcopy(ir.graph)
     W = dict(ir.weights)
@@ -115,8 +117,10 @@ def lower_cnn(fp32_dir: str, out: str) -> dict:
         op = copy.deepcopy(op)
         k, sh = op["op"], op.get("shape", {})
         nxt = g["ops"][i + 1] if i + 1 < len(g["ops"]) else None
-        if (k == "conv2d" and nxt is not None and nxt["op"] == "batchnorm2d" and nxt["inputs"] == op["outputs"]
-                and readers.get(op["outputs"][0], 0) == 1):
+        if k == "conv2d_grouped" and sh.get("G", 1) == 1:      # ViNT's EfficientNet: plain convs
+            op["op"] = k = "conv2d"
+        if (k in ("conv2d", "conv2d_grouped") and nxt is not None and nxt["op"] == "batchnorm2d"
+                and nxt["inputs"] == op["outputs"] and readers.get(op["outputs"][0], 0) == 1):
             sc = np.asarray(W[nxt["weight"]], np.float64).reshape(-1)
             sf = np.asarray(W[nxt["bias"]], np.float64).reshape(-1)
             wt = np.asarray(W[op["weight"]], np.float64)
@@ -144,7 +148,19 @@ def lower_cnn(fp32_dir: str, out: str) -> dict:
             op.update(op="catn", shape=nsh)
         elif k == "upsample_nearest":
             op["shape"] = dict(sh, OH=sh["IH"] * sh["scale"], OW=sh["IW"] * sh["scale"])
+        elif k == "adaptive_avg_pool2d":                       # global average pool (to 1 x 1) -> mean_dim
+            assert int(np.prod(g["tensors"][op["outputs"][0]]["shape"])) == sh["N"] * sh["C"], op["name"]
+            op.update(op="mean_dim", shape={"outer": sh["N"] * sh["C"], "R": sh["IH"] * sh["IW"], "inner": 1})
         ops.append(op)
+    # unique op names: pipeline/layout_fold.py removes folded ops by name, and ViNT's decomposed
+    # nn.MultiheadAttention gives its linear, views, scale and softmax one shared name (the fold then drops the
+    # in-projection linear too)
+    seen: dict[str, int] = {}
+    for o in ops:
+        n = seen.get(o["name"], 0)
+        seen[o["name"]] = n + 1
+        if n:
+            o["name"] = f"{o['name']}__{n}"
     g["ops"] = ops
     used = {o.get(r) for o in ops for r in WKEYS} | {m.get("const") for m in g["tensors"].values()}
     W = {k: v for k, v in W.items() if k in used}

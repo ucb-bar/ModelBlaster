@@ -32,7 +32,7 @@ KINDS = ["view", "strided_copy", "catn", "ewise1", "ewise2", "mul_scalar", "add"
          "quantize_rows_s8", "linear_dq_s8", "linear3_dq_s8", "linear_dq_add_s8", "gelu", "ewise_scalar",
          "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
          "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
-         "cast", "maxpool2d", "upsample_nearest"]
+         "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce"]
 KID = {k: i for i, k in enumerate(KINDS)}
 NIN, NOUT, NW, NIP, NFP = 8, 4, 6, 40, 4
 OPW = 3 + NIN + NOUT + NW + NIP + NFP
@@ -188,9 +188,9 @@ def pack(ir_dir: str, out: str) -> dict:
             keys = ["N", "IC", "IH", "IW", "OC", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW", "G"]
             ip[:16] = [sh.get(x, 1 if x in ("DH", "DW", "N", "G") else 0) for x in keys]
             w[0], w[1] = wofs(op["weight"]), wofs(op.get("bias"))
-        elif k == "conv2d":
-            keys = ["N", "IC", "IH", "IW", "OC", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW"]
-            ip[:15] = [sh.get(x, 1 if x in ("DH", "DW", "N") else 0) for x in keys]
+        elif k in ("conv2d", "conv2d_grouped"):
+            keys = ["N", "IC", "IH", "IW", "OC", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW", "G"]
+            ip[:16] = [sh.get(x, 1 if x in ("DH", "DW", "N", "G") else 0) for x in keys]
             w[0], w[1] = wofs(op["weight"]), wofs(op.get("bias"))
         elif k == "index_select":
             ip[:4] = [sh["outer"], sh["A"], sh["J"], sh["inner"]]
@@ -216,6 +216,18 @@ def pack(ir_dir: str, out: str) -> dict:
             fp[0] = op["scale"]
         elif k in ("softmax_dim", "mean_dim", "sum_dim"):
             ip[:3] = [sh["outer"], sh.get("R", sh.get("reduce")), sh["inner"]]
+        elif k == "gather":
+            ip[0] = nel(op["outputs"][0])
+            it = op["inputs"][1]
+            if T[it].get("const") and trec[tid[it]][0] != 2:     # float-valued indices -> int32 (-1: zero)
+                arr = W[T[it]["const"]].astype(np.int64).astype(np.int32)
+                trec[tid[it]] = [2, 1, arr.size, cblob.add(arr), 0]
+        elif k == "cumsum":
+            ip[:3] = [sh["outer"], sh["axis"], sh["inner"]]
+        elif k == "strided_scatter":
+            ip[:14] = [sh["off"]] + [sh[f"d{i}"] for i in range(6)] + [sh[f"s{i}"] for i in range(6)] + [sh["n"]]
+        elif k == "reduce":
+            ip[:4] = [sh["outer"], sh["R"], sh["inner"], op["opc"]]
         elif k == "cast":
             ip[0] = nel(op["outputs"][0])
             assert nel(op["inputs"][0]) == ip[0], op["name"]

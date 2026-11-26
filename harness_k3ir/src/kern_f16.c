@@ -77,10 +77,13 @@ static void par(int64_t n, int64_t work, k3_range_fn fn, void *ctx)
     k3_parallel(n, grain < 1 ? 1 : grain, fn, ctx);
 }
 
-static int cfg(void)
+/* register blocking for a GEMM with M rows: forced by --hg-cfg, else 4 rows x e32m4 except on the X100 (vlenb 32)
+ * for M <= 64, where the 4-row panel [K][32] fp16 outgrows L1 for the few row groups that reuse it (SmolVLA
+ * step, M = 50: 57 ms with 8 x m2 vs 71 ms with 4 x m4 on 8 X100) */
+static int cfg_m(int64_t M)
 {
     if (k3_hg_cfg) return k3_hg_cfg;
-    return 2;
+    return (__riscv_vlenb() == 32 && M <= 64) ? 1 : 2;
 }
 
 /* ======================================================================== GEMM
@@ -208,25 +211,29 @@ static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
     }
 }
 
-static inline int hg_rows(void) { return cfg() == 2 ? 4 : 8; }
-static inline int hg_nb(void) { return cfg() == 2 ? (int)__riscv_vsetvlmax_e32m4() : (int)__riscv_vsetvlmax_e32m2(); }
+static inline int hg_rows(int c) { return c == 2 ? 4 : 8; }
+static inline int hg_nb(int c) { return c == 2 ? (int)__riscv_vsetvlmax_e32m4() : (int)__riscv_vsetvlmax_e32m2(); }
 
-static void hgemm(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1, int K,
-                  int N, const h16 *bias, int bias_first, int out16)
+static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                    int K, int N, const h16 *bias, int bias_first, int out16)
 {
-    if (cfg() == 2) hgemm_m4(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
+    if (c == 2) hgemm_m4(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
     else hgemm_m2(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
 }
+/* both blockings give the same bytes (same k order): the choice is speed only */
+#define hgemm(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bf, o16) \
+    hgemm_c(cfg_m((m1) - (m0)), A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bf, o16)
 
 /* ---- linear: W [N, K] packed at load into [n-block][K][NB] (NB = the GEMM's vector length) */
-typedef struct { h16 *wt; h16 *bias; int NB, nblk, N, K; } hlin_w;
+typedef struct { h16 *wt; h16 *bias; int NB, nblk, N, K, cfg; } hlin_w;
 
 static int hlinear_prepare(k3_op *op)
 {
     const int K = (int)P(1), N = (int)P(2);
     if (!((P(K3_IP_WF16) & 1)) || (op->wp[1] && !((P(K3_IP_WF16) >> 1) & 1))) return 0;
     hlin_w *w = calloc(1, sizeof(hlin_w));
-    w->NB = hg_nb();
+    w->cfg = cfg_m(P(0));
+    w->NB = hg_nb(w->cfg);
     w->N = N;
     w->K = K;
     w->nblk = (N + w->NB - 1) / w->NB;
@@ -264,14 +271,14 @@ static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
         const int n0 = nb * w->NB, nn = N - n0 < w->NB ? N - n0 : w->NB;
         const h16 *bt = w->wt + (size_t)nb * K * w->NB;
         if (m0 >= m1) continue;
-        hgemm(x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+        hgemm_c(w->cfg, x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
     }
 }
 
 static void hlinear_run(k3_graph *g, k3_op *op)
 {
     hlin_w *w = op->prep.wpack;
-    const int M = (int)P(0), nw = k3_pool_size(), R = hg_rows();
+    const int M = (int)P(0), nw = k3_pool_size(), R = hg_rows(w->cfg);
     hlin_ctx c = {g, op, M, 1};
     while (c.mgroups < (M + R - 1) / R && w->nblk * c.mgroups < 3 * nw) c.mgroups++;
     c.mper = ((M + c.mgroups - 1) / c.mgroups + R - 1) / R * R;
@@ -349,7 +356,7 @@ static void hbmm_run(k3_graph *g, k3_op *op)
 {
     const int64_t *p = op->ip;
     const int64_t nb = p[0] * p[1], M = p[2], K = p[3], N = p[4];
-    const int nw = k3_pool_size(), R = hg_rows();
+    const int nw = k3_pool_size(), R = hg_rows(cfg_m(M));
     hbmm_ctx c = {g, op, (int)M, 1, NULL};
     if (p[14] != 1) {
         c.bt = shared_scratch(2, sizeof(h16) * (size_t)(nb * K * N));
@@ -382,10 +389,14 @@ static int hconv_prepare(k3_op *op)
     return 1;
 }
 
+/* units: (pixel chunk of CR, output-channel block of OCb): late layers (10 x 10 pixels) have few pixel chunks,
+ * so the output channels are split too (each unit re-does its chunk's im2col, which is ~1/OCb of its GEMM) */
+typedef struct { k3_graph *g; k3_op *op; int noc, ocb; } hconv_ctx;
+
 static void hconv_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     (void)wid;
-    opctx *c = vc;
+    hconv_ctx *c = vc;
     k3_graph *g = c->g;
     k3_op *op = c->op;
     hconv_w *w = op->prep.wpack;
@@ -393,44 +404,60 @@ static void hconv_range(void *vc, int64_t u0, int64_t u1, int wid)
               KW = (int)P(8), SH = (int)P(9), SW = (int)P(10), PH = (int)P(11), PW = (int)P(12), DH = (int)P(13),
               DW = (int)P(14);
     const int OHW = (int)(P(5) * P(6)), KK = w->KK;
-    const h16 *x = IN(0);
+    const h16 *x = IN(0), *bias = op->wp[1];
     h16 *y = OUT(0);
     h16 *col = scratch(1, sizeof(h16) * (size_t)CR * KK);
-    float *tmp = scratch(2, sizeof(float) * (size_t)CR * OC);
+    float *tmp = scratch(2, sizeof(float) * (size_t)CR * c->ocb);
+    int last = -1;
     for (int64_t u = u0; u < u1; u++) {
-        const int r0 = (int)u * CR, r1 = r0 + CR < OHW ? r0 + CR : OHW, nr = r1 - r0;
-        for (int r = r0; r < r1; r++) {
-            const int oh = r / OW, ow = r % OW;
-            h16 *d = col + (size_t)(r - r0) * KK;
-            for (int ic = 0; ic < IC; ic++)
-                for (int kh = 0; kh < KH; kh++) {
-                    const int ih = oh * SH - PH + kh * DH;
-                    const h16 *xr = x + ((size_t)ic * IH + ih) * IW;
-                    if (ih < 0 || ih >= IH) {
-                        for (int kw = 0; kw < KW; kw++) *d++ = (h16)0;
-                        continue;
+        const int pc = (int)(u / c->noc), q = (int)(u % c->noc);
+        const int r0 = pc * CR, r1 = r0 + CR < OHW ? r0 + CR : OHW, nr = r1 - r0;
+        const int oc0 = q * c->ocb, oc1 = oc0 + c->ocb < OC ? oc0 + c->ocb : OC, noc = oc1 - oc0;
+        if (pc != last) {
+            for (int r = r0; r < r1; r++) {
+                const int oh = r / OW, ow = r % OW;
+                h16 *d = col + (size_t)(r - r0) * KK;
+                for (int ic = 0; ic < IC; ic++)
+                    for (int kh = 0; kh < KH; kh++) {
+                        const int ih = oh * SH - PH + kh * DH;
+                        const h16 *xr = x + ((size_t)ic * IH + ih) * IW;
+                        if (ih < 0 || ih >= IH) {
+                            for (int kw = 0; kw < KW; kw++) *d++ = (h16)0;
+                            continue;
+                        }
+                        for (int kw = 0; kw < KW; kw++) {
+                            const int iw = ow * SW - PW + kw * DW;
+                            *d++ = (iw >= 0 && iw < IW) ? xr[iw] : (h16)0;
+                        }
                     }
-                    for (int kw = 0; kw < KW; kw++) {
-                        const int iw = ow * SW - PW + kw * DW;
-                        *d++ = (iw >= 0 && iw < IW) ? xr[iw] : (h16)0;
-                    }
-                }
+            }
+            last = pc;
         }
-        hgemm(col, KK, w->wt, OC, tmp, OC, 0, nr, KK, OC, op->wp[1], 0, 0);
-        for (int oc = 0; oc < OC; oc++) {
-            h16 *yo = y + (size_t)oc * OHW + r0;
+        hgemm(col, KK, w->wt + oc0, OC, tmp, noc, 0, nr, KK, noc, bias ? bias + oc0 : NULL, 0, 0);
+        for (int oc = 0; oc < noc; oc++) {
+            h16 *yo = y + (size_t)(oc0 + oc) * OHW + r0;
             const float *t = tmp + oc;
-            for (int r = 0; r < nr; r++) yo[r] = (h16)t[(size_t)r * OC];
+            for (int r = 0; r < nr; r++) yo[r] = (h16)t[(size_t)r * noc];
         }
     }
 }
 
 static void hconv_run(k3_graph *g, k3_op *op)
 {
-    opctx c = {g, op};
-    const int OHW = (int)(P(5) * P(6));
-    const int64_t nu = (OHW + CR - 1) / CR;
-    if (k3_pool_size() == 1 || nu < 2) hconv_range(&c, 0, nu, 0);
+    const int OHW = (int)(P(5) * P(6)), OC = (int)P(4), nw = k3_pool_size();
+    const int npc = (OHW + CR - 1) / CR;
+    int noc = 1;
+    if (nw > 1 && npc < 4 * nw) {
+        noc = (4 * nw + npc - 1) / npc;
+        const int mx = OC / 64 > 1 ? OC / 64 : 1;          /* blocks of >= 64 output channels */
+        if (noc > mx) noc = mx;
+    }
+    int ocb = (OC + noc - 1) / noc;
+    ocb = (ocb + 31) / 32 * 32;
+    noc = (OC + ocb - 1) / ocb;
+    hconv_ctx c = {g, op, noc, ocb};
+    const int64_t nu = (int64_t)npc * noc;
+    if (nw == 1 || nu < 2) hconv_range(&c, 0, nu, 0);
     else k3_parallel(nu, 1, hconv_range, &c);
 }
 
@@ -1020,6 +1047,46 @@ static void hmaxpool_range(void *vc, int64_t c0, int64_t c1, int wid)
     }
 }
 
+/* ---- depthwise conv2d (G = IC = OC, N = 1, no padding: ViNT pads with explicit gathers): vector over output
+ * columns, vfwmacc in the reference's kh, kw order, bias after, one rounding: byte-exact */
+static int hdw_ok(k3_op *op)
+{
+    return P(0) == 1 && P(15) == P(1) && P(4) == P(1) && P(11) == 0 && P(12) == 0 && (P(K3_IP_WF16) & 1) &&
+           (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
+}
+
+static void hdw_range(void *vc, int64_t c0, int64_t c1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t IH = P(2), IW = P(3), OH = P(5), OW = P(6), KH = P(7), KW = P(8), SH = P(9), SW = P(10),
+                  DH = P(13), DW = P(14);
+    const h16 *x = IN(0), *W = op->wp[0], *bias = op->wp[1];
+    h16 *y = OUT(0);
+    for (int64_t ch = c0; ch < c1; ch++) {
+        const h16 *wc = W + ch * KH * KW, *xc = x + ch * IH * IW;
+        const float bb = bias ? (float)bias[ch] : 0.0f;
+        for (int64_t oh = 0; oh < OH; oh++)
+            for (int64_t ow0 = 0; ow0 < OW;) {
+                size_t vl = __riscv_vsetvl_e32m4(OW - ow0);
+                vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const h16 *xr = xc + (oh * SH + kh * DH) * IW + ow0 * SW;
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        vfloat16m2_t v = SW == 1 ? __riscv_vle16_v_f16m2(xr + kw * DW, vl)
+                                                 : __riscv_vlse16_v_f16m2(xr + kw * DW, SW * 2, vl);
+                        acc = __riscv_vfwmacc_vf_f32m4(acc, wc[kh * KW + kw], v, vl);
+                    }
+                }
+                if (bias) acc = __riscv_vfadd_vf_f32m4(acc, bb, vl);
+                st16(y + (ch * OH + oh) * OW + ow0, acc, vl);
+                ow0 += (int64_t)vl;
+            }
+    }
+}
+
 /* ---- im2col [IC, IH, IW] -> [OH*OW, IC*KH*KW] of binary16 elements */
 static void him2col_range(void *vc, int64_t R0, int64_t R1, int wid)
 {
@@ -1075,7 +1142,7 @@ int k3_f16_exact_kind(int kind)
     case K_LINEAR: case K_MATMUL: case K_BMM_STRIDED: case K_CONV2D: case K_CONV_T2D: case K_ADD: case K_MUL:
     case K_RELU: case K_EWISE2: case K_MUL_SCALAR: case K_ROPE_HALF: case K_QUANTIZE_ROWS_S8: case K_LINEAR_DQ_S8:
     case K_LINEAR3_DQ_S8: case K_LINEAR_DQ_ADD_S8: case K_CAST: case K_STRIDED_COPY: case K_MAXPOOL2D:
-    case K_UPSAMPLE_NEAREST: case K_IM2COL:
+    case K_UPSAMPLE_NEAREST: case K_IM2COL: case K_CONV2D_GROUPED:
         return 1;
     default: return 0;
     }
@@ -1100,6 +1167,7 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     case K_CONV2D: return all_f16(g, op) && hconv_prepare(op);
     case K_CONV_T2D: return all_f16(g, op) && hconvt_prepare(op);
     case K_SDPA: return all_f16(g, op);
+    case K_CONV2D_GROUPED: return all_f16(g, op) && hdw_ok(op);
     case K_SOFTMAX: case K_ROPE_HALF: case K_SILU_MUL: case K_GELU_EXACT: case K_GELU: case K_ADD: case K_MUL:
     case K_MUL_SCALAR: case K_SILU: case K_TANH: case K_SOFTPLUS: case K_RELU: case K_SIGMOID: case K_STRIDED_COPY:
     case K_MAXPOOL2D: case K_UPSAMPLE_NEAREST: case K_IM2COL:
@@ -1154,6 +1222,7 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     case K_MAXPOOL2D: par(P(0) * P(1), P(0) * P(1) * P(4) * P(5) * P(6) * P(7), hmaxpool_range, &c); break;
     case K_UPSAMPLE_NEAREST: par(P(0), P(0) * P(3) * P(4), hups_range, &c); break;
     case K_IM2COL: par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), him2col_range, &c); break;
+    case K_CONV2D_GROUPED: par(P(1), P(1) * P(5) * P(6) * P(7) * P(8), hdw_range, &c); break;
     default: k3_ref_run(g, op);
     }
 }
