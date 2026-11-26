@@ -29,7 +29,8 @@ const char *k3_kind_names[K_NKINDS] = {
     "view", "strided_copy", "catn", "ewise1", "ewise2", "mul_scalar", "add", "softmax", "layer_norm",
     "rms_norm", "rope_half", "silu_mul", "gelu_exact", "linear", "bmm_strided", "conv2d", "index_select",
     "quantize_rows_s8", "linear_dq_s8", "linear3_dq_s8", "linear_dq_add_s8", "gelu", "ewise_scalar",
-    "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim"};
+    "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
+    "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col"};
 
 int k3_backend = BK_REF;
 int k3_opt_mask = -1;
@@ -665,6 +666,62 @@ static int cmd_bench(int argc, char **argv)
     return 0;
 }
 
+/* DDPM loop for the diffusion student: x <- step(eps(x, temb[t], cond), t, x) for the host-given
+ * schedule. ddpm.bin per window: cond [Tc*Dc], x_init [n], noise [steps][n]; sched.bin: steps x
+ * [temb row index, sqrt(1-a_t), sqrt(a_t), c_x0, c_x, sigma] (float64, the python floats of policies.DDPM),
+ * temb.bin: rows of the timestep sinusoid. Same fp32 arithmetic order as policies.DDPM.step. */
+static int cmd_ddpm(int argc, char **argv)
+{
+    k3_graph G = {0};
+    load_graph(&G, argv[2], argv[3], argv[4]);
+    int64_t nb, sb, tb;
+    uint8_t *win = read_file(argval(argc, argv, "--win", NULL), &nb);
+    double *sch = read_file(argval(argc, argv, "--sched", NULL), &sb);
+    float *temb = read_file(argval(argc, argv, "--temb", NULL), &tb);
+    setup(argc, argv);
+    prepare(&G);
+    const int steps = (int)(sb / (6 * 8)), iters = atoi(argval(argc, argv, "--iters", "1"));
+    const int ix = G.inputs[0], it_ = G.inputs[1], ic = G.inputs[2];
+    const size_t n = (size_t)G.t[ix].nelem, nc = (size_t)G.t[ic].nelem, ne = (size_t)G.t[it_].nelem;
+    const size_t rec = (nc + n + (size_t)steps * n) * 4;
+    const int nw = (int)(nb / rec);
+    float *x = malloc(n * 4), *out = malloc(n * 4 * (size_t)nw);
+    uint64_t *ts = calloc((size_t)nw * iters * steps + 1, 8), *ta = calloc((size_t)nw * iters + 1, 8);
+    int nts = 0, nta = 0;
+    for (int w = 0; w < nw; w++) {
+        const float *r = (const float *)(win + (size_t)w * rec);
+        for (int it = 0; it < iters; it++) {
+            uint64_t a0 = k3_now_ns();
+            memcpy(G.t[ic].data, r, nc * 4);
+            memcpy(x, r + nc, n * 4);
+            for (int s = 0; s < steps; s++) {
+                const double *c = sch + s * 6;
+                uint64_t s0 = k3_now_ns();
+                memcpy(G.t[ix].data, x, n * 4);
+                memcpy(G.t[it_].data, temb + (size_t)c[0] * ne, ne * 4);
+                run_graph(&G);
+                ts[nts++] = k3_now_ns() - s0;
+                const float *eps = G.t[G.outputs[0]].data, *nz = r + nc + n + (size_t)s * n;
+                for (size_t i = 0; i < n; i++) {
+                    float x0 = (x[i] - (float)c[1] * eps[i]) / (float)c[2];
+                    x0 = x0 < -1.0f ? -1.0f : (x0 > 1.0f ? 1.0f : x0);
+                    float m = (float)c[3] * x0 + (float)c[4] * x[i];
+                    if (c[5] > 0) m = m + (float)c[5] * nz[i];
+                    x[i] = m;
+                }
+            }
+            ta[nta++] = k3_now_ns() - a0;
+        }
+        memcpy(out + (size_t)w * n, x, n * 4);
+    }
+    const double mstep = median(ts, nts) / 1e6, mact = median(ta, nta) / 1e6;
+    printf("RESULT ddpm windows=%d steps=%d iters=%d step_ms=%.3f action_ms=%.3f\n", nw, steps, iters, mstep, mact);
+    const char *outp = argval(argc, argv, "--out", NULL);
+    if (outp) write_file(outp, out, n * 4 * (size_t)nw);
+    k3_pool_stop();
+    return 0;
+}
+
 static int dispatch(int argc, char **argv) __attribute__((noinline));
 static int dispatch(int argc, char **argv)
 {
@@ -672,6 +729,7 @@ static int dispatch(int argc, char **argv)
     if (!strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (!strcmp(argv[1], "chunk")) return cmd_chunk(argc, argv);
     if (!strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
+    if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
     fprintf(stderr, "k3ir: unknown command %s\n", argv[1]);
     return 2;
 }

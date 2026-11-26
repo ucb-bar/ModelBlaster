@@ -695,55 +695,184 @@ static int conv_prepare(k3_op *op)
     return P(0) == 1;
 }
 
-typedef struct { k3_graph *g; k3_op *op; float *col, *tmp; } conv_ctx;
+typedef struct { k3_graph *g; k3_op *op; } conv_ctx;
 
-static void conv_col_range(void *vc, int64_t r0, int64_t r1, int wid)
-{
-    (void)wid;
-    conv_ctx *c = vc;
-    k3_graph *g = c->g;
-    k3_op *op = c->op;
-    const int IC = (int)P(1), IH = (int)P(2), IW = (int)P(3), OW = (int)P(6), KH = (int)P(7), KW = (int)P(8),
-              SH = (int)P(9), SW = (int)P(10), PH = (int)P(11), PW = (int)P(12), DH = (int)P(13), DW = (int)P(14);
-    const float *x = IN(0);
-    const int KK = IC * KH * KW;
-    for (int64_t r = r0; r < r1; r++) {
-        const int oh = (int)(r / OW), ow = (int)(r % OW);
-        float *d = c->col + (size_t)r * KK;
-        for (int ic = 0; ic < IC; ic++)
-            for (int kh = 0; kh < KH; kh++) {
-                const int ih = oh * SH - PH + kh * DH;
-                for (int kw = 0; kw < KW; kw++) {
-                    const int iw = ow * SW - PW + kw * DW;
-                    *d++ = (ih >= 0 && ih < IH && iw >= 0 && iw < IW) ? x[((size_t)ic * IH + ih) * IW + iw] : 0.0f;
-                }
-            }
-    }
-}
-
-static void conv_gemm_range(void *vc, int64_t m0, int64_t m1, int wid)
+/* units of CR output pixels: im2col chunk + GEMM + NCHW store, all in per-thread scratch */
+#define CR 64
+static void conv_unit_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     (void)wid;
     conv_ctx *c = vc;
     k3_graph *g = c->g;
     k3_op *op = c->op;
     conv_w *w = op->prep.wpack;
-    const int OC = (int)P(4), OHW = (int)(P(5) * P(6));
-    const int r0 = (int)m0 * 4, r1 = (int)m1 * 4 < OHW ? (int)m1 * 4 : OHW;      /* units of 4 rows */
-    sgemm_rows(c->col, w->KK, w->wt, OC, c->tmp, OC, r0, r1, w->KK, OC, op->wp[1], 0);
+    const int IC = (int)P(1), IH = (int)P(2), IW = (int)P(3), OC = (int)P(4), OW = (int)P(6), KH = (int)P(7),
+              KW = (int)P(8), SH = (int)P(9), SW = (int)P(10), PH = (int)P(11), PW = (int)P(12), DH = (int)P(13),
+              DW = (int)P(14);
+    const int OHW = (int)(P(5) * P(6)), KK = w->KK;
+    const float *x = IN(0);
+    float *y = OUT(0);
+    float *col = scratch(1, sizeof(float) * (size_t)CR * KK), *tmp = scratch(2, sizeof(float) * (size_t)CR * OC);
+    for (int64_t u = u0; u < u1; u++) {
+        const int r0 = (int)u * CR, r1 = r0 + CR < OHW ? r0 + CR : OHW, nr = r1 - r0;
+        for (int r = r0; r < r1; r++) {
+            const int oh = r / OW, ow = r % OW;
+            float *d = col + (size_t)(r - r0) * KK;
+            for (int ic = 0; ic < IC; ic++)
+                for (int kh = 0; kh < KH; kh++) {
+                    const int ih = oh * SH - PH + kh * DH;
+                    const float *xr = x + ((size_t)ic * IH + ih) * IW;
+                    for (int kw = 0; kw < KW; kw++) {
+                        const int iw = ow * SW - PW + kw * DW;
+                        *d++ = (ih >= 0 && ih < IH && iw >= 0 && iw < IW) ? xr[iw] : 0.0f;
+                    }
+                }
+        }
+        sgemm_rows(col, KK, w->wt, OC, tmp, OC, 0, nr, KK, OC, op->wp[1], 0);
+        for (int oc = 0; oc < OC; oc++) {
+            float *yo = y + (size_t)oc * OHW + r0;
+            for (int r = 0; r < nr; r++) yo[r] = tmp[(size_t)r * OC + oc];
+        }
+    }
 }
 
 static void conv_run(k3_graph *g, k3_op *op)
 {
-    conv_w *w = op->prep.wpack;
-    const int OC = (int)P(4), OHW = (int)(P(5) * P(6));
-    conv_ctx c = {g, op, shared_scratch(2, sizeof(float) * (size_t)OHW * w->KK),
-                  shared_scratch(3, sizeof(float) * (size_t)OHW * OC)};
-    k3_parallel(OHW, 16, conv_col_range, &c);
-    k3_parallel((OHW + 3) / 4, 1, conv_gemm_range, &c);   /* units of 4 rows */
-    float *y = OUT(0);
-    for (int r = 0; r < OHW; r++)                          /* [OHW][OC] -> NCHW */
-        for (int oc = 0; oc < OC; oc++) y[(size_t)oc * OHW + r] = c.tmp[(size_t)r * OC + oc];
+    conv_ctx c = {g, op};
+    const int OHW = (int)(P(5) * P(6));
+    const int64_t nu = (OHW + CR - 1) / CR;
+    if (k3_pool_size() == 1 || nu < 2) conv_unit_range(&c, 0, nu, 0);
+    else k3_parallel(nu, 1, conv_unit_range, &c);
+}
+
+/* conv_transpose2d with kernel == stride, no padding / dilation / groups: one GEMM [IH*IW, IC] x
+ * [IC, OC*KH*KW] (the weight as stored), then a scatter of each pixel's OC x KH x KW block */
+typedef struct { k3_graph *g; k3_op *op; float *xt; } ct_ctx;
+
+static int convt_ok(k3_op *op)
+{
+    return P(0) == 1 && P(7) == P(9) && P(8) == P(10) && P(11) == 0 && P(12) == 0 && P(13) == 1 && P(14) == 1 &&
+           P(15) == 1 && P(5) == P(2) * P(9) && P(6) == P(3) * P(10);
+}
+
+static void convt_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    ct_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int IC = (int)P(1), IH = (int)P(2), IW = (int)P(3), OC = (int)P(4), OW = (int)P(6), KH = (int)P(7),
+              KW = (int)P(8);
+    const int NO = OC * KH * KW, OHW = (int)(P(5) * P(6));
+    const float *b = op->wp[1];
+    float *y = OUT(0), *tmp = scratch(2, sizeof(float) * 16 * (size_t)NO);
+    for (int64_t u = u0; u < u1; u++) {
+        const int p0 = (int)u * 16, p1 = p0 + 16 < IH * IW ? p0 + 16 : IH * IW;
+        sgemm_rows(c->xt + (size_t)p0 * IC, IC, op->wp[0], NO, tmp, NO, 0, p1 - p0, IC, NO, NULL, 0);
+        for (int p = p0; p < p1; p++) {
+            const int ih = p / IW, iw = p % IW;
+            const float *t = tmp + (size_t)(p - p0) * NO;
+            for (int oc = 0; oc < OC; oc++)
+                for (int kh = 0; kh < KH; kh++)
+                    for (int kw = 0; kw < KW; kw++)
+                        y[(size_t)oc * OHW + (size_t)(ih * KH + kh) * OW + iw * KW + kw] =
+                            t[(oc * KH + kh) * KW + kw] + (b ? b[oc] : 0.0f);
+        }
+    }
+}
+
+static void convt_run(k3_graph *g, k3_op *op)
+{
+    const int IC = (int)P(1), HW = (int)(P(2) * P(3));
+    const float *x = IN(0);
+    ct_ctx c = {g, op, shared_scratch(2, sizeof(float) * (size_t)HW * IC)};
+    for (int ic = 0; ic < IC; ic++)
+        for (int p = 0; p < HW; p++) c.xt[(size_t)p * IC + ic] = x[(size_t)ic * HW + p];
+    k3_parallel((HW + 15) / 16, 1, convt_range, &c);
+}
+
+static void im2col_range(void *vc, int64_t R0, int64_t R1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    {                 /* [IC, IH, IW] -> [OH*OW, IC*KH*KW] */
+        const int64_t IC = P(0), IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
+                      PH = P(9), PW = P(10), DH = P(11), DW = P(12), KK = IC * KH * KW;
+        const float *x = IN(0);
+        float *y = OUT(0);
+        for (int64_t r = R0; r < R1; r++) {
+            const int64_t oh = r / OW, ow = r % OW;
+            float *d = y + r * KK;
+            for (int64_t ic = 0; ic < IC; ic++)
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        const int64_t iw = ow * SW - PW + kw * DW;
+                        *d++ = (ih >= 0 && ih < IH && iw >= 0 && iw < IW) ? x[(ic * IH + ih) * IW + iw] : 0.0f;
+                    }
+                }
+        }
+}
+}
+
+/* matmul A [M, K] x B [K, N], row-major */
+static void matmul_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int M = (int)P(0), K = (int)P(1), N = (int)P(2);
+    const int m0 = (int)u0 * 16, m1 = (int)u1 * 16 < M ? (int)u1 * 16 : M;
+    sgemm_rows(IN(0), K, IN(1), N, OUT(0), N, m0, m1, K, N, NULL, 0);
+}
+
+static void vsoftmax_row(float *x, int n, float scale);
+
+/* sdpa [BH, S, D]: K transposed once (shared), then per (head, 32-row block): scores, softmax, P V */
+typedef struct { k3_graph *g; k3_op *op; float *kt; } sdpa_ctx;
+
+static void sdpa_tr(void *vc, int64_t b0, int64_t b1, int wid)
+{
+    (void)wid;
+    sdpa_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int S = (int)P(1), D = (int)P(2);
+    const float *k = IN(1);
+    for (int64_t b = b0; b < b1; b++)
+        for (int j = 0; j < S; j++)
+            for (int d = 0; d < D; d++) c->kt[((size_t)b * D + d) * S + j] = k[((size_t)b * S + j) * D + d];
+}
+
+static void sdpa_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    sdpa_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int S = (int)P(1), D = (int)P(2), nb = (S + 31) / 32;
+    const float *q = IN(0), *v = IN(2);
+    float *y = OUT(0), *sc = scratch(1, sizeof(float) * 32 * (size_t)S);
+    const float scale = 1.0f / sqrtf((float)D);
+    for (int64_t u = u0; u < u1; u++) {
+        const int b = (int)(u / nb), i0 = (int)(u % nb) * 32, i1 = i0 + 32 < S ? i0 + 32 : S;
+        sgemm_rows(q + (size_t)b * S * D, D, c->kt + (size_t)b * D * S, S, sc - (size_t)i0 * S, S, i0, i1, D, S, NULL, 0);
+        for (int i = i0; i < i1; i++) vsoftmax_row(sc + (size_t)(i - i0) * S, S, scale);
+        sgemm_rows(sc - (size_t)i0 * S, S, v + (size_t)b * S * D, D, y + (size_t)b * S * D, D, i0, i1, S, D, NULL, 0);
+    }
+}
+
+static void sdpa_run(k3_graph *g, k3_op *op)
+{
+    const int BH = (int)P(0), S = (int)P(1), D = (int)P(2);
+    sdpa_ctx c = {g, op, shared_scratch(2, sizeof(float) * (size_t)BH * S * D)};
+    par(BH, (int64_t)BH * S * D, sdpa_tr, &c);
+    const int64_t nu = (int64_t)BH * ((S + 31) / 32);
+    if (k3_pool_size() == 1) sdpa_range(&c, 0, nu, 0);
+    else k3_parallel(nu, 1, sdpa_range, &c);
 }
 
 /* ======================================================================== vector math */
@@ -766,6 +895,79 @@ static inline vfloat32m4_t vexp(vfloat32m4_t x, size_t vl)
     p = __riscv_vfmadd_vv_f32m4(p, r2, __riscv_vfadd_vf_f32m4(r, 1.0f, vl), vl);
     vint32m4_t e = __riscv_vsll_vx_i32m4(__riscv_vadd_vx_i32m4(n, 127, vl), 23, vl);
     return __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(e), vl);
+}
+
+/* log(x), x > 0 (Cephes logf: x = m 2^e, m in [sqrt(1/2), sqrt(2)), degree-8 polynomial) */
+static inline vfloat32m4_t vlog(vfloat32m4_t x, size_t vl)
+{
+    vint32m4_t xi = __riscv_vreinterpret_v_f32m4_i32m4(x);
+    vint32m4_t e = __riscv_vsub_vx_i32m4(__riscv_vsra_vx_i32m4(xi, 23, vl), 127, vl);
+    vfloat32m4_t m = __riscv_vreinterpret_v_i32m4_f32m4(__riscv_vor_vx_i32m4(__riscv_vand_vx_i32m4(xi, 0x007fffff, vl), 0x3f800000, vl));
+    vbool8_t big = __riscv_vmfgt_vf_f32m4_b8(m, 1.41421356f, vl);
+    m = __riscv_vfmul_vf_f32m4_mu(big, m, m, 0.5f, vl);
+    e = __riscv_vadd_vx_i32m4_mu(big, e, e, 1, vl);
+    vfloat32m4_t f = __riscv_vfsub_vf_f32m4(m, 1.0f, vl), z = __riscv_vfmul_vv_f32m4(f, f, vl);
+    vfloat32m4_t p = __riscv_vfmv_v_f_f32m4(7.0376836292e-2f, vl);
+    const float c[8] = {-1.1514610310e-1f, 1.1676998740e-1f, -1.2420140846e-1f, 1.4249322787e-1f,
+                        -1.6668057665e-1f, 2.0000714765e-1f, -2.4999993993e-1f, 3.3333331174e-1f};
+    for (int i = 0; i < 8; i++) p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(c[i], vl), vl);
+    p = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vv_f32m4(p, f, vl), z, vl);
+    vfloat32m4_t ef = __riscv_vfcvt_f_x_v_f32m4(e, vl);
+    p = __riscv_vfmacc_vf_f32m4(p, -2.12194440e-4f, ef, vl);
+    p = __riscv_vfnmsac_vf_f32m4(p, 0.5f, z, vl);
+    vfloat32m4_t r = __riscv_vfadd_vv_f32m4(f, p, vl);
+    return __riscv_vfmacc_vf_f32m4(r, 0.693359375f, ef, vl);
+}
+
+/* tanh(x) = sign(x) (1 - 2 / (exp(2|x|) + 1)) */
+static inline vfloat32m4_t vtanh(vfloat32m4_t x, size_t vl)
+{
+    vfloat32m4_t a = __riscv_vfabs_v_f32m4(x, vl);
+    vfloat32m4_t e = vexp(__riscv_vfmul_vf_f32m4(a, 2.0f, vl), vl);
+    vfloat32m4_t t = __riscv_vfrsub_vf_f32m4(__riscv_vfrdiv_vf_f32m4(__riscv_vfadd_vf_f32m4(e, 1.0f, vl), 2.0f, vl), 1.0f, vl);
+    return __riscv_vfsgnj_vv_f32m4(t, x, vl);
+}
+
+/* erf(x): Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7) */
+static inline vfloat32m4_t verf(vfloat32m4_t x, size_t vl)
+{
+    vfloat32m4_t a = __riscv_vfabs_v_f32m4(x, vl);
+    vfloat32m4_t t = __riscv_vfrdiv_vf_f32m4(__riscv_vfmacc_vf_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), 0.3275911f, a, vl), 1.0f, vl);
+    vfloat32m4_t p = __riscv_vfmv_v_f_f32m4(1.061405429f, vl);
+    const float c[4] = {-1.453152027f, 1.421413741f, -0.284496736f, 0.254829592f};
+    for (int i = 0; i < 4; i++) p = __riscv_vfmadd_vv_f32m4(p, t, __riscv_vfmv_v_f_f32m4(c[i], vl), vl);
+    p = __riscv_vfmul_vv_f32m4(p, t, vl);
+    vfloat32m4_t e = vexp(__riscv_vfneg_v_f32m4(__riscv_vfmul_vv_f32m4(a, a, vl), vl), vl);
+    vfloat32m4_t y = __riscv_vfrsub_vf_f32m4(__riscv_vfmul_vv_f32m4(p, e, vl), 1.0f, vl);
+    return __riscv_vfsgnj_vv_f32m4(y, x, vl);
+}
+
+static void vsoftmax_row(float *y, int K, float scale)
+{
+    size_t vlm = __riscv_vsetvlmax_e32m4();
+    vfloat32m4_t vm = __riscv_vfmv_v_f_f32m4(-INFINITY, vlm);
+    for (int k = 0; k < K;) {
+        size_t vl = __riscv_vsetvl_e32m4(K - k);
+        vfloat32m4_t t = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), scale, vl);
+        __riscv_vse32_v_f32m4(y + k, t, vl);
+        vm = __riscv_vfmax_vv_f32m4_tu(vm, vm, t, vl);
+        k += (int)vl;
+    }
+    const float mx = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vm, __riscv_vfmv_s_f_f32m1(-INFINITY, 1), vlm));
+    vfloat32m4_t vs = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
+    for (int k = 0; k < K;) {
+        size_t vl = __riscv_vsetvl_e32m4(K - k);
+        vfloat32m4_t e = vexp(__riscv_vfsub_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), mx, vl), vl);
+        __riscv_vse32_v_f32m4(y + k, e, vl);
+        vs = __riscv_vfadd_vv_f32m4_tu(vs, vs, e, vl);
+        k += (int)vl;
+    }
+    const float inv = 1.0f / __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vs, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+    for (int k = 0; k < K;) {
+        size_t vl = __riscv_vsetvl_e32m4(K - k);
+        __riscv_vse32_v_f32m4(y + k, __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), inv, vl), vl);
+        k += (int)vl;
+    }
 }
 
 static void softmax_range(void *vc, int64_t m0, int64_t m1, int wid)
@@ -890,6 +1092,19 @@ static void ewise_range(void *vc, int64_t i0, int64_t i1, int wid)
             r = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(x, 0.5f, vl), __riscv_vfadd_vf_f32m4(th, 1.0f, vl), vl);
             break;
         }
+        case K_GELU:
+            r = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(x, 0.5f, vl),
+                                      __riscv_vfadd_vf_f32m4(verf(__riscv_vfmul_vf_f32m4(x, 0.70710678118654752f, vl), vl), 1.0f, vl), vl);
+            break;
+        case K_TANH: r = vtanh(x, vl); break;
+        case K_RELU: r = __riscv_vfmax_vf_f32m4(x, 0.0f, vl); break;
+        case K_SIGMOID: r = __riscv_vfrdiv_vf_f32m4(__riscv_vfadd_vf_f32m4(vexp(__riscv_vfneg_v_f32m4(x, vl), vl), 1.0f, vl), 1.0f, vl); break;
+        case K_SOFTPLUS: {                                  /* log1p(exp(x)), x for x > 20 (torch threshold) */
+            vfloat32m4_t l = vlog(__riscv_vfadd_vf_f32m4(vexp(x, vl), 1.0f, vl), vl);
+            r = __riscv_vmerge_vvm_f32m4(l, x, __riscv_vmfgt_vf_f32m4_b8(x, 20.0f, vl), vl);
+            break;
+        }
+        case K_MUL: r = __riscv_vfmul_vv_f32m4(x, __riscv_vle32_v_f32m4(b + i, vl), vl); break;
         default: r = x;
         }
         __riscv_vse32_v_f32m4(y + i, r, vl);
@@ -988,7 +1203,10 @@ int k3_opt_prepare(k3_graph *g, k3_op *op)
     case K_BMM_STRIDED: return bmm_ok(op);
     case K_CONV2D: return conv_prepare(op);
     case K_SOFTMAX: case K_LAYER_NORM: case K_RMS_NORM: case K_ROPE_HALF: case K_SILU_MUL: case K_GELU_EXACT:
-    case K_ADD: case K_MUL_SCALAR: case K_STRIDED_COPY: case K_SILU: return 1;
+    case K_ADD: case K_MUL_SCALAR: case K_STRIDED_COPY: case K_SILU: case K_GELU: case K_TANH: case K_SOFTPLUS:
+    case K_MUL: case K_RELU: case K_SIGMOID: case K_MATMUL: case K_SDPA: return 1;
+    case K_CONV_T2D: return convt_ok(op);
+    case K_IM2COL: return 1;
     case K_EWISE1: return P(0) == 14;
     case K_EWISE2: return (P(0) == 0 || P(0) == 2) && op->fp[0] == 1.0 &&
                           (op->ip[7 + 5] == 0 || op->ip[7 + 5] == 1) && (op->ip[13 + 5] == 0 || op->ip[13 + 5] == 1);
@@ -1005,11 +1223,16 @@ void k3_opt_run(k3_graph *g, k3_op *op)
     case K_LINEAR: linear_run(g, op); break;
     case K_BMM_STRIDED: bmm_run(g, op); break;
     case K_CONV2D: conv_run(g, op); break;
+    case K_CONV_T2D: convt_run(g, op); break;
+    case K_SDPA: sdpa_run(g, op); break;
+    case K_IM2COL: par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), im2col_range, &c); break;
+    case K_MATMUL: par((P(0) + 15) / 16, P(0) * P(1) * P(2) / 8, matmul_range, &c); break;
     case K_SOFTMAX: par(P(0), P(0) * P(1), softmax_range, &c); break;
     case K_LAYER_NORM: case K_RMS_NORM: par(P(0), P(0) * P(1), norm_range, &c); break;
     case K_ROPE_HALF: par(P(0), P(0) * P(1) * P(2) * 2, rope_range, &c); break;
     case K_EWISE1: if (P(1) < k3_par_min) ewise_range(&c, 0, P(1), 0); else k3_parallel(P(1), 8192, ewise_range, &c); break;
-    case K_SILU_MUL: case K_GELU_EXACT: case K_ADD: case K_MUL_SCALAR: case K_SILU:
+    case K_SILU_MUL: case K_GELU_EXACT: case K_ADD: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH:
+    case K_SOFTPLUS: case K_MUL: case K_RELU: case K_SIGMOID:
         if (P(0) < k3_par_min) ewise_range(&c, 0, P(0), 0); else k3_parallel(P(0), 8192, ewise_range, &c);
         break;
     case K_EWISE2: {

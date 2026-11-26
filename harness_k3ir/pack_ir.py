@@ -30,7 +30,8 @@ MAGIC = 0x4D424B3349520001
 KINDS = ["view", "strided_copy", "catn", "ewise1", "ewise2", "mul_scalar", "add", "softmax", "layer_norm",
          "rms_norm", "rope_half", "silu_mul", "gelu_exact", "linear", "bmm_strided", "conv2d", "index_select",
          "quantize_rows_s8", "linear_dq_s8", "linear3_dq_s8", "linear_dq_add_s8", "gelu", "ewise_scalar",
-         "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim"]
+         "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
+         "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col"]
 KID = {k: i for i, k in enumerate(KINDS)}
 NIN, NOUT, NW, NIP, NFP = 8, 4, 6, 40, 4
 OPW = 3 + NIN + NOUT + NW + NIP + NFP
@@ -139,9 +140,9 @@ def pack(ir_dir: str, out: str) -> dict:
         elif k == "mul_scalar":
             ip[0] = sh["n"]
             fp[0] = op["scalar"]
-        elif k in ("add", "silu_mul", "gelu_exact", "gelu", "silu", "relu"):
+        elif k in ("add", "silu_mul", "gelu_exact", "gelu", "silu", "relu", "softplus", "tanh", "mul", "sigmoid"):
             ip[0] = sh.get("n", nel(op["outputs"][0]))
-            if k in ("add", "silu_mul"):
+            if k in ("add", "silu_mul", "mul"):
                 assert all(nel(t) == ip[0] for t in op["inputs"]), op["name"]
         elif k == "softmax":
             ip[:2] = [sh["M"], sh["K"]]
@@ -165,6 +166,14 @@ def pack(ir_dir: str, out: str) -> dict:
                     "b_sk", "b_sn", "c_off", "c_s0", "c_s1", "c_sm", "c_sn"]
             ip[:len(keys)] = [sh[x] for x in keys]
             ip[len(keys)] = nel(op["outputs"][0])
+        elif k == "im2col":
+            ip[:13] = [sh[x] for x in ("IC", "IH", "IW", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW")]
+        elif k == "sdpa":
+            ip[:3] = [sh["BH"], sh["S"], sh["D"]]
+        elif k == "conv_transpose2d":
+            keys = ["N", "IC", "IH", "IW", "OC", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW", "G"]
+            ip[:16] = [sh.get(x, 1 if x in ("DH", "DW", "N", "G") else 0) for x in keys]
+            w[0], w[1] = wofs(op["weight"]), wofs(op.get("bias"))
         elif k == "conv2d":
             keys = ["N", "IC", "IH", "IW", "OC", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW"]
             ip[:15] = [sh.get(x, 1 if x in ("DH", "DW", "N") else 0) for x in keys]

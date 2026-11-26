@@ -285,6 +285,96 @@ void k3_ref_run(k3_graph *g, k3_op *op)
         for (int64_t i = 0; i < P(0); i++) y[i] = ew1(opc, x[i], 0, 0);
         break;
     }
+    case K_SOFTPLUS: case K_TANH: {
+        const float *x = IN(0);
+        float *y = OUT(0);
+        for (int64_t i = 0; i < P(0); i++)
+            y[i] = op->kind == K_TANH ? tanhf(x[i]) : (x[i] > 20.0f ? x[i] : log1pf(expf(x[i])));
+        break;
+    }
+    case K_IM2COL: {                 /* [IC, IH, IW] -> [OH*OW, IC*KH*KW] */
+        const int64_t IC = P(0), IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
+                      PH = P(9), PW = P(10), DH = P(11), DW = P(12), KK = IC * KH * KW;
+        const float *x = IN(0);
+        float *y = OUT(0);
+        for (int64_t r = 0; r < P(3) * P(4); r++) {
+            const int64_t oh = r / OW, ow = r % OW;
+            float *d = y + r * KK;
+            for (int64_t ic = 0; ic < IC; ic++)
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        const int64_t iw = ow * SW - PW + kw * DW;
+                        *d++ = (ih >= 0 && ih < IH && iw >= 0 && iw < IW) ? x[(ic * IH + ih) * IW + iw] : 0.0f;
+                    }
+                }
+        }
+        break;
+    }
+    case K_SIGMOID: {
+        const float *x = IN(0);
+        float *y = OUT(0);
+        for (int64_t i = 0; i < P(0); i++) y[i] = 1.0f / (1.0f + expf(-x[i]));
+        break;
+    }
+    case K_SDPA: {
+        const int64_t BH = P(0), S = P(1), D = P(2);
+        const float *q = IN(0), *k = IN(1), *v = IN(2);
+        float *y = OUT(0), *sc = malloc(sizeof(float) * S);
+        const float scale = 1.0f / sqrtf((float)D);
+        for (int64_t b = 0; b < BH; b++)
+            for (int64_t i = 0; i < S; i++) {
+                const float *qi = q + (b * S + i) * D;
+                float mx = -INFINITY, sum = 0.0f;
+                for (int64_t j = 0; j < S; j++) {
+                    float a = 0.0f;
+                    for (int64_t d = 0; d < D; d++) a += qi[d] * k[(b * S + j) * D + d];
+                    sc[j] = a * scale;
+                    mx = sc[j] > mx ? sc[j] : mx;
+                }
+                for (int64_t j = 0; j < S; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
+                for (int64_t d = 0; d < D; d++) {
+                    float a = 0.0f;
+                    for (int64_t j = 0; j < S; j++) a += sc[j] * v[(b * S + j) * D + d];
+                    y[(b * S + i) * D + d] = a / sum;
+                }
+            }
+        free(sc);
+        break;
+    }
+    case K_CONV_T2D: {                 /* weight [IC, OC/G, KH, KW]; output cropped to OH x OW */
+        const int64_t N = P(0), IC = P(1), IH = P(2), IW = P(3), OC = P(4), OH = P(5), OW = P(6), KH = P(7),
+                      KW = P(8), SH = P(9), SW = P(10), PH = P(11), PW = P(12), DH = P(13), DW = P(14), G = P(15);
+        const float *x = IN(0), *w = op->wp[0], *b = op->wp[1];
+        float *y = OUT(0);
+        const int64_t icg = IC / G, ocg = OC / G;
+        for (int64_t i = 0; i < N * OC * OH * OW; i++) y[i] = b ? b[(i / (OH * OW)) % OC] : 0.0f;
+        for (int64_t n = 0; n < N; n++)
+            for (int64_t ic = 0; ic < IC; ic++)
+                for (int64_t ih = 0; ih < IH; ih++)
+                    for (int64_t iw = 0; iw < IW; iw++) {
+                        const float xv = x[((n * IC + ic) * IH + ih) * IW + iw];
+                        const int64_t g = ic / icg;
+                        for (int64_t o = 0; o < ocg; o++)
+                            for (int64_t kh = 0; kh < KH; kh++) {
+                                const int64_t oh = ih * SH - PH + kh * DH;
+                                if (oh < 0 || oh >= OH) continue;
+                                for (int64_t kw = 0; kw < KW; kw++) {
+                                    const int64_t ow = iw * SW - PW + kw * DW;
+                                    if (ow < 0 || ow >= OW) continue;
+                                    y[((n * OC + g * ocg + o) * OH + oh) * OW + ow] +=
+                                        xv * w[((ic * ocg + o) * KH + kh) * KW + kw];
+                                }
+                            }
+                    }
+        break;
+    }
+    case K_MUL: {
+        const float *a = IN(0), *b = IN(1);
+        float *y = OUT(0);
+        for (int64_t i = 0; i < P(0); i++) y[i] = a[i] * b[i];
+        break;
+    }
     case K_SOFTMAX: {
         const int64_t M = P(0), K = P(1);
         const float *x = IN(0);
