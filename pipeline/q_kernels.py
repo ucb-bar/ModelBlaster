@@ -26,6 +26,25 @@ static inline void mbq_st(void *p, long i, int b, int64_t v, int relu) {
 }
 static inline double mbq_rha(double t) { return t >= 0.0 ? floor(t + 0.5) : ceil(t - 0.5); }
 static inline int64_t mbq_rq(double t) { return (int64_t)mbq_rha(t); }
+/* Exact integer dot product of K contiguous elements; the branch on widths is hoisted out of the
+ * inner loop (integer sums: the result does not depend on loop structure). */
+static inline int64_t mbq_dot(const void *x, int xb, long xo, const void *w, int wb, long wo, int K) {
+    int64_t acc = 0;
+    if (xb == 16 && wb == 8) {
+        const int16_t *a = (const int16_t *)x + xo; const int8_t *b = (const int8_t *)w + wo;
+        for (int k = 0; k < K; k++) acc += (int32_t)a[k] * (int32_t)b[k];
+    } else if (xb == 8 && wb == 8) {
+        const int8_t *a = (const int8_t *)x + xo; const int8_t *b = (const int8_t *)w + wo;
+        for (int k = 0; k < K; k++) acc += (int32_t)a[k] * (int32_t)b[k];
+    } else if (xb == 16 && wb == 16) {
+        const int16_t *a = (const int16_t *)x + xo; const int16_t *b = (const int16_t *)w + wo;
+        for (int k = 0; k < K; k++) acc += (int64_t)a[k] * (int64_t)b[k];
+    } else {
+        const int8_t *a = (const int8_t *)x + xo; const int16_t *b = (const int16_t *)w + wo;
+        for (int k = 0; k < K; k++) acc += (int32_t)a[k] * (int32_t)b[k];
+    }
+    return acc;
+}
 #endif
 """
 
@@ -73,9 +92,7 @@ void kernel_linear_q(const void *x, int xb, const void *w, int wb, const int64_t
                      const double *mult, void *y, int yb, int M, int K, int N, int relu) {
     for (int r = 0; r < M; r++) {
         for (int n = 0; n < N; n++) {
-            int64_t acc = 0;
-            for (int k = 0; k < K; k++)
-                acc += (int64_t)mbq_ld(x, (long)r * K + k, xb) * (int64_t)mbq_ld(w, (long)n * K + k, wb);
+            int64_t acc = mbq_dot(x, xb, (long)r * K, w, wb, (long)n * K, K);
             if (bias) acc += bias[n];
             mbq_st(y, (long)r * N + n, yb, mbq_rq((double)acc * mult[n]), relu);
         }
@@ -235,19 +252,18 @@ void kernel_cat_q(const void *const *ins, const int *bits, const int *cs, const 
 #endif
 static int64_t mbq_attn_z[MBQ_ATTN_NMAX];
 static int64_t mbq_attn_p[MBQ_ATTN_NMAX];
+static int64_t mbq_attn_o[MBQ_ATTN_NMAX];
 void kernel_attn_q(const void *q, int qb, const void *k, int kb, const void *v, int vb,
                    const int8_t *mask, const double *eh, const double *el, void *y, int yb,
                    int B, int M, int N, int Dk, int Dv, double c1, double c2, double mv) {
-    if (N > MBQ_ATTN_NMAX) { for (;;) {} }   /* configuration error: never silently wrong */
+    if (N > MBQ_ATTN_NMAX || Dv > MBQ_ATTN_NMAX) { for (;;) {} }   /* configuration error: never silently wrong */
     for (int b = 0; b < B; b++)
       for (int i = 0; i < M; i++) {
         const long qo = ((long)b * M + i) * Dk;
         int64_t zmax = INT64_MIN;
         for (int j = 0; j < N; j++) {
             const long ko = ((long)b * N + j) * Dk;
-            int64_t a = 0;
-            for (int d = 0; d < Dk; d++)
-                a += (int64_t)mbq_ld(q, qo + d, qb) * (int64_t)mbq_ld(k, ko + d, kb);
+            const int64_t a = mbq_dot(q, qb, qo, k, kb, ko, Dk);
             const double t1 = (double)a * c1;
             const double t2 = (double)mask[(long)i * N + j] * c2;
             const double t3 = t1 + t2;
@@ -262,11 +278,16 @@ void kernel_attn_q(const void *q, int qb, const void *k, int kb, const void *v, 
             mbq_attn_p[j] = mbq_rq(e * 32767.0);
             P += mbq_attn_p[j];
         }
+        for (int d = 0; d < Dv; d++) mbq_attn_o[d] = 0;
+        for (int j = 0; j < N; j++) {
+            const int64_t pj = mbq_attn_p[j];
+            if (pj == 0) continue;
+            const long vo = ((long)b * N + j) * Dv;
+            if (vb == 8) { const int8_t *vp = (const int8_t *)v + vo; for (int d = 0; d < Dv; d++) mbq_attn_o[d] += pj * vp[d]; }
+            else { const int16_t *vp = (const int16_t *)v + vo; for (int d = 0; d < Dv; d++) mbq_attn_o[d] += pj * vp[d]; }
+        }
         for (int d = 0; d < Dv; d++) {
-            int64_t o = 0;
-            for (int j = 0; j < N; j++)
-                o += mbq_attn_p[j] * (int64_t)mbq_ld(v, ((long)b * N + j) * Dv + d, vb);
-            const double t = (double)o * mv;
+            const double t = (double)mbq_attn_o[d] * mv;
             mbq_st(y, ((long)b * M + i) * Dv + d, yb, mbq_rq(t / (double)P), 0);
         }
       }
