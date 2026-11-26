@@ -625,6 +625,7 @@ static void setup(int argc, char **argv)
     { extern int k3_vstore, k3_bpf, k3_mtail; k3_vstore = atoi(argval(argc, argv, "--vstore", "-1"));
       k3_bpf = atoi(argval(argc, argv, "--bpf", "0")); k3_mtail = argflag(argc, argv, "--mtail"); }
     k3_attn_check = argflag(argc, argv, "--attn-check");
+    { extern int k3_f16_epi; k3_f16_epi = atoi(argval(argc, argv, "--f16-epi", "1")); }
     int cpus[MAXW], n = 0;
     const char *cs = argval(argc, argv, "--cpus", NULL);
     if (cs) n = parse_cpus(cs, cpus);
