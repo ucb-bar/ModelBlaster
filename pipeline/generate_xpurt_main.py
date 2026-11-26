@@ -1380,6 +1380,12 @@ static int xs_init_locks_only(void)
             g_xs_wake_all = (k_ && strcmp(k_, "all") == 0);
             g_xs_db = (k_ && strcmp(k_, "doorbell_sem") == 0) ? 1 :
                       (k_ && strcmp(k_, "doorbell_futex") == 0) ? 2 : 0;
+#ifndef MODELBLASTER_PLATFORM_LINUX
+            /* Zephyr: no futex, so the default is the k_sem doorbell (an
+             * event word would be spun on). Linux keeps the S7a mask +
+             * own futex word, measured cheapest (xpurt_fix Phase R). */
+            if (!k_ || !*k_) g_xs_db = 1;
+#endif
             for (int x_ = 0; x_ < XS_N_WORKERS; x_++) xs_os_db_init(&g_xs[x_].db);
             const char *r_ = xs_os_getenv("XPURT_RUNAHEAD_WAIT");
             g_xs_ra_poll = (r_ && strcmp(r_, "poll") == 0);
