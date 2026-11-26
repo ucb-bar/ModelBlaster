@@ -440,6 +440,9 @@ fi
 if [[ "${MB_PROGRESS:-0}" == "1" ]]; then
     WEST_CMAKE_ARGS+=(-DMODELBLASTER_PROGRESS=1)
 fi
+if [[ -n "${MB_PRESPIN_CYCLES:-}" ]]; then
+    WEST_CMAKE_ARGS+=(-DMODELBLASTER_PRESPIN_CYCLES="${MB_PRESPIN_CYCLES}")
+fi
 WEST_BUILD_EXTRA=()
 # Auto-size the Zephyr ram0 region from the actual baked-io footprint so the
 # default (256 MB target) sizing runs on-target without anyone remembering a
