@@ -61,6 +61,79 @@ def _f32(x: float) -> str:
     return s + "f"
 
 
+def _f64(x) -> str:
+    """A C double literal that parses back to exactly this double."""
+    v = float(x)
+    if not np.isfinite(v):
+        raise ValueError(f"non-finite double constant {v}")
+    r = repr(v)
+    if "." not in r and "e" not in r and "E" not in r:
+        r += ".0"
+    return r
+
+
+_Q_OPS = {"requant_q", "linear_q", "conv2d_q", "add_q", "add_c1_q", "mul_c1_q", "relu_q",
+          "layer_norm_q", "lut_q", "permute_q", "slice_q", "cat_q", "attn_q"}
+
+
+def _q_call(op, ptr_for, out_ptr, tensors, wname) -> str:
+    """Call for a dtype-generic int8/int16 q op (pipeline/q_kernels.py)."""
+    k, sh, q = op["op"], op.get("shape", {}), op.get("quant", {})
+    bits = lambda t: 16 if tensors.get(t, {}).get("dtype") == "i16" else 8
+    ins = op["inputs"]
+    P = lambda i: ptr_for(ins[i], "in")
+    yb = bits(op["outputs"][0])
+    if k == "requant_q":
+        n = _prod(tensors[op["outputs"][0]]["shape"])
+        return f"kernel_requant_q({P(0)}, {bits(ins[0])}, {out_ptr}, {yb}, {n}L, {_f64(q['m'])})"
+    if k in ("linear_q", "conv2d_q"):
+        b = wname(op["bias"]) if op.get("bias") else "NULL"
+        head = (f"kernel_{k}({P(0)}, {bits(ins[0])}, {wname(op['weight'])}, {int(op.get('wbits', 8))}, {b}, "
+                f"{wname(op['mult'])}, {out_ptr}, {yb}, ")
+        if k == "linear_q":
+            return head + f"{sh['M']}, {sh['K']}, {sh['N']}, {int(q.get('relu', 0))})"
+        return head + (f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, {sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                       f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, {int(q.get('relu', 0))})")
+    if k == "add_q":
+        n = _prod(tensors[op["outputs"][0]]["shape"])
+        return (f"kernel_add_q({P(0)}, {bits(ins[0])}, {P(1)}, {bits(ins[1])}, {out_ptr}, {yb}, {n}L, "
+                f"{_f64(q['ma'])}, {_f64(q['mb'])}, {int(q.get('relu', 0))})")
+    if k == "add_c1_q":
+        return (f"kernel_add_c1_q({P(0)}, {bits(ins[0])}, {P(1)}, {bits(ins[1])}, {out_ptr}, {yb}, "
+                f"{sh['N']}, {sh['C']}, {sh['HW']}, {_f64(q['mg'])}, {_f64(q['mx'])})")
+    if k == "mul_c1_q":
+        return (f"kernel_mul_c1_q({P(0)}, {bits(ins[0])}, {P(1)}, {bits(ins[1])}, {out_ptr}, {yb}, "
+                f"{sh['N']}, {sh['C']}, {sh['HW']}, {_f64(q['m'])})")
+    if k == "relu_q":
+        return f"kernel_relu_q({P(0)}, {bits(ins[0])}, {out_ptr}, {yb}, {sh['n']}L, {_f64(q['m'])})"
+    if k == "layer_norm_q":
+        return (f"kernel_layer_norm_q({P(0)}, {bits(ins[0])}, {wname(op['gmul'])}, {wname(op['badd'])}, "
+                f"{out_ptr}, {yb}, {sh['M']}, {sh['K']}, {_f64(q['s2'])}, {_f64(q['eps'])}, {int(q.get('relu', 0))})")
+    if k == "lut_q":
+        n = _prod(tensors[op["outputs"][0]]["shape"])
+        return f"kernel_lut_q({P(0)}, {bits(ins[0])}, {wname(op['table'])}, {out_ptr}, {yb}, {n}L)"
+    if k == "permute_q":
+        return (f"kernel_permute_q({P(0)}, {bits(ins[0])}, {out_ptr}, {yb}, "
+                f"{sh['d0']}, {sh['d1']}, {sh['d2']}, {sh['d3']}, {sh['p0']}, {sh['p1']}, {sh['p2']}, {sh['p3']}, "
+                f"{_f64(q['m'])})")
+    if k == "slice_q":
+        return (f"kernel_slice_q({P(0)}, {bits(ins[0])}, {out_ptr}, {yb}, {sh['N']}, {sh['IC']}, "
+                f"{sh['C_start']}, {sh['C_end']}, {sh['H'] * sh['W']}L, {_f64(q['m'])})")
+    if k == "cat_q":
+        n = len(ins)
+        return (f"kernel_cat_q((const void *const []){{{', '.join(P(i) for i in range(n))}}}, "
+                f"(const int []){{{', '.join(str(bits(t)) for t in ins)}}}, "
+                f"(const int []){{{', '.join(str(c) for c in sh['C_inputs'])}}}, "
+                f"(const double []){{{', '.join(_f64(m) for m in q['ms'])}}}, {n}, {out_ptr}, {yb}, "
+                f"{sh['N']}, {sh['H'] * sh['W']}L)")
+    if k == "attn_q":
+        return (f"kernel_attn_q({P(0)}, {bits(ins[0])}, {P(1)}, {bits(ins[1])}, {P(2)}, {bits(ins[2])}, "
+                f"{ptr_for(op['mask'], 'in')}, {wname(op['exp_hi'])}, {wname(op['exp_lo'])}, {out_ptr}, {yb}, "
+                f"{sh['B']}, {sh['M']}, {sh['N']}, {sh['Dk']}, {sh['Dv']}, "
+                f"{_f64(q['c1'])}, {_f64(q['c2'])}, {_f64(q['mv'])})")
+    raise NotImplementedError(k)
+
+
 def _array_lines(arr: np.ndarray, per_line: int = 8) -> list[str]:
     flat = arr.astype(np.float32).reshape(-1)
     out: list[str] = []
@@ -86,6 +159,7 @@ def _array_lines_int(arr: np.ndarray, per_line: int = 16) -> list[str]:
 # compiling with `-march=...zfh` for RISC-V (Dima's Aug-13 patch wires
 # this up automatically when CONFIG_RISCV_ISA_EXT_ZFH=y).
 _DTYPE_TO_C = {
+    "f64": "double",
     "f32": "float",
     "f16": "_Float16",
     "i8":  "int8_t",
@@ -105,7 +179,7 @@ _DTYPE_TO_C = {
 #: buffer -- past the end -- and made its error WORSE (10.82 -> 13.12). Only i8
 #: tensors get `int8_t` buffers, which is what made a single sampled declaration
 #: look like a general rule.
-_DTYPE_BYTES = {"f32": 4, "f16": 2, "i8": 1, "i16": 2, "i32": 4, "i64": 8}
+_DTYPE_BYTES = {"f64": 8, "f32": 4, "f16": 2, "i8": 1, "i16": 2, "i32": 4, "i64": 8}
 
 
 def _dtype_bytes(dtype: str) -> int:
@@ -126,6 +200,8 @@ def _np_to_c_dtype(np_dtype) -> tuple[str, str]:
         return "float", "f32"
     if np_dtype == np.float16:
         return "_Float16", "f16"
+    if np_dtype == np.float64:
+        return "double", "f64"
     if np_dtype == np.int8:
         return "int8_t", "i8"
     if np_dtype == np.int16:
@@ -2149,7 +2225,12 @@ def emit_weights(
                 f"{tuple(arr_out.shape)} {layout_tag} */"
             )
         c_lines.append(f"const {c_type} {ident}[{arr_out.size}] = {{")
-        if arr_out.dtype in (np.float32, np.float16):
+        if arr_out.dtype == np.float64:
+            # exact: repr() is the shortest round-trip decimal of the double
+            flat = arr_out.reshape(-1)
+            for i0 in range(0, len(flat), 4):
+                c_lines.append("    " + ", ".join(_f64(v) for v in flat[i0:i0 + 4]) + ",")
+        elif arr_out.dtype in (np.float32, np.float16):
             # fp16 weights: widen to fp32 for the literal text (lossless),
             # implicit narrow happens at compile time when initializing the
             # _Float16 array.
@@ -4139,6 +4220,9 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{_weight_name(model_name, op['ratios'], backend)}, {out_ptr}, "
                 f"{sh['N']}, {sh['OC']}, {sh['OH'] * sh['OW']}, {sh['G']}, {sh['R']})"
             )
+        elif op["op"].endswith("_q") and op["op"] in _Q_OPS:
+            call = _q_call(op, ptr_for, out_ptr, tensors,
+                           lambda k: _weight_name(model_name, k, backend))
         elif op["op"] == "lut_s8":
             in_ptr = ptr_for(op["inputs"][0], "in")
             call = (f"kernel_lut_s8({in_ptr}, {_weight_name(model_name, op['table'], backend)}, "

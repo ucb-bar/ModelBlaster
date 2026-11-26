@@ -203,6 +203,8 @@ fi
 _mb_autosize_ram0() {
   local _cap_runner="$1" _mode="${2:-verify}"
   _RAM0_MB=0
+  # native_sim has no ram0 node (host process memory); an overlay there is a DT parse error.
+  if [[ "${_cap_runner}" == "native" ]]; then return 0; fi
   if [[ "${AUTO_RAM0:-1}" == "1" ]]; then
     _io=0
     if [[ -f "${IR_DIR}/io.npz" ]]; then
