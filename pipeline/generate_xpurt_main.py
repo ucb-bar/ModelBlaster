@@ -219,6 +219,394 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
     return defs, worker, pre, post
 
 
+def _v2_blocks(upper: str, dispatch_branch: str, hyper_ms: float | None,
+               rt_prio_default: int) -> tuple[str, str, str, str, str]:
+    """C fragments for the v2 runtime (--walker skip, Linux only).
+
+    Three changes against the strict walker, each with a run-time switch so it
+    can be turned off on the same binary:
+
+    1. NO HEAD-OF-LINE BLOCKING (XPURT_SKIP_WINDOW; 0 = whole table, the
+       default; 1 = strict table order). The strict walker runs a worker's
+       entries in table order and sleeps on the head entry's dependency
+       semaphores; one late producer on another core then holds up every later
+       entry of that worker, including entries of other networks that are
+       ready. Here a worker keeps the list of its own entries, and at every
+       step runs the FIRST entry in table order that is (a) eligible -- all
+       data dependencies done and the previous instance of its network
+       complete -- and (b) past its start gate. If none is runnable it sleeps
+       until the earliest gate among its eligible entries, or until a producer
+       posts its wake semaphore, whichever is first.
+
+       What still orders execution:
+         * data dependencies (deps[]), checked against per-entry done stamps;
+         * instance order: an entry of instance k of a network waits for every
+           entry of instance k-1 (the instances share the model's buffers; the
+           strict walker relied on table order for this and had no check);
+         * mutual exclusion on harts: every entry takes the locks of its hart
+           set in numeric order, as before;
+         * start gates: lower bounds, as before.
+       time_dep_entry_id is NOT a dependency here. XPU-RT emits it as "the
+       previous dispatch on the same hardware target", i.e. the same worker's
+       previous table entry; honouring it would forbid exactly the skip this
+       walker exists for. With XPURT_SKIP_WINDOW=1 it is implied by table
+       order, as in the strict walker.
+
+       DEADLOCK FREEDOM. Let G be the graph whose edges are the data
+       dependencies plus an edge from every entry of (network, k-1) to every
+       entry of (network, k). Data dependencies are intra-instance and acyclic
+       (ingest topologically sorts them and refuses a cycle); instance edges
+       only go from k-1 to k; so G is a DAG.
+
+       Claim: while some entry of the cycle is unfinished, some entry gets
+       run after a finite time. Finitely many entries then gives termination.
+
+       Whole-table window (the default). Let U be the unfinished entries and
+       m a G-minimal element of U. Every G-predecessor of m is done, so m is
+       eligible, and it stays eligible: done stamps and instance counters only
+       grow within a cycle. Let w be m's owner; m is in w's scan range. w is
+       either executing an entry or in the scan/wait loop.
+         * Executing: it blocks only on hart locks. Locks are taken in numeric
+           order and held only around a kernel call that does not wait on
+           anything, so the holder of the highest lock anyone waits for is
+           running; lock waits end, the entry completes: progress.
+         * Scanning: if the scan finds a runnable entry, w runs it: progress.
+           If not, and the scan saw an eligible entry, w waits with a timeout
+           no later than the earliest eligible gate; after it, a rescan finds
+           that entry (or another) past its gate and runs it: progress.
+         * The wait without a timeout is taken only when the scan saw NO
+           eligible entry, i.e. m became eligible after the scan read its
+           state. The completion that made it eligible posts w's wake
+           semaphore AFTER publishing its done stamp (a data producer posts
+           the owner of each consumer in fanout[]; the entry that completes an
+           instance posts every worker), unless w itself ran it, in which case
+           w is not waiting. w drains the semaphore BEFORE scanning, so that
+           token is still there: the wait returns and the rescan sees m.
+       Table order is not used, so a schedule whose instances overlap in
+       table order is still walked to completion.
+
+       Bounded window (XPURT_SKIP_WINDOW = W >= 1; W = 1 is strict order). m
+       must be inside its owner's window, which holds only if table order is
+       a topological order of G: then take m = the unfinished entry with the
+       smallest table index. All its G-predecessors have smaller indices and
+       are done, and no earlier entry of its owner is unfinished, so m is the
+       owner's window head; the argument above applies. Data dependencies
+       point backward in table order by construction (ingest asserts it);
+       main() checks the instance edges at start-up and refuses to run a
+       bounded window on a table that violates them.
+
+    2. SLEEPING START GATES (XPURT_GATE=sleep|spin, default sleep;
+       XPURT_GATE_SPIN_US, default 50). The strict walker's gate is
+       `while (now < target) sched_yield();`, which keeps a pinned core at
+       100 % for the whole wait. Here the wait is a timed semaphore wait until
+       (gate - spin margin), then a short spin to the gate. `spin` restores
+       the yield loop.
+
+    3. REAL-TIME PRIORITY (XPURT_RT_PRIO, default = --rt-priority, 0 = keep
+       the inherited policy). main() asks for SCHED_FIFO at that priority
+       before the pools and workers exist, so they inherit it. If the kernel
+       refuses (EPERM without CAP_SYS_NICE / RLIMIT_RTPRIO) the run continues
+       under the inherited policy and prints that it did.
+
+    Also: XPURT_CYCLES=<k> replays the table k times when --hyperperiod-ms was
+    given (gate = t0 + cycle*H + start; all workers meet at a barrier between
+    cycles), and XPURT_TRACE_OUT=<path> gets one {start, end, cpu} record per
+    dispatch per cycle (raw, 24 bytes each after a 32-byte header).
+    """
+    N = f"{upper}_N_ENTRIES"
+    T = f"{upper}_TABLE"
+    give = ("            for (int _f = 0; _f < e_->n_fanout; _f++) {\n"
+            "                k_sem_give(&completion_sems[i_]);\n"
+            "            }\n")
+    give0 = ("                for (int _f = 0; _f < e_->n_fanout; _f++) {\n"
+             "                    k_sem_give(&completion_sems[i_]);\n"
+             "                }\n")
+    br = dispatch_branch
+    if br:
+        # v2 signals completion through done stamps + wake semaphores, not
+        # through the per-entry completion semaphores.
+        assert br.count(give) >= 1 and br.count(give0) >= 1, "branch text drifted"
+        br = br.replace(give, "").replace(give0, "")
+        t0 = "            uint64_t t_disp0 = (uint64_t)k_cycle_get_64();\n"
+        t1 = "            uint64_t t_disp1 = (uint64_t)k_cycle_get_64();\n"
+        assert br.count(t0) >= 1 and br.count(t0) == br.count(t1), "branch text drifted"
+        br = br.replace(t0, t0 +
+            f"            g_v2_trace[(size_t)cyc_ * {N} + i_].start = t_disp0 - run_t0;\n")
+        br = br.replace(t1, t1 +
+            f"            g_v2_trace[(size_t)cyc_ * {N} + i_].end = t_disp1 - run_t0;\n"
+            f"            g_v2_trace[(size_t)cyc_ * {N} + i_].cpu = sched_getcpu();\n")
+    hyper = "0.0" if hyper_ms is None else repr(float(hyper_ms))
+
+    defs = r'''
+/* ---- v2 runtime (--walker skip): see _v2_blocks in generate_xpurt_main.py */
+#include <semaphore.h>
+#include <time.h>
+#define XPURT_V2_HYPER_MS @HYPER@
+#define XPURT_V2_RT_PRIO_DEFAULT @RTPRIO@
+struct xpurt_v2_slot { uint64_t start; uint64_t end; int32_t cpu; int32_t pad; };
+static struct xpurt_v2_slot *g_v2_trace;      /* [cycle][entry]; 0xff.. = not run */
+static int g_cycles = 1;
+static uint64_t g_cycle_ticks;
+static pthread_barrier_t g_cyc_barrier;
+static int g_skip_window;                     /* 0 = whole table, 1 = strict */
+static int g_gate_sleep = 1;                  /* 0 = yield-spin gates */
+static uint64_t g_gate_spin_ticks;
+static int g_rt_prio = XPURT_V2_RT_PRIO_DEFAULT;
+static int g_rt_active;                       /* 1 if SCHED_FIFO was granted */
+static uint32_t g_done[@N@];                  /* cycle+1 of the last completion */
+static uint64_t g_gate_ticks[@N@];            /* start gate, ticks from cycle start */
+static int g_owner[@N@];                      /* worker index that claims the entry */
+static int g_group[@N@];                      /* (network, instance) group */
+static int g_prev_group[@N@];                 /* group of instance-1, or -1 */
+static int g_group_size[@N@];
+static uint64_t g_group_done[@N@];            /* completions, all cycles */
+static int g_n_groups;
+static sem_t g_wake[XPURT_MAX_WORKERS];
+static uint64_t g_v2_skips[XPURT_MAX_WORKERS];   /* entries run ahead of the head */
+static uint64_t g_v2_sleeps[XPURT_MAX_WORKERS];  /* timed/untimed sleeps taken */
+
+static inline int xpurt_v2_eligible(int j, uint32_t stamp)
+{
+    const xpurt_sched_entry_t *e = &@T@[j];
+    for (int d = 0; d < e->n_deps; d++) {
+        if (__atomic_load_n(&g_done[e->deps[d]], __ATOMIC_ACQUIRE) != stamp)
+            return 0;
+    }
+    int pg = g_prev_group[j];
+    if (pg >= 0 &&
+        __atomic_load_n(&g_group_done[pg], __ATOMIC_ACQUIRE) !=
+            (uint64_t)stamp * (uint64_t)g_group_size[pg])
+        return 0;
+    return 1;
+}
+
+static inline void xpurt_v2_complete(int i, uint32_t stamp, int me)
+{
+    const xpurt_sched_entry_t *e = &@T@[i];
+    __atomic_store_n(&g_done[i], stamp, __ATOMIC_RELEASE);
+    int g = g_group[i];
+    uint64_t c = __atomic_add_fetch(&g_group_done[g], 1, __ATOMIC_ACQ_REL);
+    for (int f = 0; f < e->n_fanout; f++) {
+        int w = g_owner[e->fanout[f]];
+        if (w != me) sem_post(&g_wake[w]);
+    }
+    if (c == (uint64_t)stamp * (uint64_t)g_group_size[g]) {
+        /* instance complete: the next instance of this network may start */
+        for (int w = 0; w < g_n_workers; w++)
+            if (w != me) sem_post(&g_wake[w]);
+    }
+}
+
+static long xpurt_v2_env_long(const char *name, long dflt)
+{
+    const char *v = getenv(name);
+    return (v && *v) ? strtol(v, NULL, 10) : dflt;
+}
+'''.replace("@HYPER@", hyper).replace("@RTPRIO@", str(int(rt_prio_default))) \
+   .replace("@N@", N).replace("@T@", T)
+
+    loop = r'''    int *own_ = malloc(sizeof(int) * (size_t)@N@);
+    int n_own_ = 0;
+    if (!own_) { printf("FATAL: v2 own-list alloc\n"); sys_reboot(SYS_REBOOT_COLD); }
+    for (int i_ = 0; i_ < @N@; i_++)
+        if (g_owner[i_] == my_acc_idx) own_[n_own_++] = i_;
+    (void)my_claims_unbound;
+    for (int cyc_ = 0; cyc_ < g_cycles; cyc_++) {
+        const uint64_t cyc_base_ = run_t0 + (uint64_t)cyc_ * g_cycle_ticks;
+        const uint32_t stamp_ = (uint32_t)cyc_ + 1u;
+        int head_ = 0, left_ = n_own_;
+        while (left_ > 0) {
+            while (head_ < n_own_ && g_done[own_[head_]] == stamp_) head_++;
+            /* Drain wake tokens BEFORE scanning: a completion published after
+             * this point leaves a token that ends the wait below. */
+            while (sem_trywait(&g_wake[my_acc_idx]) == 0) { }
+            uint64_t t_iter_start = (uint64_t)k_cycle_get_64();
+            int lim_ = n_own_;
+            if (g_skip_window > 0 && head_ + g_skip_window < n_own_)
+                lim_ = head_ + g_skip_window;
+            int pick_ = -1, pick_pos_ = -1;
+            uint64_t next_gate_ = UINT64_MAX;
+            for (int k_ = head_; k_ < lim_; k_++) {
+                int j_ = own_[k_];
+                if (g_done[j_] == stamp_) continue;
+                if (!xpurt_v2_eligible(j_, stamp_)) continue;
+                uint64_t gate_ = cyc_base_ + g_gate_ticks[j_];
+                if (gate_ <= t_iter_start) { pick_ = j_; pick_pos_ = k_; break; }
+                if (gate_ < next_gate_) next_gate_ = gate_;
+            }
+            if (pick_ < 0) {
+                if (next_gate_ == UINT64_MAX) {
+                    /* nothing eligible: sleep until a producer wakes us */
+                    while (sem_wait(&g_wake[my_acc_idx]) != 0 && errno == EINTR) { }
+                    g_v2_sleeps[my_acc_idx]++;
+                    g_hart_acc[my_acc_idx].dep_wait +=
+                        (uint64_t)k_cycle_get_64() - t_iter_start;
+                } else if (!g_gate_sleep) {
+                    k_yield();
+                    g_hart_acc[my_acc_idx].target_gate_spin +=
+                        (uint64_t)k_cycle_get_64() - t_iter_start;
+                } else if (next_gate_ - t_iter_start <= g_gate_spin_ticks) {
+                    /* final approach: spin to the gate */
+                    while ((uint64_t)k_cycle_get_64() < next_gate_) { }
+                    g_hart_acc[my_acc_idx].target_gate_spin +=
+                        (uint64_t)k_cycle_get_64() - t_iter_start;
+                } else {
+                    /* sleep until (gate - spin margin) or a wake token */
+                    uint64_t rel_ticks_ = next_gate_ - t_iter_start - g_gate_spin_ticks;
+                    struct timespec ts_;
+                    clock_gettime(CLOCK_MONOTONIC, &ts_);
+                    uint64_t ns_ = (uint64_t)ts_.tv_nsec +
+                        rel_ticks_ * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
+                    ts_.tv_sec += (time_t)(ns_ / 1000000000ull);
+                    ts_.tv_nsec = (long)(ns_ % 1000000000ull);
+                    while (sem_clockwait(&g_wake[my_acc_idx], CLOCK_MONOTONIC, &ts_) != 0 &&
+                           errno == EINTR) { }
+                    g_v2_sleeps[my_acc_idx]++;
+                    g_hart_acc[my_acc_idx].hart_idle +=
+                        (uint64_t)k_cycle_get_64() - t_iter_start;
+                }
+                continue;
+            }
+            const int i_ = pick_;
+            const xpurt_sched_entry_t *e_ = &@T@[i_];
+            if (pick_pos_ != head_) g_v2_skips[my_acc_idx]++;
+            do {
+@BRANCH@
+                printf("xpurt: WARN unknown network %s in entry %d\n",
+                       e_->network, e_->entry_id);
+                g_hart_acc[my_acc_idx].entries_done++;
+            } while (0);
+            xpurt_v2_complete(i_, stamp_, my_acc_idx);
+            left_--;
+        }
+        pthread_barrier_wait(&g_cyc_barrier);
+    }
+    free(own_);
+    (void)prev_iter_end;'''.replace("@N@", N).replace("@T@", T).replace("@BRANCH@", br)
+
+    main_early = r'''    /* v2: real-time priority, asked for before the pools and workers exist so
+     * that every runtime thread inherits it. A refusal is not fatal. */
+    g_rt_prio = (int)xpurt_v2_env_long("XPURT_RT_PRIO", XPURT_V2_RT_PRIO_DEFAULT);
+    if (g_rt_prio > 0) {
+        struct sched_param sp_ = { .sched_priority = g_rt_prio };
+        if (sched_setscheduler(0, SCHED_FIFO, &sp_) == 0) {
+            g_rt_active = 1;
+            printf("xpurt: v2 rt_priority=SCHED_FIFO %d\n", g_rt_prio);
+        } else {
+            printf("xpurt: v2 rt_priority %d refused (errno=%d); continuing "
+                   "under the inherited policy\n", g_rt_prio, errno);
+        }
+    } else {
+        printf("xpurt: v2 rt_priority off (inherited policy kept)\n");
+    }
+'''
+
+    main_pre = r'''    /* ---- v2 runtime set-up ------------------------------------------- */
+    {
+        g_cycles = (int)xpurt_v2_env_long("XPURT_CYCLES", 1);
+        if (g_cycles < 1) g_cycles = 1;
+        if (XPURT_V2_HYPER_MS <= 0.0 && g_cycles > 1) {
+            printf("FATAL: XPURT_CYCLES=%d needs --hyperperiod-ms at codegen\n", g_cycles);
+            sys_reboot(SYS_REBOOT_COLD);
+            return -1;
+        }
+        g_cycle_ticks = (uint64_t)(XPURT_V2_HYPER_MS * (double)XPURT_TICKS_PER_SEC / 1000.0 + 0.5);
+        g_skip_window = (int)xpurt_v2_env_long("XPURT_SKIP_WINDOW", 0);
+        if (g_skip_window < 0) g_skip_window = 0;
+        {
+            const char *g_ = getenv("XPURT_GATE");
+            g_gate_sleep = !(g_ && strcmp(g_, "spin") == 0);
+        }
+        g_gate_spin_ticks = (uint64_t)xpurt_v2_env_long("XPURT_GATE_SPIN_US", 50) *
+                            (uint64_t)XPURT_TICKS_PER_SEC / 1000000ull;
+        g_n_groups = 0;
+        for (int i = 0; i < @N@; i++) {
+            const xpurt_sched_entry_t *e = &@T@[i];
+            g_gate_ticks[i] = (uint64_t)((double)e->start_time_ms *
+                                         (double)XPURT_TICKS_PER_SEC / 1000.0);
+            g_owner[i] = -1;
+            for (int w = 0; w < g_n_workers; w++) {
+                if (strcmp(e->core_kind, g_workers[w].kind) != 0) continue;
+                if (e->hart >= 0 ? (e->hart == g_workers[w].hart)
+                                 : g_workers[w].claims_unbound) { g_owner[i] = w; break; }
+            }
+            int g = -1;
+            for (int k = 0; k < i && g < 0; k++) {
+                if (@T@[k].instance == e->instance &&
+                    strcmp(@T@[k].network, e->network) == 0) g = g_group[k];
+            }
+            if (g < 0) g = g_n_groups++;
+            g_group[i] = g;
+            g_group_size[g]++;
+        }
+        for (int i = 0; i < @N@; i++) {
+            const xpurt_sched_entry_t *e = &@T@[i];
+            g_prev_group[i] = -1;
+            if (e->instance == 0) continue;
+            for (int k = 0; k < @N@; k++) {
+                if (@T@[k].instance == e->instance - 1 &&
+                    strcmp(@T@[k].network, e->network) == 0) {
+                    g_prev_group[i] = g_group[k];
+                    break;
+                }
+            }
+        }
+        /* A bounded window (1 = strict order) is only deadlock-free if table
+         * order is a topological order of the instance edges too; data deps
+         * are already backward (ingest). Refuse rather than hang. */
+        if (g_skip_window > 0) {
+            for (int i = 0; i < @N@; i++) {
+                if (g_prev_group[i] < 0) continue;
+                for (int k = i + 1; k < @N@; k++) {
+                    if (g_group[k] == g_prev_group[i]) {
+                        printf("FATAL: bounded XPURT_SKIP_WINDOW but entry %d (%s#%d) precedes "
+                               "entry %d of the previous instance in table order\n",
+                               i, @T@[i].network, @T@[i].instance, k);
+                        sys_reboot(SYS_REBOOT_COLD);
+                        return -1;
+                    }
+                }
+            }
+        }
+        for (int w = 0; w < g_n_workers; w++) sem_init(&g_wake[w], 0, 0);
+        g_v2_trace = malloc((size_t)g_cycles * @N@ * sizeof *g_v2_trace);
+        if (!g_v2_trace) { printf("FATAL: v2 trace alloc\n"); return -1; }
+        memset(g_v2_trace, 0xff, (size_t)g_cycles * @N@ * sizeof *g_v2_trace);
+        pthread_barrier_init(&g_cyc_barrier, NULL, (unsigned)g_n_workers);
+        printf("xpurt: v2 walker cycles=%d hyper_ms=%.6f entries=%d workers=%d "
+               "skip_window=%d gate=%s spin_us=%ld rt=%d\n",
+               g_cycles, (double)XPURT_V2_HYPER_MS, @N@, g_n_workers,
+               g_skip_window, g_gate_sleep ? "sleep" : "spin",
+               xpurt_v2_env_long("XPURT_GATE_SPIN_US", 50), g_rt_active);
+    }
+'''.replace("@N@", N).replace("@T@", T)
+
+    main_post = r'''    {
+        uint64_t t_end_ = (uint64_t)k_cycle_get_64() - run_t0;
+        printf("xpurt: v2 run_ticks=%llu ticks_per_sec=%llu\n",
+               (unsigned long long)t_end_, (unsigned long long)XPURT_TICKS_PER_SEC);
+        for (int w = 0; w < g_n_workers; w++)
+            printf("xpurt: v2 worker[%d] skips=%llu sleeps=%llu\n", w,
+                   (unsigned long long)g_v2_skips[w], (unsigned long long)g_v2_sleeps[w]);
+        const char *p_ = getenv("XPURT_TRACE_OUT");
+        if (p_ && *p_) {
+            FILE *f_ = fopen(p_, "wb");
+            if (f_) {
+                uint64_t hdr_[4] = { 0x4b33525431ULL, (uint64_t)g_cycles,
+                                     (uint64_t)@N@, g_cycle_ticks };
+                fwrite(hdr_, sizeof hdr_, 1, f_);
+                fwrite(g_v2_trace, sizeof *g_v2_trace, (size_t)g_cycles * @N@, f_);
+                fclose(f_);
+                printf("xpurt: v2 trace -> %s\n", p_);
+            } else {
+                printf("xpurt: v2 cannot write %s\n", p_);
+            }
+        }
+    }
+'''.replace("@N@", N)
+    return defs, loop, main_early, main_pre, main_post
+
+
 def _split_job_name(job: str, known: set[str] | None = None) -> tuple[str, int]:
     if known:
         for base in sorted(known, key=len, reverse=True):
@@ -248,7 +636,10 @@ def _emit(networks: list[str], schedule_name: str,
           pool_sizes: list[int],
           n_instances: dict[str, int],
           platform: str = "zephyr",
-          warmup: bool = False) -> str:
+          warmup: bool = False,
+          walker: str = "strict",
+          hyper_ms: float | None = None,
+          rt_prio_default: int = 20) -> str:
     """Render xpurt_main.c source.
 
     `networks`     is the ordered list of distinct network names the
@@ -279,6 +670,12 @@ def _emit(networks: list[str], schedule_name: str,
                    instances of the same network don't clobber each
                    other's start/elapsed scalars."""
 
+    if walker not in ("strict", "skip"):
+        raise SystemExit(f"--walker must be strict or skip, got {walker!r}")
+    if walker == "skip" and platform != "linux":
+        raise SystemExit("--walker skip is Linux-only (timed semaphore waits, "
+                         "SCHED_FIFO, clock_nanosleep); the Zephyr walker is "
+                         "the strict table-order one")
     if warmup and platform != "linux":
         raise SystemExit("--warmup is Linux-only (needs pthread barriers and a "
                          "hosted OS); the Zephyr walker has no warm-up pass")
@@ -671,6 +1068,83 @@ def _emit(networks: list[str], schedule_name: str,
     warm_defs, warm_worker, warm_main_pre, warm_main_post = _warmup_blocks(
         upper, warm_branches, warm_restore + reset_calls) if warmup else ("", "", "", "")
 
+    # The strict table-order walker loop (the only walker until 2026-11; see
+    # _v2_blocks for the skipping walker). Kept verbatim so the default output
+    # is byte-identical to the pre-v2 generator.
+    walker_loop = f"""\
+    for (int i_ = 0; i_ < {upper}_N_ENTRIES; i_++) {{
+        const xpurt_sched_entry_t *e_ = &{upper}_TABLE[i_];
+        if (strcmp(e_->core_kind, my_kind) != 0) continue;
+        if (e_->hart >= 0) {{
+            if (e_->hart != my_hart) continue;
+        }} else if (!my_claims_unbound) {{
+            continue;
+        }}
+
+        uint64_t t_iter_start = (uint64_t)k_cycle_get_64();
+        if (g_hart_acc[my_acc_idx].entries_done > 0) {{
+            g_hart_acc[my_acc_idx].hart_idle +=
+                (t_iter_start - prev_iter_end);
+        }}
+
+        /* Wait for all data deps + the time_dep edge to complete.
+         * Phase G2d: producer gives its sem once per UNIQUE consumer
+         * (dedup'd at ingest), consumer takes once per UNIQUE dep
+         * here. No re-give — the counts balance. The time_dep edge
+         * dedup against deps[] preserves the invariant when one
+         * producer is both a data and a time dep of the same
+         * consumer (without dedup, consumer takes twice from one
+         * producer give → deadlock). */
+        for (int d = 0; d < e_->n_deps; d++) {{
+            k_sem_take(&completion_sems[e_->deps[d]], K_FOREVER);
+        }}
+        if (e_->time_dep_entry_id >= 0) {{
+            int _td_is_dup = 0;
+            for (int _d = 0; _d < e_->n_deps; _d++) {{
+                if (e_->deps[_d] == e_->time_dep_entry_id) {{
+                    _td_is_dup = 1;
+                    break;
+                }}
+            }}
+            if (!_td_is_dup) {{
+                k_sem_take(&completion_sems[e_->time_dep_entry_id], K_FOREVER);
+            }}
+        }}
+        uint64_t t_deps_done = (uint64_t)k_cycle_get_64();
+        g_hart_acc[my_acc_idx].dep_wait += (t_deps_done - t_iter_start);
+
+        /* Every dispatch has an absolute schedule-issued earliest start.
+         * Gating only dispatch_id==0 is insufficient for a DAG with multiple
+         * roots: another root can otherwise run before its periodic release,
+         * then post dependencies early. Dependencies and this gate are both
+         * lower bounds; actual resource drift may still start an entry later. */
+        uint64_t target_start = run_t0 +
+            (uint64_t)((double)e_->start_time_ms *
+                       (double)XPURT_CYCLES_PER_MS);
+        uint64_t t_gate0 = (uint64_t)k_cycle_get_64();
+        while ((uint64_t)k_cycle_get_64() < target_start) {{
+            k_yield();
+        }}
+        g_hart_acc[my_acc_idx].target_gate_spin +=
+            ((uint64_t)k_cycle_get_64() - t_gate0);
+
+{dispatch_branch}
+        printf("xpurt: WARN unknown network %s in entry %d\\n",
+               e_->network, e_->entry_id);
+        /* Unknown network — give the sem anyway so we don't deadlock.
+         * Fan out per the producer-side invariant so any downstream
+         * consumers actually unblock. */
+        for (int _f = 0; _f < e_->n_fanout; _f++) {{
+            k_sem_give(&completion_sems[i_]);
+        }}
+        prev_iter_end = (uint64_t)k_cycle_get_64();
+        g_hart_acc[my_acc_idx].entries_done++;
+    }}"""
+    v2_defs = v2_main_early = v2_main_pre = v2_main_post = ""
+    if walker == "skip":
+        v2_defs, walker_loop, v2_main_early, v2_main_pre, v2_main_post = \
+            _v2_blocks(upper, dispatch_branch, hyper_ms, rt_prio_default)
+
     return f"""{HEADER}
 {platform_top}/*
  * Schedule-driven multi-network entry point with per-(core_kind, hart)
@@ -949,6 +1423,7 @@ static void unlock_entry_harts(const xpurt_sched_entry_t *e)
         pthread_mutex_unlock(&g_hart_locks[ordered[i]]);
 }}
 
+{v2_defs}\
 {warm_defs}
 static void *xpurt_worker(void *arg)
 {{
@@ -1041,74 +1516,7 @@ static void *xpurt_worker(void *arg)
      * that carries the flag. Either way the (kind, hart) predicate stays
      * a partition of the table: every entry is claimed by exactly one
      * worker, which main() audits before spawning anything. */
-    for (int i_ = 0; i_ < {upper}_N_ENTRIES; i_++) {{
-        const xpurt_sched_entry_t *e_ = &{upper}_TABLE[i_];
-        if (strcmp(e_->core_kind, my_kind) != 0) continue;
-        if (e_->hart >= 0) {{
-            if (e_->hart != my_hart) continue;
-        }} else if (!my_claims_unbound) {{
-            continue;
-        }}
-
-        uint64_t t_iter_start = (uint64_t)k_cycle_get_64();
-        if (g_hart_acc[my_acc_idx].entries_done > 0) {{
-            g_hart_acc[my_acc_idx].hart_idle +=
-                (t_iter_start - prev_iter_end);
-        }}
-
-        /* Wait for all data deps + the time_dep edge to complete.
-         * Phase G2d: producer gives its sem once per UNIQUE consumer
-         * (dedup'd at ingest), consumer takes once per UNIQUE dep
-         * here. No re-give — the counts balance. The time_dep edge
-         * dedup against deps[] preserves the invariant when one
-         * producer is both a data and a time dep of the same
-         * consumer (without dedup, consumer takes twice from one
-         * producer give → deadlock). */
-        for (int d = 0; d < e_->n_deps; d++) {{
-            k_sem_take(&completion_sems[e_->deps[d]], K_FOREVER);
-        }}
-        if (e_->time_dep_entry_id >= 0) {{
-            int _td_is_dup = 0;
-            for (int _d = 0; _d < e_->n_deps; _d++) {{
-                if (e_->deps[_d] == e_->time_dep_entry_id) {{
-                    _td_is_dup = 1;
-                    break;
-                }}
-            }}
-            if (!_td_is_dup) {{
-                k_sem_take(&completion_sems[e_->time_dep_entry_id], K_FOREVER);
-            }}
-        }}
-        uint64_t t_deps_done = (uint64_t)k_cycle_get_64();
-        g_hart_acc[my_acc_idx].dep_wait += (t_deps_done - t_iter_start);
-
-        /* Every dispatch has an absolute schedule-issued earliest start.
-         * Gating only dispatch_id==0 is insufficient for a DAG with multiple
-         * roots: another root can otherwise run before its periodic release,
-         * then post dependencies early. Dependencies and this gate are both
-         * lower bounds; actual resource drift may still start an entry later. */
-        uint64_t target_start = run_t0 +
-            (uint64_t)((double)e_->start_time_ms *
-                       (double)XPURT_CYCLES_PER_MS);
-        uint64_t t_gate0 = (uint64_t)k_cycle_get_64();
-        while ((uint64_t)k_cycle_get_64() < target_start) {{
-            k_yield();
-        }}
-        g_hart_acc[my_acc_idx].target_gate_spin +=
-            ((uint64_t)k_cycle_get_64() - t_gate0);
-
-{dispatch_branch}
-        printf("xpurt: WARN unknown network %s in entry %d\\n",
-               e_->network, e_->entry_id);
-        /* Unknown network — give the sem anyway so we don't deadlock.
-         * Fan out per the producer-side invariant so any downstream
-         * consumers actually unblock. */
-        for (int _f = 0; _f < e_->n_fanout; _f++) {{
-            k_sem_give(&completion_sems[i_]);
-        }}
-        prev_iter_end = (uint64_t)k_cycle_get_64();
-        g_hart_acc[my_acc_idx].entries_done++;
-    }}
+{walker_loop}
     g_hart_acc[my_acc_idx].wall_total =
         (uint64_t)k_cycle_get_64() - worker_t0;
     return NULL;
@@ -1134,6 +1542,7 @@ int main(void)
            observed_sched_name, observed_sched_param.sched_priority);
 #endif
 
+{v2_main_early}\
     static const char *kinds[] = {{ {kind_strs} }};
 
     /* ---- Worker-set discovery -----------------------------------------
@@ -1294,6 +1703,7 @@ int main(void)
     }}
 #endif
 
+{v2_main_pre}\
 {warm_main_pre}
     /* Run baseline for both the trace and the periodic-start-time gate.
      * Captured just before workers spawn so it's the moment "t=0" of the
@@ -1351,6 +1761,7 @@ int main(void)
         pthread_attr_destroy(&attrs[w].a);
     }}
 
+{v2_main_post}\
     /* Now safe to flush the spawn diagnostics — workers are done, so
      * nothing pinned to hart 0 is competing with main for UART time.
      * `observed_cpu` is sched_getcpu() sampled inside the worker: it must
@@ -1494,6 +1905,29 @@ def main() -> None:
                     help='explicit per-kind pool helper-thread count, '
                          'e.g. "rvv:0,scalar:0". Overrides --registry. '
                          "Use 0 for kinds with one hart (NULL pool).")
+    ap.add_argument("--walker", choices=("strict", "skip"), default="strict",
+                    help="strict (default): each worker runs its entries in "
+                         "table order and blocks on the head entry's "
+                         "dependencies (output unchanged). skip (Linux only): "
+                         "the v2 runtime -- a worker whose head entry is "
+                         "waiting on a dependency runs a later entry that is "
+                         "ready, start gates sleep instead of spinning, and "
+                         "the workers take a real-time priority when allowed. "
+                         "See _v2_blocks for the behaviour, the run-time "
+                         "switches (XPURT_SKIP_WINDOW, XPURT_GATE, "
+                         "XPURT_RT_PRIO, XPURT_CYCLES) and the deadlock-"
+                         "freedom argument.")
+    ap.add_argument("--hyperperiod-ms", type=float, default=None,
+                    help="--walker skip only: the schedule covers one "
+                         "hyperperiod of this length and XPURT_CYCLES=<k> "
+                         "replays it k times (gate = t0 + cycle*H + start). "
+                         "Without it the table is walked once.")
+    ap.add_argument("--rt-priority", type=int, default=20,
+                    help="--walker skip only: default SCHED_FIFO priority the "
+                         "runtime asks for (XPURT_RT_PRIO overrides at run "
+                         "time; 0 keeps the inherited policy). If the kernel "
+                         "refuses, the run continues under the inherited "
+                         "policy and says so.")
     args = ap.parse_args()
 
     with open(args.schedule) as f:
@@ -1597,7 +2031,9 @@ def main() -> None:
 
     src = _emit(networks, args.name, args.dispatch_table_header,
                 core_kinds, backends, pool_sizes, n_instances,
-                platform=args.platform, warmup=args.warmup)
+                platform=args.platform, warmup=args.warmup,
+                walker=args.walker, hyper_ms=args.hyperperiod_ms,
+                rt_prio_default=args.rt_priority)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
         f.write(src)
@@ -1605,7 +2041,9 @@ def main() -> None:
           f"networks: {networks} "
           f"instances: {n_instances} kinds: {core_kinds} "
           f"backends: {backends} pool_sizes: {pool_sizes} "
-          f"warmup: {args.warmup})")
+          f"warmup: {args.warmup}"
+          + (f" walker: {args.walker} hyper_ms: {args.hyperperiod_ms}"
+             if args.walker != "strict" else "") + ")")
 
 
 if __name__ == "__main__":
