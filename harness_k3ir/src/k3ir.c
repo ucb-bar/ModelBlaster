@@ -766,6 +766,10 @@ int main(int argc, char **argv)
     sigaction(SIGBUS, &sa, NULL);
     g_argc = argc;
     g_argv = argv;
+#ifdef K3_NO_IME
+    /* Spike + pk build: no clone() under pk, and no cluster migration to guard against */
+    return dispatch(argc, argv);
+#endif
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 64u << 20);

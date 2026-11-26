@@ -271,6 +271,7 @@ static inline void store_tile(gemm_ctx *c, float *y, int mt, int nt)
  * misses overlap the vmadots. */
 int k3_prefetch = 0;   /* measured: no gain on the A100 */
 int k3_cbozero = 1;
+int k3_skip_epilogue;
 static inline void prefetch_block(gemm_ctx *c, int mt0, int nt0)
 {
     gemm_w *w = c->w;
@@ -292,7 +293,7 @@ static inline void prefetch_block(gemm_ctx *c, int mt0, int nt0)
 }
 
 #ifndef K3_NO_IME
-int k3_skip_epilogue;
+
 /* Epilogue of one 2x4 block: the 8 int32 tiles go to an L1 buffer [i][j][TM*TN] (8 stores), the
  * dequantisation runs over the whole block with long vectors (e64 m8), and the fp32 tile rows are
  * copied to the row-major outputs with scalar 64-bit moves: one vector->scalar turnaround per block
