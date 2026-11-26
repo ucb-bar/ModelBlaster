@@ -100,29 +100,50 @@ void kernel_linear_q(const void *x, int xb, const void *w, int wb, const int64_t
 }
 """,
     "conv2d_q": r"""
+/* Direct convolution; per output row the valid kernel taps are computed once (zero padding
+ * contributes nothing), and for each (oc, ic, kh, kw) the tap is accumulated across the row's
+ * valid output columns. Integer sums, so the result is independent of loop order. */
+#ifndef MBQ_CONV_OWMAX
+#define MBQ_CONV_OWMAX 4096
+#endif
+static int64_t mbq_conv_acc[MBQ_CONV_OWMAX];
 void kernel_conv2d_q(const void *x, int xb, const void *w, int wb, const int64_t *bias,
                      const double *mult, void *y, int yb, int N, int IC, int IH, int IW, int OC,
                      int KH, int KW, int SH, int SW, int PH, int PW, int relu) {
     const int OH = (IH + 2 * PH - KH) / SH + 1, OW = (IW + 2 * PW - KW) / SW + 1;
+    if (OW > MBQ_CONV_OWMAX) { for (;;) {} }
     for (int nb = 0; nb < N; nb++)
       for (int oc = 0; oc < OC; oc++)
-        for (int oh = 0; oh < OH; oh++)
-          for (int ow = 0; ow < OW; ow++) {
-            int64_t acc = 0;
-            for (int ic = 0; ic < IC; ic++)
-              for (int kh = 0; kh < KH; kh++) {
-                const int ih = oh * SH - PH + kh;
-                if (ih < 0 || ih >= IH) continue;
-                for (int kw = 0; kw < KW; kw++) {
-                  const int iw = ow * SW - PW + kw;
-                  if (iw < 0 || iw >= IW) continue;
-                  acc += (int64_t)mbq_ld(x, (((long)nb * IC + ic) * IH + ih) * IW + iw, xb) *
-                         (int64_t)mbq_ld(w, (((long)oc * IC + ic) * KH + kh) * KW + kw, wb);
+        for (int oh = 0; oh < OH; oh++) {
+          for (int ow = 0; ow < OW; ow++) mbq_conv_acc[ow] = 0;
+          for (int ic = 0; ic < IC; ic++)
+            for (int kh = 0; kh < KH; kh++) {
+              const int ih = oh * SH - PH + kh;
+              if (ih < 0 || ih >= IH) continue;
+              const long xrow = (((long)nb * IC + ic) * IH + ih) * IW;
+              for (int kw = 0; kw < KW; kw++) {
+                const int64_t wv = mbq_ld(w, (((long)oc * IC + ic) * KH + kh) * KW + kw, wb);
+                if (wv == 0) continue;
+                /* valid ow: 0 <= ow*SW - PW + kw < IW */
+                int ow0 = PW - kw > 0 ? (PW - kw + SW - 1) / SW : 0;
+                int ow1 = (IW - 1 + PW - kw) / SW;          /* inclusive */
+                if (ow1 > OW - 1) ow1 = OW - 1;
+                const long base = xrow - PW + kw;
+                if (xb == 16) {
+                    const int16_t *xp = (const int16_t *)x + base;
+                    for (int ow = ow0; ow <= ow1; ow++) mbq_conv_acc[ow] += wv * xp[(long)ow * SW];
+                } else {
+                    const int8_t *xp = (const int8_t *)x + base;
+                    for (int ow = ow0; ow <= ow1; ow++) mbq_conv_acc[ow] += wv * xp[(long)ow * SW];
                 }
               }
+            }
+          for (int ow = 0; ow < OW; ow++) {
+            int64_t acc = mbq_conv_acc[ow];
             if (bias) acc += bias[oc];
             mbq_st(y, (((long)nb * OC + oc) * OH + oh) * OW + ow, yb, mbq_rq((double)acc * mult[oc]), relu);
           }
+        }
 }
 """,
     "add_q": r"""
