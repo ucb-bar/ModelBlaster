@@ -45,6 +45,7 @@ sys.path.insert(0, str(_ROOT / "src"))
 
 from pipeline import generate_xpurt_main as gen  # noqa: E402
 from pipeline import ingest_xpurt_schedule as ingest  # noqa: E402
+from pipeline import xpurt_static_program as sprog  # noqa: E402
 
 TPS = 24_000_000.0
 KINDS = ("ka", "kb")
@@ -156,7 +157,19 @@ def _stub_sources(nets, slow=None):
          '    long us = (long)(rs_ % (uint64_t)(mx + 1)) + extra_us;',
          '    struct timespec ts = { us / 1000000, (us % 1000000) * 1000 }; nanosleep(&ts, NULL);',
          '}',
-         'int stub_violations;']
+         'int stub_violations;',
+         '#include "modelblaster_pool.h"',
+         'struct stub_job { int hits; long extra; };',
+         'static void stub_slice(void *c, size_t i) { (void)i; struct stub_job *j = c; stub_delay(j->extra); __atomic_add_fetch(&j->hits, 1, __ATOMIC_ACQ_REL); }',
+         'static void stub_kernel(void *pool, long extra_us) {',
+         '    if (!pool) { stub_delay(extra_us); return; }',
+         '    int n = (int)modelblaster_pool_get_threads_count(pool);',
+         '    for (int rep = 0; rep < 2; rep++) {       /* two forks per dispatch */',
+         '        struct stub_job j = { 0, extra_us };',
+         '        modelblaster_pool_parallelize_1d(pool, stub_slice, &j, (size_t)n, 0);',
+         '        if (__atomic_load_n(&j.hits, __ATOMIC_ACQUIRE) != n) { __atomic_add_fetch(&stub_violations, 1, __ATOMIC_ACQ_REL); printf("STUB_FORK_VIOLATION hits=%d n=%d\\n", j.hits, n); }',
+         '    }',
+         '}']
     for name, (ops, _n_inst) in nets.items():
         up = name.upper()
         n = len(ops)
@@ -195,7 +208,7 @@ extern const int8_t model_{name}_test_golden[4];
             c.append(f'static void k_{name}_{op.did}(model_{name}_state_t *s) {{\n'
                      f'    int g = __atomic_load_n(&gen_{name}[{op.did}], __ATOMIC_ACQUIRE);\n'
                      f'{checks}{inst_check}'
-                     f'    stub_delay({int(slow.get((name, op.did), 0))});\n'
+                     f'    stub_kernel(s->pool, {int(slow.get((name, op.did), 0))});\n'
                      f'    if (g == 0) __atomic_add_fetch(&s->output[0], 1, __ATOMIC_ACQ_REL);\n'
                      f'    __atomic_add_fetch(&gen_{name}[{op.did}], 1, __ATOMIC_ACQ_REL);\n}}')
         for bs in KINDS:
@@ -209,12 +222,17 @@ extern const int8_t model_{name}_test_golden[4];
     return files
 
 
-def _build(tmp, nets, entries, hyper_ms, slow=None, walker="skip"):
+def _build(tmp, nets, entries, hyper_ms, slow=None, walker="skip", gang=True, program_out=None):
     name = "wtest"
     ingest.emit_table(entries, str(tmp / f"{name}.c"), name)
     n_inst = {n: v[1] for n, v in nets.items()}
+    program = None
+    if walker == "static":
+        program = sprog.build(entries, gang=gang, cyclic=True)
+        if program_out is not None:
+            program_out.update(program)
     src = gen._emit(list(nets), name, f"{name}.h", list(KINDS), list(KINDS), [0, 0], n_inst,
-                    platform="linux", warmup=False, walker=walker, hyper_ms=hyper_ms)
+                    platform="linux", warmup=False, walker=walker, hyper_ms=hyper_ms, program=program)
     for fence in ('__asm__ volatile("fence rw,rw" ::: "memory");', '__asm__ volatile("fence rw, rw" ::: "memory");'):
         src = src.replace(fence, ";")
     (tmp / "main.c").write_text(src)
@@ -240,7 +258,7 @@ def _run(binary, tmp, cycles, window, seed, timeout=60, extra_env=None):
     return p, trace
 
 
-def _check_trace(testcase, trace, entries, cycles, hyper_ms):
+def _check_trace(testcase, trace, entries, cycles, hyper_ms, static=False, gate_all=False, gang=True):
     raw = trace.read_bytes()
     magic, cyc, n, H = struct.unpack_from("<4Q", raw, 0)
     testcase.assertEqual((magic, cyc, n), (0x4B33525431, cycles, len(entries)))
@@ -255,7 +273,8 @@ def _check_trace(testcase, trace, entries, cycles, hyper_ms):
             i = e.entry_id
             testcase.assertNotEqual(s[i], 2**64 - 1, f"cycle {c} entry {i} never ran")
             gate = c * H + int(e.start_time_ms * TPS / 1000.0)
-            testcase.assertGreaterEqual(s[i], gate, f"cycle {c} entry {i} ran before its gate")
+            if (not static) or gate_all or not e.deps_entry_ids:
+                testcase.assertGreaterEqual(s[i], gate, f"cycle {c} entry {i} ran before its gate")
             for d in e.deps_entry_ids:
                 testcase.assertGreaterEqual(s[i], en[d], f"cycle {c} entry {i} started before dep {d} ended")
             if e.instance:
@@ -263,7 +282,9 @@ def _check_trace(testcase, trace, entries, cycles, hyper_ms):
                     testcase.assertGreaterEqual(s[i], en[j], f"cycle {c} entry {i} overlapped previous instance entry {j}")
         by_hart = {}
         for e in entries:
-            for h in e.harts:
+            # with static gangs a helper joins when its own list reaches the slice, so the
+            # master's interval may start while the helper hart still runs its previous item
+            for h in (e.harts[:1] if (static and gang) else e.harts):
                 by_hart.setdefault(h, []).append((s[e.entry_id], en[e.entry_id], e.entry_id))
         for h, iv in by_hart.items():
             iv.sort()
@@ -285,6 +306,7 @@ class WalkerV2(unittest.TestCase):
         self.assertIn("STUB_VIOLATIONS 0", p.stdout)
         self.assertNotIn("STUB_ORDER_VIOLATION", p.stdout)
         self.assertNotIn("STUB_INSTANCE_VIOLATION", p.stdout)
+        self.assertNotIn("STUB_FORK_VIOLATION", p.stdout)
         for m in re.finditer(r"=== MODELBLASTER_VERIFY \[(\w+)\] === max_abs_err=(\S+) .* ready=(\d)", p.stdout):
             self.assertEqual((m.group(2), m.group(3)), ("0", "1"), m.group(0))
 
@@ -370,10 +392,116 @@ class WalkerV2(unittest.TestCase):
         self.assertTrue("refused" in p.stdout or "rt_priority=SCHED_FIFO" in p.stdout, p.stdout[:600])
 
 
+@unittest.skipUnless(_CC, "no host C compiler")
+class StaticWalker(unittest.TestCase):
+    """--walker static: per-worker programs, prefix counters, gangs, run-ahead."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="xpurt_static_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    _ok = WalkerV2._ok
+
+    def test_random_workloads_all_switches(self):
+        modes = [dict(), dict(XPURT_SKIP="0"), dict(XPURT_GATE_ALL="1"), dict(XPURT_WAIT="spin"),
+                 dict(XPURT_WAIT="sleep", XPURT_STALL_US="50"), dict(XPURT_GATE="spin", XPURT_SKIP="0")]
+        for wseed in range(4):
+            rng = random.Random(2000 + wseed)
+            nets = _random_workload(rng)
+            plan, span = _plan(rng, nets, composite_p=0.3)
+            entries = _entries(plan)
+            hyper = span + 1.0
+            for gang in (True, False):
+                d = self.tmp / f"w{wseed}_{int(gang)}"
+                d.mkdir()
+                binary = _build(d, nets, entries, hyper, walker="static", gang=gang)
+                for mi, env in enumerate(modes):
+                    with self.subTest(workload=wseed, gang=gang, mode=env):
+                        p, trace = _run(binary, d, cycles=3, window=0, seed=10 + mi, extra_env=env)
+                        self._ok(p)
+                        _check_trace(self, trace, entries, 3, hyper, static=True,
+                                     gate_all=env.get("XPURT_GATE_ALL") == "1", gang=gang)
+
+    def test_overlapping_instances_are_refused_at_build(self):
+        rng = random.Random(42)
+        nets = _random_workload(rng, n_nets=2, max_inst=2)
+        for name in nets:
+            nets[name] = (nets[name][0], 2)
+        plan, _span = _plan(rng, nets)
+        for k in plan:
+            plan[k]["start"] = 0.0
+        entries = _entries(plan, table_key=lambda k: (-k[1], k[0], k[2]))
+        with self.assertRaises(ValueError):
+            sprog.build(entries)
+
+    def test_edge_classification(self):
+        """a0 -> a1 -> a2 with a1 on another worker, plus a0 -> a2 directly:
+        a0->a1 and a1->a2 stay cross-worker, a0->a2 is same-worker (elided)."""
+        nets = {"neta": ([Op("neta", 0, []), Op("neta", 1, [0]), Op("neta", 2, [0, 1])], 1)}
+        plan = {("neta", 0, 0): dict(start=0.0, dur=0.1, harts=(0,), kind="ka", deps=[]),
+                ("neta", 0, 1): dict(start=0.1, dur=0.1, harts=(4,), kind="kb", deps=[0]),
+                ("neta", 0, 2): dict(start=0.2, dur=0.1, harts=(0,), kind="ka", deps=[0, 1])}
+        st = sprog.build(_entries(plan), cyclic=False)["stats"]
+        self.assertEqual((st["edges_data"], st["remaining_cross_worker"]), (3, 2))
+        # now put a2 on a third worker: a0->a2 is cross-worker but implied by a0->a1->a2
+        plan[("neta", 0, 2)]["harts"] = (1,)
+        prog = sprog.build(_entries(plan), cyclic=False)
+        st = prog["stats"]
+        self.assertEqual((st["removed_by_reduction"], st["remaining_cross_worker"]), (1, 2))
+        self.assertEqual(st["cross_worker_data_edges_per_instance"], {"neta0": 3})
+
+    def test_runs_ahead_of_a_blocked_head(self):
+        nets = {"neta": ([Op("neta", 0, []), Op("neta", 1, [0])], 1), "netb": ([Op("netb", 0, []), Op("netb", 1, [0])], 1)}
+        plan = {("neta", 0, 0): dict(start=0.0, dur=0.1, harts=(4,), kind="kb", deps=[]),
+                ("netb", 0, 0): dict(start=0.0, dur=0.1, harts=(0,), kind="ka", deps=[]),
+                ("neta", 0, 1): dict(start=0.1, dur=0.1, harts=(0,), kind="ka", deps=[0]),
+                ("netb", 0, 1): dict(start=0.2, dur=0.1, harts=(0,), kind="ka", deps=[0])}
+        entries = _entries(plan)
+        idx = {(e.network, e.dispatch_id): e.entry_id for e in entries}
+        binary = _build(self.tmp, nets, entries, 100.0, slow={("neta", 0): 30000}, walker="static")
+        env = {"XSTUB_MAX_US": "100"}
+        p, trace = _run(binary, self.tmp, cycles=1, window=0, seed=1, extra_env=env)
+        self._ok(p)
+        recs, _n = _check_trace(self, trace, entries, 1, 100.0, static=True)
+        self.assertLess(recs[idx[("netb", 1)]][0], recs[idx[("neta", 0)]][1])
+        p, trace = _run(binary, self.tmp, cycles=1, window=0, seed=1, extra_env=dict(env, XPURT_SKIP="0"))
+        self._ok(p)
+        recs, _n = _check_trace(self, trace, entries, 1, 100.0, static=True)
+        self.assertGreater(recs[idx[("netb", 1)]][0], recs[idx[("neta", 0)]][1])
+
+    def test_ungated_interior_entries_never_finish_later(self):
+        """S4, checked with fixed kernel durations and static order (no run-ahead): every entry
+        ends no later without interior gates than with them (tolerance 2 ms for host noise)."""
+        rng = random.Random(77)
+        nets = _random_workload(rng, n_nets=3, max_inst=2)
+        plan, span = _plan(rng, nets, composite_p=0.3)
+        # stretch the plan so that interior gates actually hold entries back
+        for k in plan:
+            plan[k]["start"] *= 3.0
+        entries = _entries(plan)
+        hyper = 3.0 * span + 1.0
+        slow = {(name, op.did): 300 for name, (ops, _n) in nets.items() for op in ops}
+        binary = _build(self.tmp, nets, entries, hyper, slow=slow, walker="static")
+        env = {"XSTUB_MAX_US": "0", "XPURT_SKIP": "0"}
+        ends = {}
+        for label, extra in (("gated", {"XPURT_GATE_ALL": "1"}), ("free", {})):
+            p, trace = _run(binary, self.tmp, cycles=2, window=0, seed=1, extra_env=dict(env, **extra))
+            self._ok(p)
+            recs, n = _check_trace(self, trace, entries, 2, hyper, static=True, gate_all=bool(extra))
+            ends[label] = [recs[i][1] for i in range(2 * n)]
+        late = [(i, (f - g) / TPS * 1e3) for i, (g, f) in enumerate(zip(ends["gated"], ends["free"])) if f > g + 0.002 * TPS]
+        self.assertEqual(late, [], f"entries that ended later without interior gates: {late[:5]}")
+        earlier = sum(1 for g, f in zip(ends["gated"], ends["free"]) if f < g - 0.0002 * TPS)
+        self.assertGreater(earlier, 0, "the gated plan held nothing back; the test has no teeth")
+
+
 class DefaultOutputUnchanged(unittest.TestCase):
     def test_strict_walker_has_no_v2_code(self):
         src = gen._emit(["neta"], "s", "s.h", ["ka"], ["ka"], [0], {"neta": 1}, platform="linux")
         self.assertNotIn("v2", src)
+        self.assertNotIn("xs_", src)
         self.assertIn("k_sem_take(&completion_sems[e_->deps[d]], K_FOREVER);", src)
         zsrc = gen._emit(["neta"], "s", "s.h", ["ka"], ["ka"], [0], {"neta": 1}, platform="zephyr")
         self.assertNotIn("v2", zsrc)

@@ -607,6 +607,607 @@ static long xpurt_v2_env_long(const char *name, long dflt)
     return defs, loop, main_early, main_pre, main_post
 
 
+def _static_blocks(upper: str, dispatch_branch: str, program: dict,
+                   networks: list[str], core_kinds: list[str],
+                   hyper_ms: float | None,
+                   rt_prio_default: int) -> tuple[str, str, str, str, str]:
+    """C fragments for the static walker (--walker static, Linux only).
+
+    The schedule is compiled into one const program per worker by
+    pipeline/xpurt_static_program.py (read its module docstring for S1-S6:
+    per-worker lists, edge classification and reduction, spin/sleep per edge,
+    gates on roots only, static gangs, run-ahead alternatives). This function
+    emits those programs and the walker that executes them.
+
+    SHARED STATE. Each worker owns one cache-line-aligned block: a progress
+    counter (epoch * list length + length of the completed prefix; monotone),
+    an event word and a waiter count (an eventcount on a futex). Nothing else
+    is written by one worker and read by another; accounting, trace and done
+    flags are per-worker and merged by main() after the join. (The
+    per-network verification counters of the generated dispatch branches are
+    the one exception: a network whose dispatches span workers bumps one
+    atomic per dispatch.)
+
+    WAITING. A consumer that needs entry j of worker p waits until p's counter
+    reaches j's position: a bounded spin when the schedule expects a short
+    wait (per edge, decided at generation time), then a futex wait on p's
+    event word. p issues a wake only when its waiter count is non-zero.
+
+    ORDER AND SAFETY OF UNGATED INTERIOR ENTRIES (S4). With every worker
+    executing its list in order, the start of an item is
+        max(gate if it is a root, end of the previous item of the worker,
+            end of each dependency),
+    and its end is start + duration: a system of max and + only. Every start
+    and end is therefore a non-decreasing function of every duration and
+    gate; removing interior gates or shortening any kernel can only move
+    starts earlier, never later. A gang is one such node spanning several
+    lists (slices sit at fixed list positions), so this holds with static
+    gangs as well. It does NOT hold with run-ahead (XPURT_SKIP=1): a worker
+    that fills a wait with a later item can be busy when its head becomes
+    ready, which delays the head by at most that item's duration. Nor does it
+    hold for the pool fallback, where hart locks are granted in arrival order.
+
+    DEADLOCK FREEDOM. Let m be the unfinished item with the smallest table
+    index (slices take the index of their entry). Every dependency of m, and
+    every earlier item of m's worker, has a smaller index and is finished, so
+    m is its worker's head, and each producer worker's prefix counter covers
+    the dependency (all earlier items of that producer are finished too). So
+    every wait of m is already satisfied, or is satisfied by a completion
+    whose wake cannot be lost (the waiter count is raised before the final
+    check, the producer bumps the event word before reading the count). For a
+    gang, m is the master or a slice of the gang with the smallest index: the
+    master opens the gang without waiting for helpers, each helper reaches its
+    slice because everything before it is finished, serves and returns at
+    close. Run-ahead only ever finishes items early and never makes a worker
+    wait on anything but its head (or a timeout), so the argument stands with
+    it on. Cross-epoch edges point from epoch E-1 to E and epochs are
+    finished in order by every worker, so the same argument applies with
+    (epoch, index) ordered lexicographically.
+
+    Run-time switches: XPURT_CYCLES, XPURT_SKIP (1/0 run-ahead),
+    XPURT_STALL_US (re-scan period while blocked with alternatives, 250),
+    XPURT_GATE_ALL (1 = gate every item at its scheduled start),
+    XPURT_GATE (sleep|spin), XPURT_GATE_SPIN_US (50), XPURT_WAIT
+    (auto|spin|sleep: per-edge choice, or force), XPURT_SPIN_US (bounded spin
+    of a SPIN edge, 100), XPURT_RT_PRIO.
+    """
+    N = f"{upper}_N_ENTRIES"
+    T = f"{upper}_TABLE"
+    workers = program["workers"]
+    use_gang = bool(program["gang"])
+    needs_locks = bool(program["needs_locks"])
+    net_idx = {n: i for i, n in enumerate(networks)}
+    kind_idx = {k: i for i, k in enumerate(core_kinds)}
+
+    # ---- branch text: index compares instead of strcmp, per-worker state ----
+    br = dispatch_branch
+    give = ("            for (int _f = 0; _f < e_->n_fanout; _f++) {\n"
+            "                k_sem_give(&completion_sems[i_]);\n"
+            "            }\n")
+    give0 = ("                for (int _f = 0; _f < e_->n_fanout; _f++) {\n"
+             "                    k_sem_give(&completion_sems[i_]);\n"
+             "                }\n")
+    assert br.count(give) >= 1 and br.count(give0) >= 1, "branch text drifted"
+    br = br.replace(give, "").replace(give0, "")
+    for net in networks:
+        old = (f"        if (e_->network[0] == '{net[0]}' && "
+               f'strcmp(e_->network, "{net}") == 0) {{\n')
+        assert br.count(old) == 1, f"branch head for {net} drifted"
+        br = br.replace(old, f"        if (it_->net == {net_idx[net]}) {{   /* {net} */\n")
+    for kind in core_kinds:
+        old = f'(strcmp(e_->impl, "{kind}") == 0)'
+        assert br.count(old) >= 1, "impl select drifted"
+        br = br.replace(old, f"(it_->impl == {kind_idx[kind]})")
+    assert br.count("pool_for_entry(e_)") >= 1
+    br = br.replace("pool_for_entry(e_)", "xs_pool_")
+    if not needs_locks:
+        assert br.count("            lock_entry_harts(e_);\n") >= 1
+        br = br.replace("            lock_entry_harts(e_);\n", "")
+        br = br.replace("            unlock_entry_harts(e_);\n", "")
+    br = br.replace("g_hart_acc[my_acc_idx]", "acc_")
+    br = br.replace("xpurt_trace[i_]", "xs_last_[pos_]")
+    t0 = "            uint64_t t_disp0 = (uint64_t)k_cycle_get_64();\n"
+    t1 = "            uint64_t t_disp1 = (uint64_t)k_cycle_get_64();\n"
+    assert br.count(t0) >= 1 and br.count(t0) == br.count(t1), "branch text drifted"
+    br = br.replace(t0, t0 + "            tr_[pos_].start = t_disp0 - run_t0;\n")
+    br = br.replace(t1, t1 + "            tr_[pos_].end = t_disp1 - run_t0;\n"
+                             "            tr_[pos_].cpu = sched_getcpu();\n")
+    hyper = "0.0" if hyper_ms is None else repr(float(hyper_ms))
+
+    # ---- const programs -----------------------------------------------------
+    tabs: list[str] = []
+    wrows: list[str] = []
+    max_len = 1
+    for w, wk in enumerate(workers):
+        items = wk["items"]
+        max_len = max(max_len, len(items))
+        rows = []
+        for p, it in enumerate(items):
+            def deps(name, lst, p=p):
+                if not lst:
+                    return "NULL"
+                arr = ", ".join(
+                    "{ %d, %d, %d, %d }" % (d["worker"], d["eoff"],
+                                            d.get("spin", 0) if name == "w" else d.get("own", 0), d["pos"])
+                    for d in lst)
+                tabs.append(f"static const xs_dep_t xs_{name}_{w}_{p}[] = {{ {arr} }};")
+                return f"xs_{name}_{w}_{p}"
+            wref = deps("w", it["wait"])
+            fref = deps("f", it["full"])
+            aref = "NULL"
+            if it["alts"]:
+                tabs.append(f"static const uint16_t xs_a_{w}_{p}[] = {{ "
+                            + ", ".join(str(a) for a in it["alts"]) + " };")
+                aref = f"xs_a_{w}_{p}"
+            rows.append("    { %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %s, %s, %s }," % (
+                it["entry"], net_idx[it["network"]], kind_idx[it["impl"]], it["kind"],
+                it["gated"], it["slice"], it["gang"], len(it["wait"]), len(it["full"]),
+                len(it["alts"]), wref, fref, aref))
+        tabs.append(f"static const xs_item_t xs_items_{w}[] = {{\n" + "\n".join(rows) + "\n};")
+        wrows.append('    { "%s", %d, %d, xs_items_%d },' % (wk["kind"], wk["hart"], len(items), w))
+    grows = []
+    for g in program["gangs"]:
+        grows.append("    { %d, { %s } }," % (len(g["harts"]), ", ".join(str(h) for h in g["harts"])))
+    if not grows:
+        grows.append("    { 0, { 0 } },")
+    st = program["stats"]
+
+    defs = (r'''
+/* ---- static walker (--walker static): see _static_blocks in
+ * generate_xpurt_main.py and pipeline/xpurt_static_program.py.
+ * @STATS@ */
+#include <limits.h>
+#include <linux/futex.h>
+#include <stdatomic.h>
+#include <sys/syscall.h>
+#include <time.h>
+#define XS_HYPER_MS @HYPER@
+#define XS_RT_PRIO_DEFAULT @RTPRIO@
+#define XS_N_WORKERS @NW@
+#define XS_N_GANGS @NG@
+#define XS_USE_GANG @USEGANG@
+#define XS_MAX_LEN @MAXLEN@
+typedef struct { int16_t worker; uint8_t eoff; uint8_t flag; uint32_t pos; } xs_dep_t;
+typedef struct {
+    int32_t entry; int16_t net; int16_t impl;
+    uint8_t kind;      /* 0 normal, 1 gang master, 2 gang slice */
+    uint8_t gated;     /* released by time (root) */
+    uint8_t slice; int8_t gang;
+    uint16_t n_wait, n_full, n_alt;
+    const xs_dep_t *wait;     /* reduced cross-worker edges; flag = spin first */
+    const xs_dep_t *full;     /* every direct dependency; flag = same worker */
+    const uint16_t *alts;     /* later positions independent of this item */
+} xs_item_t;
+typedef struct { const char *kind; int hart; int n; const xs_item_t *items; } xs_worker_t;
+typedef struct { int n; int harts[XPURT_MAX_POOL_WIDTH]; } xs_gang_t;
+@TABS@
+static const xs_worker_t XS_WORKERS[XS_N_WORKERS] = {
+@WROWS@
+};
+static const xs_gang_t XS_GANGS[] = {
+@GROWS@
+};
+static modelblaster_pool_t g_xs_gang_pool[XS_N_GANGS + 1];
+
+struct xs_slot { uint64_t start; uint64_t end; int32_t cpu; int32_t pad; };
+/* One block per worker, on its own cache lines. `prog` is written by the
+ * owner only; `evt`/`waiters` implement the wake. */
+struct xs_wstate {
+    _Alignas(64) _Atomic uint64_t prog;     /* epoch * n + completed prefix */
+    _Atomic uint32_t evt;                   /* futex word */
+    _Atomic uint32_t waiters;
+    _Alignas(64) struct xs_slot *trace;     /* [epoch][pos], owner only */
+    struct xpurt_trace_slot *last;          /* [pos], owner only */
+    uint64_t skips, sleeps, spins_ok, futex_waits, wakes_sent, stall_scans;
+    struct xpurt_hart_acc acc;
+};
+static struct xs_wstate g_xs[XS_N_WORKERS];
+static int g_xs_of_worker[XPURT_MAX_WORKERS];   /* g_workers index -> program worker */
+static int g_cycles = 1;
+static uint64_t g_cycle_ticks;
+static int g_xs_skip = 1, g_xs_gate_all, g_xs_gate_sleep = 1, g_xs_wait_mode;  /* 0 auto 1 spin 2 sleep */
+static uint64_t g_xs_gate_spin_ticks, g_xs_spin_ticks, g_xs_stall_ticks;
+static int g_rt_prio = XS_RT_PRIO_DEFAULT, g_rt_active;
+static uint64_t g_xs_gate_ticks[@N@];
+
+static long xs_env_long(const char *name, long dflt)
+{
+    const char *v = getenv(name);
+    return (v && *v) ? strtol(v, NULL, 10) : dflt;
+}
+
+static inline int xs_dep_ok(const xs_dep_t *d, uint64_t epoch)
+{
+    if (epoch < d->eoff) return 1;      /* producer in the epoch before the first */
+    uint64_t need = (epoch - d->eoff) * (uint64_t)XS_WORKERS[d->worker].n + d->pos + 1u;
+    return atomic_load_explicit(&g_xs[d->worker].prog, memory_order_acquire) >= need;
+}
+
+/* Publish the owner's progress and wake waiters, if any. */
+static inline void xs_publish(struct xs_wstate *me, uint64_t prog)
+{
+    atomic_store(&me->prog, prog);
+    atomic_fetch_add(&me->evt, 1);
+    if (atomic_load(&me->waiters) != 0) {
+        syscall(SYS_futex, &me->evt, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        me->wakes_sent++;
+    }
+}
+
+/* Wait for one edge. spin_ticks: bounded spin first. timeout_ticks: 0 = none.
+ * Returns 1 when the dependency is met, 0 on timeout. */
+static int xs_wait_dep(struct xs_wstate *me, const xs_dep_t *d, uint64_t epoch,
+                       uint64_t spin_ticks, uint64_t timeout_ticks)
+{
+    struct xs_wstate *p = &g_xs[d->worker];
+    uint64_t t0 = (uint64_t)k_cycle_get_64();
+    if (spin_ticks) {
+        do {
+            if (xs_dep_ok(d, epoch)) { me->spins_ok++; return 1; }
+        } while ((uint64_t)k_cycle_get_64() - t0 < spin_ticks);
+    }
+    for (;;) {
+        uint32_t s = atomic_load(&p->evt);
+        atomic_fetch_add(&p->waiters, 1);
+        if (xs_dep_ok(d, epoch)) { atomic_fetch_sub(&p->waiters, 1); return 1; }
+        struct timespec ts_, *tp_ = NULL;
+        if (timeout_ticks) {
+            uint64_t el = (uint64_t)k_cycle_get_64() - t0;
+            if (el >= timeout_ticks) { atomic_fetch_sub(&p->waiters, 1); return 0; }
+            uint64_t ns = (timeout_ticks - el) * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
+            ts_.tv_sec = (time_t)(ns / 1000000000ull);
+            ts_.tv_nsec = (long)(ns % 1000000000ull);
+            tp_ = &ts_;
+        }
+        syscall(SYS_futex, &p->evt, FUTEX_WAIT_PRIVATE, s, tp_, NULL, 0);
+        atomic_fetch_sub(&p->waiters, 1);
+        me->futex_waits++;
+        if (xs_dep_ok(d, epoch)) return 1;
+        if (timeout_ticks && (uint64_t)k_cycle_get_64() - t0 >= timeout_ticks) return 0;
+    }
+}
+
+/* Sleep until `target` ticks (rdtime) minus the spin margin, then spin. The
+ * absolute CLOCK_MONOTONIC deadline is taken from a fresh (rdtime, clock)
+ * pair, so clock slew only acts over the length of this one sleep. */
+static void xs_sleep_until(uint64_t target, uint64_t *slept_ticks, uint64_t *spun_ticks)
+{
+    uint64_t now = (uint64_t)k_cycle_get_64();
+    if (g_xs_gate_sleep) {
+        if (now + g_xs_gate_spin_ticks < target) {
+            struct timespec ts_;
+            clock_gettime(CLOCK_MONOTONIC, &ts_);
+            uint64_t ns = (uint64_t)ts_.tv_nsec +
+                (target - g_xs_gate_spin_ticks - now) * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
+            ts_.tv_sec += (time_t)(ns / 1000000000ull);
+            ts_.tv_nsec = (long)(ns % 1000000000ull);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts_, NULL) == EINTR) { }
+            uint64_t t1 = (uint64_t)k_cycle_get_64();
+            *slept_ticks += t1 - now;
+            now = t1;
+        }
+        while ((uint64_t)k_cycle_get_64() < target) { }
+    } else {
+        while ((uint64_t)k_cycle_get_64() < target) k_yield();
+    }
+    *spun_ticks += (uint64_t)k_cycle_get_64() - now;
+}
+
+static int xs_init_locks_only(void)
+{
+    for (int h = 0; h < XPURT_MAX_HARTS; h++) {
+        if (pthread_mutex_init(&g_hart_locks[h], NULL) != 0) return -1;
+    }
+    g_n_entry_pools = 0;
+    return 0;
+}
+''').replace("@HYPER@", hyper).replace("@RTPRIO@", str(int(rt_prio_default))) \
+        .replace("@NW@", str(len(workers))).replace("@NG@", str(len(program["gangs"]))) \
+        .replace("@USEGANG@", "1" if use_gang else "0").replace("@MAXLEN@", str(max_len)) \
+        .replace("@TABS@", "\n".join(tabs)).replace("@WROWS@", "\n".join(wrows)) \
+        .replace("@GROWS@", "\n".join(grows)).replace("@N@", N) \
+        .replace("@STATS@", "edges total %d, elided same-worker %d, removed by reduction %d, "
+                 "remaining cross-worker %d (+%d epoch)" % (
+                     st["edges_total"], st["elided_same_worker"], st["removed_by_reduction"],
+                     st["remaining_cross_worker"], st["epoch_cross_worker"]))
+
+    loop = r'''    (void)my_claims_unbound; (void)my_kind; (void)prev_iter_end;
+    const int xw_ = g_xs_of_worker[my_acc_idx];
+    const xs_worker_t *const pw_ = &XS_WORKERS[xw_];
+    struct xs_wstate *const me_ = &g_xs[xw_];
+    const int n_ = pw_->n;
+    struct xpurt_hart_acc acc_ = { 0 };
+    struct xpurt_trace_slot *const xs_last_ = me_->last;
+    uint8_t *done_ = calloc((size_t)n_ + 1, 1);
+    if (!done_) { printf("FATAL: static walker alloc\n"); sys_reboot(SYS_REBOOT_COLD); }
+    for (int cyc_ = 0; cyc_ < g_cycles; cyc_++) {
+        const uint64_t epoch_ = (uint64_t)cyc_;
+        const uint64_t cyc_base_ = run_t0 + epoch_ * g_cycle_ticks;
+        struct xs_slot *const tr_ = me_->trace + (size_t)cyc_ * (size_t)n_;
+        memset(done_, 0, (size_t)n_);
+        int head_ = 0;
+        while (head_ < n_) {
+            int pos_ = head_;
+            const xs_item_t *it_ = &pw_->items[pos_];
+            uint64_t t_iter_ = (uint64_t)k_cycle_get_64();
+            if (done_[pos_]) {            /* ran ahead earlier: fold into the prefix */
+                head_++;
+                while (head_ < n_ && done_[head_]) head_++;
+                xs_publish(me_, epoch_ * (uint64_t)n_ + (uint64_t)head_);
+                continue;
+            }
+            if (it_->kind == 2) {         /* gang slice: serve the master's forks */
+                tr_[pos_].start = t_iter_ - run_t0;
+                modelblaster_pool_gang_serve(g_xs_gang_pool[it_->gang], it_->slice,
+                    epoch_ * (uint64_t)@N@ + (uint64_t)it_->entry + 1u, 1);
+                tr_[pos_].end = (uint64_t)k_cycle_get_64() - run_t0;
+                tr_[pos_].cpu = sched_getcpu();
+                acc_.kernel += tr_[pos_].end - tr_[pos_].start;
+                head_++;
+                xs_publish(me_, epoch_ * (uint64_t)n_ + (uint64_t)head_);
+                continue;
+            }
+            /* ---- is the head ready? ---------------------------------- */
+            const xs_dep_t *blk_ = NULL;
+            for (int d_ = 0; d_ < it_->n_wait; d_++) {
+                if (!xs_dep_ok(&it_->wait[d_], epoch_)) { blk_ = &it_->wait[d_]; break; }
+            }
+            uint64_t gate_ = 0;
+            if (!blk_ && (it_->gated || g_xs_gate_all)) {
+                gate_ = cyc_base_ + g_xs_gate_ticks[it_->entry];
+                if (gate_ <= t_iter_) gate_ = 0;
+            }
+            if (blk_ || gate_) {
+                /* ---- blocked: run an independent ready item instead ---- */
+                int alt_ = -1;
+                if (g_xs_skip && it_->kind == 0) {
+                    for (int a_ = 0; a_ < it_->n_alt && alt_ < 0; a_++) {
+                        int q_ = it_->alts[a_];
+                        if (done_[q_]) continue;
+                        const xs_item_t *c_ = &pw_->items[q_];
+                        if (g_xs_gate_all && cyc_base_ + g_xs_gate_ticks[c_->entry] > t_iter_) continue;
+                        int ok_ = 1;
+                        for (int d_ = 0; d_ < c_->n_full && ok_; d_++) {
+                            const xs_dep_t *fd_ = &c_->full[d_];
+                            if (fd_->flag) ok_ = fd_->eoff ? 1 : done_[fd_->pos];
+                            else ok_ = xs_dep_ok(fd_, epoch_);
+                        }
+                        if (ok_) alt_ = q_;
+                    }
+                }
+                if (alt_ < 0) {
+                    uint64_t stall_ = (g_xs_skip && it_->kind == 0 && it_->n_alt) ? g_xs_stall_ticks : 0;
+                    if (blk_) {
+                        uint64_t spin_ = g_xs_wait_mode == 1 ? g_xs_spin_ticks :
+                                         g_xs_wait_mode == 2 ? 0 :
+                                         (blk_->flag ? g_xs_spin_ticks : 0);
+                        (void)xs_wait_dep(me_, blk_, epoch_, spin_, stall_);
+                        acc_.dep_wait += (uint64_t)k_cycle_get_64() - t_iter_;
+                    } else {
+                        uint64_t tgt_ = gate_;
+                        if (stall_ && t_iter_ + stall_ < tgt_) tgt_ = t_iter_ + stall_;
+                        uint64_t sl_ = 0, sp_ = 0;
+                        xs_sleep_until(tgt_, &sl_, &sp_);
+                        acc_.hart_idle += sl_;
+                        acc_.target_gate_spin += sp_;
+                        me_->sleeps += (sl_ != 0);
+                    }
+                    if (!stall_) continue;
+                    /* stalled with alternatives: one unbounded scan */
+                    me_->stall_scans++;
+                    for (int q_ = head_ + 1; q_ < n_ && alt_ < 0; q_++) {
+                        const xs_item_t *c_ = &pw_->items[q_];
+                        if (done_[q_] || c_->kind != 0 || c_->gated) continue;
+                        if (g_xs_gate_all &&
+                            cyc_base_ + g_xs_gate_ticks[c_->entry] > (uint64_t)k_cycle_get_64()) continue;
+                        int ok_ = 1;
+                        for (int d_ = 0; d_ < c_->n_full && ok_; d_++) {
+                            const xs_dep_t *fd_ = &c_->full[d_];
+                            if (fd_->flag) ok_ = fd_->eoff ? 1 : done_[fd_->pos];
+                            else ok_ = xs_dep_ok(fd_, epoch_);
+                        }
+                        if (ok_) alt_ = q_;
+                    }
+                    if (alt_ < 0) continue;
+                }
+                pos_ = alt_;
+                it_ = &pw_->items[pos_];
+                me_->skips++;
+            }
+            /* ---- run item pos_ ----------------------------------------- */
+            const int i_ = it_->entry;
+            const xpurt_sched_entry_t *e_ = &@T@[i_];
+            modelblaster_pool_t xs_pool_ = NULL;
+            if (it_->kind == 1) {
+                xs_pool_ = g_xs_gang_pool[it_->gang];
+                modelblaster_pool_gang_open(xs_pool_, epoch_ * (uint64_t)@N@ + (uint64_t)i_ + 1u);
+            } else if (e_->n_harts > 1) {
+                xs_pool_ = pool_for_entry(e_);      /* pool fallback */
+            }
+            do {
+@BRANCH@
+                printf("xpurt: WARN unknown network %s in entry %d\n",
+                       e_->network, e_->entry_id);
+                acc_.entries_done++;
+            } while (0);
+            if (it_->kind == 1)
+                modelblaster_pool_gang_close(xs_pool_, epoch_ * (uint64_t)@N@ + (uint64_t)i_ + 1u);
+            done_[pos_] = 1;
+            if (pos_ == head_) {
+                head_++;
+                while (head_ < n_ && done_[head_]) head_++;
+                xs_publish(me_, epoch_ * (uint64_t)n_ + (uint64_t)head_);
+            }
+        }
+    }
+    free(done_);
+    acc_.wall_total = (uint64_t)k_cycle_get_64() - worker_t0;
+    me_->acc = acc_;'''.replace("@N@", N).replace("@T@", T).replace("@BRANCH@", br)
+
+    main_early = r'''    /* static walker: real-time priority before pools and workers exist, so
+     * every runtime thread inherits it. A refusal is not fatal. */
+    g_rt_prio = (int)xs_env_long("XPURT_RT_PRIO", XS_RT_PRIO_DEFAULT);
+    if (g_rt_prio > 0) {
+        struct sched_param sp_ = { .sched_priority = g_rt_prio };
+        if (sched_setscheduler(0, SCHED_FIFO, &sp_) == 0) {
+            g_rt_active = 1;
+            printf("xpurt: static rt_priority=SCHED_FIFO %d\n", g_rt_prio);
+        } else {
+            printf("xpurt: static rt_priority %d refused (errno=%d); continuing "
+                   "under the inherited policy\n", g_rt_prio, errno);
+        }
+    } else {
+        printf("xpurt: static rt_priority off (inherited policy kept)\n");
+    }
+'''
+
+    main_pre = r'''    /* ---- static walker set-up ------------------------------------------ */
+    {
+        g_cycles = (int)xs_env_long("XPURT_CYCLES", 1);
+        if (g_cycles < 1) g_cycles = 1;
+        if (XS_HYPER_MS <= 0.0 && g_cycles > 1) {
+            printf("FATAL: XPURT_CYCLES=%d needs --hyperperiod-ms at codegen\n", g_cycles);
+            sys_reboot(SYS_REBOOT_COLD);
+            return -1;
+        }
+        g_cycle_ticks = (uint64_t)(XS_HYPER_MS * (double)XPURT_TICKS_PER_SEC / 1000.0 + 0.5);
+        g_xs_skip = (int)xs_env_long("XPURT_SKIP", 1) != 0;
+        g_xs_gate_all = (int)xs_env_long("XPURT_GATE_ALL", 0) != 0;
+        {
+            const char *g_ = getenv("XPURT_GATE");
+            g_xs_gate_sleep = !(g_ && strcmp(g_, "spin") == 0);
+            const char *w_ = getenv("XPURT_WAIT");
+            g_xs_wait_mode = (w_ && strcmp(w_, "spin") == 0) ? 1 : (w_ && strcmp(w_, "sleep") == 0) ? 2 : 0;
+        }
+        const uint64_t tpus_ = (uint64_t)XPURT_TICKS_PER_SEC / 1000000ull;
+        g_xs_gate_spin_ticks = (uint64_t)xs_env_long("XPURT_GATE_SPIN_US", 50) * tpus_;
+        g_xs_spin_ticks = (uint64_t)xs_env_long("XPURT_SPIN_US", 100) * tpus_;
+        g_xs_stall_ticks = (uint64_t)xs_env_long("XPURT_STALL_US", 250) * tpus_;
+        for (int i = 0; i < @N@; i++)
+            g_xs_gate_ticks[i] = (uint64_t)((double)@T@[i].start_time_ms *
+                                            (double)XPURT_TICKS_PER_SEC / 1000.0);
+        /* Map the program's workers onto the discovered ones; a worker that is
+         * only ever a gang helper has no table entry of its own and is added. */
+        for (int w = 0; w < XPURT_MAX_WORKERS; w++) g_xs_of_worker[w] = -1;
+        for (int x = 0; x < XS_N_WORKERS; x++) {
+            int found = -1;
+            for (int w = 0; w < g_n_workers; w++) {
+                if (g_workers[w].hart == XS_WORKERS[x].hart &&
+                    strcmp(g_workers[w].kind, XS_WORKERS[x].kind) == 0) { found = w; break; }
+            }
+            if (found < 0) {
+                if (g_n_workers >= XPURT_MAX_WORKERS) {
+                    printf("FATAL: XPURT_MAX_WORKERS exhausted by gang helpers\n");
+                    sys_reboot(SYS_REBOOT_COLD);
+                    return -1;
+                }
+                found = g_n_workers++;
+                int k_ = 0;
+                while (k_ < (int)(sizeof kinds / sizeof kinds[0]) &&
+                       strcmp(kinds[k_], XS_WORKERS[x].kind) != 0) k_++;
+                g_workers[found].kind = XS_WORKERS[x].kind;
+                g_workers[found].hart = XS_WORKERS[x].hart;
+                g_workers[found].kind_idx = k_;
+                g_workers[found].worker_idx = found;
+                g_workers[found].claims_unbound = 0;
+                g_workers[found].observed_cpu = -1;
+            }
+            g_xs_of_worker[found] = x;
+            g_xs[x].trace = malloc((size_t)g_cycles * (size_t)(XS_WORKERS[x].n + 1) * sizeof(struct xs_slot));
+            g_xs[x].last = calloc((size_t)XS_WORKERS[x].n + 1, sizeof(struct xpurt_trace_slot));
+            if (!g_xs[x].trace || !g_xs[x].last) { printf("FATAL: static trace alloc\n"); return -1; }
+            memset(g_xs[x].trace, 0xff, (size_t)g_cycles * (size_t)(XS_WORKERS[x].n + 1) * sizeof(struct xs_slot));
+        }
+        for (int w = 0; w < g_n_workers; w++) {
+            if (g_xs_of_worker[w] < 0) {
+                printf("FATAL: worker %s/%d has no static program\n", g_workers[w].kind, g_workers[w].hart);
+                sys_reboot(SYS_REBOOT_COLD);
+                return -1;
+            }
+        }
+        for (int g = 0; g < XS_N_GANGS; g++) {
+            g_xs_gang_pool[g] = modelblaster_pool_create_gang(XS_GANGS[g].n);
+            if (!g_xs_gang_pool[g]) { printf("FATAL: gang %d create\n", g); return -1; }
+        }
+        printf("xpurt: static walker cycles=%d hyper_ms=%.6f entries=%d workers=%d gangs=%d "
+               "use_gang=%d skip=%d gate_all=%d gate=%s wait=%d rt=%d\n",
+               g_cycles, (double)XS_HYPER_MS, @N@, XS_N_WORKERS, XS_N_GANGS, XS_USE_GANG,
+               g_xs_skip, g_xs_gate_all, g_xs_gate_sleep ? "sleep" : "spin", g_xs_wait_mode, g_rt_active);
+        printf("xpurt: static edges @STATS@\n");
+    }
+'''.replace("@N@", N).replace("@T@", T).replace(
+        "@STATS@", "total=%d elided_same_worker=%d removed_by_reduction=%d remaining_cross_worker=%d "
+        "epoch_cross_worker=%d spin=%d sleep=%d" % (
+            st["edges_total"], st["elided_same_worker"], st["removed_by_reduction"],
+            st["remaining_cross_worker"], st["epoch_cross_worker"], st["spin_edges"], st["sleep_edges"]))
+
+    main_post = r'''    {
+        uint64_t t_end_ = (uint64_t)k_cycle_get_64() - run_t0;
+        printf("xpurt: static run_ticks=%llu ticks_per_sec=%llu\n",
+               (unsigned long long)t_end_, (unsigned long long)XPURT_TICKS_PER_SEC);
+        for (int w = 0; w < g_n_workers; w++) {
+            const struct xs_wstate *s_ = &g_xs[g_xs_of_worker[w]];
+            g_hart_acc[w] = s_->acc;
+            printf("xpurt: static worker[%d] %s/%d items=%d skips=%llu sleeps=%llu spins_ok=%llu "
+                   "futex_waits=%llu wakes_sent=%llu stall_scans=%llu\n", w, g_workers[w].kind,
+                   g_workers[w].hart, XS_WORKERS[g_xs_of_worker[w]].n,
+                   (unsigned long long)s_->skips, (unsigned long long)s_->sleeps,
+                   (unsigned long long)s_->spins_ok, (unsigned long long)s_->futex_waits,
+                   (unsigned long long)s_->wakes_sent, (unsigned long long)s_->stall_scans);
+        }
+#ifdef MODELBLASTER_XPURT_TRACE
+        for (int x = 0; x < XS_N_WORKERS; x++)
+            for (int p = 0; p < XS_WORKERS[x].n; p++)
+                if (XS_WORKERS[x].items[p].kind != 2)
+                    xpurt_trace[XS_WORKERS[x].items[p].entry] = g_xs[x].last[p];
+#endif
+        const char *p_ = getenv("XPURT_TRACE_OUT");
+        if (p_ && *p_) {
+            FILE *f_ = fopen(p_, "wb");
+            struct xs_slot *row_ = malloc((size_t)@N@ * sizeof *row_);
+            if (f_ && row_) {
+                uint64_t hdr_[4] = { 0x4b33525431ULL, (uint64_t)g_cycles,
+                                     (uint64_t)@N@, g_cycle_ticks };
+                fwrite(hdr_, sizeof hdr_, 1, f_);
+                for (int c = 0; c < g_cycles; c++) {
+                    memset(row_, 0xff, (size_t)@N@ * sizeof *row_);
+                    for (int x = 0; x < XS_N_WORKERS; x++)
+                        for (int p = 0; p < XS_WORKERS[x].n; p++)
+                            if (XS_WORKERS[x].items[p].kind != 2)
+                                row_[XS_WORKERS[x].items[p].entry] =
+                                    g_xs[x].trace[(size_t)c * (size_t)XS_WORKERS[x].n + p];
+                    fwrite(row_, sizeof *row_, (size_t)@N@, f_);
+                }
+                fclose(f_);
+                printf("xpurt: static trace -> %s\n", p_);
+            } else {
+                printf("xpurt: static cannot write %s\n", p_);
+            }
+            free(row_);
+        }
+        /* slice records (helper side of gangs), for the gang overhead numbers */
+        const char *q_ = getenv("XPURT_SLICE_TRACE_OUT");
+        if (q_ && *q_) {
+            FILE *f_ = fopen(q_, "w");
+            if (f_) {
+                fprintf(f_, "cycle,worker_hart,entry,slice,start_ticks,end_ticks\n");
+                for (int x = 0; x < XS_N_WORKERS; x++)
+                    for (int p = 0; p < XS_WORKERS[x].n; p++)
+                        if (XS_WORKERS[x].items[p].kind == 2)
+                            for (int c = 0; c < g_cycles; c++) {
+                                const struct xs_slot *s_ = &g_xs[x].trace[(size_t)c * (size_t)XS_WORKERS[x].n + p];
+                                fprintf(f_, "%d,%d,%d,%d,%llu,%llu\n", c, XS_WORKERS[x].hart,
+                                        XS_WORKERS[x].items[p].entry, XS_WORKERS[x].items[p].slice,
+                                        (unsigned long long)s_->start, (unsigned long long)s_->end);
+                            }
+                fclose(f_);
+            }
+        }
+    }
+'''.replace("@N@", N)
+    return defs, loop, main_early, main_pre, main_post
+
+
 def _split_job_name(job: str, known: set[str] | None = None) -> tuple[str, int]:
     if known:
         for base in sorted(known, key=len, reverse=True):
@@ -639,7 +1240,8 @@ def _emit(networks: list[str], schedule_name: str,
           warmup: bool = False,
           walker: str = "strict",
           hyper_ms: float | None = None,
-          rt_prio_default: int = 20) -> str:
+          rt_prio_default: int = 20,
+          program: dict | None = None) -> str:
     """Render xpurt_main.c source.
 
     `networks`     is the ordered list of distinct network names the
@@ -670,12 +1272,15 @@ def _emit(networks: list[str], schedule_name: str,
                    instances of the same network don't clobber each
                    other's start/elapsed scalars."""
 
-    if walker not in ("strict", "skip"):
-        raise SystemExit(f"--walker must be strict or skip, got {walker!r}")
-    if walker == "skip" and platform != "linux":
-        raise SystemExit("--walker skip is Linux-only (timed semaphore waits, "
-                         "SCHED_FIFO, clock_nanosleep); the Zephyr walker is "
-                         "the strict table-order one")
+    if walker not in ("strict", "skip", "static"):
+        raise SystemExit(f"--walker must be strict, skip or static, got {walker!r}")
+    if walker == "static" and program is None:
+        raise SystemExit("--walker static needs --program-json (from "
+                         "ingest_xpurt_schedule --static-program-json)")
+    if walker != "strict" and platform != "linux":
+        raise SystemExit("--walker skip/static are Linux-only (futex, timed "
+                         "semaphore waits, SCHED_FIFO, clock_nanosleep); the "
+                         "Zephyr walker is the strict table-order one")
     if warmup and platform != "linux":
         raise SystemExit("--warmup is Linux-only (needs pthread barriers and a "
                          "hosted OS); the Zephyr walker has no warm-up pass")
@@ -1144,8 +1749,12 @@ def _emit(networks: list[str], schedule_name: str,
     if walker == "skip":
         v2_defs, walker_loop, v2_main_early, v2_main_pre, v2_main_post = \
             _v2_blocks(upper, dispatch_branch, hyper_ms, rt_prio_default)
+    elif walker == "static":
+        v2_defs, walker_loop, v2_main_early, v2_main_pre, v2_main_post = \
+            _static_blocks(upper, dispatch_branch, program, networks,
+                           core_kinds, hyper_ms, rt_prio_default)
 
-    return f"""{HEADER}
+    src = f"""{HEADER}
 {platform_top}/*
  * Schedule-driven multi-network entry point with per-(core_kind, hart)
  * worker threads and HETEROGENEOUS per-backend dispatch tables. One
@@ -1850,6 +2459,18 @@ int main(void)
     return 0;
 }}
 """
+    if walker == "static":
+        # Gangs replace the pools: no pool threads are created. The worker's
+        # own wall_total/accounting come from its private block.
+        a = "    int entry_runtime_rc = init_entry_runtime();\n"
+        assert src.count(a) == 1
+        src = src.replace(a, "    int entry_runtime_rc = XS_USE_GANG ? xs_init_locks_only() "
+                             ": init_entry_runtime();\n")
+        b = ("    g_hart_acc[my_acc_idx].wall_total =\n"
+             "        (uint64_t)k_cycle_get_64() - worker_t0;\n")
+        assert src.count(b) == 1
+        src = src.replace(b, "")
+    return src
 
 
 def main() -> None:
@@ -1905,7 +2526,11 @@ def main() -> None:
                     help='explicit per-kind pool helper-thread count, '
                          'e.g. "rvv:0,scalar:0". Overrides --registry. '
                          "Use 0 for kinds with one hart (NULL pool).")
-    ap.add_argument("--walker", choices=("strict", "skip"), default="strict",
+    ap.add_argument("--program-json", default=None,
+                    help="--walker static: the per-worker static program "
+                         "written by ingest_xpurt_schedule "
+                         "--static-program-json.")
+    ap.add_argument("--walker", choices=("strict", "skip", "static"), default="strict",
                     help="strict (default): each worker runs its entries in "
                          "table order and blocks on the head entry's "
                          "dependencies (output unchanged). skip (Linux only): "
@@ -2033,7 +2658,9 @@ def main() -> None:
                 core_kinds, backends, pool_sizes, n_instances,
                 platform=args.platform, warmup=args.warmup,
                 walker=args.walker, hyper_ms=args.hyperperiod_ms,
-                rt_prio_default=args.rt_priority)
+                rt_prio_default=args.rt_priority,
+                program=(json.load(open(args.program_json))
+                         if args.program_json else None))
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
         f.write(src)

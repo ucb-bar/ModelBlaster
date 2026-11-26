@@ -405,10 +405,29 @@ IR_ARGS=()
 for model in "${MODEL_LIST[@]}"; do
     IR_ARGS+=(--ir "${model}:${REPO_ROOT}/${OUT_ROOT}/${model}/${QUANT}/graph.xpurt_schedule.json")
 done
+# Walker selection (XPURT_WALKER=strict|skip|static, default strict = the
+# table-order walker, output unchanged). skip/static are the v2 / static-program
+# runtimes of generate_xpurt_main; XPURT_HYPER_MS makes them replay the table
+# XPURT_CYCLES times at run time; XPURT_STATIC_NO_GANG=1 keeps split operators
+# on the thread pool.
+XPURT_WALKER="${XPURT_WALKER:-strict}"
+STATIC_INGEST_ARGS=()
+WALKER_ARGS=()
+if [[ "${XPURT_WALKER}" != "strict" ]]; then
+    WALKER_ARGS+=(--walker "${XPURT_WALKER}")
+    [[ -n "${XPURT_HYPER_MS:-}" ]] && WALKER_ARGS+=(--hyperperiod-ms "${XPURT_HYPER_MS}")
+fi
+if [[ "${XPURT_WALKER}" == "static" ]]; then
+    PROGRAM_JSON="${GEN_DIR}/${SCHED_NAME}_program.json"
+    STATIC_INGEST_ARGS+=(--static-program-json "${PROGRAM_JSON}")
+    [[ -n "${XPURT_HYPER_MS:-}" ]] && STATIC_INGEST_ARGS+=(--static-cyclic)
+    [[ "${XPURT_STATIC_NO_GANG:-0}" == "1" ]] && STATIC_INGEST_ARGS+=(--static-no-gang)
+    WALKER_ARGS+=(--program-json "${PROGRAM_JSON}")
+fi
 ${PY} -m modelblaster.pipeline.ingest_xpurt_schedule \
     --schedule "${SCHEDULE}" --registry "${REGISTRY}" \
     "${IR_ARGS[@]}" --out "${SCHED_C}" --name "${SCHED_NAME}" \
-    --cpu-p-kind "${CPU_P_KIND}" --cpu-e-kind "${CPU_E_KIND}"
+    --cpu-p-kind "${CPU_P_KIND}" --cpu-e-kind "${CPU_E_KIND}" "${STATIC_INGEST_ARGS[@]}"
 [[ -f "${SCHED_C}" ]] || { echo "ingest produced no dispatch table" >&2; exit 1; }
 echo "  ${SCHED_C}"
 
@@ -426,7 +445,7 @@ ${PY} -m modelblaster.pipeline.generate_xpurt_main \
     --schedule "${SCHEDULE}" --out "${MAIN_C}" --name "${SCHED_NAME}" \
     --dispatch-table-header "$(basename "${SCHED_H}")" \
     --platform linux --core-kinds "${CORE_KINDS}" --backends "${BACKENDS}" \
-    --networks "${MODELS}" --registry "${REGISTRY}" "${WARMUP_ARGS[@]}"
+    --networks "${MODELS}" --registry "${REGISTRY}" "${WARMUP_ARGS[@]}" "${WALKER_ARGS[@]}"
 
 # k3_rt local change: optional post-processing of the generated walker
 # (K3RT_POST_MAIN <main.c> <SCHED_NAME> <gen dir>) or a replacement main.

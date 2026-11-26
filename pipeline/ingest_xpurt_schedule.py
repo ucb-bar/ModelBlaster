@@ -803,6 +803,19 @@ def _main() -> None:
     ap.add_argument("--name", default=None,
                     help="schedule name (used for #define prefix); "
                          "defaults to the basename of --out without extension")
+    ap.add_argument("--static-program-json", default=None,
+                    help="also write the per-worker static program "
+                         "(pipeline/xpurt_static_program.py) for "
+                         "generate_xpurt_main --walker static")
+    ap.add_argument("--static-cyclic", action="store_true",
+                    help="static program: the table is replayed every "
+                         "hyperperiod (adds last-instance -> first-instance "
+                         "edges across epochs)")
+    ap.add_argument("--static-no-gang", action="store_true",
+                    help="static program: keep composite entries on the "
+                         "thread pool + hart locks instead of static gangs")
+    ap.add_argument("--static-alt-window", type=int, default=8)
+    ap.add_argument("--static-spin-ms", type=float, default=0.05)
     args = ap.parse_args()
 
     irs: dict[str, dict] = {}
@@ -819,6 +832,16 @@ def _main() -> None:
 
     schedule_name = args.name or os.path.splitext(os.path.basename(args.out))[0]
     emit_table(entries, args.out, schedule_name)
+    if args.static_program_json:
+        from modelblaster.pipeline import xpurt_static_program as _sp
+        prog = _sp.build(entries, gang=not args.static_no_gang,
+                         cyclic=args.static_cyclic,
+                         alt_window=args.static_alt_window,
+                         spin_ms=args.static_spin_ms)
+        with open(args.static_program_json, "w") as f:
+            json.dump(prog, f)
+        print(_sp.format_stats(prog))
+        print(f"wrote {args.static_program_json}")
     print(f"ingested {len(entries)} entries from {args.schedule}")
     print(f"wrote {args.out}")
     print(f"wrote {args.out[:-2]}.h" if args.out.endswith(".c") else args.out + ".h")
