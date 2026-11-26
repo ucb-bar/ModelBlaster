@@ -90,12 +90,13 @@ static void run_units(k3_pool *P, int wid)
     }
 }
 
+static uint64_t g_spin_max = 1ull << 22;   /* --spin-log2 N: spins before an idle worker sleeps */
 static void spin_wait(_Atomic uint64_t *w, uint64_t seen, _Atomic int *stop, uint64_t *gnow)
 {
     uint64_t spins = 0;
     while ((*gnow = atomic_load_explicit(w, memory_order_acquire)) == seen) {
         if (stop && atomic_load_explicit(stop, memory_order_relaxed)) { *gnow = seen; return; }
-        if (++spins > (1u << 22)) {
+        if (++spins > g_spin_max) {
             struct timespec ts = {0, 20000};
             nanosleep(&ts, NULL);
         }
@@ -604,6 +605,7 @@ static void setup(int argc, char **argv)
     k3_attn_mode = atoi(argval(argc, argv, "--attn", "0"));
     k3_pool_mode = atoi(argval(argc, argv, "--pool", "0"));
     k3_pool2_mode = atoi(argval(argc, argv, "--pool2", "0"));
+    g_spin_max = 1ull << atoi(argval(argc, argv, "--spin-log2", "22"));
     { extern int k3_attn_i8_min; k3_attn_i8_min = atoi(argval(argc, argv, "--attn-i8-min", "128")); }
     k3_rowq_mode = argflag(argc, argv, "--fuse-rowq");
     g_place_graphs = argval(argc, argv, "--place-graphs", NULL);
