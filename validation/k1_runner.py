@@ -107,8 +107,11 @@ def deploy_and_run(host: str, elf: str, remote_root: str, *,
     # launch_cpus (K3: "0-7"): the process STARTS on those CPUs. taskset sits
     # after the env assignments so MODELBLASTER_CPU still reaches the binary.
     launcher = f"taskset -c {shlex.quote(launch_cpus)} " if launch_cpus else ""
+    # k3-eval local change: MODELBLASTER_BOARD_FLOCK=<file on the board> serialises the run with other users of the board.
+    _fl = os.environ.get("MODELBLASTER_BOARD_FLOCK")
+    _flock = f"flock {shlex.quote(_fl)} " if _fl else ""
     cmd = (f"chmod +x {shlex.quote(remote_bin)} && "
-           f"{prefix}{launcher}{shlex.quote(remote_bin)}")
+           f"{prefix}{_flock}{launcher}{shlex.quote(remote_bin)}")
     # A retry here would re-RUN the harness, so only the setup steps above
     # retry; the run itself is a single attempt on every board.
     proc = subprocess.run(["ssh", *opts, host, cmd], capture_output=True,
