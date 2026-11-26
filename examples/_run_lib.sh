@@ -329,6 +329,11 @@ fi
 if [[ -n "${MAX_ACCURACY_CLASS:-}" ]]; then
     GEN_KERNELS_ARGS+=(--max-accuracy-class "${MAX_ACCURACY_CLASS}")
 fi
+# KEEP_REFERENCE_OPS=op1,op2: ship the scalar reference for these op kinds even
+# where a curated kernel exists (bisecting a board fault to one kernel).
+if [[ -n "${KEEP_REFERENCE_OPS:-}" ]]; then
+    GEN_KERNELS_ARGS+=(--keep-reference-ops "${KEEP_REFERENCE_OPS}")
+fi
 if [[ "${OPTIMIZE}" == "1" ]]; then
     GEN_KERNELS_ARGS+=(
         --optimize
