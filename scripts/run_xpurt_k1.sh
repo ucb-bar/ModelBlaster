@@ -190,7 +190,7 @@ SCHED_NAME="$(basename "${SCHEDULE}" .json)"
 # not the invoking cwd, so a relative XPURT_MAIN_C is looked up under
 # harness_xpurt_linux/ and not found.
 GEN_DIR="${REPO_ROOT}/${OUT_ROOT}/_gen/${SCHED_NAME}"
-BUILD_DIR="${REPO_ROOT}/${OUT_ROOT}/_build/${SCHED_NAME}"
+BUILD_DIR="${REPO_ROOT}/${OUT_ROOT}/_build/${K3RT_BUILD_KEY:-${SCHED_NAME}}"  # k3_rt: shared build dir across schedules
 mkdir -p "${GEN_DIR}" "${BUILD_DIR}"
 
 echo "=== 1/5 generate per-(model, backend) sources ==="
@@ -316,9 +316,16 @@ for model in "${MODEL_LIST[@]}"; do
     # next schedule may choose different widths, and profile/hash checks refer
     # to the unannotated graph.
     CODEGEN_IR="${base}/graph.xpurt_schedule.json"
+    # k3_rt local change: write the codegen IR only when its content changes, so
+    # schedules that select the same shard widths reuse the generated sources.
     ${PY} -m modelblaster.pipeline.schedule_shards \
         --ir "${base}/graph.json" --schedule "${SCHEDULE}" \
-        --network "${model}" --out "${CODEGEN_IR}"
+        --network "${model}" --out "${CODEGEN_IR}.new"
+    if [[ -f "${CODEGEN_IR}" ]] && cmp -s "${CODEGEN_IR}" "${CODEGEN_IR}.new"; then
+        rm -f "${CODEGEN_IR}.new"
+    else
+        mv "${CODEGEN_IR}.new" "${CODEGEN_IR}"
+    fi
 
     for bs in "${BACKEND_LIST[@]}"; do
         bdir="${base}/${bs}"
@@ -421,6 +428,10 @@ ${PY} -m modelblaster.pipeline.generate_xpurt_main \
     --platform linux --core-kinds "${CORE_KINDS}" --backends "${BACKENDS}" \
     --networks "${MODELS}" --registry "${REGISTRY}" "${WARMUP_ARGS[@]}"
 
+# k3_rt local change: optional post-processing of the generated walker
+# (K3RT_POST_MAIN <main.c> <SCHED_NAME> <gen dir>) or a replacement main.
+if [[ -n "${K3RT_POST_MAIN:-}" ]]; then ${K3RT_POST_MAIN} "${MAIN_C}" "${SCHED_NAME}" "${GEN_DIR}"; fi
+if [[ -n "${K3RT_MAIN_OVERRIDE:-}" ]]; then MAIN_C="${K3RT_MAIN_OVERRIDE}"; fi
 echo "=== 4/5 cross-build ==="
 CMAKE_ARGS=(
     "-DCMAKE_C_COMPILER=${CROSS}gcc"
@@ -466,6 +477,11 @@ BIN="${BUILD_DIR}/xpurt_harness"
 [[ -x "${BIN}" ]] || { echo "no binary at ${BIN}" >&2; exit 1; }
 echo "  $(file -b "${BIN}" | cut -c1-70)"
 
+if [[ "${K3RT_NO_RUN:-0}" == "1" ]]; then   # k3_rt local change: build only
+    cp "${BIN}" "${GEN_DIR}/${K3RT_BIN_NAME:-xpurt_harness}"
+    echo "  built ${GEN_DIR}/${K3RT_BIN_NAME:-xpurt_harness} (K3RT_NO_RUN=1)"
+    exit 0
+fi
 echo "=== 5/5 deploy and run on ${HOST} ==="
 # k3's ssh is flaky: generous handshake timeout, and retry the idempotent
 # setup/copy/fetch steps (never the run itself). k1 keeps plain ssh/scp.
@@ -478,6 +494,8 @@ _retry() { local i; for ((i = 1; i <= RETRIES; i++)); do "$@" && return 0; [[ $i
 _retry ssh "${SSH_OPTS[@]}" "${HOST}" "mkdir -p ${REMOTE_ROOT}/xpurt"
 _retry scp "${SSH_OPTS[@]}" -q "${BIN}" "${HOST}:${REMOTE_ROOT}/xpurt/${SCHED_NAME}"
 RUN="cd ${REMOTE_ROOT}/xpurt && ulimit -n 8192 &&"
+# k3_rt local change: board-side wrapper (shared-board lock + idle gate + env log).
+[[ -n "${MODELBLASTER_REMOTE_WRAP:-}" ]] && RUN="${RUN} ${MODELBLASTER_REMOTE_WRAP}"
 if [[ -n "${BOARD_LAUNCH_CPUS}" ]]; then
     # k3: always START on the X100. Widening to the A100 is the runtime's job
     # (threads register + set their own affinity); a wider mask here would let

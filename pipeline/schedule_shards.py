@@ -61,8 +61,15 @@ def apply_schedule_shards(ir: dict[str, Any], schedule: dict[str, Any],
                      if x.strip()])
         widths.setdefault(did, set()).add(width)
 
+    # k3_rt local change: only packed-weight ops need one width across instances
+    # (cores/codegen_contract.json: uniform_width_across_instances applies to the
+    # conv family; runtime-sliceable ops may differ per instance). The unrestricted
+    # check refused a W0 schedule over mlp_control's linear/elu dispatches.
+    _packed_ids = {int(op["dispatch_id"]) for op in out.get("ops", [])
+                   if op.get("dispatch_id") is not None
+                   and op.get("op") in _PACKED_WEIGHT_SHARD_OPS}
     varying = {did: sorted(values) for did, values in widths.items()
-               if len(values) != 1}
+               if len(values) != 1 and did in _packed_ids}
     if varying:
         raise ValueError(
             f"{network}: periodic instances choose different widths for the "
