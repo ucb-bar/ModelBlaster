@@ -1,11 +1,14 @@
 /* source: curated */
 /* algorithm: direct */
 /* accuracy_class: bit_exact */
-/* origin: octo-numerics. linear_q on RVV: the int16 x int8 (and int8 x int8) dot products are
- * vectorised over K with widening multiply-accumulate into int32 lanes (each lane sums at most
- * MBQ_KCHUNK/VL products, |product| < 2^22, so no lane can overflow), every chunk reduced with
- * vwredsum into int64. Integer sums are exact in any order, so acc equals the reference's; the
- * requantise is the reference's scalar double code. Unit-stride vector loads only. */
+/* origin: octo-numerics. linear_q on RVV, REDUCTION-FREE (no vredsum / vmv.x.s: that per-output
+ * K-reduction form hangs Saturn on the dual-rocket-saturn-gemmini-fixed3 FireSim bitstream, see
+ * octo-func 5bbe687). Weights are transposed once per call into a static [K][N] workspace; per
+ * row the outputs are vectorised over N: acc32 += x[k] * w[k][n..] (vwmacc.vx, int16 x int16 ->
+ * int32; |product| < 2^22, drained every MBQ_KDRAIN k into int64 lanes with vwadd.wv, so no lane
+ * overflows), int64 lanes stored with vse64, scalar double requant exactly as the reference.
+ * Integer sums: bit-identical to the reference. Shapes over the workspace or with int16 weights
+ * use the scalar reference loop. */
 
 #ifndef MBQ_HELPERS_DEFINED
 #define MBQ_HELPERS_DEFINED
@@ -44,38 +47,49 @@ static inline int64_t mbq_dot(const void *x, int xb, long xo, const void *w, int
 }
 #endif
 
+#include <stddef.h>
 #include <riscv_vector.h>
-#define MBQ_KCHUNK 4096
-
-static int64_t mbq_dot_rvv(const void *x, int xb, long xo, const void *w, int wb, long wo, int K) {
-    if (!((xb == 16 || xb == 8) && wb == 8)) return mbq_dot(x, xb, xo, w, wb, wo, K);
-    const int8_t *b = (const int8_t *)w + wo;
-    int64_t total = 0;
-    for (int k0 = 0; k0 < K; k0 += MBQ_KCHUNK) {
-        const int kn = (K - k0) < MBQ_KCHUNK ? (K - k0) : MBQ_KCHUNK;
-        size_t vlmax = __riscv_vsetvlmax_e32m4();
-        vint32m4_t acc = __riscv_vmv_v_x_i32m4(0, vlmax);
-        for (int k = 0; k < kn; ) {
-            size_t vl = __riscv_vsetvl_e16m2(kn - k);
-            vint16m2_t wv = __riscv_vsext_vf2_i16m2(__riscv_vle8_v_i8m1(b + k0 + k, vl), vl);
-            vint16m2_t xv;
-            if (xb == 16) xv = __riscv_vle16_v_i16m2((const int16_t *)x + xo + k0 + k, vl);
-            else xv = __riscv_vsext_vf2_i16m2(__riscv_vle8_v_i8m1((const int8_t *)x + xo + k0 + k, vl), vl);
-            acc = __riscv_vwmacc_vv_i32m4_tu(acc, xv, wv, vl);
-            k += (int)vl;
-        }
-        vint64m1_t z = __riscv_vmv_v_x_i64m1(0, 1);
-        vint64m1_t r = __riscv_vwredsum_vs_i32m4_i64m1(acc, z, vlmax);
-        total += __riscv_vmv_x_s_i64m1_i64(r);
-    }
-    return total;
-}
+#define MBQ_LIN_WS (2u << 20)
+#define MBQ_KDRAIN 256
+static int8_t mbq_lin_wt[MBQ_LIN_WS];
+static int64_t mbq_lin_acc[4096];
 
 void kernel_linear_q(const void *x, int xb, const void *w, int wb, const int64_t *bias,
                      const double *mult, void *y, int yb, int M, int K, int N, int relu) {
+    if (wb != 8 || (size_t)K * (size_t)N > MBQ_LIN_WS || N > 4096) {
+        for (int r = 0; r < M; r++)
+            for (int n = 0; n < N; n++) {
+                int64_t acc = mbq_dot(x, xb, (long)r * K, w, wb, (long)n * K, K);
+                if (bias) acc += bias[n];
+                mbq_st(y, (long)r * N + n, yb, mbq_rq((double)acc * mult[n]), relu);
+            }
+        return;
+    }
+    const int8_t *wp = (const int8_t *)w;
+    for (int n = 0; n < N; n++)
+        for (int k = 0; k < K; k++)
+            mbq_lin_wt[(size_t)k * N + n] = wp[(size_t)n * K + k];
+    long *acc64 = (long *)(void *)mbq_lin_acc;          /* Zephyr int64_t is long long */
     for (int r = 0; r < M; r++) {
+        for (int n0 = 0; n0 < N; ) {
+            size_t vl = __riscv_vsetvl_e32m2(N - n0);
+            vint64m4_t a64 = __riscv_vmv_v_x_i64m4(0, vl);
+            vint32m2_t a32 = __riscv_vmv_v_x_i32m2(0, vl);
+            for (int k = 0; k < K; k++) {
+                const int32_t xv = mbq_ld(x, (long)r * K + k, xb);
+                vint16m1_t wv = __riscv_vsext_vf2_i16m1(__riscv_vle8_v_i8mf2(mbq_lin_wt + (size_t)k * N + n0, vl), vl);
+                a32 = __riscv_vwmacc_vx_i32m2(a32, (int16_t)xv, wv, vl);
+                if ((k & (MBQ_KDRAIN - 1)) == MBQ_KDRAIN - 1) {
+                    a64 = __riscv_vwadd_wv_i64m4(a64, a32, vl);
+                    a32 = __riscv_vmv_v_x_i32m2(0, vl);
+                }
+            }
+            a64 = __riscv_vwadd_wv_i64m4(a64, a32, vl);
+            __riscv_vse64_v_i64m4(acc64 + n0, a64, vl);
+            n0 += (int)vl;
+        }
         for (int n = 0; n < N; n++) {
-            int64_t acc = mbq_dot_rvv(x, xb, (long)r * K, w, wb, (long)n * K, K);
+            int64_t acc = mbq_lin_acc[n];
             if (bias) acc += bias[n];
             mbq_st(y, (long)r * N + n, yb, mbq_rq((double)acc * mult[n]), relu);
         }

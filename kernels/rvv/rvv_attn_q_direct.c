@@ -1,10 +1,12 @@
 /* source: curated */
 /* algorithm: direct */
 /* accuracy_class: bit_exact */
-/* origin: octo-numerics. attn_q on RVV: the Q.K^T dot products (int8/int16 operands, int64 lanes
- * via vwmacc on sign-extended int32) and the P.V accumulation (vector over the value dimension,
- * int64 lanes, one vwmacc.vx per key) are vectorised; logits, exp tables, rounding and the final
- * division are the reference's scalar double code. Integer sums are exact in any order. */
+/* origin: octo-numerics. attn_q on RVV, REDUCTION-FREE (no vredsum / vmv.x.s; see linear_q). Per
+ * head, K is transposed into a static [Dk][N] int32 workspace; the logits of a query row are
+ * vectorised over the keys (vwmacc.vx int32 -> int64 lanes, stored with vse64), and the P.V
+ * accumulation over the value dimension (one vwmacc.vx per key, int64 lanes). Logits, exp tables,
+ * rounding and the final division are the reference's scalar double code. Integer sums are exact
+ * in any order, so every output equals the reference's. */
 
 #ifndef MBQ_HELPERS_DEFINED
 #define MBQ_HELPERS_DEFINED
@@ -55,29 +57,32 @@ static inline vint32m2_t mbq_ld32(const void *p, int b, long o, size_t vl) {
     if (b == 16) return __riscv_vsext_vf2_i32m2(__riscv_vle16_v_i16m1((const int16_t *)p + o, vl), vl);
     return __riscv_vsext_vf4_i32m2(__riscv_vle8_v_i8mf2((const int8_t *)p + o, vl), vl);
 }
-
-static int64_t mbq_vdot64(const void *x, int xb, long xo, const void *w, int wb, long wo, int K) {
-    size_t vlmax = __riscv_vsetvlmax_e64m4();
-    vint64m4_t acc = __riscv_vmv_v_x_i64m4(0, vlmax);
-    for (int k = 0; k < K; ) {
-        size_t vl = __riscv_vsetvl_e32m2(K - k);
-        acc = __riscv_vwmacc_vv_i64m4_tu(acc, mbq_ld32(x, xb, xo + k, vl), mbq_ld32(w, wb, wo + k, vl), vl);
-        k += (int)vl;
-    }
-    vint64m1_t z = __riscv_vmv_v_x_i64m1(0, 1);
-    return __riscv_vmv_x_s_i64m1_i64(__riscv_vredsum_vs_i64m4_i64m1(acc, z, vlmax));
-}
+#define MBQ_ATTN_KT (1u << 18)
+static int32_t mbq_attn_kt[MBQ_ATTN_KT];
 
 void kernel_attn_q(const void *q, int qb, const void *k, int kb, const void *v, int vb,
                    const int8_t *mask, const double *eh, const double *el, void *y, int yb,
                    int B, int M, int N, int Dk, int Dv, double c1, double c2, double mv) {
-    if (N > MBQ_ATTN_NMAX || Dv > MBQ_ATTN_NMAX) { for (;;) {} }
-    for (int b = 0; b < B; b++)
+    if (N > MBQ_ATTN_NMAX || Dv > MBQ_ATTN_NMAX || (size_t)N * Dk > MBQ_ATTN_KT) { for (;;) {} }
+    long *zl = (long *)(void *)mbq_attn_z;
+    for (int b = 0; b < B; b++) {
+      for (int j = 0; j < N; j++)
+        for (int d = 0; d < Dk; d++)
+          mbq_attn_kt[(size_t)d * N + j] = mbq_ld(k, ((long)b * N + j) * Dk + d, kb);
       for (int i = 0; i < M; i++) {
         const long qo = ((long)b * M + i) * Dk;
+        for (int j0 = 0; j0 < N; ) {           /* raw integer logits a_j -> mbq_attn_z */
+            size_t vl = __riscv_vsetvl_e32m2(N - j0);
+            vint64m4_t acc = __riscv_vmv_v_x_i64m4(0, vl);
+            for (int d = 0; d < Dk; d++)
+                acc = __riscv_vwmacc_vx_i64m4(acc, mbq_ld(q, qo + d, qb),
+                                              __riscv_vle32_v_i32m2(mbq_attn_kt + (size_t)d * N + j0, vl), vl);
+            __riscv_vse64_v_i64m4(zl + j0, acc, vl);
+            j0 += (int)vl;
+        }
         int64_t zmax = INT64_MIN;
         for (int j = 0; j < N; j++) {
-            const int64_t a = mbq_vdot64(q, qb, qo, k, kb, ((long)b * N + j) * Dk, Dk);
+            const int64_t a = mbq_attn_z[j];
             const double t1 = (double)a * c1;
             const double t2 = (double)mask[(long)i * N + j] * c2;
             const double t3 = t1 + t2;
@@ -108,4 +113,5 @@ void kernel_attn_q(const void *q, int qb, const void *k, int kb, const void *v, 
             mbq_st(y, ((long)b * M + i) * Dv + d, yb, mbq_rq(t / (double)P), 0);
         }
       }
+    }
 }
