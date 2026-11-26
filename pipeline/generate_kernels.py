@@ -1666,7 +1666,7 @@ def generate(
                             accepted = False
                             verify_fallbacks.setdefault(spec.op, []).append(
                                 f"{source_label}/{algorithm.name}: verify FAIL: "
-                                f"{vres.message.splitlines()[0][:200]}")
+                                f"{' '.join(vres.message.split())[:240]}")
                             # Undo the pre-seed for this op right away:
                             # leaving a known-bad kernel in the baseline
                             # would mis-judge every op verified after it.
