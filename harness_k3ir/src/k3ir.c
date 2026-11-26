@@ -50,9 +50,9 @@ uint64_t k3_host_ns(void)
  * of the calling thread. Dispatch: --pool 0 dynamic (shared atomic counter), --pool 1 static contiguous
  * split with per-worker done words in their own cache lines. */
 #define MAXW 16
-int k3_pool_mode = 0;
+int k3_pool_mode = 0, k3_pool2_mode = 0;   /* --pool (pool 0), --pool2 (pool 1) */
 typedef struct k3_pool {
-    int nw, id;
+    int nw, id, mode;               /* mode: 0 dynamic, 1 static split */
     int cpus[MAXW];
     pthread_t th[MAXW];
     _Atomic uint64_t gen __attribute__((aligned(64)));
@@ -119,7 +119,7 @@ static void *worker(void *arg)
         spin_wait(&P->gen, seen, &P->stop, &gnow);
         if (gnow == seen) return NULL;              /* stop */
         seen = gnow;
-        if (k3_pool_mode == 1) {
+        if (P->mode == 1) {
             run_static(P, wid);
             atomic_store_explicit(&P->wdone[wid].v, gnow, memory_order_release);
         } else {
@@ -142,6 +142,7 @@ static void spawn_workers(k3_pool *P)
 int k3_pool_start(const int *cpus, int n)
 {
     k3_pool *P = &g_pool[0];
+    P->mode = k3_pool_mode;
     P->nw = n < 1 ? 1 : (n > MAXW ? MAXW : n);
     for (int i = 0; i < P->nw; i++) P->cpus[i] = cpus ? cpus[i] : -1;
     /* worker 0 (the calling thread) was placed by main before any frame with RVV stack slots was
@@ -165,7 +166,7 @@ void k3_parallel(int64_t n, int64_t grain, k3_range_fn fn, void *ctx)
     P->grain = grain;
     P->fn = fn;
     P->ctx = ctx;
-    if (k3_pool_mode == 1) {
+    if (P->mode == 1) {
         const uint64_t gen = atomic_load_explicit(&P->gen, memory_order_relaxed) + 1;
         atomic_store_explicit(&P->gen, gen, memory_order_release);
         run_static(P, 0);
@@ -207,6 +208,7 @@ int k3_pool2_start(const int *cpus, int n)
 {
     k3_pool *P = &g_pool[1];
     P->id = 1;
+    { extern int k3_pool2_mode; P->mode = k3_pool2_mode; }
     P->nw = n < 1 ? 1 : (n > MAXW ? MAXW : n);
     for (int i = 0; i < P->nw; i++) P->cpus[i] = cpus[i];
     pthread_attr_t at;
@@ -601,6 +603,7 @@ static void setup(int argc, char **argv)
     k3_vperm = argflag(argc, argv, "--no-vperm") ? 0 : argflag(argc, argv, "--vperm") ? 1 : -1;
     k3_attn_mode = atoi(argval(argc, argv, "--attn", "0"));
     k3_pool_mode = atoi(argval(argc, argv, "--pool", "0"));
+    k3_pool2_mode = atoi(argval(argc, argv, "--pool2", "0"));
     { extern int k3_attn_i8_min; k3_attn_i8_min = atoi(argval(argc, argv, "--attn-i8-min", "128")); }
     k3_rowq_mode = argflag(argc, argv, "--fuse-rowq");
     g_place_graphs = argval(argc, argv, "--place-graphs", NULL);

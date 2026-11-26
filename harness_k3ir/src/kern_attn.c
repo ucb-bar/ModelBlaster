@@ -286,6 +286,7 @@ int k3_attn_fuse(k3_graph *g)
         if (!a) continue;
         a->mode = k3_attn_mode;
         if (k3_attn_mode == 5) a->mode = (int64_t)a->N >= k3_attn_i8_min ? 3 : 1;   /* auto: int8 for long key sets */
+        if (k3_attn_mode == 7) a->mode = (int64_t)a->N >= k3_attn_i8_min ? 6 : 1;   /* auto with 16-bit Q */
 #ifdef K3_NO_IME
         a->mode = 1;
 #endif
@@ -494,6 +495,20 @@ static inline void quant_row(const float *x, int n, const float *sub, float inv,
     }
 }
 
+/* 16-bit row quantisation split in bytes: q16 = round(x * inv) in +-32767, hi = q16 >> 8 (s8), lo = q16 & 255 (u8) */
+static inline void quant_row16(const float *x, int n, float inv, int8_t *hi, uint8_t *lo)
+{
+    for (int k = 0; k < n;) {
+        size_t vl = __riscv_vsetvl_e32m4(n - k);
+        vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(__riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(x + k, vl), inv, vl), __RISCV_FRM_RNE, vl);
+        q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 32767, vl), -32767, vl);
+        __riscv_vse8_v_i8m1(hi + k, __riscv_vnsra_wx_i8m1(__riscv_vnsra_wx_i16m2(q, 8, vl), 0, vl), vl);
+        vuint32m4_t l = __riscv_vand_vx_u32m4(__riscv_vreinterpret_v_i32m4_u32m4(q), 255, vl);
+        __riscv_vse8_v_u8m1(lo + k, __riscv_vnsrl_wx_u8m1(__riscv_vnsrl_wx_u16m2(l, 0, vl), 0, vl), vl);
+        k += (int)vl;
+    }
+}
+
 static inline void cp8(void *d, const void *s) { *(uint64_t *)d = *(const uint64_t *)s; }
 static inline void cp4(void *d, const void *s) { *(uint32_t *)d = *(const uint32_t *)s; }
 
@@ -674,10 +689,12 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
     attn_d *a = c->a;
     k3_graph *g = c->g;
     const int T = TM * TN, NKT = a->NKT, ksq = a->ksq, ksp = a->ksp, RB = a->RB, tt = TM * TK, bt_ = TN * TK;
-    const int p16 = a->mode == 3;                           /* P as 16 bits = two u8 IME passes */
+    const int p16 = a->mode == 3 || a->mode == 6;           /* P as 16 bits = two u8 IME passes */
+    const int q16 = a->mode == 6;                           /* Q as 16 bits too (s8 high byte, u8 low byte) */
     const float *q = k3_ptr(g, a->qt);
     float *o = k3_ptr(g, a->ot);
-    int8_t *ap = scratch(1, (size_t)RB * a->Dp + (size_t)RB * a->Dp + 64), *qrows = ap + (size_t)RB * a->Dp;
+    int8_t *ap = scratch(1, 4 * (size_t)RB * a->Dp + 64), *qrows = ap + (size_t)RB * a->Dp;
+    int8_t *aplo = qrows + (size_t)RB * a->Dp, *qlo = aplo + (size_t)RB * a->Dp;
     int32_t *sacc = scratch(2, sizeof(int32_t) * (size_t)MBT * NKT * T + 64);
     uint8_t *p8 = scratch(3, 2 * (size_t)MBT * NKT * T + 64), *p8lo = p8 + (size_t)MBT * NKT * T;
     int8_t *ap2 = scratch(4, 2 * (size_t)RB * a->Npad + 64), *ap2lo = ap2 + (size_t)RB * a->Npad;
@@ -695,19 +712,36 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         scales(amx, nrow, sq, iq);
         for (int r = nrow; r < RB; r++) sq[r] = 0.0f;
         memset(qrows, 0, (size_t)RB * a->Dp);
-        for (int r = 0; r < nrow; r++) quant_row(Q + (int64_t)r * a->qsm, a->D, NULL, iq[r], NULL, qrows + (size_t)r * a->Dp);
-        for (int r = 0; r < RB; r++)
-            for (int sl = 0; sl < ksq; sl++) {
-                int8_t *d = ap + ((size_t)sl * MBT + r / TM) * tt + (r % TM) * TK;
-                const int8_t *s = qrows + (size_t)r * a->Dp + sl * TK;
-                cp8(d, s);
-                if (TK == 16) cp8(d + 8, s + 8);
+        if (q16) {
+            memset(qlo, 0, (size_t)RB * a->Dp);
+            for (int r = 0; r < nrow; r++) {
+                sq[r] *= 127.0f / 32767.0f;
+                quant_row16(Q + (int64_t)r * a->qsm, a->D, 1.0f / sq[r], qrows + (size_t)r * a->Dp, (uint8_t *)qlo + (size_t)r * a->Dp);
             }
+        } else
+            for (int r = 0; r < nrow; r++) quant_row(Q + (int64_t)r * a->qsm, a->D, NULL, iq[r], NULL, qrows + (size_t)r * a->Dp);
+        for (int h = 0; h <= q16; h++)
+            for (int r = 0; r < RB; r++)
+                for (int sl = 0; sl < ksq; sl++) {
+                    int8_t *d = (h ? aplo : ap) + ((size_t)sl * MBT + r / TM) * tt + (r % TM) * TK;
+                    const int8_t *s = (h ? qlo : qrows) + (size_t)r * a->Dp + sl * TK;
+                    cp8(d, s);
+                    if (TK == 16) cp8(d + 8, s + 8);
+                }
         PH(0);
         /* 2. scores on the IME -> sacc [MBT][NKT][T] */
         const int8_t *kb = a->k8 + (size_t)bt * a->Npad * a->Dp;
         for (int nb = 0; nb < a->Npad / (NBT * TN); nb++) {
             IME_BLOCK(VMADOT, ap, kb + (size_t)nb * ksq * NBT * bt_, ksq, cb);
+            if (q16) {                                         /* acc = 256 acc_hi + acc_lo, exact in int32 */
+                int32_t *cl = cb + MBT * NBT * T;
+                IME_BLOCK(VMADOTUS, aplo, kb + (size_t)nb * ksq * NBT * bt_, ksq, cl);
+                for (int e = 0; e < MBT * NBT * T;) {
+                    size_t vl = __riscv_vsetvl_e32m4(MBT * NBT * T - e);
+                    __riscv_vse32_v_i32m4(cb + e, __riscv_vadd_vv_i32m4(__riscv_vsll_vx_i32m4(__riscv_vle32_v_i32m4(cb + e, vl), 8, vl), __riscv_vle32_v_i32m4(cl + e, vl), vl), vl);
+                    e += (int)vl;
+                }
+            }
             for (int i = 0; i < MBT; i++) memcpy(sacc + ((size_t)i * NKT + nb * NBT) * T, cb + (size_t)i * NBT * T, sizeof(int32_t) * NBT * T);
         }
         PH(1);
