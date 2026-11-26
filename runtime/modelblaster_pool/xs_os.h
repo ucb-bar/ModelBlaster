@@ -88,10 +88,21 @@ static inline int xs_os_db_take(xs_os_db_t *d, int mode, uint64_t left_ticks)
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t ns = (uint64_t)ts.tv_nsec + left_ticks * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
         ts.tv_sec += (time_t)(ns / 1000000000ull); ts.tv_nsec = (long)(ns % 1000000000ull);
+#if defined(_GNU_SOURCE)
         for (;;) {
             if (sem_clockwait(&d->sem, CLOCK_MONOTONIC, &ts) == 0) return 1;
             if (errno == ETIMEDOUT) return 0;
         }
+#else   /* no sem_clockwait without _GNU_SOURCE: CLOCK_REALTIME deadline */
+        struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
+        uint64_t ns2 = (uint64_t)rt.tv_nsec + left_ticks * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
+        rt.tv_sec += (time_t)(ns2 / 1000000000ull); rt.tv_nsec = (long)(ns2 % 1000000000ull);
+        (void)ts;
+        for (;;) {
+            if (sem_timedwait(&d->sem, &rt) == 0) return 1;
+            if (errno == ETIMEDOUT) return 0;
+        }
+#endif
     }
     uint64_t t0 = (uint64_t)k_cycle_get_64();
     for (;;) {
@@ -127,7 +138,7 @@ static inline int xs_os_set_rt_prio(int prio)
     struct sched_param sp = { .sched_priority = prio };
     return sched_setscheduler(0, SCHED_FIFO, &sp) == 0 ? 0 : errno;
 }
-static inline int xs_os_cpu(void) { return sched_getcpu(); }
+static inline int xs_os_cpu(void) { unsigned c = 0; return syscall(SYS_getcpu, &c, NULL, NULL) == 0 ? (int)c : -1; }
 static inline const char *xs_os_getenv(const char *name) { return getenv(name); }
 
 #else /* ---------------------------------------------------------- Zephyr */
