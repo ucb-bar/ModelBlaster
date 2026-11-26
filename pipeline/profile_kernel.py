@@ -81,7 +81,13 @@ def _west_build(
         # them so the Backend def stays repo-relative). _run_lib.sh /
         # multi_demo/run.sh resolve at their level; this is the LLM
         # verify path's equivalent.
-        cflags = backend.resolved_kernel_cflags(repo_root)
+        cflags = list(backend.resolved_kernel_cflags(repo_root))
+        # Same EXTRA_KERNEL_CFLAGS the final build appends (_run_lib.sh), so the
+        # verify image computes what the shipped image computes: without it a
+        # -ffp-contract=off bit-exact build was verified with gcc's default
+        # contraction, which moves float-dequant int8 kernels by 1 LSB on RISC-V.
+        _extra = os.environ.get("EXTRA_KERNEL_CFLAGS", "")
+        cflags += [f for f in _extra.split(";") if f]
         cmd.append(f"-DMODELBLASTER_KERNEL_CFLAGS={';'.join(cflags)}")
     # Extra cmake args, from the caller or from
     # MODELBLASTER_EXTRA_CMAKE_ARGS (';'-separated) so a wrapper script can
