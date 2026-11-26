@@ -1227,7 +1227,7 @@ static int xs_init_locks_only(void)
                 modelblaster_pool_gang_serve(g_xs_gang_pool[it_->gang], it_->slice,
                     epoch_ * (uint64_t)@N@ + (uint64_t)it_->entry + 1u, 1);
                 tr_[pos_].end = (uint64_t)k_cycle_get_64() - run_t0;
-                tr_[pos_].cpu = sched_getcpu();
+                tr_[pos_].cpu = xs_os_cpu();
                 acc_.kernel += tr_[pos_].end - tr_[pos_].start;
                 head_++;
                 xs_publish(me_, epoch_ * (uint64_t)n_ + (uint64_t)head_);
