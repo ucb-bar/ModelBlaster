@@ -105,7 +105,7 @@ void modelblaster_pool_parallelize_1d(modelblaster_pool_t pool,
                                 size_t range,
                                 unsigned flags);
 
-/* ---- static gangs (Linux only) ---------------------------------------------
+/* ---- static gangs (Linux and Zephyr, via xs_os.h) --------------------------
  * A gang is a pool WITHOUT threads of its own. The schedule runtime's worker
  * for harts[0] is the master; the workers of the other harts each have a
  * "slice" entry in their own static list at the same schedule position and

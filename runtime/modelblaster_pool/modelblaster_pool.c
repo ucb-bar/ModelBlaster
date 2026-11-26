@@ -145,16 +145,14 @@ static void *modelblaster_pool_worker_fn(void *arg_)
 	}
 }
 
-#if defined(MODELBLASTER_PLATFORM_LINUX)
 /* ---- static gangs: see modelblaster_pool.h ---------------------------------
  * Shared state is one cache-line-aligned block per gang: the job descriptor
  * (written by the master only), one event word (sequence number + waiter
- * flag: an eventcount on a futex), and one done sequence per helper (each
- * written by its helper only). */
-#include <limits.h>
-#include <linux/futex.h>
+ * flag: an eventcount; a futex on Linux, spun on under Zephyr -- see
+ * xs_os.h), and one done sequence per helper (each written by its helper
+ * only). Portable since 2026-11-26 (xs_os.h). */
 #include <stdatomic.h>
-#include <sys/syscall.h>
+#include "xs_os.h"
 
 #ifndef MB_GANG_SPIN_ITERS
 #define MB_GANG_SPIN_ITERS 20000      /* about 100 us before a waiter sleeps */
@@ -180,7 +178,7 @@ static inline void mb_gang_signal(struct mb_gang *g)
 {
 	atomic_fetch_add(&g->evt, 1);
 	if (atomic_load(&g->waiters) != 0)
-		syscall(SYS_futex, &g->evt, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+		xs_os_evt_wake(&g->evt, 1);
 }
 
 /* Wait until cond(g) holds: spin `spin` iterations, then sleep on the event
@@ -194,8 +192,7 @@ static inline void mb_gang_signal(struct mb_gang *g)
 			uint32_t s_ = atomic_load(&(g)->evt);                  \
 			atomic_fetch_add(&(g)->waiters, 1);                    \
 			if (!(cond))                                           \
-				syscall(SYS_futex, &(g)->evt, FUTEX_WAIT_PRIVATE, \
-					s_, NULL, NULL, 0);                    \
+				(void)xs_os_evt_wait(&(g)->evt, s_, 0);        \
 			atomic_fetch_sub(&(g)->waiters, 1);                    \
 		}                                                              \
 	} while (0)
@@ -206,7 +203,8 @@ modelblaster_pool_t modelblaster_pool_create_gang(int n_workers)
 		return NULL;
 	size_t sz = sizeof(struct modelblaster_pool_state) + sizeof(struct mb_gang) + 64;
 	struct modelblaster_pool_state *p = NULL;
-	if (posix_memalign((void **)&p, 64, (sz + 63) & ~(size_t)63) != 0)
+	p = aligned_alloc(64, (sz + 63) & ~(size_t)63);
+	if (p == NULL)
 		return NULL;
 	memset(p, 0, sz);
 	p->n_workers = n_workers;
@@ -289,7 +287,6 @@ static void mb_gang_parallelize(struct modelblaster_pool_state *p,
 	for (int w = 1; w < p->n_workers; w++)
 		MB_GANG_WAIT(g, atomic_load(&g->h[w].done_seq) == j, MB_GANG_SPIN_ITERS);
 }
-#endif /* MODELBLASTER_PLATFORM_LINUX */
 
 modelblaster_pool_t modelblaster_pool_create_on_harts(
     int n_workers, const int *harts)
@@ -451,12 +448,10 @@ void modelblaster_pool_parallelize_1d(modelblaster_pool_t pool,
 	if (range == 0) {
 		return;
 	}
-#if defined(MODELBLASTER_PLATFORM_LINUX)
 	if (pool != NULL && pool->is_gang) {
 		mb_gang_parallelize(pool, fn, ctx, range);
 		return;
 	}
-#endif
 	if (pool == NULL || pool->n_workers <= 1) {
 		/* No fanout — just run the loop ourselves. Matches
 		 * pthreadpool's behavior when N==1 (or NULL). */

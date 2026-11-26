@@ -610,8 +610,11 @@ static long xpurt_v2_env_long(const char *name, long dflt)
 def _static_blocks(upper: str, dispatch_branch: str, program: dict,
                    networks: list[str], core_kinds: list[str],
                    hyper_ms: float | None,
-                   rt_prio_default: int) -> tuple[str, str, str, str, str]:
-    """C fragments for the static walker (--walker static, Linux only).
+                   rt_prio_default: int,
+                   static_env: dict | None = None) -> tuple[str, str, str, str, str]:
+    """C fragments for the static walker (--walker static; Linux and Zephyr
+    through runtime/modelblaster_pool/xs_os.h; `static_env` bakes run-time
+    switches in for Zephyr, which has no environment).
 
     The schedule is compiled into one const program per worker by
     pipeline/xpurt_static_program.py (read its module docstring for S1-S6:
@@ -730,7 +733,7 @@ def _static_blocks(upper: str, dispatch_branch: str, program: dict,
     assert br.count(t0) >= 1 and br.count(t0) == br.count(t1), "branch text drifted"
     br = br.replace(t0, t0 + "            tr_[pos_].start = t_disp0 - run_t0;\n")
     br = br.replace(t1, t1 + "            tr_[pos_].end = t_disp1 - run_t0;\n"
-                             "            tr_[pos_].cpu = sched_getcpu();\n")
+                             "            tr_[pos_].cpu = xs_os_cpu();\n")
     hyper = "0.0" if hyper_ms is None else repr(float(hyper_ms))
 
     # ---- const programs -----------------------------------------------------
@@ -788,16 +791,21 @@ def _static_blocks(upper: str, dispatch_branch: str, program: dict,
     if not grows:
         grows.append("    { 0, { 0 } },")
     st = program["stats"]
+    baked = ""
+    if static_env:
+        kv = ", ".join('{ "%s", "%s" }' % (k, v) for k, v in sorted(static_env.items()))
+        baked = ("#ifndef MODELBLASTER_PLATFORM_LINUX\n#define XS_BAKED_ENV_N %d\n"
+                 "static const char *const XS_BAKED_ENV[%d][2] = { %s };\n#endif\n"
+                 % (len(static_env), len(static_env), kv))
 
     defs = (r'''
 /* ---- static walker (--walker static): see _static_blocks in
  * generate_xpurt_main.py and pipeline/xpurt_static_program.py.
  * @STATS@ */
 #include <limits.h>
-#include <linux/futex.h>
 #include <stdatomic.h>
-#include <sys/syscall.h>
 #include <time.h>
+@BAKEDENV@#include "xs_os.h"            /* OS layer: Linux / Zephyr (runtime/modelblaster_pool) */
 #define XS_HYPER_MS @HYPER@
 #define XS_RT_PRIO_DEFAULT @RTPRIO@
 #define XS_N_WORKERS @NW@
@@ -852,8 +860,7 @@ struct xs_wstate {
      * producer p (0 = none), written by this worker, claimed (CAS to 0) by p,
      * which then rings this worker's doorbell: a semaphore or a futex count. */
     _Alignas(64) _Atomic uint64_t dneed[XS_N_WORKERS];
-    _Alignas(64) _Atomic uint32_t dcnt;
-    sem_t dsem;
+    xs_os_db_t db;
 };
 static struct xs_wstate g_xs[XS_N_WORKERS];
 static int g_xs_of_worker[XPURT_MAX_WORKERS];   /* g_workers index -> program worker */
@@ -869,7 +876,7 @@ static uint64_t g_xs_gate_ticks[@N@];
 
 static long xs_env_long(const char *name, long dflt)
 {
-    const char *v = getenv(name);
+    const char *v = xs_os_getenv(name);
     return (v && *v) ? strtol(v, NULL, 10) : dflt;
 }
 
@@ -892,11 +899,7 @@ static inline void xs_publish(struct xs_wstate *me, uint64_t prog)
             struct xs_wstate *c_ = &g_xs[wl_->w[k_]];
             uint64_t v_ = atomic_load(&c_->dneed[self_]);
             if (v_ && v_ <= prog && atomic_compare_exchange_strong(&c_->dneed[self_], &v_, 0)) {
-                if (g_xs_db == 1) sem_post(&c_->dsem);
-                else {
-                    atomic_fetch_add(&c_->dcnt, 1);
-                    syscall(SYS_futex, &c_->dcnt, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
-                }
+                xs_os_db_give(&c_->db, g_xs_db);
                 me->wakes_sent++;
             }
         }
@@ -905,7 +908,7 @@ static inline void xs_publish(struct xs_wstate *me, uint64_t prog)
     if (g_xs_wake_all) {                          /* pre-S7: broadcast eventcount */
         atomic_fetch_add(&me->evt, 1);
         if (atomic_load(&me->waiters) != 0) {
-            syscall(SYS_futex, &me->evt, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+            xs_os_evt_wake(&me->evt, 1);
             me->wakes_sent++;
         }
         /* fall through: S7b run-ahead registrations are still served */
@@ -918,7 +921,7 @@ static inline void xs_publish(struct xs_wstate *me, uint64_t prog)
         if (atomic_load(&me->need[c]) > prog) continue;
         if (atomic_fetch_and(&me->wmask, ~bit) & bit) {
             atomic_fetch_add(&g_xs[c].wword, 1);
-            syscall(SYS_futex, &g_xs[c].wword, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+            xs_os_evt_wake(&g_xs[c].wword, 0);
             me->wakes_sent++;
         }
     }
@@ -942,13 +945,6 @@ static inline uint64_t xs_need_of(const xs_dep_t *d, uint64_t epoch)
 {
     return (epoch - d->eoff) * (uint64_t)XS_WORKERS[d->worker].n + d->pos + 1u;
 }
-static inline struct timespec *xs_rel_ts(struct timespec *ts, uint64_t ticks)
-{
-    uint64_t ns = ticks * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
-    ts->tv_sec = (time_t)(ns / 1000000000ull);
-    ts->tv_nsec = (long)(ns % 1000000000ull);
-    return ts;
-}
 #define XS_SAFETY_TICKS ((uint64_t)XPURT_TICKS_PER_SEC / 500u)   /* 2 ms: a lost wake shows as ev_timeouts */
 /* A safety timeout is a lost-wake suspect only if the producer's last publish
  * (which is at or after the one that met the need) is older than 200 us: a
@@ -959,31 +955,9 @@ static inline int xs_stale(int prod)
            > (uint64_t)XPURT_TICKS_PER_SEC / 5000u;
 }
 
-/* A: take one doorbell token; left_ticks 0 = block. Returns 1 if a token was taken. */
-static int xs_db_take(struct xs_wstate *me, uint64_t left_ticks)
+static inline int xs_db_take(struct xs_wstate *me, uint64_t left_ticks)
 {
-    if (g_xs_db == 1) {
-        if (!left_ticks) { while (sem_wait(&me->dsem) != 0) { } return 1; }
-        struct timespec ts_; clock_gettime(CLOCK_MONOTONIC, &ts_);
-        uint64_t ns = (uint64_t)ts_.tv_nsec + left_ticks * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
-        ts_.tv_sec += (time_t)(ns / 1000000000ull); ts_.tv_nsec = (long)(ns % 1000000000ull);
-        for (;;) {
-            if (sem_clockwait(&me->dsem, CLOCK_MONOTONIC, &ts_) == 0) return 1;
-            if (errno == ETIMEDOUT) return 0;
-        }
-    }
-    uint64_t t0 = (uint64_t)k_cycle_get_64();
-    for (;;) {
-        uint32_t c = atomic_load(&me->dcnt);
-        while (c) { if (atomic_compare_exchange_weak(&me->dcnt, &c, c - 1)) return 1; }
-        struct timespec ts_, *tp_ = NULL;
-        if (left_ticks) {
-            uint64_t el = (uint64_t)k_cycle_get_64() - t0;
-            if (el >= left_ticks) return 0;
-            tp_ = xs_rel_ts(&ts_, left_ticks - el);
-        }
-        syscall(SYS_futex, &me->dcnt, FUTEX_WAIT_PRIVATE, 0, tp_, NULL, 0);
-    }
+    return xs_os_db_take(&me->db, g_xs_db, left_ticks);
 }
 /* A: register on every producer in `pm` for needv[p], re-check, take the
  * doorbell unless something is already met (or left_ticks runs out), then
@@ -1043,17 +1017,16 @@ static int xs_wait_dep(struct xs_wstate *me, const xs_dep_t *d, uint64_t epoch,
             uint32_t s = atomic_load(&me->wword);
             xs_reg(self, d->worker, need);
             if (xs_dep_ok(d, epoch)) { xs_unreg(self, d->worker); return 1; }
-            struct timespec ts_;
             uint64_t el = (uint64_t)k_cycle_get_64() - t0;
             if (timeout_ticks && el >= timeout_ticks) { xs_unreg(self, d->worker); return 0; }
             uint64_t left = timeout_ticks ? timeout_ticks - el : XS_SAFETY_TICKS;
             if (left > XS_SAFETY_TICKS) left = XS_SAFETY_TICKS;
-            long r_ = syscall(SYS_futex, &me->wword, FUTEX_WAIT_PRIVATE, s, xs_rel_ts(&ts_, left), NULL, 0);
+            int r_ = xs_os_evt_wait(&me->wword, s, left);
             xs_unreg(self, d->worker);
             me->futex_waits++;
             if (xs_dep_ok(d, epoch)) {
                 /* woke by the safety timeout although the need is met: a lost-wake suspect */
-                if (r_ != 0 && errno == ETIMEDOUT && xs_stale(d->worker)) me->ev_timeouts++;
+                if (r_ < 0 && xs_stale(d->worker)) me->ev_timeouts++;
                 return 1;
             }
             if (timeout_ticks && (uint64_t)k_cycle_get_64() - t0 >= timeout_ticks) return 0;
@@ -1063,16 +1036,13 @@ static int xs_wait_dep(struct xs_wstate *me, const xs_dep_t *d, uint64_t epoch,
         uint32_t s = atomic_load(&p->evt);
         atomic_fetch_add(&p->waiters, 1);
         if (xs_dep_ok(d, epoch)) { atomic_fetch_sub(&p->waiters, 1); return 1; }
-        struct timespec ts_, *tp_ = NULL;
+        uint64_t left_ = 0;
         if (timeout_ticks) {
             uint64_t el = (uint64_t)k_cycle_get_64() - t0;
             if (el >= timeout_ticks) { atomic_fetch_sub(&p->waiters, 1); return 0; }
-            uint64_t ns = (timeout_ticks - el) * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
-            ts_.tv_sec = (time_t)(ns / 1000000000ull);
-            ts_.tv_nsec = (long)(ns % 1000000000ull);
-            tp_ = &ts_;
+            left_ = timeout_ticks - el;
         }
-        syscall(SYS_futex, &p->evt, FUTEX_WAIT_PRIVATE, s, tp_, NULL, 0);
+        (void)xs_os_evt_wait(&p->evt, s, left_);
         atomic_fetch_sub(&p->waiters, 1);
         me->futex_waits++;
         if (xs_dep_ok(d, epoch)) return 1;
@@ -1080,21 +1050,15 @@ static int xs_wait_dep(struct xs_wstate *me, const xs_dep_t *d, uint64_t epoch,
     }
 }
 
-/* Sleep until `target` ticks (rdtime) minus the spin margin, then spin. The
- * absolute CLOCK_MONOTONIC deadline is taken from a fresh (rdtime, clock)
- * pair, so clock slew only acts over the length of this one sleep. */
+/* Sleep until `target` ticks minus the spin margin (xs_os_sleep_until:
+ * clock_nanosleep TIMER_ABSTIME on Linux, k_sleep(K_TIMEOUT_ABS_TICKS) on
+ * Zephyr), then spin to `target` on k_cycle_get_64. */
 static void xs_sleep_until(uint64_t target, uint64_t *slept_ticks, uint64_t *spun_ticks)
 {
     uint64_t now = (uint64_t)k_cycle_get_64();
     if (g_xs_gate_sleep) {
         if (now + g_xs_gate_spin_ticks < target) {
-            struct timespec ts_;
-            clock_gettime(CLOCK_MONOTONIC, &ts_);
-            uint64_t ns = (uint64_t)ts_.tv_nsec +
-                (target - g_xs_gate_spin_ticks - now) * 1000000000ull / (uint64_t)XPURT_TICKS_PER_SEC;
-            ts_.tv_sec += (time_t)(ns / 1000000000ull);
-            ts_.tv_nsec = (long)(ns % 1000000000ull);
-            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts_, NULL) == EINTR) { }
+            xs_os_sleep_until(target - g_xs_gate_spin_ticks);
             uint64_t t1 = (uint64_t)k_cycle_get_64();
             *slept_ticks += t1 - now;
             now = t1;
@@ -1195,10 +1159,9 @@ static void xs_event_wait(struct xs_wstate *me, const xs_worker_t *pw, const xs_
         }
         if (left > XS_SAFETY_TICKS) { left = XS_SAFETY_TICKS; timed_gate_ = 0; }
         if (left) {
-            struct timespec ts_;
-            long r_ = syscall(SYS_futex, &me->wword, FUTEX_WAIT_PRIVATE, s, xs_rel_ts(&ts_, left), NULL, 0);
+            int r_ = xs_os_evt_wait(&me->wword, s, left);
             me->futex_waits++;
-            if (r_ != 0 && errno == ETIMEDOUT && !timed_gate_) {
+            if (r_ < 0 && !timed_gate_) {
                 /* safety timeout with a registered need already met: lost-wake suspect */
                 for (uint64_t m_ = pm; m_; m_ &= m_ - 1) {
                     int p_ = __builtin_ctzll(m_);
@@ -1222,7 +1185,7 @@ static int xs_init_locks_only(void)
     return 0;
 }
 ''').replace("@HYPER@", hyper).replace("@RTPRIO@", str(int(rt_prio_default))) \
-        .replace("@NW@", str(len(workers))).replace("@NG@", str(len(program["gangs"]))) \
+        .replace("@BAKEDENV@", baked).replace("@NW@", str(len(workers))).replace("@NG@", str(len(program["gangs"]))) \
         .replace("@USEGANG@", "1" if use_gang else "0").replace("@MAXLEN@", str(max_len)) \
         .replace("@TABS@", "\n".join(tabs)).replace("@WROWS@", "\n".join(wrows)).replace("@WLROWS@", "\n".join(wlrows)) \
         .replace("@GROWS@", "\n".join(grows)).replace("@N@", N) \
@@ -1232,6 +1195,9 @@ static int xs_init_locks_only(void)
                      st["remaining_cross_worker"], st["epoch_cross_worker"]))
 
     loop = r'''    (void)my_claims_unbound; (void)my_kind; (void)prev_iter_end;
+#ifndef MODELBLASTER_PLATFORM_LINUX
+    if (g_rt_prio > 0) (void)xs_os_set_rt_prio(g_rt_prio);   /* Zephyr: per worker */
+#endif
     const int xw_ = g_xs_of_worker[my_acc_idx];
     const xs_worker_t *const pw_ = &XS_WORKERS[xw_];
     struct xs_wstate *const me_ = &g_xs[xw_];
@@ -1369,20 +1335,28 @@ static int xs_init_locks_only(void)
     me_->acc = acc_;'''.replace("@N@", N).replace("@T@", T).replace("@BRANCH@", br)
 
     main_early = r'''    /* static walker: real-time priority before pools and workers exist, so
-     * every runtime thread inherits it. A refusal is not fatal. */
+     * every runtime thread inherits it (Linux). A refusal is not fatal. On
+     * Zephyr threads do not inherit it: each worker sets a cooperative
+     * priority itself at start, and only when XPURT_RT_PRIO is baked in
+     * (default off there). */
+#ifdef MODELBLASTER_PLATFORM_LINUX
     g_rt_prio = (int)xs_env_long("XPURT_RT_PRIO", XS_RT_PRIO_DEFAULT);
     if (g_rt_prio > 0) {
-        struct sched_param sp_ = { .sched_priority = g_rt_prio };
-        if (sched_setscheduler(0, SCHED_FIFO, &sp_) == 0) {
+        int rc_ = xs_os_set_rt_prio(g_rt_prio);
+        if (rc_ == 0) {
             g_rt_active = 1;
             printf("xpurt: static rt_priority=SCHED_FIFO %d\n", g_rt_prio);
         } else {
             printf("xpurt: static rt_priority %d refused (errno=%d); continuing "
-                   "under the inherited policy\n", g_rt_prio, errno);
+                   "under the inherited policy\n", g_rt_prio, rc_);
         }
     } else {
         printf("xpurt: static rt_priority off (inherited policy kept)\n");
     }
+#else
+    g_rt_prio = (int)xs_env_long("XPURT_RT_PRIO", 0);
+    printf("xpurt: static rt_priority %s\n", g_rt_prio > 0 ? "cooperative (per worker)" : "off");
+#endif
 '''
 
     main_pre = r'''    /* ---- static walker set-up ------------------------------------------ */
@@ -1398,16 +1372,16 @@ static int xs_init_locks_only(void)
         g_xs_skip = (int)xs_env_long("XPURT_SKIP", 1) != 0;
         g_xs_gate_all = (int)xs_env_long("XPURT_GATE_ALL", 0) != 0;
         {
-            const char *g_ = getenv("XPURT_GATE");
+            const char *g_ = xs_os_getenv("XPURT_GATE");
             g_xs_gate_sleep = !(g_ && strcmp(g_, "spin") == 0);
-            const char *w_ = getenv("XPURT_WAIT");
+            const char *w_ = xs_os_getenv("XPURT_WAIT");
             g_xs_wait_mode = (w_ && strcmp(w_, "spin") == 0) ? 1 : (w_ && strcmp(w_, "sleep") == 0) ? 2 : 0;
-            const char *k_ = getenv("XPURT_WAKE");
+            const char *k_ = xs_os_getenv("XPURT_WAKE");
             g_xs_wake_all = (k_ && strcmp(k_, "all") == 0);
             g_xs_db = (k_ && strcmp(k_, "doorbell_sem") == 0) ? 1 :
                       (k_ && strcmp(k_, "doorbell_futex") == 0) ? 2 : 0;
-            for (int x_ = 0; x_ < XS_N_WORKERS; x_++) sem_init(&g_xs[x_].dsem, 0, 0);
-            const char *r_ = getenv("XPURT_RUNAHEAD_WAIT");
+            for (int x_ = 0; x_ < XS_N_WORKERS; x_++) xs_os_db_init(&g_xs[x_].db);
+            const char *r_ = xs_os_getenv("XPURT_RUNAHEAD_WAIT");
             g_xs_ra_poll = (r_ && strcmp(r_, "poll") == 0);
         }
         const uint64_t tpus_ = (uint64_t)XPURT_TICKS_PER_SEC / 1000000ull;
@@ -1495,6 +1469,7 @@ static int xs_init_locks_only(void)
                 if (XS_WORKERS[x].items[p].kind != 2)
                     xpurt_trace[XS_WORKERS[x].items[p].entry] = g_xs[x].last[p];
 #endif
+#ifdef MODELBLASTER_PLATFORM_LINUX   /* trace files: hosted only (Zephyr prints the trace block) */
         const char *p_ = getenv("XPURT_TRACE_OUT");
         if (p_ && *p_) {
             FILE *f_ = fopen(p_, "wb");
@@ -1537,6 +1512,7 @@ static int xs_init_locks_only(void)
                 fclose(f_);
             }
         }
+#endif
     }
 '''.replace("@N@", N)
     return defs, loop, main_early, main_pre, main_post
@@ -1575,7 +1551,8 @@ def _emit(networks: list[str], schedule_name: str,
           walker: str = "strict",
           hyper_ms: float | None = None,
           rt_prio_default: int = 20,
-          program: dict | None = None) -> str:
+          program: dict | None = None,
+          static_env: dict | None = None) -> str:
     """Render xpurt_main.c source.
 
     `networks`     is the ordered list of distinct network names the
@@ -1611,10 +1588,11 @@ def _emit(networks: list[str], schedule_name: str,
     if walker == "static" and program is None:
         raise SystemExit("--walker static needs --program-json (from "
                          "ingest_xpurt_schedule --static-program-json)")
-    if walker != "strict" and platform != "linux":
-        raise SystemExit("--walker skip/static are Linux-only (futex, timed "
-                         "semaphore waits, SCHED_FIFO, clock_nanosleep); the "
-                         "Zephyr walker is the strict table-order one")
+    if walker == "skip" and platform != "linux":
+        raise SystemExit("--walker skip is Linux-only (futex, timed semaphore "
+                         "waits, SCHED_FIFO, clock_nanosleep); on Zephyr use "
+                         "--walker static (OS layer xs_os.h) or the strict "
+                         "default")
     if warmup and platform != "linux":
         raise SystemExit("--warmup is Linux-only (needs pthread barriers and a "
                          "hosted OS); the Zephyr walker has no warm-up pass")
@@ -2086,7 +2064,7 @@ def _emit(networks: list[str], schedule_name: str,
     elif walker == "static":
         v2_defs, walker_loop, v2_main_early, v2_main_pre, v2_main_post = \
             _static_blocks(upper, dispatch_branch, program, networks,
-                           core_kinds, hyper_ms, rt_prio_default)
+                           core_kinds, hyper_ms, rt_prio_default, static_env)
 
     src = f"""{HEADER}
 {platform_top}/*
@@ -2864,6 +2842,10 @@ def main() -> None:
                     help="--walker static: the per-worker static program "
                          "written by ingest_xpurt_schedule "
                          "--static-program-json.")
+    ap.add_argument("--static-env", default=None,
+                    help="--walker static on Zephyr: run-time switches baked "
+                         "into the binary, K=V[,K=V...] (e.g. "
+                         "XPURT_CYCLES=10,XPURT_WAKE=doorbell_sem).")
     ap.add_argument("--walker", choices=("strict", "skip", "static"), default="strict",
                     help="strict (default): each worker runs its entries in "
                          "table order and blocks on the head entry's "
@@ -2994,7 +2976,9 @@ def main() -> None:
                 walker=args.walker, hyper_ms=args.hyperperiod_ms,
                 rt_prio_default=args.rt_priority,
                 program=(json.load(open(args.program_json))
-                         if args.program_json else None))
+                         if args.program_json else None),
+                static_env=(dict(kv.split("=", 1) for kv in args.static_env.split(","))
+                            if args.static_env else None))
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
         f.write(src)
