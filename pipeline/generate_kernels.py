@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Optional
 
 from modelblaster.pipeline import backends as backends_mod
@@ -259,9 +260,17 @@ def _verify_timeout() -> float:
         (>800 s) with actionable feedback to use RVV widening intrinsics.
 
     Override via SPIKE_VERIFY_TIMEOUT (verify only) or SPIKE_TIMEOUT."""
+    if _VERIFY_TIMEOUT_OVERRIDE is not None:
+        return _VERIFY_TIMEOUT_OVERRIDE
     if "SPIKE_VERIFY_TIMEOUT" in os.environ:
         return float(os.environ["SPIKE_VERIFY_TIMEOUT"])
     return min(float(os.environ.get("SPIKE_TIMEOUT", "300")), 300.0)
+
+
+# Set only around the one whole-model BATCH curated verify (see the reference
+# branch of generate()): that run is the size of a full model run, so it gets
+# the full-run budget instead of the 300 s per-kernel cap.
+_VERIFY_TIMEOUT_OVERRIDE: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1700,6 +1709,10 @@ def generate(
         # Normalised once: a None default and a caller passing a list both
         # have to behave the same at the probe site.
         pinned_to_reference = set(keep_reference_ops or ())
+        # op -> reasons its curated candidate(s) were rejected by verify;
+        # op -> curated path accepted by the whole-model batch verify.
+        verify_fallbacks: dict[str, list[str]] = {}
+        batch_verified: dict[str, str] = {}
         unknown_pins = pinned_to_reference - {sp.op for sp in specs}
         if unknown_pins:
             log(f"  keep_reference_ops names op kind(s) this model does not "
@@ -1803,7 +1816,11 @@ def generate(
                     log(f"  [{spec.op}/{algorithm.name}] reference + "
                         f"{source_label} swap from {candidate_path}")
                     accepted = True
-                    if curated_verify:
+                    if (curated_verify and candidate_path
+                            and batch_verified.get(spec.op) == candidate_path):
+                        log(f"  [{spec.op}/{algorithm.name}] {source_label} "
+                            f"verified in the whole-model batch run; accepted")
+                    elif curated_verify:
                         shapes = collect_shapes(ir, spec.op, spec)
                         log(f"  [{spec.op}/{algorithm.name}] verify "
                             f"{source_label} at {len(shapes)} shape(s) "
@@ -1823,6 +1840,9 @@ def generate(
                                 f"{type(e).__name__}: {e}; "
                                 f"falling back to reference_impl")
                             accepted = False
+                            verify_fallbacks.setdefault(spec.op, []).append(
+                                f"{source_label}/{algorithm.name}: verify raised "
+                                f"{type(e).__name__}: {str(e)[:200]}")
                             vres = None
                             # Was this a BUILD failure, as opposed to this
                             # kernel simply being wrong or the simulator being
@@ -1883,6 +1903,9 @@ def generate(
                                 f"{vres.message}; falling back to "
                                 f"reference_impl")
                             accepted = False
+                            verify_fallbacks.setdefault(spec.op, []).append(
+                                f"{source_label}/{algorithm.name}: verify FAIL: "
+                                f"{vres.message.splitlines()[0][:200]}")
                             # Undo the pre-seed for this op right away:
                             # leaving a known-bad kernel in the baseline
                             # would mis-judge every op verified after it.
@@ -1942,6 +1965,78 @@ def generate(
                 f"{len(curated_seed)} curated kernel(s): "
                 f"{sorted(curated_seed)}")
 
+        # BATCH CURATED VERIFY (spike-harness backends). The per-kernel
+        # verify below builds and runs the WHOLE model on spike once per
+        # curated kernel, under a 300 s cap. On Octo-small (rvv, 1250 s per
+        # whole-model spike run) every one of those runs timed out and each
+        # op fell back to its scalar reference with one log line -- the
+        # build "succeeded" with no curated kernel in it. Instead, run the
+        # whole model ONCE with every pre-seeded curated kernel swapped in,
+        # with the full-run budget (SPIKE_VERIFY_BATCH_TIMEOUT, default
+        # SPIKE_TIMEOUT, default 14400 s). If the output matches the golden
+        # under the same tolerance the per-kernel verify applies, every
+        # seeded kernel is accepted; otherwise (or on error/timeout) the
+        # per-kernel verify runs as before. MB_CURATED_VERIFY_MODE=per_kernel
+        # restores the old behaviour.
+        _ops: list = []
+        if (curated_verify and curated_seed
+                and target.verify_method == VERIFY_SPIKE_HARNESS
+                and os.environ.get("MB_CURATED_VERIFY_MODE", "batch") == "batch"):
+            global _VERIFY_TIMEOUT_OVERRIDE
+            _bt = float(os.environ.get("SPIKE_VERIFY_BATCH_TIMEOUT",
+                                       os.environ.get("SPIKE_TIMEOUT", "14400")))
+            _spec_by_op = {sp.op: sp for sp in specs}
+            # Only seeds the probes could accept: an out-of-class seed (e.g. a
+            # numeric_drift add_s8 under --max-accuracy-class bit_exact) runs
+            # as its reference here, exactly as it will ship.
+            _batch_impls = dict(impls)
+            _ops = []
+            for _op in sorted(curated_seed):
+                _an, _cp, _src = curated_seed[_op]
+                _alg = next((a for a in _spec_by_op[_op].algorithms
+                             if a.name == _an), None)
+                _cls = _declared_class(_src, _alg) if _alg is not None else None
+                if (max_accuracy_class is not None and _cls is not None
+                        and _cls > max_accuracy_class):
+                    _batch_impls[_op] = _spec_by_op[_op].reference_impl
+                    log(f"  [curated] BATCH: {_op}/{_an} is "
+                        f"{_cls.name.lower()} > {max_accuracy_class.name.lower()};"
+                        f" runs as reference in the batch")
+                    continue
+                _ops.append(_op)
+        if (curated_verify and curated_seed and _ops
+                and target.verify_method == VERIFY_SPIKE_HARNESS
+                and os.environ.get("MB_CURATED_VERIFY_MODE", "batch") == "batch"):
+            _s0 = _spec_by_op[_ops[0]]
+            log(f"  [curated] BATCH verify: one whole-model spike run with "
+                f"{len(_ops)} curated kernel(s) {_ops}, budget {_bt:.0f} s")
+            _old = _VERIFY_TIMEOUT_OVERRIDE
+            _VERIFY_TIMEOUT_OVERRIDE = _bt
+            _t0 = time.time()
+            try:
+                _bres = _verify(
+                    _s0, curated_seed[_ops[0]][2],
+                    collect_shapes(ir, _s0.op, _s0),
+                    backend=target, impls=_batch_impls, specs=specs,
+                    repo_root=repo_root, model_dir=out_dir,
+                    build_dir=build_dir, harness_dir=harness_dir,
+                    io_path=io_path, algorithm_name=curated_seed[_ops[0]][0],
+                )
+            except Exception as _e:  # noqa: BLE001
+                _bres = None
+                log(f"  [curated] BATCH verify raised {type(_e).__name__}: "
+                    f"{str(_e)[:300]}; falling back to per-kernel verify")
+            finally:
+                _VERIFY_TIMEOUT_OVERRIDE = _old
+            if _bres is not None and _bres.ok:
+                for _op in _ops:
+                    batch_verified[_op] = curated_seed[_op][1]
+                log(f"  [curated] BATCH verify PASS in {time.time()-_t0:.0f} s "
+                    f"-- {_bres.message[:200]}")
+            elif _bres is not None:
+                log(f"  [curated] BATCH verify FAIL ({_bres.message.splitlines()[0][:200]}); "
+                    f"bisecting with the per-kernel verify")
+
         # Per-model LLM cache first (vetted for THIS model by a prior
         # BACKEND=llm run). Files at <cache_dir>/<target>_<op>_<algo>.c
         # — note the flat layout (no <target>/ subdir) since cache_dir
@@ -1996,6 +2091,32 @@ def generate(
                     f"never accepted (all candidates skipped/failed); "
                     f"restoring reference_impl")
                 impls[spec.op] = spec.reference_impl
+        # LOUD FALLBACK. An op whose curated kernel(s) failed or could not
+        # be verified (timeout, build error) and that therefore ships its
+        # scalar reference is a performance regression the build used to
+        # report with one log line. List every such op, record it in
+        # kernel_picks.json, and fail the stage unless the caller accepts it
+        # explicitly with MB_ALLOW_CURATED_FALLBACK=1.
+        _fell = {op: why for op, why in verify_fallbacks.items()
+                 if kernel_picks.get(op, {}).get("source") == "reference"}
+        if _fell:
+            bar = "!" * 78
+            log(bar)
+            log(f"CURATED VERIFY FALLBACK: {len(_fell)} op kind(s) ship the "
+                f"SCALAR REFERENCE because their curated kernel did not verify:")
+            for op, why in sorted(_fell.items()):
+                kernel_picks.setdefault(op, {})["verify_fallback"] = why
+                for w in why:
+                    log(f"    {op}: {w}")
+            log(bar)
+            if os.environ.get("MB_ALLOW_CURATED_FALLBACK", "0") != "1":
+                _write_picks_early = os.path.join(out_dir, "kernel_picks.json")
+                with open(_write_picks_early, "w") as _fh:
+                    json.dump(kernel_picks, _fh, indent=2, sort_keys=True)
+                raise SystemExit(
+                    f"curated verify fell back to reference for {sorted(_fell)}; "
+                    f"fix the kernel/raise SPIKE_VERIFY_BATCH_TIMEOUT, or set "
+                    f"MB_ALLOW_CURATED_FALLBACK=1 to ship the reference kernels")
     elif backend_name == "llm":
         # Lazy proxy: the LLM client is only instantiated when actually needed
         # for LLM inference. Curated/cached kernel hits skip LLM entirely, so

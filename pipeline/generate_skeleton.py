@@ -2875,6 +2875,7 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f'    records_[slot].op     = "{op["op"]}";\n'
                 f'    records_[slot].shape  = "{shape_lit}";\n'
                 f"    records_[slot].cycles = _e - _s;\n"
+                f"    MB_PROGRESS_HOOK({dispatch_id}, _s, _e);\n"
                 f"}}"
             )
             invoke_table_rows.append(f"    dispatch_{mid}_{dispatch_id},")
@@ -4698,6 +4699,7 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
             f'    records_[slot].op     = "{op["op"]}";\n'
             f'    records_[slot].shape  = "{shape_lit}";\n'
             f"    records_[slot].cycles = _e - _s;\n"
+            f"    MB_PROGRESS_HOOK({dispatch_id}, _s, _e);\n"
             f"}}"
         )
         invoke_table_rows.append(f"    dispatch_{mid}_{dispatch_id},")
@@ -4877,6 +4879,16 @@ static inline unsigned long long mb_wall_ticks(void)
 
     c = f"""{HEADER}
 {timer_preamble}
+
+/* Opt-in per-dispatch progress line (-DMODELBLASTER_PROGRESS=1): one flushed line
+ * per dispatch, "MBP <id> <start> <end>" in per-hart cycles, so a board run that
+ * stalls shows the last dispatch that completed. Off by default (expands to nothing). */
+#if defined(MODELBLASTER_PROGRESS) && MODELBLASTER_PROGRESS
+#include <stdio.h>
+#define MB_PROGRESS_HOOK(id, s, e) printf("MBP %d %lu %lu\\n", (int)(id), (unsigned long)(s), (unsigned long)(e))
+#else
+#define MB_PROGRESS_HOOK(id, s, e) ((void)0)
+#endif
 
 {_emit_parallel_wrappers(mid, used_ops, backend, bool(shard_w_plan))}{oh_helper_src}
 
