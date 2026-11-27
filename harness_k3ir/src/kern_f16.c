@@ -927,6 +927,68 @@ static inline void vcopy16(h16 *dst, const h16 *src, int64_t n)
         i += (int64_t)vl;
     }
 }
+/* one row at a time (K < 1024: board, K 576 1.69 ms vs 2.43 ms in the grouped loop below) */
+static void i2cq_range1(void *vc, int64_t R0, int64_t R1, int wid)
+{
+    (void)wid;
+    i2cq_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op, *q = c->q;
+    const int64_t IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
+                  PH = P(9), PW = P(10), DH = P(11), DW = P(12), IC = P(0), KK = IC * KH * KW;
+    const h16 *x = IN(0);
+    const float *ci = k3_ptr(g, q->in[1]);
+    int8_t *out = k3_ptr(g, q->out[0]);
+    float *rs = k3_ptr(g, q->out[1]);
+    h16 *y = k3_check_on ? OUT(0) : NULL;
+    /* the pixel's im2col row is gathered into an L1 row buffer (fp16, tap copies as in him2col_range), then
+     * quantised contiguously at full vector length (taps of IC = 1 / 3 / 64 would otherwise run short vectors) */
+    h16 *row = scratch(4, sizeof(h16) * (size_t)KK + 64);
+    float *prod = scratch(5, sizeof(float) * (size_t)KK);
+    const int64_t kwic = KW * IC;
+    for (int64_t r = R0; r < R1; r++) {
+        const int64_t oh = r / OW, ow = r % OW, iw0 = ow * SW - PW;
+        h16 *d = row;
+        for (int64_t kh = 0; kh < KH; kh++, d += kwic) {
+            const int64_t ih = oh * SH - PH + kh * DH;
+            if (ih < 0 || ih >= IH) { vcopy16(d, NULL, kwic); continue; }
+            if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) {    /* the KW taps are contiguous in NHWC: one copy */
+                vcopy16(d, x + (ih * IW + iw0) * IC, kwic);
+                continue;
+            }
+            for (int64_t kw = 0; kw < KW; kw++) {
+                const int64_t iw = iw0 + kw * DW;
+                vcopy16(d + kw * IC, iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC);
+            }
+        }
+        if (y) memcpy(y + r * KK, row, (size_t)KK * 2);
+        size_t vlm = __riscv_vsetvlmax_e32m4();
+        vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
+        for (int64_t k = 0; k < KK;) {
+            size_t vl = __riscv_vsetvl_e32m4(KK - k);
+            vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(row + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
+            __riscv_vse32_v_f32m4(prod + k, v, vl);          /* x * ci, reloaded by the second pass */
+            vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, __riscv_vfabs_v_f32m4(v, vl), vl);
+            k += (int64_t)vl;
+        }
+        const float amax = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vmax, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+        const float s = amax > 0.0f ? amax / 127.0f : 1.0f;
+        const float inv = 1.0f / s;
+        rs[r] = s;
+        int8_t *o = out + r * KK;
+        for (int64_t k = 0; k < KK;) {
+            size_t vl = __riscv_vsetvl_e32m4(KK - k);
+            vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(prod + k, vl), inv, vl);
+            /* RMM conversion narrowing to int16 (saturating; NaN -> 32767), max(q, -127), saturating narrow to
+             * int8 (shift 0): for every input the reference's clamp(RMM(v) as int32, -127, 127) */
+            vint16m2_t q16 = __riscv_vfncvt_x_f_w_i16m2_rm(v, __RISCV_FRM_RMM, vl);
+            q16 = __riscv_vmax_vx_i16m2(q16, -127, vl);
+            __riscv_vse8_v_i8m1(o + k, __riscv_vnclip_wx_i8m1(q16, 0, __RISCV_VXRM_RNU, vl), vl);
+            k += (int64_t)vl;
+        }
+    }
+}
+
 static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
 {
     (void)wid;
@@ -948,7 +1010,7 @@ static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
     /* rows in groups of 4: the four reductions' vector -> scalar reads (a pipeline drain each on the A100)
      * follow the four first passes; every row keeps its own operations (byte-identical) */
     /* rows grouped by 4 for K >= 1024 only (board, 8 A100: K 1152 978 -> 840 us, K 576 1.70 -> 1.95 ms) */
-    const int grp = KK >= 1024 ? 4 : 1;
+    const int grp = 4;
     for (int64_t r0 = R0; r0 < R1; r0 += grp) {
         const int nr = R1 - r0 < grp ? (int)(R1 - r0) : grp;
         vfloat32m1_t red0, red1, red2, red3;
@@ -1026,7 +1088,7 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
 {
     i2cq_ctx c = {g, op, &g->ops[op->prep.npad]};
     extern int k3_rowop_w;
-    par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_range, &c);
+    par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
 }
 
 /* the quantize op `op` (index i) reads only the output of an fp16 NHWC im2col at i - 1: fuse */
