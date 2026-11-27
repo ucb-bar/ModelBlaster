@@ -28,3 +28,4 @@ int k3_i2cq_enable;
 int k3_gemm_order, k3_mc_kb;
 int k3_apf;
 int k3_fstore16;
+int k3_kc_kb;
