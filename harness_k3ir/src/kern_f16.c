@@ -42,8 +42,8 @@ static void *xalloc(size_t n)
     return p;
 }
 
-static __thread void *scr_p[6];
-static __thread size_t scr_n[6];
+static __thread void *scr_p[8];
+static __thread size_t scr_n[8];
 static void *scratch(int i, size_t n)
 {
     if (scr_n[i] < n) {
@@ -916,6 +916,17 @@ static void hqrows_range(void *vc, int64_t m0, int64_t m1, int wid)
 #define I2CQ_MARK (-7177)
 extern int k3_check_on;
 typedef struct { k3_graph *g; k3_op *op, *q; } i2cq_ctx;
+/* n binary16 elements src -> dst (zeros when src is NULL), vector copies (the source is vector-written; scalar
+ * reads of it are slow on the A100) */
+static inline void vcopy16(h16 *dst, const h16 *src, int64_t n)
+{
+    for (int64_t i = 0; i < n;) {
+        size_t vl = __riscv_vsetvl_e16m8(n - i);
+        vuint16m8_t v = src ? __riscv_vle16_v_u16m8((const uint16_t *)src + i, vl) : __riscv_vmv_v_x_u16m8(0, vl);
+        __riscv_vse16_v_u16m8((uint16_t *)dst + i, v, vl);
+        i += (int64_t)vl;
+    }
+}
 static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
 {
     (void)wid;
@@ -929,51 +940,50 @@ static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
     int8_t *out = k3_ptr(g, q->out[0]);
     float *rs = k3_ptr(g, q->out[1]);
     h16 *y = k3_check_on ? OUT(0) : NULL;
-    const h16 *tap[64];
+    /* the pixel's im2col row is gathered into an L1 row buffer (fp16, tap copies as in him2col_range), then
+     * quantised contiguously at full vector length (taps of IC = 1 / 3 / 64 would otherwise run short vectors) */
+    h16 *row = scratch(4, sizeof(h16) * (size_t)KK + 64);
+    float *prod = scratch(5, sizeof(float) * (size_t)KK);
+    const int64_t kwic = KW * IC;
     for (int64_t r = R0; r < R1; r++) {
-        const int64_t oh = r / OW, ow = r % OW;
-        int nt = 0;
-        for (int64_t kh = 0; kh < KH; kh++) {
+        const int64_t oh = r / OW, ow = r % OW, iw0 = ow * SW - PW;
+        h16 *d = row;
+        for (int64_t kh = 0; kh < KH; kh++, d += kwic) {
             const int64_t ih = oh * SH - PH + kh * DH;
+            if (ih < 0 || ih >= IH) { vcopy16(d, NULL, kwic); continue; }
+            if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) {    /* the KW taps are contiguous in NHWC: one copy */
+                vcopy16(d, x + (ih * IW + iw0) * IC, kwic);
+                continue;
+            }
             for (int64_t kw = 0; kw < KW; kw++) {
-                const int64_t iw = ow * SW - PW + kw * DW;
-                tap[nt++] = (ih >= 0 && ih < IH && iw >= 0 && iw < IW) ? x + (ih * IW + iw) * IC : NULL;
+                const int64_t iw = iw0 + kw * DW;
+                vcopy16(d + kw * IC, iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC);
             }
         }
+        if (y) memcpy(y + r * KK, row, (size_t)KK * 2);
         size_t vlm = __riscv_vsetvlmax_e32m4();
         vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
-        for (int t = 0; t < nt; t++) {
-            if (!tap[t]) continue;                   /* zeros: |0 * ci| = 0 */
-            const float *cit = ci + t * IC;
-            for (int64_t k = 0; k < IC;) {
-                size_t vl = __riscv_vsetvl_e32m4(IC - k);
-                vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(tap[t] + k, vl), __riscv_vle32_v_f32m4(cit + k, vl), vl);
-                vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, __riscv_vfabs_v_f32m4(v, vl), vl);
-                k += (int64_t)vl;
-            }
+        for (int64_t k = 0; k < KK;) {
+            size_t vl = __riscv_vsetvl_e32m4(KK - k);
+            vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(row + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
+            __riscv_vse32_v_f32m4(prod + k, v, vl);          /* x * ci, reloaded by the second pass */
+            vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, __riscv_vfabs_v_f32m4(v, vl), vl);
+            k += (int64_t)vl;
         }
         const float amax = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vmax, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
         const float s = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float inv = 1.0f / s;
         rs[r] = s;
         int8_t *o = out + r * KK;
-        for (int t = 0; t < nt; t++, o += IC) {
-            if (y) {
-                if (tap[t]) memcpy(y + r * KK + t * IC, tap[t], (size_t)IC * 2);
-                else memset(y + r * KK + t * IC, 0, (size_t)IC * 2);
-            }
-            if (!tap[t]) { memset(o, 0, (size_t)IC); continue; }   /* 0 * ci * inv rounds to 0 */
-            const float *cit = ci + t * IC;
-            for (int64_t k = 0; k < IC;) {
-                size_t vl = __riscv_vsetvl_e32m4(IC - k);
-                vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(tap[t] + k, vl), __riscv_vle32_v_f32m4(cit + k, vl), vl);
-                v = __riscv_vfmul_vf_f32m4(v, inv, vl);
-                vint32m4_t qv = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
-                qv = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(qv, 127, vl), -127, vl);
-                vint16m2_t q16 = __riscv_vnsra_wx_i16m2(qv, 0, vl);
-                __riscv_vse8_v_i8m1(o + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
-                k += (int64_t)vl;
-            }
+        for (int64_t k = 0; k < KK;) {
+            size_t vl = __riscv_vsetvl_e32m4(KK - k);
+            vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(prod + k, vl), inv, vl);
+            /* RMM conversion narrowing to int16 (saturating; NaN -> 32767), max(q, -127), saturating narrow to
+             * int8 (shift 0): for every input the reference's clamp(RMM(v) as int32, -127, 127) */
+            vint16m2_t q16 = __riscv_vfncvt_x_f_w_i16m2_rm(v, __RISCV_FRM_RMM, vl);
+            q16 = __riscv_vmax_vx_i16m2(q16, -127, vl);
+            __riscv_vse8_v_i8m1(o + k, __riscv_vnclip_wx_i8m1(q16, 0, __RISCV_VXRM_RNU, vl), vl);
+            k += (int64_t)vl;
         }
     }
 }
@@ -1046,8 +1056,68 @@ static inline int epi_out(const k3_epi16 *e, int n, int *ld, int *col)
     if (n < e->N0 + e->N1) { *ld = e->N1; *col = n - e->N0; return 1; }
     *ld = e->N2; *col = n - e->N0 - e->N1; return 2;
 }
+/* Fast path: the block's NBT tiles of each m-tile land side by side in one binary16 output. The whole block is
+ * (addend added in fp32, as below) converted with long vectors, then each tile's rows (TN halves = 16 B on the
+ * A100, 8 B on the X100) leave with one unit-stride segment load and one strided segment store; the per-row
+ * path issues 3 short vector ops per tile row (~200 per A100 block, ~5-10 ns each). Same operations per element
+ * (fp32 add a + y, one RNE conversion): byte-identical. */
+int k3_fstore16 = 1;
+static int block_store16_fast(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
+{
+    const int TM = e->tm, TN = e->tn, tsz = TM * TN, nbt = e->nbt, n0 = nt0 * TN, span = nbt * TN;
+    if (!k3_fstore16 || (TN != 8 && TN != 4) || n0 + span > e->N) return 0;
+    int ld, col, ld1, col1;
+    const int o = epi_out(e, n0, &ld, &col), o1 = epi_out(e, n0 + span - 1, &ld1, &col1);
+    if (o != o1 || !e->is16[o] || (ld & 3) || (col & 3) || ((uintptr_t)e->out[o] & 7)) return 0;
+    if (e->addend && (!e->add16 || (e->N & 3) || ((uintptr_t)e->addend & 7))) return 0;
+    const int nel = ni * nbt * tsz;
+    h16 *t16 = scratch(6, sizeof(h16) * (size_t)nel + 64);
+    const float *src = yb;
+    if (e->addend) {                                  /* gather the addend tiles to [i][j][r][TN] halves */
+        h16 *a16 = scratch(7, sizeof(h16) * (size_t)nel + 64);
+        for (int i = 0; i < ni; i++) {
+            const int mt = mt0 + i, rows = e->M - mt * TM < TM ? e->M - mt * TM : TM;
+            for (int j = 0; j < nbt; j++) {
+                const uint8_t *ab = (const uint8_t *)((const h16 *)e->addend + (size_t)mt * TM * e->N + n0 + j * TN);
+                uint64_t *d = (uint64_t *)(a16 + (size_t)(i * nbt + j) * tsz);
+                if (TN == 8) __riscv_vsseg2e64_v_u64m1x2(d, __riscv_vlsseg2e64_v_u64m1x2((const uint64_t *)ab, (ptrdiff_t)e->N * 2, rows), rows);
+                else __riscv_vse64_v_u64m1(d, __riscv_vlse64_v_u64m1((const uint64_t *)ab, (ptrdiff_t)e->N * 2, rows), rows);
+            }
+        }
+        float *ya = scratch(5, sizeof(float) * (size_t)nel + 64);
+        for (int k = 0; k < nel;) {
+            size_t vl = __riscv_vsetvl_e32m4(nel - k);
+            vfloat32m4_t a = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(a16 + k, vl), vl);
+            __riscv_vse32_v_f32m4(ya + k, __riscv_vfadd_vv_f32m4(a, __riscv_vle32_v_f32m4(yb + k, vl), vl), vl);
+            k += (int)vl;
+        }
+        src = ya;
+    }
+    for (int k = 0; k < nel;) {
+        size_t vl = __riscv_vsetvl_e32m4(nel - k);
+        __riscv_vse16_v_f16m2(t16 + k, __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(src + k, vl), vl), vl);
+        k += (int)vl;
+    }
+    for (int i = 0; i < ni; i++) {
+        const int mt = mt0 + i, rows = e->M - mt * TM < TM ? e->M - mt * TM : TM;
+        if (rows <= 0) continue;
+        for (int j = 0; j < nbt; j++) {
+            uint64_t *dst = (uint64_t *)((h16 *)e->out[o] + (size_t)mt * TM * ld + col + j * TN);
+            const uint64_t *t = (const uint64_t *)(t16 + (size_t)(i * nbt + j) * tsz);
+            if (k3_fstore16 == 2) {                   /* unit-stride row copies (vl = TN halves) */
+                const size_t vl = __riscv_vsetvl_e16m1(TN);
+                for (int r = 0; r < rows; r++)
+                    __riscv_vse16_v_u16m1((uint16_t *)dst + (size_t)r * ld, __riscv_vle16_v_u16m1((const uint16_t *)t + r * TN, vl), vl);
+            } else if (TN == 8) __riscv_vssseg2e64_v_u64m1x2(dst, (ptrdiff_t)ld * 2, __riscv_vlseg2e64_v_u64m1x2(t, rows), rows);
+            else __riscv_vsse64_v_u64m1(dst, (ptrdiff_t)ld * 2, __riscv_vle64_v_u64m1(t, rows), rows);
+        }
+    }
+    return 1;
+}
+
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
 {
+    if (block_store16_fast(e, yb, ni, mt0, nt0)) return;
     const int TM = e->tm, TN = e->tn, tsz = TM * TN;
     for (int i = 0; i < ni; i++) {
         const int mt = mt0 + i, rows = e->M - mt * TM < TM ? e->M - mt * TM : TM;
