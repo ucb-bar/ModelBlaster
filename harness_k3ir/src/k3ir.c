@@ -644,6 +644,103 @@ static void setup(int argc, char **argv)
            k3_attn_mode);
 }
 
+
+/* ---- periodic release driver (--period-ms): multi-model smoke runs, one process per node.
+ * Releases at epoch + n * hyper + offset_j (CLOCK_REALTIME, so separate processes share one time base);
+ * a job starts at its release or, when the previous job overran, right after it (FIFO, nothing skipped).
+ * --period-ms P [--hyper-ms H (default P)] [--offsets-ms o1,o2,... (default 0)] [--deadline-ms D (default P)]
+ * [--epoch-ns E (default now + 1 s)] [--duration-s T (default 10)] [--warm W (default 2)] [--trace CSV] */
+typedef void (*k3_job_fn)(void *);
+static int64_t rt_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+static int cmp_i64(const void *a, const void *b)
+{
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : x > y;
+}
+static int periodic(int argc, char **argv, k3_job_fn fn, void *ctx, const char *name)
+{
+    const double P = atof(argval(argc, argv, "--period-ms", "0"));
+    const double H = atof(argval(argc, argv, "--hyper-ms", argval(argc, argv, "--period-ms", "0")));
+    const double D = atof(argval(argc, argv, "--deadline-ms", argval(argc, argv, "--period-ms", "0")));
+    const double T = atof(argval(argc, argv, "--duration-s", "10"));
+    const int warm = atoi(argval(argc, argv, "--warm", "2"));
+    double offs[256];
+    int no = 0;
+    {
+        char buf[4096];
+        snprintf(buf, sizeof buf, "%s", argval(argc, argv, "--offsets-ms", "0"));
+        for (char *t = strtok(buf, ","); t && no < 256; t = strtok(NULL, ",")) offs[no++] = atof(t);
+    }
+    if (P <= 0 || H <= 0) { fprintf(stderr, "k3ir: --period-ms/--hyper-ms must be > 0\n"); return 2; }
+    for (int i = 0; i < warm; i++) fn(ctx);
+    int64_t epoch = atoll(argval(argc, argv, "--epoch-ns", "0"));
+    if (!epoch) epoch = rt_now() + 1000000000LL;
+    const int64_t end = epoch + (int64_t)(T * 1e9);
+    int cap = (int)(T * 1000.0 / H + 2) * no + 4, nj = 0;
+    int64_t *rel = malloc(8 * (size_t)cap), *st = malloc(8 * (size_t)cap), *en = malloc(8 * (size_t)cap);
+    for (int64_t n = 0;; n++) {
+        int any = 0;
+        for (int j = 0; j < no && nj < cap; j++) {
+            int64_t r = epoch + (int64_t)((n * H + offs[j]) * 1e6);
+            if (r >= end) continue;
+            rel[nj++] = r;
+            any = 1;
+        }
+        if (!any) break;
+    }
+    qsort(rel, nj, 8, cmp_i64);
+    if (rt_now() > epoch) fprintf(stderr, "k3ir %s: warm-up ended %.1f ms after the epoch\n", name, (rt_now() - epoch) / 1e6);
+    for (int k = 0; k < nj; k++) {
+        int64_t now = rt_now();
+        if (now < rel[k]) {
+            struct timespec ts = {.tv_sec = rel[k] / 1000000000LL, .tv_nsec = rel[k] % 1000000000LL};
+            while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, NULL)) {}
+        }
+        st[k] = rt_now();
+        fn(ctx);
+        en[k] = rt_now();
+    }
+    int miss = 0;
+    int64_t *resp = malloc(8 * (size_t)(nj + 1)), *lag = malloc(8 * (size_t)(nj + 1)), *ex = malloc(8 * (size_t)(nj + 1));
+    for (int k = 0; k < nj; k++) {
+        resp[k] = en[k] - rel[k];
+        lag[k] = st[k] - rel[k];
+        ex[k] = en[k] - st[k];
+        if (resp[k] > (int64_t)(D * 1e6)) miss++;
+    }
+    const char *tr = argval(argc, argv, "--trace", NULL);
+    if (tr) {
+        FILE *f = fopen(tr, "w");
+        if (f) {
+            fprintf(f, "job,release_ns,start_ns,end_ns\n");
+            for (int k = 0; k < nj; k++) fprintf(f, "%d,%lld,%lld,%lld\n", k, (long long)rel[k], (long long)st[k], (long long)en[k]);
+            fclose(f);
+        }
+    }
+    qsort(resp, nj, 8, cmp_i64);
+    qsort(lag, nj, 8, cmp_i64);
+    qsort(ex, nj, 8, cmp_i64);
+    printf("RESULT periodic node=%s jobs=%d misses=%d period_ms=%.3f deadline_ms=%.3f resp_ms_med=%.3f resp_ms_p99=%.3f "
+           "resp_ms_max=%.3f exec_ms_med=%.3f exec_ms_max=%.3f start_lag_ms_med=%.3f start_lag_ms_max=%.3f\n",
+           name, nj, miss, P, D, nj ? resp[nj / 2] / 1e6 : 0, nj ? resp[(int)(0.99 * (nj - 1))] / 1e6 : 0,
+           nj ? resp[nj - 1] / 1e6 : 0, nj ? ex[nj / 2] / 1e6 : 0, nj ? ex[nj - 1] / 1e6 : 0,
+           nj ? lag[nj / 2] / 1e6 : 0, nj ? lag[nj - 1] / 1e6 : 0);
+    k3_pool_stop();
+    return 0;
+}
+typedef struct { k3_graph *g; const uint8_t *in; } run_job_ctx;
+static void run_job(void *c_)
+{
+    run_job_ctx *c = c_;
+    set_inputs(c->g, c->in);
+    run_graph(c->g);
+}
+
 static int cmd_run(int argc, char **argv)
 {
     k3_graph g = {0};
@@ -658,6 +755,10 @@ static int cmd_run(int argc, char **argv)
         return 2;
     }
     const int nrec = (int)((size_t)n / in_bytes(&g));
+    if (argval(argc, argv, "--period-ms", NULL)) {
+        run_job_ctx c = {&g, in};
+        return periodic(argc, argv, run_job, &c, argval(argc, argv, "--name", "run"));
+    }
         if (nrec > 1 && !argval(argc, argv, "--iters", NULL)) {
         /* several records and no --iters (k3-kernopt): each record runs once, the outputs are concatenated;
          * with --iters (k3-fp16): latency on the first record, then the outputs of all */
@@ -769,6 +870,32 @@ static int cmd_feed(int argc, char **argv)
 /* SmolVLA chunk: vision -> prefix -> steps x flow step, Euler x += dt v (dt = -1/steps), as
  * scripts/smolvla_int8/validate.py e2e. obs.bin: count x [pixels, lang, state, noise] (f32);
  * temb.bin: steps x 720 f32 (the sinusoidal time embedding at t = 1 + s dt). */
+/* one SmolVLA chunk on the first observation (the --period-ms job of chunk) */
+typedef struct { k3_graph *V, *Pg, *S; const uint8_t *r; const float *temb; float *x; int steps;
+                 size_t pix, lang, state, noise; } chunk_job_ctx;
+static void chunk_job(void *c_)
+{
+    chunk_job_ctx *c = c_;
+    k3_graph *V = c->V, *Pg = c->Pg, *S = c->S;
+    memcpy(V->t[V->inputs[0]].data, c->r, c->pix);
+    run_graph(V);
+    memcpy(Pg->t[Pg->inputs[0]].data, V->t[V->outputs[0]].data, tbytes(V, V->outputs[0]));
+    memcpy(Pg->t[Pg->inputs[1]].data, c->r + c->pix, c->lang);
+    memcpy(Pg->t[Pg->inputs[2]].data, c->r + c->pix + c->lang, c->state);
+    run_graph(Pg);
+    memcpy(S->t[S->inputs[0]].data, Pg->t[Pg->outputs[0]].data, tbytes(Pg, Pg->outputs[0]));
+    memcpy(c->x, c->r + c->pix + c->lang + c->state, c->noise);
+    const int nx = (int)(c->noise / 4);
+    const float dt = -1.0f / c->steps;
+    for (int s = 0; s < c->steps; s++) {
+        memcpy(S->t[S->inputs[1]].data, c->x, c->noise);
+        memcpy(S->t[S->inputs[2]].data, c->temb + (size_t)s * (tbytes(S, S->inputs[2]) / 4), tbytes(S, S->inputs[2]));
+        run_graph(S);
+        const float *v = S->t[S->outputs[0]].data;
+        for (int i = 0; i < nx; i++) c->x[i] = c->x[i] + dt * v[i];
+    }
+}
+
 static int cmd_chunk(int argc, char **argv)
 {
     k3_graph V = {0}, Pg = {0}, S = {0};
@@ -802,6 +929,10 @@ static int cmd_chunk(int argc, char **argv)
     const int nx = (int)(noise / 4);
     float *x = malloc(noise), *acts = malloc(noise * (size_t)nobs);
     const float dt = -1.0f / steps;
+    if (argval(argc, argv, "--period-ms", NULL)) {
+        chunk_job_ctx c = {&V, &Pg, &S, obs, temb, x, steps, pix, lang, state, noise};
+        return periodic(argc, argv, chunk_job, &c, argval(argc, argv, "--name", "chunk"));
+    }
     uint64_t *tv = calloc((size_t)iters * nobs, 8), *tp = calloc((size_t)iters * nobs, 8),
              *ts = calloc((size_t)iters * nobs * steps, 8), *tc = calloc((size_t)iters * nobs, 8);
     int nt = 0, nts = 0;
@@ -948,6 +1079,32 @@ static int cmd_bench(int argc, char **argv)
  * schedule. ddpm.bin per window: cond [Tc*Dc], x_init [n], noise [steps][n]; sched.bin: steps x
  * [temb row index, sqrt(1-a_t), sqrt(a_t), c_x0, c_x, sigma] (float64, the python floats of policies.DDPM),
  * temb.bin: rows of the timestep sinusoid. Same fp32 arithmetic order as policies.DDPM.step. */
+/* one denoised action of the diffusion student on the first window (the --period-ms job of ddpm) */
+typedef struct { k3_graph *G; const float *r; const double *sch; const float *temb; float *x; int steps;
+                 size_t n, nc, ne; } ddpm_job_ctx;
+static void ddpm_job(void *c_)
+{
+    ddpm_job_ctx *c = c_;
+    k3_graph *G = c->G;
+    const int ix = G->inputs[0], it_ = G->inputs[1], ic = G->inputs[2];
+    memcpy(G->t[ic].data, c->r, c->nc * 4);
+    memcpy(c->x, c->r + c->nc, c->n * 4);
+    for (int s = 0; s < c->steps; s++) {
+        const double *cc = c->sch + s * 6;
+        memcpy(G->t[ix].data, c->x, c->n * 4);
+        memcpy(G->t[it_].data, c->temb + (size_t)cc[0] * c->ne, c->ne * 4);
+        run_graph(G);
+        const float *eps = G->t[G->outputs[0]].data, *nz = c->r + c->nc + c->n + (size_t)s * c->n;
+        for (size_t i = 0; i < c->n; i++) {
+            float x0 = (c->x[i] - (float)cc[1] * eps[i]) / (float)cc[2];
+            x0 = x0 < -1.0f ? -1.0f : (x0 > 1.0f ? 1.0f : x0);
+            float m = (float)cc[3] * x0 + (float)cc[4] * c->x[i];
+            if (cc[5] > 0) m = m + (float)cc[5] * nz[i];
+            c->x[i] = m;
+        }
+    }
+}
+
 static int cmd_ddpm(int argc, char **argv)
 {
     k3_graph G = {0};
@@ -964,6 +1121,10 @@ static int cmd_ddpm(int argc, char **argv)
     const size_t rec = (nc + n + (size_t)steps * n) * 4;
     const int nw = (int)(nb / rec);
     float *x = malloc(n * 4), *out = malloc(n * 4 * (size_t)nw);
+    if (argval(argc, argv, "--period-ms", NULL)) {
+        ddpm_job_ctx c = {&G, (const float *)win, sch, temb, x, steps, n, nc, ne};
+        return periodic(argc, argv, ddpm_job, &c, argval(argc, argv, "--name", "ddpm"));
+    }
     uint64_t *ts = calloc((size_t)nw * iters * steps + 1, 8), *ta = calloc((size_t)nw * iters + 1, 8);
     int nts = 0, nta = 0;
     const int pon = g_prof_on;
