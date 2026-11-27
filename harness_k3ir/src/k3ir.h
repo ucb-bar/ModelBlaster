@@ -79,6 +79,20 @@ int k3_pool_start(const int *cpus, int n);      /* worker 0 = calling thread, pl
 int k3_pool_size(void);
 void k3_parallel(int64_t nunits, int64_t grain, k3_range_fn fn, void *ctx);
 void k3_pool_stop(void);
+/* multi-model walker (k3mm.c): teams of walker threads; k3_cur_team is the calling thread's team or NULL */
+extern __thread void *k3_cur_team;
+int k3mm_team_size(void *team);
+void k3mm_team_parallel(void *team, int64_t n, int64_t grain, k3_range_fn fn, void *ctx);
+int k3mm_main(int argc, char **argv);
+/* k3ir.c exports used by k3mm.c */
+void k3x_load_graph(k3_graph *g, const char *plan, const char *wb, const char *cb);
+void k3x_prepare(k3_graph *g, const char *tag);
+void k3x_run_ops(k3_graph *g, int i0, int i1);
+uint64_t k3x_run_op_timed(k3_graph *g, int i);
+void k3x_setup_flags(int argc, char **argv);
+void *k3x_read_file(const char *path, int64_t *size);
+const char *k3x_argval(int argc, char **argv, const char *k, const char *def);
+int k3x_parse_cpus(const char *s, int *cpus);
 int k3_pool2_start(const int *cpus, int n);     /* second pool on the other cluster, own leader thread */
 void k3_remote(int pool, void (*fn)(void *), void *arg);
 

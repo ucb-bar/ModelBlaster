@@ -153,10 +153,14 @@ int k3_pool_start(const int *cpus, int n)
     return 0;
 }
 
-int k3_pool_size(void) { return tp->nw; }
+/* multi-model walker (k3mm.c): a thread that runs a dispatch of a team (a gang of walker threads on the
+ * dispatch's harts) splits its kernels over that team instead of the classic pools */
+__thread void *k3_cur_team;
+int k3_pool_size(void) { return k3_cur_team ? k3mm_team_size(k3_cur_team) : tp->nw; }
 
 void k3_parallel(int64_t n, int64_t grain, k3_range_fn fn, void *ctx)
 {
+    if (k3_cur_team) { k3mm_team_parallel(k3_cur_team, n, grain, fn, ctx); return; }
     k3_pool *P = tp;
     if (n <= 0) return;
     if (grain < 1) grain = 1;
@@ -599,7 +603,7 @@ static void write_file(const char *path, const void *p, size_t n)
     fclose(f);
 }
 
-static void setup(int argc, char **argv)
+static void setup_flags(int argc, char **argv)
 {
     const char *be = argval(argc, argv, "--backend", "ref");
     k3_backend = !strcmp(be, "a100") ? BK_A100 : !strcmp(be, "x100") ? BK_X100 : BK_REF;
@@ -626,6 +630,12 @@ static void setup(int argc, char **argv)
       k3_bpf = atoi(argval(argc, argv, "--bpf", "0")); k3_mtail = argflag(argc, argv, "--mtail"); }
     k3_attn_check = argflag(argc, argv, "--attn-check");
     { extern int k3_f16_epi; k3_f16_epi = atoi(argval(argc, argv, "--f16-epi", "1")); }
+}
+
+static void setup(int argc, char **argv)
+{
+    setup_flags(argc, argv);
+    const char *be = argval(argc, argv, "--backend", "ref");
     int cpus[MAXW], n = 0;
     const char *cs = argval(argc, argv, "--cpus", NULL);
     if (cs) n = parse_cpus(cs, cpus);
@@ -1182,6 +1192,24 @@ static void print_mem(void)
     printf("MEM vmhwm_kb=%ld vmrss_kb=%ld\n", hwm, rss);
 }
 
+/* ---- exports for the multi-model walker (k3mm.c) ------------------------------------------------- */
+void k3x_load_graph(k3_graph *g, const char *plan, const char *wb, const char *cb) { load_graph(g, plan, wb, cb); }
+void k3x_prepare(k3_graph *g, const char *tag) { prepare_tag(g, tag); }
+void k3x_run_ops(k3_graph *g, int i0, int i1)
+{
+    for (int i = i0; i < i1; i++) run_op(g, &g->ops[i], i);
+}
+uint64_t k3x_run_op_timed(k3_graph *g, int i)
+{
+    const uint64_t t0 = k3_now_ns();
+    run_op(g, &g->ops[i], i);
+    return k3_now_ns() - t0;
+}
+void k3x_setup_flags(int argc, char **argv) { setup_flags(argc, argv); }
+void *k3x_read_file(const char *path, int64_t *size) { return read_file(path, size); }
+const char *k3x_argval(int argc, char **argv, const char *k, const char *def) { return argval(argc, argv, k, def); }
+int k3x_parse_cpus(const char *s, int *cpus) { return parse_cpus(s, cpus); }
+
 static int dispatch(int argc, char **argv) __attribute__((noinline));
 static int dispatch(int argc, char **argv)
 {
@@ -1190,6 +1218,7 @@ static int dispatch(int argc, char **argv)
     if (!strcmp(argv[1], "chunk")) return cmd_chunk(argc, argv);
     if (!strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
     if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
+    if (!strcmp(argv[1], "mm")) return k3mm_main(argc, argv);
     fprintf(stderr, "k3ir: unknown command %s\n", argv[1]);
     return 2;
 }
@@ -1199,7 +1228,7 @@ static char **g_argv;
 static void *main_thread(void *arg)
 {
     (void)arg;
-    const char *cs = argval(g_argc, g_argv, "--cpus", NULL);
+    const char *cs = strcmp(g_argv[1], "mm") ? argval(g_argc, g_argv, "--cpus", NULL) : NULL;
     int cpus[MAXW];
     if (cs && parse_cpus(cs, cpus) && mb_place_current_thread(cpus[0])) {
         fprintf(stderr, "k3ir: placement on cpu %d failed\n", cpus[0]);
@@ -1213,8 +1242,8 @@ static void *main_thread(void *arg)
 
 int main(int argc, char **argv)
 {
-    if (argc < 5) {
-        fprintf(stderr, "usage: k3ir run|feed|chunk ...\n");
+    if (argc < 3 || (argc < 5 && strcmp(argv[1], "mm"))) {
+        fprintf(stderr, "usage: k3ir run|feed|chunk|ddpm|bench|mm ...\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
