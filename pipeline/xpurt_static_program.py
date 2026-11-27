@@ -107,6 +107,34 @@ def uniform_lane_placement(entries: list[Any], networks) -> tuple[list[Any], dic
     return out, rep
 
 
+def single_hart_lane_placement(entries: list[Any], networks) -> tuple[list[Any], dict]:
+    """S8c (optional): put every dispatch of each network in `networks` on one (core_kind, hart): the one that holds
+    most of that network's dispatches in the schedule (ties: lowest hart), with that kind's implementation (the
+    network is built for every backend). A chain that hops between core kinds pays a cross-core hand-off (a futex
+    wake) per hop and, in a lane, preempts one perception worker per hop; on one hart it is one thread with
+    same-worker edges only, as in a hand partition. Planned times are kept (only roots are gated)."""
+    from collections import Counter
+    from dataclasses import replace
+    out = list(entries); rep = {}
+    for net in networks:
+        idx = [i for i, e in enumerate(out) if e.network == net]
+        if not idx:
+            continue
+        if any(len(out[i].harts) > 1 for i in idx):
+            raise ValueError(f"{net}: composite entries cannot be moved to one hart")
+        cnt = Counter((out[i].core_kind, out[i].hart) for i in idx)
+        (kind, hart), _ = min(cnt.items(), key=lambda kv: (-kv[1], kv[0][1], kv[0][0]))
+        ref = next(out[i] for i in idx if (out[i].core_kind, out[i].hart) == (kind, hart))
+        moved = 0
+        for i in idx:
+            e = out[i]
+            if (e.core_kind, e.hart) != (kind, hart) or e.impl != ref.impl:
+                out[i] = replace(e, core_kind=kind, impl=ref.impl, hart=hart, harts=(hart,), core_name=ref.core_name)
+                moved += 1
+        rep[net] = dict(kind=kind, hart=hart, impl=ref.impl, moved_dispatches=moved, of=len(idx))
+    return out, rep
+
+
 def _reach_bitsets(n: int, succ: list[set[int]], topo: list[int]) -> list[int]:
     """desc[u] = bitset of nodes reachable from u (excluding u)."""
     desc = [0] * n

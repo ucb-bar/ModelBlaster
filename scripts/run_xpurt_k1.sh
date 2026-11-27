@@ -424,7 +424,8 @@ ${PY} -m modelblaster.pipeline.ingest_xpurt_schedule \
     ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static && -n "${XPURT_HYPER_MS:-}" ]] && echo --static-cyclic)} \
     ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static && "${XPURT_STATIC_NO_GANG:-0}" == 1 ]] && echo --static-no-gang)} \
     ${XPURT_STATIC_LANES:+--static-lanes ${XPURT_STATIC_LANES}} \
-    ${XPURT_STATIC_LANES:+$([[ "${XPURT_STATIC_LANE_UNIFORM:-0}" == 1 ]] && echo --static-lane-uniform)}
+    ${XPURT_STATIC_LANES:+$([[ "${XPURT_STATIC_LANE_UNIFORM:-0}" == 1 ]] && echo --static-lane-uniform)} \
+    ${XPURT_STATIC_LANES:+$([[ "${XPURT_STATIC_LANE_SINGLE:-0}" == 1 ]] && echo --static-lane-single)}
 [[ -f "${SCHED_C}" ]] || { echo "ingest produced no dispatch table" >&2; exit 1; }
 echo "  ${SCHED_C}"
 

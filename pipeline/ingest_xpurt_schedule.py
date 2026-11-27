@@ -581,6 +581,9 @@ def _main() -> None:
                     help="with --static-lanes: every instance of a lane network takes the placement of its "
                          "instance with the shortest planned response (S8b, xpurt_static_program."
                          "uniform_lane_placement); changes the emitted dispatch table")
+    ap.add_argument("--static-lane-single", action="store_true",
+                    help="with --static-lanes: every dispatch of a lane network on one hart (S8c, "
+                         "xpurt_static_program.single_hart_lane_placement); changes the emitted dispatch table")
     ap.add_argument("--static-alt-window", type=int, default=8)
     ap.add_argument("--static-spin-ms", type=float, default=0.05)
     args = ap.parse_args()
@@ -602,6 +605,11 @@ def _main() -> None:
         entries, _urep = _sp0.uniform_lane_placement(
             entries, [kv.split(":")[0] for kv in args.static_lanes.split(",") if kv.strip()])
         print(f"static lane-uniform placement: {_urep}")
+    if args.static_lane_single and args.static_lanes:
+        from modelblaster.pipeline import xpurt_static_program as _sp1
+        entries, _srep = _sp1.single_hart_lane_placement(
+            entries, [kv.split(":")[0] for kv in args.static_lanes.split(",") if kv.strip()])
+        print(f"static lane single-hart placement: {_srep}")
     schedule_name = args.name or os.path.splitext(os.path.basename(args.out))[0]
     emit_table(entries, args.out, schedule_name)
     if args.static_program_json:

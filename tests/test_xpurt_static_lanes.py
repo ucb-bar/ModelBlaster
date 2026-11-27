@@ -59,3 +59,21 @@ def test_uniform_lane_placement_copies_the_fastest_instance():
     assert rep["ctrl"]["reference_instance"] == 1 and rep["ctrl"]["moved_dispatches"] == 1
     assert (out[1].core_kind, out[1].hart, out[1].start_time_ms) == ("x100", 0, 0.27)
     assert out[4] == t[4]
+
+
+def test_single_hart_lane_placement_moves_everything_to_the_majority_hart():
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class X:
+        entry_id: int; network: str; instance: int; dispatch_id: int; core_kind: str; impl: str
+        hart: int; harts: tuple; core_name: str; start_time_ms: float; duration_ms: float
+
+    t = [X(0, "ctrl", 0, 0, "a100", "a100", 8, (8,), "e0", 0.0, 0.01),
+         X(1, "ctrl", 0, 1, "x100", "x100", 0, (0,), "p0", 0.01, 0.01),
+         X(2, "ctrl", 0, 2, "x100", "x100", 0, (0,), "p0", 0.02, 0.01),
+         X(3, "perc", 0, 0, "a100", "a100", 8, (8,), "e0", 0.0, 1.0)]
+    out, rep = sp.single_hart_lane_placement(t, ["ctrl"])
+    assert rep["ctrl"] == dict(kind="x100", hart=0, impl="x100", moved_dispatches=1, of=3)
+    assert (out[0].core_kind, out[0].impl, out[0].hart, out[0].harts) == ("x100", "x100", 0, (0,))
+    assert out[3] == t[3]
