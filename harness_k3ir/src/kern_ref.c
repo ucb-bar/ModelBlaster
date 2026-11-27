@@ -292,11 +292,24 @@ static void ref_run32(k3_graph *g, k3_op *op)
             y[i] = op->kind == K_TANH ? tanhf(x[i]) : (x[i] > 20.0f ? x[i] : log1pf(expf(x[i])));
         break;
     }
-    case K_IM2COL: {                 /* [IC, IH, IW] -> [OH*OW, IC*KH*KW] */
+    case K_IM2COL: {                 /* [IC, IH, IW] -> [OH*OW, IC*KH*KW]; P(13) = 1: [IH*IW, IC] -> [OH*OW, KH*KW*IC] */
         const int64_t IC = P(0), IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
                       PH = P(9), PW = P(10), DH = P(11), DW = P(12), KK = IC * KH * KW;
         const float *x = IN(0);
         float *y = OUT(0);
+        if (P(13) == 1) {
+            for (int64_t r = 0; r < P(3) * P(4); r++) {
+                const int64_t oh = r / OW, ow = r % OW;
+                float *d = y + r * KK;
+                for (int64_t kh = 0; kh < KH; kh++)
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        const int64_t ih = oh * SH - PH + kh * DH, iw = ow * SW - PW + kw * DW;
+                        for (int64_t ic = 0; ic < IC; ic++)
+                            *d++ = (ih >= 0 && ih < IH && iw >= 0 && iw < IW) ? x[(ih * IW + iw) * IC + ic] : 0.0f;
+                    }
+            }
+            break;
+        }
         for (int64_t r = 0; r < P(3) * P(4); r++) {
             const int64_t oh = r / OW, ow = r % OW;
             float *d = y + r * KK;
@@ -534,6 +547,26 @@ static void ref_run32(k3_graph *g, k3_op *op)
                       SH = P(8), SW = P(9), PH = P(10), PW = P(11), DH = P(12), DW = P(13);
         const float *x = IN(0);
         float *y = OUT(0);
+        if (P(14) == 1) {             /* [IH*IW, C] -> [OH*OW, C] (N = 1) */
+            const int64_t C = NC;
+            for (int64_t oh = 0; oh < OH; oh++)
+                for (int64_t ow = 0; ow < OW; ow++)
+                    for (int64_t c = 0; c < C; c++) {
+                        float m = -INFINITY;
+                        for (int64_t kh = 0; kh < KH; kh++) {
+                            const int64_t ih = oh * SH - PH + kh * DH;
+                            if (ih < 0 || ih >= IH) continue;
+                            for (int64_t kw = 0; kw < KW; kw++) {
+                                const int64_t iw = ow * SW - PW + kw * DW;
+                                if (iw < 0 || iw >= IW) continue;
+                                const float v = x[(ih * IW + iw) * C + c];
+                                m = v > m ? v : m;
+                            }
+                        }
+                        y[(oh * OW + ow) * C + c] = m;
+                    }
+            break;
+        }
         for (int64_t c = 0; c < NC; c++)
             for (int64_t oh = 0; oh < OH; oh++)
                 for (int64_t ow = 0; ow < OW; ow++) {

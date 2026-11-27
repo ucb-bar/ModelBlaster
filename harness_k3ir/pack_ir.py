@@ -117,6 +117,11 @@ def pack(ir_dir: str, out: str) -> dict:
         elif k.endswith("_f16"):                   # fp16 storage: the tensors' and weights' dtypes say so
             k = k[:-4]
         sh = op.get("shape", {})
+        if k == "cat2_c1":                         # the CNN extractor's 2-input channel concat (NCHW): a catn
+            k = "catn"
+            nhwc = sh.get("layout") == "nhwc"      # nhwc_ir.py: [H*W, C] rows, the channels interleave per pixel
+            sh = {"n_in": 2, "outer": sh["N"] * (sh["H"] * sh["W"] if nhwc else 1),
+                  "inner": 1 if nhwc else sh["H"] * sh["W"], "c0": sh["C_inputs"][0], "c1": sh["C_inputs"][1]}
         ins = [tid[t] for t in op["inputs"]]
         outs = [tid[t] for t in op["outputs"]]
         w = [-1] * NW
@@ -182,6 +187,7 @@ def pack(ir_dir: str, out: str) -> dict:
             ip[len(keys)] = nel(op["outputs"][0])
         elif k == "im2col":
             ip[:13] = [sh[x] for x in ("IC", "IH", "IW", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW")]
+            ip[13] = 1 if sh.get("layout") == "nhwc" else 0          # nhwc_ir.py: NHWC source, (kh, kw, ic) columns
         elif k == "sdpa":
             ip[:3] = [sh["BH"], sh["S"], sh["D"]]
         elif k == "conv_transpose2d":
@@ -234,6 +240,7 @@ def pack(ir_dir: str, out: str) -> dict:
         elif k == "maxpool2d":
             keys = ["N", "C", "IH", "IW", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW"]
             ip[:14] = [sh.get(x, 1 if x in ("N", "DH", "DW") else 0) for x in keys]
+            ip[14] = 1 if sh.get("layout") == "nhwc" else 0          # nhwc_ir.py: [IH*IW, C] -> [OH*OW, C]
         elif k == "upsample_nearest":
             ip[:5] = [sh.get("N", 1) * sh["C"], sh["IH"], sh["IW"], sh.get("OH", sh["IH"] * sh.get("scale", 1)),
                       sh.get("OW", sh["IW"] * sh.get("scale", 1))]

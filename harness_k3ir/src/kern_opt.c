@@ -887,6 +887,21 @@ static void im2col_range(void *vc, int64_t R0, int64_t R1, int wid)
                       PH = P(9), PW = P(10), DH = P(11), DW = P(12), KK = IC * KH * KW;
         const float *x = IN(0);
         float *y = OUT(0);
+        if (P(13) == 1) {             /* NHWC source: KH*KW contiguous IC-element copies per output row */
+            for (int64_t r = R0; r < R1; r++) {
+                const int64_t oh = r / OW, ow = r % OW;
+                float *d = y + r * KK;
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    for (int64_t kw = 0; kw < KW; kw++, d += IC) {
+                        const int64_t iw = ow * SW - PW + kw * DW;
+                        if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) memcpy(d, x + (ih * IW + iw) * IC, (size_t)IC * 4);
+                        else memset(d, 0, (size_t)IC * 4);
+                    }
+                }
+            }
+            return;
+        }
         for (int64_t r = R0; r < R1; r++) {
             const int64_t oh = r / OW, ow = r % OW;
             float *d = y + r * KK;
