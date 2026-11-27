@@ -74,8 +74,8 @@ static void *xalloc(size_t n)
 }
 
 /* per-thread grow-only scratch */
-static __thread void *scr_p[4];
-static __thread size_t scr_n[4];
+static __thread void *scr_p[6];
+static __thread size_t scr_n[6];
 static void *scratch(int i, size_t n)
 {
     if (scr_n[i] < n) {
@@ -332,6 +332,8 @@ int k3_vstore = -1;
 int k3_bpf = 0;        /* --bpf N: prefetch.r the weight stream N k-slabs ahead (first m-block of a unit) */
 int k3_mtail = 0;      /* --mtail: one-m-tile K loop when the block's second m-tile is all padding */    /* -1 auto: on for the A100 (TM == 8); --vstore 0/1 */
 int k3_cbozero = 1;
+int k3_kc_kb = -1;           /* --kc-kb: K chunk of the weights (gemm_blocks_kc); -1 auto, 0 off */
+static __thread int g_kc_kb = 32;
 int k3_apf = 0;              /* --apf: prefetch.r the next m-block's packed activations during the K loop */
 int k3_gemm_order = -1;      /* -1 auto, 0 n-block order, 1 m-chunk order (gemm_mc_range) */
 int k3_mc_kb = 48;           /* --mc-kb: packed activation chunk per worker */
@@ -533,6 +535,77 @@ static inline __attribute__((always_inline)) void gemm_block(gemm_ctx *c, const 
     }
 }
 
+/* K-chunk of one block: slabs [s0, s1) accumulated onto acc (8 int32 tiles; zero when first) */
+static inline __attribute__((always_inline)) void gemm_kchunk(const int8_t *ap, const int8_t *bp, int ns, int32_t *acc,
+                                                              int first)
+{
+    const int tt = TM * TK, tsz = TM * TN;
+    size_t vl32 = __riscv_vsetvl_e32m2(tsz);
+    vint32m2_t c00, c01, c02, c03, c10, c11, c12, c13;
+    if (first) {
+        c00 = __riscv_vmv_v_x_i32m2(0, vl32); c01 = c00; c02 = c00; c03 = c00; c10 = c00; c11 = c00; c12 = c00; c13 = c00;
+    } else {
+        c00 = __riscv_vle32_v_i32m2(acc + 0 * tsz, vl32); c01 = __riscv_vle32_v_i32m2(acc + 1 * tsz, vl32);
+        c02 = __riscv_vle32_v_i32m2(acc + 2 * tsz, vl32); c03 = __riscv_vle32_v_i32m2(acc + 3 * tsz, vl32);
+        c10 = __riscv_vle32_v_i32m2(acc + 4 * tsz, vl32); c11 = __riscv_vle32_v_i32m2(acc + 5 * tsz, vl32);
+        c12 = __riscv_vle32_v_i32m2(acc + 6 * tsz, vl32); c13 = __riscv_vle32_v_i32m2(acc + 7 * tsz, vl32);
+    }
+    for (int s = 0; s < ns; s++, ap += MBT * tt, bp += NBT * tt) {
+        size_t vl8 = __riscv_vsetvl_e8m1(tt);
+        vint8m1_t a0 = __riscv_vle8_v_i8m1(ap, vl8), a1 = __riscv_vle8_v_i8m1(ap + tt, vl8);
+        vint8m1_t b0 = __riscv_vle8_v_i8m1(bp, vl8), b1 = __riscv_vle8_v_i8m1(bp + tt, vl8);
+        VMADOT(c00, a0, b0);
+        VMADOT(c10, a1, b0);
+        VMADOT(c01, a0, b1);
+        VMADOT(c11, a1, b1);
+        vint8m1_t b2 = __riscv_vle8_v_i8m1(bp + 2 * tt, vl8), b3 = __riscv_vle8_v_i8m1(bp + 3 * tt, vl8);
+        VMADOT(c02, a0, b2);
+        VMADOT(c12, a1, b2);
+        VMADOT(c03, a0, b3);
+        VMADOT(c13, a1, b3);
+    }
+    vl32 = __riscv_vsetvl_e32m2(tsz);
+    __riscv_vse32_v_i32m2(acc + 0 * tsz, c00, vl32); __riscv_vse32_v_i32m2(acc + 1 * tsz, c01, vl32);
+    __riscv_vse32_v_i32m2(acc + 2 * tsz, c02, vl32); __riscv_vse32_v_i32m2(acc + 3 * tsz, c03, vl32);
+    __riscv_vse32_v_i32m2(acc + 4 * tsz, c10, vl32); __riscv_vse32_v_i32m2(acc + 5 * tsz, c11, vl32);
+    __riscv_vse32_v_i32m2(acc + 6 * tsz, c12, vl32); __riscv_vse32_v_i32m2(acc + 7 * tsz, c13, vl32);
+}
+
+/* Blocks mb0..mb1 of n-block nb with the K loop split into chunks of the n-block's weights (--kc-kb, 32 KB:
+ * L1-resident), each chunk run over every m-block before the next: the weights are read once per unit instead
+ * of once per m-block (an A100 n-block of a K = 26000 layer is 832 KB). The int32 accumulators of the m-blocks
+ * wait in an L1 buffer between chunks; integer sums do not depend on the split: byte-identical. */
+static void gemm_blocks_kc(gemm_ctx *c, const int8_t *abase0, size_t astride, const int8_t *bbase, int mb0, int mb1,
+                           int nb, int32_t *cbuf, float *ybuf)
+{
+    const int tt = TM * TK, ks = c->ks, tsz = TM * TN, n8 = MBT * NBT * tsz;
+    int kcs = (int)((size_t)g_kc_kb * 1024 / ((size_t)NBT * tt));
+    if (kcs < 1) kcs = 1;
+    int32_t *acc = scratch(4, sizeof(int32_t) * (size_t)n8 * (mb1 - mb0));
+    for (int s0 = 0; s0 < ks; s0 += kcs) {
+        const int ns = s0 + kcs < ks ? kcs : ks - s0;
+        for (int mb = mb0; mb < mb1; mb++)
+            gemm_kchunk(abase0 + (size_t)(mb - mb0) * astride + (size_t)s0 * MBT * tt, bbase + (size_t)s0 * NBT * tt, ns,
+                        acc + (size_t)(mb - mb0) * n8, s0 == 0);
+    }
+    for (int mb = mb0; mb < mb1; mb++) {
+        /* block_epilogue reads the tiles as [i][j]: c00 c01 c02 c03 c10 .. = acc order */
+        memcpy(cbuf, acc + (size_t)(mb - mb0) * n8, sizeof(int32_t) * n8);
+        block_epilogue(c, cbuf, mb * MBT, nb * NBT, ybuf);
+    }
+}
+/* auto (--kc-kb -1): A100 32 KB chunks for n-blocks over 512 KB (K > 16384; the K = 26000 layer 9.9 -> 6.9 ms on
+ * 8 cores, shorter K slower: 485 x 3072 x 768 1.48 -> 1.95 ms), X100 16 KB chunks over 32 KB (1.3-1.6x at
+ * K >= 2304); --kc-kb N > 0: N KB chunks over 2N KB on both, 0 off */
+static inline int use_kc(gemm_ctx *c, int nmb)
+{
+    const size_t nbb = (size_t)c->ks * NBT * TN * TK;
+    if (k3_kc_kb == 0 || k3_mtail || nmb < 2) return 0;
+    if (k3_kc_kb > 0) { g_kc_kb = k3_kc_kb; return nbb > (size_t)2 * k3_kc_kb * 1024; }
+    g_kc_kb = TM == 8 ? 32 : 16;
+    return nbb > (TM == 8 ? (size_t)512 * 1024 : (size_t)32 * 1024);
+}
+
 static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     init_tiles();
@@ -546,6 +619,10 @@ static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
         const int nb = (int)(u / c->mgroups), mg = (int)(u % c->mgroups);
         const int mb0 = mg * c->mper, mb1 = mb0 + c->mper < c->mblk ? mb0 + c->mper : c->mblk;
         const int8_t *bbase = w->bp + (size_t)nb * ks * NBT * tt;
+        if (use_kc(c, mb1 - mb0)) {
+            gemm_blocks_kc(c, c->ap + (size_t)mb0 * ks * MBT * tt, (size_t)ks * MBT * tt, bbase, mb0, mb1, nb, cbuf, ybuf);
+            continue;
+        }
         for (int mb = mb0; mb < mb1; mb++)
             gemm_block(c, c->ap + (size_t)mb * ks * MBT * tt, bbase, mb, nb, k3_bpf && mb == mb0, cbuf, ybuf,
                        k3_apf && mb + 1 < mb1 ? c->ap + (size_t)(mb + 1) * ks * MBT * tt : NULL);
@@ -576,6 +653,7 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
         if (dbg & 2) continue;
         for (int nb = 0; nb < w->nblk; nb++) {
             const int8_t *bbase = w->bp + (size_t)nb * ks * NBT * tt;
+            if (use_kc(c, mb1 - mb0)) { gemm_blocks_kc(c, la, mbb, bbase, mb0, mb1, nb, cbuf, ybuf); continue; }
             for (int mb = mb0; mb < mb1; mb++)
                 gemm_block(c, la + (size_t)(mb - mb0) * mbb, bbase, mb, nb, k3_bpf && mb == mb0, cbuf, ybuf,
                            k3_apf ? la + (size_t)(mb + 1 < mb1 ? mb + 1 - mb0 : 0) * mbb : NULL);
