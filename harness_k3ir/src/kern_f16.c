@@ -54,8 +54,8 @@ static void *scratch(int i, size_t n)
     return scr_p[i];
 }
 
-static void *sh_p[4];
-static size_t sh_n[4];
+static __thread void *sh_p[4];      /* per calling thread: concurrent teams (k3mm.c) */
+static __thread size_t sh_n[4];
 static void *shared_scratch(int i, size_t n)
 {
     if (sh_n[i] < n) {
