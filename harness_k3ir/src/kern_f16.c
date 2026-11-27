@@ -1084,11 +1084,13 @@ static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
     }
 }
 
+int k3_i2cq_grp = 0;      /* K3_I2CQ_GRP=1: 4-row groups for K >= 1024 (board: slower in-model, op 180 0.9 -> 2.9 ms) */
 void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
 {
+    { static int once; if (!once) { const char *e = getenv("K3_I2CQ_GRP"); k3_i2cq_grp = e ? atoi(e) : 0; once = 1; } }
     i2cq_ctx c = {g, op, &g->ops[op->prep.npad]};
     extern int k3_rowop_w;
-    par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
+    par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, k3_i2cq_grp && P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
 }
 
 /* the quantize op `op` (index i) reads only the output of an fp16 NHWC im2col at i - 1: fuse */
