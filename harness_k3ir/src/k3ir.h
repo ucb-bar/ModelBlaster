@@ -136,6 +136,12 @@ void k3_attn_report(k3_graph *g, const char *tag);       /* fused groups, for th
 void k3_sgemm_rows(const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc, int m0, int m1,
                    int K, int N, const float *bias, int accumulate);
 
+/* loop-invariant rows of an iterated graph (rowinv.c): the DDPM loop's steps after the first */
+typedef struct k3_rowinv k3_rowinv;
+k3_rowinv *k3_rowinv_plan(k3_graph *g, const int *var_in, int nvar);
+void k3_rowinv_apply(k3_graph *g, k3_rowinv *r, int on);
+void k3_rowinv_counts(const k3_rowinv *r, int *nskip, int *nshort);
+
 static inline uint64_t k3_now_ns(void)
 {
 #if defined(__riscv)

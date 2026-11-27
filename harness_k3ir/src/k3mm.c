@@ -119,6 +119,7 @@ typedef struct {
     k3_graph g[3][2];               /* [graph][kind]: kind 0 = X100, 1 = A100; [.][1] shares [.][0]'s tensors */
     k3_op *ops0[3];                 /* the unprepared op arrays (copied for the second kind) */
     int prepared[2];
+    k3_rowinv *ri[2];               /* ddpm: loop-invariant rows per prepared kind (rowinv.c, --ddpm-hoist 1) */
     mm_unit *u;
     int nu;
     uint8_t *unsafe;                /* unsafe[u]: a cut before unit u splits a fused chain of some prepared copy */
@@ -203,6 +204,10 @@ static void run_glue(mm_model *m, int id, int s)
         break;
     case GL_DD_PRE: {
         const double *cc = m->sch + s * 6;
+        /* steps after the first of a job skip the cond-only ops / shorten row ops (byte-identical, as cmd_ddpm);
+         * both kinds' op arrays, so a job on either cluster sees the same state; step 0 restores the full ops */
+        for (int k = 0; k < 2; k++)
+            if (m->ri[k]) k3_rowinv_apply(&m->g[0][k], m->ri[k], s > 0);
         memcpy(G->t[G->inputs[0]].data, m->x, m->n * 4);
         memcpy(G->t[G->inputs[1]].data, m->temb + (size_t)cc[0] * m->ne, m->ne * 4);
         break;
@@ -376,6 +381,7 @@ static int model_index(const char *name)
 
 /* prepare model m for the calling thread's kind; serialised (the fusion switches are process globals) */
 static pthread_mutex_t g_prep_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_ddpm_hoist = 1;        /* --ddpm-hoist (default 1, as the k3ir ddpm driver) */
 static void prepare_model(mm_model *m, int kind)
 {
     pthread_mutex_lock(&g_prep_mu);
@@ -391,6 +397,14 @@ static void prepare_model(mm_model *m, int kind)
         char tag[96];
         snprintf(tag, sizeof tag, "%s_%s_g%d", m->name, kind ? "A" : "X", i);
         k3x_prepare(&m->g[i][kind], tag);
+    }
+    if (m->type == MT_DDPM && m->steps > 1 && g_ddpm_hoist) {
+        k3_graph *G = &m->g[0][kind];
+        const int var[2] = {G->inputs[0], G->inputs[1]};
+        m->ri[kind] = k3_rowinv_plan(G, var, 2);
+        int ns, nsh;
+        k3_rowinv_counts(m->ri[kind], &ns, &nsh);
+        printf("ROWINV %s kind=%s skipped_ops=%d shortened_ops=%d\n", m->name, kind ? "A" : "X", ns, nsh);
     }
     m->prepared[kind] = 1;
     pthread_mutex_unlock(&g_prep_mu);
@@ -884,6 +898,7 @@ int k3mm_main(int argc, char **argv)
     if (!mf) { fprintf(stderr, "k3mm: --models\n"); return 2; }
     g_fifo = atoi(k3x_argval(argc, argv, "--fifo", "0"));
     g_shed = atoi(k3x_argval(argc, argv, "--shed", "0"));
+    g_ddpm_hoist = atoi(k3x_argval(argc, argv, "--ddpm-hoist", "1"));
     g_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--spin-us", "20")) * 1e3);
     g_team_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--team-spin-us", "200")) * 1e3);
     g_breath_ns = g_fifo > 0 ? (int64_t)(atof(k3x_argval(argc, argv, "--breath-ms", "50")) * 1e6) : 0;
