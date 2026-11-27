@@ -906,7 +906,7 @@ static void hqrows_range(void *vc, int64_t m0, int64_t m1, int wid)
     }
 }
 
-/* ---- im2col (NHWC, fp16) + quantize_rows_s8: one pass per output pixel row. The quantize's per-row absmax is
+/* ---- im2col (NHWC or NCHW, fp16) + quantize_rows_s8: one pass per output pixel row. The quantize's per-row absmax is
  * a max (exact, order-free) over the KH*KW taps of IC contiguous elements, and every element is quantised with
  * hqrows_range's fp32 operations (x * col_inv, * 1/s, RMM, clamp), so q8 and the row scales are byte-identical
  * to the two separate ops; the fp16 im2col matrix (KH*KW x the input) is not written (except under --check,
@@ -955,6 +955,19 @@ static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
             const int64_t r = r0 + j, oh = r / OW, ow = r % OW, iw0 = ow * SW - PW;
             h16 *rowj = row + (size_t)j * KK, *d = rowj;
             float *pj = prod + (size_t)j * KK;
+            if (P(13) != 1) {                                  /* NCHW source: row order [ic][kh][kw] */
+                for (int64_t ic = 0; ic < IC; ic++)
+                    for (int64_t kh = 0; kh < KH; kh++, d += KW) {
+                        const int64_t ih = oh * SH - PH + kh * DH;
+                        const h16 *xr = x + (ic * IH + ih) * IW;
+                        if (ih < 0 || ih >= IH) { vcopy16(d, NULL, KW); continue; }
+                        if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { vcopy16(d, xr + iw0, KW); continue; }
+                        for (int64_t kw = 0; kw < KW; kw++) {
+                            const int64_t iw = iw0 + kw * DW;
+                            vcopy16(d + kw, iw >= 0 && iw < IW ? xr + iw : NULL, 1);
+                        }
+                    }
+            } else
             for (int64_t kh = 0; kh < KH; kh++, d += kwic) {
                 const int64_t ih = oh * SH - PH + kh * DH;
                 if (ih < 0 || ih >= IH) { vcopy16(d, NULL, kwic); continue; }
@@ -1021,7 +1034,7 @@ static void i2cq_try(k3_graph *g, k3_op *op)
     const int i = (int)(op - g->ops);
     if (!k3_i2cq_enable || i < 1) return;
     k3_op *p = &g->ops[i - 1];
-    if (p->kind != K_IM2COL || p->impl != 5 || P(1) != p->ip[0] * p->ip[5] * p->ip[6] || p->ip[13] != 1) return;
+    if (p->kind != K_IM2COL || p->impl != 5 || P(1) != p->ip[0] * p->ip[5] * p->ip[6]) return;   /* NHWC or NCHW order */
     if (p->ip[5] * p->ip[6] > 64 || op->in[0] != p->out[0] || g->t[p->out[0]].kind != TK_BUF) return;
     if (P(0) != p->ip[3] * p->ip[4] || g->t[op->out[0]].kind != TK_BUF || g->t[op->out[1]].kind != TK_BUF) return;
     const int t = p->out[0];
