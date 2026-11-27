@@ -72,6 +72,41 @@ from typing import Any
 K_NORMAL, K_GANG_MASTER, K_GANG_SLICE = 0, 1, 2
 
 
+def uniform_lane_placement(entries: list[Any], networks) -> tuple[list[Any], dict]:
+    """S8b (optional): give every instance of each network in `networks` the placement (core_kind, impl, hart,
+    harts, core_name) of its instance with the shortest planned response (last planned end - first planned start),
+    dispatch by dispatch. The solver places each instance separately and can put instance k's last op on another
+    core kind than instance j's, which turns into a fixed alternation of the done-to-done gaps (a cross-kind
+    hand-off) even when every instance runs at its gate. Planned times are kept; only roots are gated, so a moved
+    interior op runs when its producers finish. Returns (entries, report)."""
+    from dataclasses import replace
+    out = list(entries); rep = {}
+    for net in networks:
+        inst: dict[int, list[int]] = {}
+        for i, e in enumerate(out):
+            if e.network == net:
+                inst.setdefault(e.instance, []).append(i)
+        if len(inst) < 2:
+            continue
+        resp = {k: max(out[i].start_time_ms + out[i].duration_ms for i in v) - min(out[i].start_time_ms for i in v)
+                for k, v in inst.items()}
+        ref = min(resp, key=lambda k: (resp[k], k))
+        place = {out[i].dispatch_id: out[i] for i in inst[ref]}
+        moved = 0
+        for k, v in inst.items():
+            for i in v:
+                e = out[i]; r = place.get(e.dispatch_id)
+                if r is None:
+                    raise ValueError(f"{net}: instance {k} dispatch {e.dispatch_id} missing in reference instance {ref}")
+                if (e.core_kind, e.impl, e.hart, tuple(e.harts)) != (r.core_kind, r.impl, r.hart, tuple(r.harts)):
+                    out[i] = replace(e, core_kind=r.core_kind, impl=r.impl, hart=r.hart, harts=r.harts,
+                                     core_name=r.core_name)
+                    moved += 1
+        rep[net] = dict(reference_instance=ref, planned_response_ms={k: round(v, 6) for k, v in resp.items()},
+                        moved_dispatches=moved)
+    return out, rep
+
+
 def _reach_bitsets(n: int, succ: list[set[int]], topo: list[int]) -> list[int]:
     """desc[u] = bitset of nodes reachable from u (excluding u)."""
     desc = [0] * n

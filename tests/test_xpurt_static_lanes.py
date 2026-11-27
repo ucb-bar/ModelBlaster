@@ -40,3 +40,22 @@ def test_lane_refuses_composite_entries_and_bad_boost():
         sp.build(t, lanes={"ctrl": 1})
     with pytest.raises(ValueError):
         sp.build(_table(), lanes={"ctrl": 0})
+
+
+def test_uniform_lane_placement_copies_the_fastest_instance():
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class X:
+        entry_id: int; network: str; instance: int; dispatch_id: int; core_kind: str; impl: str
+        hart: int; harts: tuple; core_name: str; start_time_ms: float; duration_ms: float
+
+    t = [X(0, "ctrl", 0, 0, "x100", "x100", 0, (0,), "p0", 0.0, 0.01),
+         X(1, "ctrl", 0, 1, "a100", "a100", 12, (12,), "e4", 0.27, 0.01),    # instance 0: last op far away
+         X(2, "ctrl", 1, 0, "x100", "x100", 0, (0,), "p0", 10.0, 0.01),
+         X(3, "ctrl", 1, 1, "x100", "x100", 0, (0,), "p0", 10.01, 0.01),
+         X(4, "perc", 0, 0, "a100", "a100", 12, (12,), "e4", 0.0, 1.0)]
+    out, rep = sp.uniform_lane_placement(t, ["ctrl"])
+    assert rep["ctrl"]["reference_instance"] == 1 and rep["ctrl"]["moved_dispatches"] == 1
+    assert (out[1].core_kind, out[1].hart, out[1].start_time_ms) == ("x100", 0, 0.27)
+    assert out[4] == t[4]
