@@ -1105,6 +1105,37 @@ static void hmaxpool_range(void *vc, int64_t c0, int64_t c1, int wid)
     }
 }
 
+/* ---- maxpool2d over NHWC rows [IH*IW, C] -> [OH*OW, C] (binary16, exact): vector over channels */
+static void hmaxpool_nhwc_range(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t C = P(1), IH = P(2), IW = P(3), OW = P(5), KH = P(6), KW = P(7), SH = P(8), SW = P(9),
+                  PH = P(10), PW = P(11), DH = P(12), DW = P(13);
+    const h16 *x = IN(0);
+    h16 *y = OUT(0);
+    for (int64_t r = r0; r < r1; r++) {
+        const int64_t oh = r / OW, ow = r % OW;
+        for (int64_t c0 = 0; c0 < C;) {
+            size_t vl = __riscv_vsetvl_e16m4(C - c0);
+            vfloat16m4_t m = __riscv_vfmv_v_f_f16m4((h16)-INFINITY, vl);
+            for (int64_t kh = 0; kh < KH; kh++) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                if (ih < 0 || ih >= IH) continue;
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    const int64_t iw = ow * SW - PW + kw * DW;
+                    if (iw < 0 || iw >= IW) continue;
+                    m = __riscv_vfmax_vv_f16m4(m, __riscv_vle16_v_f16m4(x + (ih * IW + iw) * C + c0, vl), vl);
+                }
+            }
+            __riscv_vse16_v_f16m4(y + r * C + c0, m, vl);
+            c0 += (int64_t)vl;
+        }
+    }
+}
+
 /* ---- depthwise conv2d (G = IC = OC, N = 1, no padding: ViNT pads with explicit gathers): vector over output
  * columns, vfwmacc in the reference's kh, kw order, bias after, one rounding: byte-exact */
 static int hdw_ok(k3_op *op)
@@ -1156,6 +1187,21 @@ static void him2col_range(void *vc, int64_t R0, int64_t R1, int wid)
                   PH = P(9), PW = P(10), DH = P(11), DW = P(12), IC = P(0), KK = IC * KH * KW;
     const uint16_t *x = IN(0);
     uint16_t *y = OUT(0);
+    if (P(13) == 1) {                 /* NHWC source: KH*KW contiguous IC-element copies per output row */
+        for (int64_t r = R0; r < R1; r++) {
+            const int64_t oh = r / OW, ow = r % OW;
+            uint16_t *d = y + r * KK;
+            for (int64_t kh = 0; kh < KH; kh++) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                for (int64_t kw = 0; kw < KW; kw++, d += IC) {
+                    const int64_t iw = ow * SW - PW + kw * DW;
+                    if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) memcpy(d, x + (ih * IW + iw) * IC, (size_t)IC * 2);
+                    else memset(d, 0, (size_t)IC * 2);
+                }
+            }
+        }
+        return;
+    }
     for (int64_t r = R0; r < R1; r++) {
         const int64_t oh = r / OW, ow = r % OW;
         uint16_t *d = y + r * KK;
@@ -1277,7 +1323,10 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     }
     case K_QUANTIZE_ROWS_S8: par(P(0), P(0) * P(1), hqrows_range, &c); break;
     case K_LINEAR_DQ_S8: case K_LINEAR3_DQ_S8: case K_LINEAR_DQ_ADD_S8: dq_run(g, op); break;
-    case K_MAXPOOL2D: par(P(0) * P(1), P(0) * P(1) * P(4) * P(5) * P(6) * P(7), hmaxpool_range, &c); break;
+    case K_MAXPOOL2D:
+        if (P(14) == 1) par(P(4) * P(5), P(1) * P(4) * P(5) * P(6) * P(7), hmaxpool_nhwc_range, &c);
+        else par(P(0) * P(1), P(0) * P(1) * P(4) * P(5) * P(6) * P(7), hmaxpool_range, &c);
+        break;
     case K_UPSAMPLE_NEAREST: par(P(0), P(0) * P(3) * P(4), hups_range, &c); break;
     case K_IM2COL: par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), him2col_range, &c); break;
     case K_CONV2D_GROUPED: par(P(1), P(1) * P(5) * P(6) * P(7) * P(8), hdw_range, &c); break;
