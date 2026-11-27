@@ -1098,11 +1098,13 @@ static inline int epi_out(const k3_epi16 *e, int n, int *ld, int *col)
  * A100, 8 B on the X100) leave with one unit-stride segment load and one strided segment store; the per-row
  * path issues 3 short vector ops per tile row (~200 per A100 block, ~5-10 ns each). Same operations per element
  * (fp32 add a + y, one RNE conversion): byte-identical. */
-int k3_fstore16 = 1;
+int k3_fstore16 = -1;
 static int block_store16_fast(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
 {
     const int TM = e->tm, TN = e->tn, tsz = TM * TN, nbt = e->nbt, n0 = nt0 * TN, span = nbt * TN;
-    if (!k3_fstore16 || (TN != 8 && TN != 4) || n0 + span > e->N) return 0;
+    /* --fstore16 -1 (auto): X100 only; on the A100 the segment ops cost more than they save (board, CLIPSeg 8 A100
+     * 138.5 ms off vs 142.3 ms on; X100 ViPlanner 110.6 off vs 108.4 on) */
+    if (!k3_fstore16 || (k3_fstore16 < 0 && TN == 8) || (TN != 8 && TN != 4) || n0 + span > e->N) return 0;
     int ld, col, ld1, col1;
     const int o = epi_out(e, n0, &ld, &col), o1 = epi_out(e, n0 + span - 1, &ld1, &col1);
     if (o != o1 || !e->is16[o] || (ld & 3) || (col & 3) || ((uintptr_t)e->out[o] & 7)) return 0;
