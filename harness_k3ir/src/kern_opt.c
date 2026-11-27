@@ -1346,8 +1346,10 @@ static void rowq_range(void *vc, int64_t m0, int64_t m1, int wid)
     }
 }
 
+void k3_f16_i2cq_run(k3_graph *g, k3_op *op);
 void k3_rowq_run(k3_graph *g, k3_op *op)
 {
+    if (op->kind == K_IM2COL) { k3_f16_i2cq_run(g, op); return; }     /* fp16 im2col + quantize (kern_f16.c) */
     k3_op *q = &g->ops[op->prep.npad];
     rowq_ctx c = {g, op, q, q->ip[1], 0};
     c.rows = 16384 / (4 * c.K) > 1 ? 16384 / (4 * c.K) : 1;
