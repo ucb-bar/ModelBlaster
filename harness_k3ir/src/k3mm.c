@@ -58,6 +58,7 @@ static inline int64_t mm_now(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
+static __thread int64_t t_last_block;   /* last time this thread blocked (see rt_breath) */
 static inline void cpu_relax(void)
 {
 #if defined(__riscv)
@@ -76,6 +77,7 @@ static int fx_wait(_Atomic uint32_t *w, uint32_t v, int64_t timeout_ns)
         tp = &ts;
     }
     long r = syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, tp, NULL, 0);
+    if (r == 0 || errno == ETIMEDOUT) t_last_block = mm_now();      /* slept (woken or timed out) */
     return (r != 0 && errno == ETIMEDOUT) ? -1 : 0;
 }
 static void fx_wake(_Atomic uint32_t *w) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0); }
@@ -84,10 +86,27 @@ static void sleep_until(int64_t t)
     struct timespec ts = {.tv_sec = t / 1000000000LL, .tv_nsec = t % 1000000000LL};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
     }
+    t_last_block = mm_now();
 }
 
 static int64_t g_spin_ns = 20000, g_team_spin_ns = 200000;
 static _Atomic int g_stop;
+
+/* RLIMIT_RTTIME (the K3's guarded RT launcher: SIGXCPU after 200 ms of RT CPU without a blocking call) counts
+ * compute too, so under --fifo every walker thread sleeps 1 us at an op or fork boundary once 50 ms have passed
+ * since it last slept (--breath-ms; 0 = off). A sleep that actually blocks resets the kernel's counter. */
+static int64_t g_breath_ns;
+static __thread uint64_t t_breaths;
+static inline void rt_breath(void)
+{
+    if (!g_breath_ns) return;
+    const int64_t now = mm_now();
+    if (now - t_last_block < g_breath_ns) return;
+    struct timespec ts = {0, 1000};
+    nanosleep(&ts, NULL);
+    t_last_block = mm_now();
+    t_breaths++;
+}
 
 /* ---- models --------------------------------------------------------------------------------------- */
 enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH };
@@ -272,6 +291,7 @@ static void run_units(mm_model *m, int kind, int u0, int u1)
         if (x->type == U_OP) k3x_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
         else if (x->type == U_SYNTH) run_synth(m, u);
         else run_glue(m, x->arg, x->op);
+        rt_breath();
     }
 }
 
@@ -433,7 +453,7 @@ typedef struct mm_team {
 int k3mm_team_size(void *t) { return ((mm_team *)t)->nw; }
 
 typedef struct {
-    uint64_t spins_ok, futex_waits, wakes, safety_to, lost_suspect, forks, fork_sleeps;
+    uint64_t spins_ok, futex_waits, wakes, safety_to, lost_suspect, forks, fork_sleeps, breaths;
 } mm_cnt;
 static __thread mm_cnt *tc;
 
@@ -510,6 +530,7 @@ static int team_serve(mm_team *T, int wid, uint32_t tok)
         if (u1 > u0) T->fn(T->ctx, u0, u1, wid);
         const uint32_t v = atomic_fetch_add_explicit(&T->ndone, 1, memory_order_seq_cst) + 1;
         if (v == (uint32_t)(nw - 1) && atomic_load_explicit(&T->msleep, memory_order_seq_cst)) fx_wake(&T->ndone);
+        rt_breath();
     }
 }
 
@@ -786,11 +807,6 @@ static void walker_body(mm_hart *me)
     me->solo.nw = 1;
     me->solo.harts[0] = me->hart;
     k3_cur_team = &me->solo;      /* never the classic pools (not started in mm mode) */
-    if (g_fifo > 0) {
-        struct sched_param sp = {.sched_priority = g_fifo};
-        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp))
-            fprintf(stderr, "k3mm: hart %d: SCHED_FIFO %d refused (%s)\n", me->hart, g_fifo, strerror(errno));
-    }
     /* prepare: the first used hart of each kind prepares every model for that kind (serialised) */
     {
         const int kind = me->hart >= 8;
@@ -802,12 +818,20 @@ static void walker_body(mm_hart *me)
                 if (g_models[i].ng) prepare_model(&g_models[i], kind);
     }
     pthread_barrier_wait(&g_bar);           /* prepared */
+    if (g_fifo > 0) {   /* after preparation: packing weights is long compute with no blocking call (RLIMIT_RTTIME) */
+        struct sched_param sp = {.sched_priority = g_fifo};
+        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp))
+            fprintf(stderr, "k3mm: hart %d: SCHED_FIFO %d refused (%s)\n", me->hart, g_fifo, strerror(errno));
+    }
     for (int t = 0; t < g_ntab; t++) {
         pthread_barrier_wait(&g_bar);       /* main publishes t0 after this */
         while (atomic_load_explicit(&g_t0_word, memory_order_acquire) != (uint32_t)t + 1)
             fx_wait(&g_t0_word, atomic_load(&g_t0_word), 1000000);
         g_tab[t].t0 = g_t0_ns;
+        t_last_block = mm_now();
+        t_breaths = 0;
         walk(&g_tab[t], me);
+        me->cnt.breaths = t_breaths;
         atomic_fetch_add_explicit(&g_fin, 1, memory_order_seq_cst);
         fx_wake(&g_fin);
     }
@@ -862,6 +886,7 @@ int k3mm_main(int argc, char **argv)
     g_shed = atoi(k3x_argval(argc, argv, "--shed", "0"));
     g_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--spin-us", "20")) * 1e3);
     g_team_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--team-spin-us", "200")) * 1e3);
+    g_breath_ns = g_fifo > 0 ? (int64_t)(atof(k3x_argval(argc, argv, "--breath-ms", "50")) * 1e6) : 0;
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], "--optime")) g_optime = 1;
     int units = 0;
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], "--units")) units = 1;
@@ -909,11 +934,11 @@ int k3mm_main(int argc, char **argv)
         g_h[c].hart = c;
         pthread_create(&th[c], &at, walker_entry, &g_h[c]);
     }
+    pthread_barrier_wait(&g_bar);           /* every model prepared */
     if (g_fifo > 0) {   /* the main thread is the watchdog: above the walkers */
         struct sched_param sp = {.sched_priority = g_fifo + 10 > 99 ? 99 : g_fifo + 10};
         pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     }
-    pthread_barrier_wait(&g_bar);           /* every model prepared */
     for (int i = 0; i < g_nmodels; i++) mark_unsafe(&g_models[i]);
     for (int i = 0; i < g_nmodels; i++) {
         mm_model *m = &g_models[i];
@@ -999,10 +1024,10 @@ int k3mm_main(int argc, char **argv)
             if (!g_used[h]) continue;
             const mm_cnt *c = &g_h[h].cnt;
             printf("MMSTAT hart=%d spins_ok=%llu futex_waits=%llu wakes=%llu safety_timeouts=%llu lost_wake_suspects=%llu "
-                   "forks=%llu fork_sleeps=%llu\n", h, (unsigned long long)c->spins_ok,
+                   "forks=%llu fork_sleeps=%llu breaths=%llu\n", h, (unsigned long long)c->spins_ok,
                    (unsigned long long)c->futex_waits, (unsigned long long)c->wakes, (unsigned long long)c->safety_to,
                    (unsigned long long)c->lost_suspect, (unsigned long long)c->forks,
-                   (unsigned long long)c->fork_sleeps);
+                   (unsigned long long)c->fork_sleeps, (unsigned long long)c->breaths);
             memset(&g_h[h].cnt, 0, sizeof g_h[h].cnt);
             g_h[h].nrec = 0;
         }
