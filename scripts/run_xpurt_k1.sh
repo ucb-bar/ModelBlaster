@@ -422,7 +422,8 @@ ${PY} -m modelblaster.pipeline.ingest_xpurt_schedule \
     --cpu-p-kind "${CPU_P_KIND}" --cpu-e-kind "${CPU_E_KIND}" \
     ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static ]] && echo "--static-program-json ${GEN_DIR}/${SCHED_NAME}_program.json")} \
     ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static && -n "${XPURT_HYPER_MS:-}" ]] && echo --static-cyclic)} \
-    ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static && "${XPURT_STATIC_NO_GANG:-0}" == 1 ]] && echo --static-no-gang)}
+    ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static && "${XPURT_STATIC_NO_GANG:-0}" == 1 ]] && echo --static-no-gang)} \
+    ${XPURT_STATIC_LANES:+--static-lanes ${XPURT_STATIC_LANES}}
 [[ -f "${SCHED_C}" ]] || { echo "ingest produced no dispatch table" >&2; exit 1; }
 echo "  ${SCHED_C}"
 

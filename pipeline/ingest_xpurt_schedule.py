@@ -573,6 +573,10 @@ def _main() -> None:
     ap.add_argument("--static-no-gang", action="store_true",
                     help="static program: keep composite entries on the "
                          "thread pool + hart locks instead of static gangs")
+    ap.add_argument("--static-lanes", default=None,
+                    help="static program: NET[:BOOST],... -- entries of these networks run on "
+                         "their own per-hart worker, BOOST (default 1) SCHED_FIFO levels above the "
+                         "hart's shared worker (S8 in xpurt_static_program)")
     ap.add_argument("--static-alt-window", type=int, default=8)
     ap.add_argument("--static-spin-ms", type=float, default=0.05)
     args = ap.parse_args()
@@ -596,7 +600,9 @@ def _main() -> None:
         prog = _sp.build(entries, gang=not args.static_no_gang,
                          cyclic=args.static_cyclic,
                          alt_window=args.static_alt_window,
-                         spin_ms=args.static_spin_ms)
+                         spin_ms=args.static_spin_ms,
+                         lanes={(kv.split(":")[0]): int(kv.split(":")[1]) if ":" in kv else 1
+                                for kv in (args.static_lanes or "").split(",") if kv.strip()})
         with open(args.static_program_json, "w") as f:
             json.dump(prog, f)
         print(_sp.format_stats(prog))
