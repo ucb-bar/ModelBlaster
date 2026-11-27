@@ -102,6 +102,12 @@ static void *shared_scratch(int i, size_t n)
 /* Run small ops on the calling thread: a pool dispatch + barrier costs ~10 us on the A100s, more
  * than a 50 x 720 row op takes. `work` ~ elements touched. */
 int k3_par_min = 32768;
+/* --rowop-w W: work weight of row reductions and transcendental elementwise ops (layer/rms norm, softmax,
+ * quantize_rows_s8, gelu / silu / tanh / softplus / sigmoid and their row op + quantize fusions) in the
+ * par_min test: they cost 2-9 ns per element on the X100 (one pass ~0.2 ns), so with the static-split pool
+ * (dispatch + barrier 0.3-0.9 us) a 16 x 256 layer norm (15 us single-threaded) pays to split. Row and
+ * element splits do not change any result (byte-identical). 1 = the old element-count test. */
+int k3_rowop_w = 8;
 static void par(int64_t n, int64_t work, k3_range_fn fn, void *ctx)
 {
     const int nw = k3_pool_size();
@@ -1345,7 +1351,20 @@ void k3_rowq_run(k3_graph *g, k3_op *op)
     k3_op *q = &g->ops[op->prep.npad];
     rowq_ctx c = {g, op, q, q->ip[1], 0};
     c.rows = 16384 / (4 * c.K) > 1 ? 16384 / (4 * c.K) : 1;
-    par(q->ip[0], q->ip[0] * q->ip[1], rowq_range, &c);
+    par(q->ip[0], q->ip[0] * q->ip[1] * k3_rowop_w, rowq_range, &c);
+}
+
+static int ewise_costly(int kind)
+{
+    return kind == K_SILU_MUL || kind == K_GELU_EXACT || kind == K_SILU || kind == K_GELU || kind == K_TANH ||
+           kind == K_SOFTPLUS || kind == K_SIGMOID;
+}
+/* element grain: 8192 as before, smaller for short costly ops so every worker gets a share (multiple of 64) */
+static int64_t ewise_grain(int64_t n)
+{
+    int64_t g = (n + 4 * k3_pool_size() - 1) / (4 * k3_pool_size());
+    g = (g + 63) & ~(int64_t)63;
+    return g > 8192 ? 8192 : g < 64 ? 64 : g;
 }
 
 /* ======================================================================== dispatch */
@@ -1377,7 +1396,7 @@ void k3_opt_run(k3_graph *g, k3_op *op)
     opctx c = {g, op};
     switch (op->kind) {
     case K_LINEAR_DQ_S8: case K_LINEAR_DQ_ADD_S8: case K_LINEAR3_DQ_S8: gemm_run(g, op); break;
-    case K_QUANTIZE_ROWS_S8: par(P(0), P(0) * P(1), qrows_range, &c); break;
+    case K_QUANTIZE_ROWS_S8: par(P(0), P(0) * P(1) * k3_rowop_w, qrows_range, &c); break;
     case K_LINEAR: linear_run(g, op); break;
     case K_BMM_STRIDED: bmm_run(g, op); break;
     case K_CONV2D: conv_run(g, op); break;
@@ -1385,14 +1404,20 @@ void k3_opt_run(k3_graph *g, k3_op *op)
     case K_SDPA: sdpa_run(g, op); break;
     case K_IM2COL: par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), im2col_range, &c); break;
     case K_MATMUL: par((P(0) + 15) / 16, P(0) * P(1) * P(2) / 8, matmul_range, &c); break;
-    case K_SOFTMAX: par(P(0), P(0) * P(1), softmax_range, &c); break;
-    case K_LAYER_NORM: case K_RMS_NORM: par(P(0), P(0) * P(1), norm_range, &c); break;
+    case K_SOFTMAX: par(P(0), P(0) * P(1) * k3_rowop_w, softmax_range, &c); break;
+    case K_LAYER_NORM: case K_RMS_NORM: par(P(0), P(0) * P(1) * k3_rowop_w, norm_range, &c); break;
     case K_ROPE_HALF: par(P(0), P(0) * P(1) * P(2) * 2, rope_range, &c); break;
-    case K_EWISE1: if (P(1) < k3_par_min) ewise_range(&c, 0, P(1), 0); else k3_parallel(P(1), 8192, ewise_range, &c); break;
-    case K_SILU_MUL: case K_GELU_EXACT: case K_ADD: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH:
-    case K_SOFTPLUS: case K_MUL: case K_RELU: case K_SIGMOID:
-        if (P(0) < k3_par_min) ewise_range(&c, 0, P(0), 0); else k3_parallel(P(0), 8192, ewise_range, &c);
+    case K_EWISE1:
+        if (P(1) * k3_rowop_w < k3_par_min || k3_pool_size() == 1) ewise_range(&c, 0, P(1), 0);
+        else k3_parallel(P(1), ewise_grain(P(1)), ewise_range, &c);
         break;
+    case K_SILU_MUL: case K_GELU_EXACT: case K_ADD: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH:
+    case K_SOFTPLUS: case K_MUL: case K_RELU: case K_SIGMOID: {
+        const int64_t w = P(0) * (ewise_costly(op->kind) ? k3_rowop_w : 1);
+        if (w < k3_par_min || k3_pool_size() == 1) ewise_range(&c, 0, P(0), 0);
+        else k3_parallel(P(0), ewise_grain(P(0)), ewise_range, &c);
+        break;
+    }
     case K_EWISE2: {
         const int64_t *d = op->ip + 1;
         par(d[0] * d[1] * d[2] * d[3] * d[4], d[0] * d[1] * d[2] * d[3] * d[4] * d[5], ewise2_range, &c);
