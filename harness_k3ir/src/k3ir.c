@@ -36,6 +36,7 @@ const char *k3_kind_names[K_NKINDS] = {
 int k3_backend = BK_REF;
 int k3_opt_mask = -1;
 static int g_check = 0;
+int k3_check_on;                       /* --check, for kernels that skip writing fused intermediates */
 
 uint64_t k3_host_ns(void)
 {
@@ -408,6 +409,7 @@ static void check_op(k3_graph *g, k3_op *op, int idx)
         size_t sz = (size_t)t->nelem * k3_esz(t->dtype);
         save[j] = t->data;
         tmp[j] = malloc(sz + 64);
+        memcpy(tmp[j], t->data, sz);              /* ops run on a row prefix (rowinv.c) leave the rest as is */
         t->data = tmp[j];
     }
     k3_ref_run(g, op);
@@ -605,11 +607,13 @@ static void setup(int argc, char **argv)
     k3_backend = !strcmp(be, "a100") ? BK_A100 : !strcmp(be, "x100") ? BK_X100 : BK_REF;
     k3_opt_mask = (int)strtol(argval(argc, argv, "--opt-mask", "-1"), NULL, 0);
     g_check = argflag(argc, argv, "--check");
+    k3_check_on = g_check;
+    { extern int k3_i2cq_enable; k3_i2cq_enable = atoi(argval(argc, argv, "--fuse-i2cq", "1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
     k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
-    k3_skip_epilogue = argflag(argc, argv, "--no-epilogue") ? 1 : atoi(argval(argc, argv, "--epi-mode", "0"));
+    k3_skip_epilogue = argflag(argc, argv, "--no-epilogue") ? 1 : atoi(argval(argc, argv, "--epi-mode", "3"));
     k3_prefetch = argflag(argc, argv, "--prefetch");
     k3_cbozero = !argflag(argc, argv, "--no-cbozero");
     extern int k3_vperm, k3_hg_cfg;
@@ -1082,7 +1086,7 @@ static int cmd_bench(int argc, char **argv)
  * temb.bin: rows of the timestep sinusoid. Same fp32 arithmetic order as policies.DDPM.step. */
 /* one denoised action of the diffusion student on the first window (the --period-ms job of ddpm) */
 typedef struct { k3_graph *G; const float *r; const double *sch; const float *temb; float *x; int steps;
-                 size_t n, nc, ne; } ddpm_job_ctx;
+                 size_t n, nc, ne; k3_rowinv *ri; } ddpm_job_ctx;
 static void ddpm_job(void *c_)
 {
     ddpm_job_ctx *c = c_;
@@ -1094,6 +1098,7 @@ static void ddpm_job(void *c_)
         const double *cc = c->sch + s * 6;
         memcpy(G->t[ix].data, c->x, c->n * 4);
         memcpy(G->t[it_].data, c->temb + (size_t)cc[0] * c->ne, c->ne * 4);
+        if (c->ri) k3_rowinv_apply(G, c->ri, s > 0);
         run_graph(G);
         const float *eps = G->t[G->outputs[0]].data, *nz = c->r + c->nc + c->n + (size_t)s * c->n;
         for (size_t i = 0; i < c->n; i++) {
@@ -1104,6 +1109,7 @@ static void ddpm_job(void *c_)
             c->x[i] = m;
         }
     }
+    if (c->ri) k3_rowinv_apply(G, c->ri, 0);
 }
 
 static int cmd_ddpm(int argc, char **argv)
@@ -1122,8 +1128,18 @@ static int cmd_ddpm(int argc, char **argv)
     const size_t rec = (nc + n + (size_t)steps * n) * 4;
     const int nw = (int)(nb / rec);
     float *x = malloc(n * 4), *out = malloc(n * 4 * (size_t)nw);
+    /* --ddpm-hoist 1 (default): steps after the first of an action skip the cond-only ops and recompute only
+     * the variant rows of row-wise ops (rowinv.c; byte-identical) */
+    k3_rowinv *ri = NULL;
+    if (atoi(argval(argc, argv, "--ddpm-hoist", "1")) && steps > 1) {
+        const int var[2] = {ix, it_};
+        ri = k3_rowinv_plan(&G, var, 2);
+        int ns, nsh;
+        k3_rowinv_counts(ri, &ns, &nsh);
+        printf("ROWINV ddpm skipped_ops=%d shortened_ops=%d\n", ns, nsh);
+    }
     if (argval(argc, argv, "--period-ms", NULL)) {
-        ddpm_job_ctx c = {&G, (const float *)win, sch, temb, x, steps, n, nc, ne};
+        ddpm_job_ctx c = {&G, (const float *)win, sch, temb, x, steps, n, nc, ne, ri};
         return periodic(argc, argv, ddpm_job, &c, argval(argc, argv, "--name", "ddpm"));
     }
     uint64_t *ts = calloc((size_t)nw * iters * steps + 1, 8), *ta = calloc((size_t)nw * iters + 1, 8);
@@ -1142,6 +1158,7 @@ static int cmd_ddpm(int argc, char **argv)
                 uint64_t s0 = k3_now_ns();
                 memcpy(G.t[ix].data, x, n * 4);
                 memcpy(G.t[it_].data, temb + (size_t)c[0] * ne, ne * 4);
+                if (ri) k3_rowinv_apply(&G, ri, s > 0);
                 run_graph(&G);
                 ts[nts++] = k3_now_ns() - s0;
                 const float *eps = G.t[G.outputs[0]].data, *nz = r + nc + n + (size_t)s * n;
@@ -1154,6 +1171,7 @@ static int cmd_ddpm(int argc, char **argv)
                 }
             }
             ta[nta++] = k3_now_ns() - a0;
+            if (ri) k3_rowinv_apply(&G, ri, 0);
         }
         memcpy(out + (size_t)w * n, x, n * 4);
     }

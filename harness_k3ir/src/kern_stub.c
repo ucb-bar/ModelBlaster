@@ -2,6 +2,7 @@
 #include "k3ir.h"
 int k3_opt_prepare(k3_graph *g, k3_op *op) { (void)g; (void)op; return 0; }
 void k3_opt_run(k3_graph *g, k3_op *op) { k3_ref_run(g, op); }
+int k3_rowop_w;
 int k3_par_min, k3_skip_epilogue, k3_prefetch, k3_cbozero, k3_vperm;
 int k3_attn_mode;
 int k3_attn_fuse(k3_graph *g) { (void)g; return 0; }
@@ -23,3 +24,4 @@ int k3_f16_epi;
 void k3_f16_convert(const void *src, void *dst, int64_t n, int dir) { (void)src; (void)dst; (void)n; (void)dir; }
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
 { (void)e; (void)yb; (void)ni; (void)mt0; (void)nt0; }
+int k3_i2cq_enable;
