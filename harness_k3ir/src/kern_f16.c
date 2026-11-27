@@ -947,8 +947,10 @@ static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
     const int64_t kwic = KW * IC;
     /* rows in groups of 4: the four reductions' vector -> scalar reads (a pipeline drain each on the A100)
      * follow the four first passes; every row keeps its own operations (byte-identical) */
-    for (int64_t r0 = R0; r0 < R1; r0 += 4) {
-        const int nr = R1 - r0 < 4 ? (int)(R1 - r0) : 4;
+    /* rows grouped by 4 for K >= 1024 only (board, 8 A100: K 1152 978 -> 840 us, K 576 1.70 -> 1.95 ms) */
+    const int grp = KK >= 1024 ? 4 : 1;
+    for (int64_t r0 = R0; r0 < R1; r0 += grp) {
+        const int nr = R1 - r0 < grp ? (int)(R1 - r0) : grp;
         vfloat32m1_t red0, red1, red2, red3;
         red0 = red1 = red2 = red3 = __riscv_vfmv_s_f_f32m1(0.0f, 1);
         for (int j = 0; j < nr; j++) {
@@ -1034,7 +1036,10 @@ static void i2cq_try(k3_graph *g, k3_op *op)
     const int i = (int)(op - g->ops);
     if (!k3_i2cq_enable || i < 1) return;
     k3_op *p = &g->ops[i - 1];
-    if (p->kind != K_IM2COL || p->impl != 5 || P(1) != p->ip[0] * p->ip[5] * p->ip[6]) return;   /* NHWC or NCHW order */
+    if (p->kind != K_IM2COL || p->impl != 5 || P(1) != p->ip[0] * p->ip[5] * p->ip[6]) return;
+    /* NHWC order only: the NCHW gather (KW elements per channel and kernel row) measured slower than the
+     * separate ops on the board (ViPlanner's IC 1 stem 1.7 -> 5.4 ms, DA-V2's head convs 1.75x) */
+    if (p->ip[13] != 1) return;
     if (p->ip[5] * p->ip[6] > 64 || op->in[0] != p->out[0] || g->t[p->out[0]].kind != TK_BUF) return;
     if (P(0) != p->ip[3] * p->ip[4] || g->t[op->out[0]].kind != TK_BUF || g->t[op->out[1]].kind != TK_BUF) return;
     const int t = p->out[0];
