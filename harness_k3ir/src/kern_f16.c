@@ -699,7 +699,9 @@ static void hqgelu_range(void *vc, int64_t i0, int64_t i1, int wid)
  * (hew_vec / hqgelu_vec) on the same core kind, and the op becomes a table lookup per element: byte-identical by
  * construction. Tables are cached per (kind, constant, core kind). X100 QuickGELU / GELU: ~10 cycles per element of
  * vector math (vfrdiv 48 cycles per m4, exp polynomial) against one table load. */
-int k3_hlut = 0;                   /* --hlut 0/1/2 (1: scalar lookups, 2: vector gathers) */
+int k3_hlut = -1;                  /* --hlut 0/1/2 (1: scalar lookups, 2: vector gathers; -1 auto: 1 on the X100, off on the
+                                      A100: board kernopt7 lut1, CLIPSeg 8 A100 75.6 -> 79.6 / 85.3 ms with 1 / 2) */
+int k3_hlut_dbg = 0;               /* --hlut-dbg: one stderr line per table built */
 #include <pthread.h>
 typedef struct { int kind; uint32_t scb; int vb; uint16_t *t; } hlut_ent;
 static hlut_ent g_hlut[32];
@@ -730,19 +732,20 @@ static const uint16_t *hlut_get(int kind, float sc)        /* kind -1: QuickGELU
             i += (int)vl;
         }
         g_hlut[g_nhlut++] = (hlut_ent){kind, scb, vb, t};
+        if (k3_hlut_dbg) fprintf(stderr, "HLUT table kind=%d sc=%g vlenb=%d\n", kind, (double)sc, vb);
     } else { free(t); t = NULL; }
     free(in);
     pthread_mutex_unlock(&g_hlut_mx);
     return t;
 }
-typedef struct { const uint16_t *a, *t; uint16_t *y; } hlut_ctx;
+typedef struct { const uint16_t *a, *t; uint16_t *y; int mode; } hlut_ctx;
 static void hlut_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
     const hlut_ctx *c = vc;
     const uint16_t *a = c->a, *t = c->t;
     uint16_t *y = c->y;
-    if (k3_hlut == 2) {
+    if (c->mode == 2) {
         for (int64_t i = i0; i < i1;) {
             size_t vl = __riscv_vsetvl_e16m2(i1 - i);
             vuint32m4_t o = __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(a + i, vl), vl), 1, vl);
@@ -761,10 +764,11 @@ static void hlut_range(void *vc, int64_t i0, int64_t i1, int wid)
 /* run a unary op through its table; 0 if not applicable */
 static int hlut_run(const h16 *a, h16 *y, int64_t n, int kind, float sc)
 {
-    if (!k3_hlut || n < 65536) return 0;
+    const int mode = k3_hlut >= 0 ? k3_hlut : __riscv_vlenb() == 32;
+    if (!mode || n < 65536) return 0;
     const uint16_t *t = hlut_get(kind, sc);
     if (!t) return 0;
-    hlut_ctx c = {(const uint16_t *)a, t, (uint16_t *)y};
+    hlut_ctx c = {(const uint16_t *)a, t, (uint16_t *)y, mode};
     if (n < k3_par_min) hlut_range(&c, 0, n, 0); else k3_parallel(n, 8192, hlut_range, &c);
     return 1;
 }

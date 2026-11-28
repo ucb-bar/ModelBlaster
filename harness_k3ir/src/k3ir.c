@@ -692,7 +692,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_tcm_minmb; k3_tcm_minmb = atoi(argval(argc, argv, "--tcm-minmb", "16")); }
 #endif
     { extern int k3_qgelu; k3_qgelu = atoi(argval(argc, argv, "--qgelu", "1")); }
-    { extern int k3_hlut; k3_hlut = atoi(argval(argc, argv, "--hlut", "0")); }
+    { extern int k3_hlut, k3_hlut_dbg; k3_hlut = atoi(argval(argc, argv, "--hlut", "-1")); k3_hlut_dbg = argflag(argc, argv, "--hlut-dbg"); }
     { extern int k3_i2cq_px; k3_i2cq_px = atoi(argval(argc, argv, "--i2cq-px", "1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
@@ -701,7 +701,7 @@ static void setup_flags(int argc, char **argv)
       k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
-    { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "0"));
+    { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "-1"));
       k3_x34_nmin = atoi(argval(argc, argv, "--x34-nmin", "0"));
       k3_x34_kc = atoi(argval(argc, argv, "--x34-kc", "0"));
       k3_x34_g = atoi(argval(argc, argv, "--x34-g", "0")); }
