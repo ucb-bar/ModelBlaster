@@ -588,6 +588,7 @@ static inline void st16(h16 *p, vfloat32m4_t v, size_t vl) { __riscv_vse16_v_f16
 extern int k3_check_on, k3_f16_epi;
 static int all_f16(k3_graph *g, k3_op *op);
 /* ======================================================================== elementwise */
+static inline vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float sc, size_t vl);
 static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
@@ -617,13 +618,22 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
     }
     for (int64_t i = i0; i < i1;) {
         size_t vl = __riscv_vsetvl_e32m4(i1 - i);
-        vfloat32m4_t x = ld16(a + i, vl), r;
-        switch (op->kind) {
+        st16(y + i, hew_vec(op->kind, ld16(a + i, vl), b ? b + i : NULL, sc, vl), vl);
+        i += (int64_t)vl;
+    }
+}
+
+/* the fp32 math of hew_range's unary / silu_mul kinds on one vector (shared with the f16 lookup tables below) */
+static inline vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float sc, size_t vl)
+{
+    vfloat32m4_t r;
+    {
+        switch (kind) {
         case K_MUL_SCALAR: r = __riscv_vfmul_vf_f32m4(x, sc, vl); break;
         case K_SILU_MUL: case K_SILU: case K_EWISE1: {
             vfloat32m4_t e = vexp(__riscv_vfneg_v_f32m4(x, vl), vl);
             r = __riscv_vfdiv_vv_f32m4(x, __riscv_vfadd_vf_f32m4(e, 1.0f, vl), vl);
-            if (op->kind == K_SILU_MUL) r = __riscv_vfmul_vv_f32m4(r, ld16(b + i, vl), vl);
+            if (kind == K_SILU_MUL) r = __riscv_vfmul_vv_f32m4(r, ld16(b, vl), vl);
             break;
         }
         case K_GELU_EXACT: {
@@ -647,9 +657,8 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
         }
         default: r = x;
         }
-        st16(y + i, r, vl);
-        i += (int64_t)vl;
     }
+    return r;
 }
 
 /* x * sigmoid(c x) (QuickGELU) as one pass: mul_scalar -> sigmoid -> mul, each step with the separate ops' operations
@@ -657,6 +666,15 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
  * is byte-identical; the two intermediates are written only under --check (their ops' checks read them). */
 extern int k3_check_on;
 int k3_qgelu = 1;                  /* --qgelu 0/1 */
+static inline vfloat16m2_t hqgelu_vec(vfloat16m2_t x16, float sc, vfloat16m2_t *t16o, vfloat16m2_t *s16o, size_t vl)
+{
+    vfloat16m2_t t16 = __riscv_vfncvt_f_f_w_f16m2(__riscv_vfmul_vf_f32m4(__riscv_vfwcvt_f_f_v_f32m4(x16, vl), sc, vl), vl);
+    vfloat32m4_t t = __riscv_vfwcvt_f_f_v_f32m4(t16, vl);
+    vfloat32m4_t r = __riscv_vfrdiv_vf_f32m4(__riscv_vfadd_vf_f32m4(vexp(__riscv_vfneg_v_f32m4(t, vl), vl), 1.0f, vl), 1.0f, vl);
+    vfloat16m2_t s16 = __riscv_vfncvt_f_f_w_f16m2(r, vl);
+    *t16o = t16; *s16o = s16;
+    return __riscv_vfmul_vv_f16m2(x16, s16, vl);
+}
 static void hqgelu_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
@@ -669,15 +687,86 @@ static void hqgelu_range(void *vc, int64_t i0, int64_t i1, int wid)
     const float sc = (float)op->fp[0];
     for (int64_t i = i0; i < i1;) {
         size_t vl = __riscv_vsetvl_e32m4(i1 - i);
-        vfloat16m2_t x16 = __riscv_vle16_v_f16m2(a + i, vl);
-        vfloat16m2_t t16 = __riscv_vfncvt_f_f_w_f16m2(__riscv_vfmul_vf_f32m4(__riscv_vfwcvt_f_f_v_f32m4(x16, vl), sc, vl), vl);
-        vfloat32m4_t t = __riscv_vfwcvt_f_f_v_f32m4(t16, vl);
-        vfloat32m4_t r = __riscv_vfrdiv_vf_f32m4(__riscv_vfadd_vf_f32m4(vexp(__riscv_vfneg_v_f32m4(t, vl), vl), 1.0f, vl), 1.0f, vl);
-        vfloat16m2_t s16 = __riscv_vfncvt_f_f_w_f16m2(r, vl);
-        __riscv_vse16_v_f16m2(y + i, __riscv_vfmul_vv_f16m2(x16, s16, vl), vl);
+        vfloat16m2_t t16, s16;
+        __riscv_vse16_v_f16m2(y + i, hqgelu_vec(__riscv_vle16_v_f16m2(a + i, vl), sc, &t16, &s16, vl), vl);
         if (tt) { __riscv_vse16_v_f16m2(tt + i, t16, vl); __riscv_vse16_v_f16m2(ss + i, s16, vl); }
         i += (int64_t)vl;
     }
+}
+
+/* f16 lookup tables (--hlut, k3_kernopt7): a unary binary16 op whose fp32 math reads only its input (and constants) is a
+ * function of 16 input bits, so its output for every one of the 65536 patterns is computed once, by the same vector code
+ * (hew_vec / hqgelu_vec) on the same core kind, and the op becomes a table lookup per element: byte-identical by
+ * construction. Tables are cached per (kind, constant, core kind). X100 QuickGELU / GELU: ~10 cycles per element of
+ * vector math (vfrdiv 48 cycles per m4, exp polynomial) against one table load. */
+int k3_hlut = 0;                   /* --hlut 0/1/2 (1: scalar lookups, 2: vector gathers) */
+#include <pthread.h>
+typedef struct { int kind; uint32_t scb; int vb; uint16_t *t; } hlut_ent;
+static hlut_ent g_hlut[32];
+static int g_nhlut;
+static pthread_mutex_t g_hlut_mx = PTHREAD_MUTEX_INITIALIZER;
+static const uint16_t *hlut_get(int kind, float sc)        /* kind -1: QuickGELU */
+{
+    uint32_t scb;
+    memcpy(&scb, &sc, 4);
+    const int vb = (int)__riscv_vlenb();
+    pthread_mutex_lock(&g_hlut_mx);
+    for (int i = 0; i < g_nhlut; i++)
+        if (g_hlut[i].kind == kind && g_hlut[i].scb == scb && g_hlut[i].vb == vb) {
+            const uint16_t *t = g_hlut[i].t;
+            pthread_mutex_unlock(&g_hlut_mx);
+            return t;
+        }
+    uint16_t *t = NULL, *in = NULL;
+    if (g_nhlut < 32 && !posix_memalign((void **)&t, 64, 65536 * 2) && !posix_memalign((void **)&in, 64, 65536 * 2)) {
+        for (int i = 0; i < 65536; i++) in[i] = (uint16_t)i;
+        for (int i = 0; i < 65536;) {
+            size_t vl = __riscv_vsetvl_e32m4(65536 - i);
+            if (kind < 0) {
+                vfloat16m2_t t16, s16;
+                __riscv_vse16_v_f16m2((h16 *)t + i, hqgelu_vec(__riscv_vle16_v_f16m2((const h16 *)in + i, vl), sc, &t16, &s16, vl), vl);
+            } else
+                st16((h16 *)t + i, hew_vec(kind, ld16((const h16 *)in + i, vl), NULL, sc, vl), vl);
+            i += (int)vl;
+        }
+        g_hlut[g_nhlut++] = (hlut_ent){kind, scb, vb, t};
+    } else { free(t); t = NULL; }
+    free(in);
+    pthread_mutex_unlock(&g_hlut_mx);
+    return t;
+}
+typedef struct { const uint16_t *a, *t; uint16_t *y; } hlut_ctx;
+static void hlut_range(void *vc, int64_t i0, int64_t i1, int wid)
+{
+    (void)wid;
+    const hlut_ctx *c = vc;
+    const uint16_t *a = c->a, *t = c->t;
+    uint16_t *y = c->y;
+    if (k3_hlut == 2) {
+        for (int64_t i = i0; i < i1;) {
+            size_t vl = __riscv_vsetvl_e16m2(i1 - i);
+            vuint32m4_t o = __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(a + i, vl), vl), 1, vl);
+            __riscv_vse16_v_u16m2(y + i, __riscv_vluxei32_v_u16m2(t, o, vl), vl);
+            i += (int64_t)vl;
+        }
+        return;
+    }
+    int64_t i = i0;
+    for (; i + 4 <= i1; i += 4) {
+        const uint16_t x0 = a[i], x1 = a[i + 1], x2 = a[i + 2], x3 = a[i + 3];
+        y[i] = t[x0]; y[i + 1] = t[x1]; y[i + 2] = t[x2]; y[i + 3] = t[x3];
+    }
+    for (; i < i1; i++) y[i] = t[a[i]];
+}
+/* run a unary op through its table; 0 if not applicable */
+static int hlut_run(const h16 *a, h16 *y, int64_t n, int kind, float sc)
+{
+    if (!k3_hlut || n < 65536) return 0;
+    const uint16_t *t = hlut_get(kind, sc);
+    if (!t) return 0;
+    hlut_ctx c = {(const uint16_t *)a, t, (uint16_t *)y};
+    if (n < k3_par_min) hlut_range(&c, 0, n, 0); else k3_parallel(n, 8192, hlut_range, &c);
+    return 1;
 }
 static int only_reader(k3_graph *g, int t, int reader)
 {
@@ -2309,6 +2398,7 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     if (op->fuse3 < 0 || op->relu_to < 0) return;   /* computed by the chain's mul_scalar / the producer */
     if (op->fuse3 > 0 && op->kind == K_MUL_SCALAR) {
         opctx c0 = {g, op};
+        if (!k3_check_on && hlut_run(IN(0), k3_ptr(g, g->ops[op->fuse3].out[0]), P(0), -1, (float)op->fp[0])) return;
         if (P(0) < k3_par_min) hqgelu_range(&c0, 0, P(0), 0); else k3_parallel(P(0), 8192, hqgelu_range, &c0);
         return;
     }
@@ -2329,9 +2419,14 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     case K_SOFTMAX: par(P(0), P(0) * P(1), hsoftmax_range, &c); break;
     case K_LAYER_NORM: case K_RMS_NORM: par(P(0), P(0) * P(1), hnorm_range, &c); break;
     case K_ROPE_HALF: par(P(0), P(0) * P(1) * P(2) * 2, hrope_range, &c); break;
-    case K_EWISE1: if (P(1) < k3_par_min) hew_range(&c, 0, P(1), 0); else k3_parallel(P(1), 8192, hew_range, &c); break;
-    case K_SILU_MUL: case K_GELU_EXACT: case K_ADD: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH:
-    case K_SOFTPLUS: case K_MUL: case K_RELU: case K_SIGMOID:
+    case K_EWISE1:
+        if (hlut_run(IN(0), OUT(0), P(1), K_EWISE1, (float)op->fp[0])) break;
+        if (P(1) < k3_par_min) hew_range(&c, 0, P(1), 0); else k3_parallel(P(1), 8192, hew_range, &c); break;
+    case K_GELU_EXACT: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH: case K_SOFTPLUS: case K_SIGMOID:
+        if (hlut_run(IN(0), OUT(0), P(0), op->kind, (float)op->fp[0])) break;
+        if (P(0) < k3_par_min) hew_range(&c, 0, P(0), 0); else k3_parallel(P(0), 8192, hew_range, &c);
+        break;
+    case K_SILU_MUL: case K_ADD: case K_MUL: case K_RELU:
         if (P(0) < k3_par_min) hew_range(&c, 0, P(0), 0); else k3_parallel(P(0), 8192, hew_range, &c);
         break;
     case K_EWISE2: {
