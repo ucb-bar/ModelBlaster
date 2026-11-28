@@ -12,7 +12,7 @@ int k3_attn_mode;
 int k3_t2_parts, k3_t2_ovl, k3_t2_dma, k3_dconv, k3_dconv_wkb;
 int k3_dconv_plan(k3_graph *g) { (void)g; return 0; }
 void k3_t2_dma_summary(void) {}
-int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
+int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_xpd, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
 int k3_attn_fuse(k3_graph *g) { (void)g; return 0; }
 void k3_attn_run(k3_graph *g, k3_op *op) { (void)g; (void)op; }
 void k3_attn_report(k3_graph *g, const char *tag) { (void)g; (void)tag; }

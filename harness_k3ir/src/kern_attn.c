@@ -421,6 +421,7 @@ typedef struct { k3_graph *g; attn_d *a; int h, rb; } actx;   /* rb: rows per fp
 extern int k3_attn_check;
 int k3_attn_qkf = -1;         /* --attn-qkf 0/1 (-1 auto: A100): fused 16-bit Q K passes, scores stored in place */
 int k3_attn_smf = -1;         /* --attn-smf 0/1/2 (-1 auto = 2 on the A100): register-resident softmax rows, P packed in the softmax; 2: + m2 reduction tails, dynamic RNE when frm is RNE */
+int k3_attn_xpd = -1;         /* --attn-xpd 0/1 (-1 auto: on): X100 softmax stores P straight into the P V A layout (k3_kernopt8) */
 int k3_attn_xpp = -1;         /* --attn-xpp 0/1 (-1 auto: on): X100 P tiles -> A layout by e32 segment load / strided store */
 int k3_attn_pvst = -1;        /* --attn-pvst 0/1 (-1 auto: on): P V output tiles through the GEMM fp16 / fp32 block store */
 int k3_attn_grp = -1;         /* --attn-grp 0/1 (-1 auto: A100): grouped K / V key-block quantisation */
@@ -1325,6 +1326,15 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
     int frm_rne = 0;
     if (t2) { long fr; __asm__ volatile("frrm %0" : "=r"(fr)); frm_rne = fr == 0; }
     const int qkf = k3_attn_qkf != 0;            /* grouped loads in QK_SLABS on both clusters */
+    /* --attn-xpd (k3_kernopt8, X100 auto): the softmax's u8 P chunk (two key tiles of 4 rows x 4 keys = slab sl of the
+     * P V A layout) leaves through one in-register e32 gather (words 0 4 1 5 2 6 3 7) straight into ap2 / ap2lo: the
+     * bytes phase 4 wrote with segment loads / stores (board pb2: 128 cycles per 8 slabs vs ~1.5 cycles per gather) */
+    const int xpd = !smf && k3_attn_xpd != 0 && TN == 4 && TK == 8 && TM == 4 && __riscv_vlenb() == 32;
+    static const uint32_t xpd_idx[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+    static int phdbg = -1;                       /* K3_ATTN_PH (timing only, wrong results): 1 no P V K loop, 2 no P V epilogue, 4 no Q K K loop */
+    if (phdbg < 0) { const char *e = getenv("K3_ATTN_PH"); phdbg = e ? atoi(e) : 0; }
+    static int pfdbg = -1;                       /* K3_ATTN_PF (probe): 1 prefetch V after Q K, 2 prefetch V at the unit start, 4 next dv block at each P V block */
+    if (pfdbg < 0) { const char *e = getenv("K3_ATTN_PF"); pfdbg = e ? atoi(e) : 0; }
     const int grpq = (k3_attn_grp > 0 || (k3_attn_grp < 0 && TM == 8)) && __riscv_vlenb() == 128 && a->D == 64 && a->Dp == 64;
     int8_t *ap = scratch(1, 4 * (size_t)RB * a->Dp + 64), *qrows = ap + (size_t)RB * a->Dp;
     int8_t *aplo = qrows + (size_t)RB * a->Dp, *qlo = aplo + (size_t)RB * a->Dp;
@@ -1340,6 +1350,7 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         const int nrow = a->M - m0 < RB ? a->M - m0 : RB;
         uint64_t p0 = k3_now_ns(), p1;
 #define PH(k) do { p1 = k3_now_ns(); g_ph[wid & 15][k] += p1 - p0; p0 = p1; } while (0)
+        if (pfdbg & 2) { const int8_t *v_ = a->v8 + (size_t)bt * a->DVp * a->Npad; for (size_t o_ = 0; o_ < (size_t)a->DVp * a->Npad; o_ += 64) __asm__ volatile("prefetch.r 0(%0)" ::"r"(v_ + o_)); }
         /* 1. Q rows -> int8 per-row scale, A layout [ksq][MBT][TM][TK] */
         const void *Q = FP(q, hq, qbase(a, bt) + (int64_t)m0 * a->qsm);
         if (grpq) absmax_rows4(Q, hq, a->qsm, nrow, NULL, amx, pat);
@@ -1378,7 +1389,8 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         PH(0);
         /* 2. scores on the IME -> sacc [MBT][NKT][T] */
         const int8_t *kb = a->k8 + (size_t)bt * a->Npad * a->Dp;
-        if (qkf) {
+        if (phdbg & 4) ;
+        else if (qkf) {
             for (int nb = 0; nb < a->Npad / (NBT * TN); nb++) {
                 const int8_t *kbb = kb + (size_t)nb * ksq * NBT * bt_;
                 size_t v32 = __riscv_vsetvl_e32m2(T);
@@ -1414,6 +1426,7 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
             }
             for (int i = 0; i < MBT; i++) memcpy(sacc + ((size_t)i * NKT + nb * NBT) * T, cb + (size_t)i * NBT * T, sizeof(int32_t) * NBT * T);
         }
+        if (pfdbg & 1) { const int8_t *v_ = a->v8 + (size_t)bt * a->DVp * a->Npad; for (size_t o_ = 0; o_ < (size_t)a->DVp * a->Npad; o_ += 64) __asm__ volatile("prefetch.r 0(%0)" ::"r"(v_ + o_)); }
         PH(1);
         /* 3. per m-tile: t = acc sq sk c log2e + mask; base-2 softmax; P quantised in the tile layout */
         const float *skp = a->skp + (size_t)bt * NKT * T;
@@ -1516,6 +1529,14 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                 vs1 = __riscv_vfadd_vv_f32m4(vs1, x1, vl);
                 vuint16m2_t h0 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x0, pq, vl), __RISCV_FRM_RNE, vl));
                 vuint16m2_t h1 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x1, pq, vl), __RISCV_FRM_RNE, vl));
+                if (xpd) {
+                    const vuint32m1_t gi = __riscv_vle32_v_u32m1(xpd_idx, 8);
+                    const size_t so = ((size_t)(e / (2 * T)) * MBT + i) * TM * TK, s1 = so + (size_t)MBT * TM * TK;
+#define XPD(dst, h, sh) __riscv_vse32_v_u32m1((uint32_t *)(dst), __riscv_vrgather_vv_u32m1(__riscv_vreinterpret_v_u8m1_u32m1(__riscv_vnsrl_wx_u8m1(h, sh, vl)), gi, 8), 8)
+                    if (p16) { XPD(ap2 + so, h0, 8); XPD(ap2 + s1, h1, 8); XPD(ap2lo + so, h0, 0); XPD(ap2lo + s1, h1, 0); }
+                    else { XPD(ap2 + so, h0, 0); XPD(ap2 + s1, h1, 0); }
+#undef XPD
+                } else
                 if (p16) {
                     __riscv_vse8_v_u8m1(pi + e, __riscv_vnsrl_wx_u8m1(h0, 8, vl), vl);
                     __riscv_vse8_v_u8m1(pi + e + 2 * T, __riscv_vnsrl_wx_u8m1(h1, 8, vl), vl);
@@ -1559,7 +1580,7 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         }
         PH(2);
         /* 4. P tiles -> A layout [ksp][MBT][TM][TK] (a slab = TK / TN = 2 key tiles side by side) */
-        if (smf) ;                                             /* written by the softmax */
+        if (smf || xpd) ;                                      /* written by the softmax */
         else if (vp) {                                              /* A100: slab = zip8(key tile 2sl, key tile 2sl + 1) */
             for (int h = 0; h <= p16; h++) {
                 const uint8_t *src = h ? p8lo : p8;
@@ -1627,8 +1648,12 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         }
         for (int dvb = 0; dvb < a->ndvb; dvb++) {
             const int8_t *bb = vb + (size_t)dvb * ksp * NBT * bt_;
+            if ((pfdbg & 4) && dvb + 1 < a->ndvb) for (size_t o_ = 0; o_ < (size_t)ksp * NBT * bt_; o_ += 64) __asm__ volatile("prefetch.r 0(%0)" ::"r"(bb + (size_t)ksp * NBT * bt_ + o_));
+            if (!(phdbg & 1)) {
             IME_BLK(VMADOTUS, ap2, bb, ksp, cb);
             if (p16) IME_BLK(VMADOTUS, ap2lo, bb, ksp, cb + MBT * NBT * T);
+            }
+            if (phdbg & 2) continue;
             const size_t vl32 = __riscv_vsetvl_e32m2(T);
             if (pvst) {                        /* same y per element into 8 distinct tile slots, one block store */
                 float *yt = ybt;
