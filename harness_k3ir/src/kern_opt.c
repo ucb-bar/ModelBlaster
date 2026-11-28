@@ -16,6 +16,9 @@
  *   softmax / layer_norm / rms_norm, elementwise exp-based kernels (silu_mul, gelu_tanh). These are
  *   held to the fp32 per-slot bound, not to bit-exactness.
  * Every kernel splits its work over the pool (k3_parallel). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* sched_getcpu (the BLIS teams) */
+#endif
 #include <math.h>
 #include <riscv_vector.h>
 #include <stdio.h>
@@ -207,10 +210,11 @@ typedef struct {
  * k3_kernopt3 scripts/vpack_net.py) and 8 tile stores; the scalar 64-bit path below moves 1.3 GB/s per core, this
  * 13.5 GB/s (L2) / 4.4 GB/s (DRAM) (k3_kernopt3 results, bench3). Same bytes: byte-identical. */
 static const int8_t g_zero128[128] __attribute__((aligned(64)));
-void k3_pack_vpack_rows(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_t dstr)
+/* rows at stride ld, K bytes each (the BLIS pack passes a K chunk of longer rows) */
+static void pack_vpack_rows_ld(const int8_t *r0, size_t ld, size_t K, int nrows, int8_t *d0, size_t dstr)
 {
     const int8_t *rp[8];
-    for (int r = 0; r < 8; r++) rp[r] = r < nrows ? r0 + (size_t)r * K : NULL;   /* rows past M read zeros */
+    for (int r = 0; r < 8; r++) rp[r] = r < nrows ? r0 + (size_t)r * ld : NULL;   /* rows past M read zeros */
     const size_t ks = (K + 15) / 16;
     for (size_t kb = 0; kb < K; kb += 128) {
         const size_t rem = K - kb < 128 ? K - kb : 128, vl = __riscv_vsetvl_e8m1(rem);
@@ -242,24 +246,32 @@ void k3_pack_vpack_rows(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_
         if (ns > 7) __riscv_vse8_v_i8m1(d + 7 * dstr, __riscv_vget_v_i8m2_i8m1(o3, 1), v128);
     }
 }
+void k3_pack_vpack_rows(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_t dstr)
+{
+    pack_vpack_rows_ld(r0, K, K, nrows, d0, dstr);
+}
 #endif
 
 static void build_pats(gemm_ctx *c, int mt);
-/* pack m-block mb of the int8 activations to dst ([k-slab][MBT][TM x TK]) and its row-scale patterns */
-static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
+/* pack k-slabs [sb, sb + nsl) of m-block mb of the int8 activations to dst ([k-slab - sb][MBT][TM x TK]); the
+ * whole K (sb 0, nsl ks) is the classic pack, a K chunk the BLIS pack of A~ */
+static void pack_a_mb_k(gemm_ctx *c, int64_t mb, int sb, int nsl, int8_t *dst)
 {
-    const int K = c->w->K, tt = TM * TK, ks = c->ks, nfull = K / TK;
+    const int K = c->w->K, tt = TM * TK, nfull = K / TK;
+    const int ks = sb + nsl;                              /* end slab */
+    dst -= (size_t)sb * MBT * tt;                         /* slab s lands at dst + (s - sb) * dstr */
     const size_t dstr = (size_t)MBT * tt;                 /* bytes between a row's consecutive slabs */
     /* vector copies when every row starts 8-byte aligned (K % 8 == 0); else byte copies (a 64-bit load at an odd
      * K address is misaligned) */
     const int vec = !(K & 7) && !((uintptr_t)c->x & 7) && (TK == 16 || TK == 8);
     for (int i = 0; i < MBT; i++) {
         const int mt = (int)mb * MBT + i;
-        int s0 = 0;                                       /* slabs already packed by the vpack network */
+        int s0 = sb;                                      /* slabs already packed by the vpack network */
 #ifndef K3_NO_IME
         if (TM == 8 && k3_vpack != 0) {            /* every slab and row of the m-tile, padding included */
             const int nr = c->M - mt * TM < 0 ? 0 : c->M - mt * TM > TM ? TM : c->M - mt * TM;
-            k3_pack_vpack_rows(c->x + (size_t)mt * TM * K, (size_t)K, nr, dst + (size_t)i * tt, dstr);
+            const size_t k0 = (size_t)sb * TK, kl = (size_t)ks * TK < (size_t)K ? (size_t)ks * TK - k0 : (size_t)K - k0;
+            pack_vpack_rows_ld(c->x + (size_t)mt * TM * K + k0, (size_t)K, kl, nr, dst + (size_t)sb * dstr + (size_t)i * tt, dstr);
             s0 = ks;
         }
 #endif
@@ -267,15 +279,16 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
             const int m = mt * TM + r;
             int8_t *d0 = dst + (size_t)i * tt + r * TK;
             if (m >= c->M) {
-                for (int s = 0; s < ks; s++) memset(d0 + s * dstr, 0, TK);
+                for (int s = sb; s < ks; s++) memset(d0 + s * dstr, 0, TK);
                 continue;
             }
             const int8_t *row = c->x + (size_t)m * K;
             int s = s0;
+            const int sfull = nfull < ks ? nfull : ks;   /* full slabs of the range */
             if (vec && TK == 8) {                         /* X100: one 64-bit element per slab, strided store
                                                              (board: ViPlanner 8 X100 124 -> 114 ms) */
-                while (s < nfull) {
-                    size_t vl = __riscv_vsetvl_e64m4(nfull - s);
+                while (s < sfull) {
+                    size_t vl = __riscv_vsetvl_e64m4(sfull - s);
                     vuint64m4_t v = __riscv_vle64_v_u64m4((const uint64_t *)(row + (size_t)s * 8), vl);
                     __riscv_vsse64_v_u64m4((uint64_t *)(d0 + s * dstr), (ptrdiff_t)dstr, v, vl);
                     s += (int)vl;
@@ -288,14 +301,14 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
                 uint8_t *dp = (uint8_t *)(d0 + (size_t)s * dstr);
                 const int w8 = TK / 8;                    /* 64-bit words per slab chunk: 2 (A100) or 1 (X100) */
                 if (w8 == 2) {
-                    for (; s + 2 <= nfull; s += 2, sp += 4, dp += 2 * dstr) {
+                    for (; s + 2 <= sfull; s += 2, sp += 4, dp += 2 * dstr) {
                         const uint64_t a = sp[0], b = sp[1], c2 = sp[2], d2 = sp[3];
                         ((uint64_t *)dp)[0] = a; ((uint64_t *)dp)[1] = b;
                         ((uint64_t *)(dp + dstr))[0] = c2; ((uint64_t *)(dp + dstr))[1] = d2;
                     }
-                    for (; s < nfull; s++, sp += 2, dp += dstr) { ((uint64_t *)dp)[0] = sp[0]; ((uint64_t *)dp)[1] = sp[1]; }
+                    for (; s < sfull; s++, sp += 2, dp += dstr) { ((uint64_t *)dp)[0] = sp[0]; ((uint64_t *)dp)[1] = sp[1]; }
                 } else {
-                    for (; s < nfull; s++, sp++, dp += dstr) *(uint64_t *)dp = *sp;
+                    for (; s < sfull; s++, sp++, dp += dstr) *(uint64_t *)dp = *sp;
                 }
             }
             for (; s < ks; s++) {                         /* tail slab: zero padding past K */
@@ -304,8 +317,13 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
                 for (int kk = 0; kk < TK; kk++) d[kk] = k0 + kk < K ? row[k0 + kk] : 0;
             }
         }
-        build_pats(c, mt);
     }
+}
+/* the classic pack: every slab, and the m-block's row-scale patterns */
+static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
+{
+    pack_a_mb_k(c, mb, 0, c->ks, dst);
+    for (int i = 0; i < MBT; i++) build_pats(c, (int)mb * MBT + i);
 }
 
 /* row-scale patterns of m-tile mt (pack_a_mb; alone when the activations arrive packed) */
@@ -437,8 +455,6 @@ static inline void prefetch_block(gemm_ctx *c, int mt0, int nt0)
     }
 }
 
-#ifndef K3_NO_IME
-
 /* Epilogue of one 2x4 block: the 8 int32 tiles go to an L1 buffer [i][j][TM*TN] (8 stores), the
  * dequantisation runs over the whole block with long vectors (e64 m8), and the fp32 tile rows are
  * copied to the row-major outputs with scalar 64-bit moves: one vector->scalar turnaround per block
@@ -554,6 +570,7 @@ static inline void block_epilogue(gemm_ctx *c, int32_t *cb, int mt0, int nt0, fl
         for (int j = 0; j < NBT; j++) store_tile(c, yb + (i * NBT + j) * tsz, mt0 + i, nt0 + j);
 }
 
+#ifndef K3_NO_IME
 /* --gload: one slab's two A tiles with one e8 m2 load and its four B tiles with one e8 m4 load (2 load instructions
  * per 8 vmadots instead of 6; bench3 L1: A100 245 -> 325 MAC/ns, X100 147 -> 150), then vtype back to m1 for the
  * vmadots. Same operands, same order of accumulation: byte-identical. */
@@ -764,12 +781,242 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
 }
 #endif
 
+
+/* ======================================================================== BLIS-style blocked int8 GEMM (--blis) */
+/* The BLIS loop nest (runtime/mb_hwdesc.h) on the IME micro-kernel above: MR x NR = (MBT TM) x (NBT TN), KR = TK.
+ * B~: the weights, packed once at load as full-K B micro-panels ([n-block][k-slab][NBT tiles]); the KC chunk of a
+ * micro-panel is contiguous. A~: an MC x KC block of the activations, packed per (jc, pc, ic) by the team that shares
+ * one L2 into that L2, read by every core of the team (activations already in the GEMM layout, lay 2, are used in
+ * place). Block sizes come from the hardware row of the executing cluster with sysfs cache sizes, for the team's
+ * cores: KC from L1, MC from the team's L2 share, NC from L2 (no L3) when K is split. Teams: the pool's cores grouped
+ * by L2 domain (sysfs shared_cpu_list); teams split ic or jc (whichever operand is smaller is read by both), the
+ * cores of a team split jr (then ir). A split K keeps each micro-tile's int32 partial sums in a team buffer between
+ * KC chunks; the epilogue runs on the last chunk. Integer sums do not depend on the blocking, the epilogue is the
+ * same: byte-identical to the classic path and the reference. One unit per worker with spin barriers inside:
+ * static-split pools only (--pool 1, the multi-model teams); the dynamic pool keeps the classic path. */
+#ifdef MODELBLASTER_PLATFORM_LINUX
+#define MB_HWDESC_SYSFS
+#endif
+#include "mb_hwdesc.h"
+#include "mb_blis.h"
+int k3_blis = 0;              /* --blis 0/1 (-1 auto) */
+int k3_blis_dbg = 0;          /* --blis-dbg: one line per GEMM call with the derived blocks (first 64 calls) */
+double k3_blis_f[3] = {MB_BLIS_F1, MB_BLIS_F2, MB_BLIS_FC};   /* --blis-f F1,F2,FC */
+int k3_blis_grid[1] = {0};    /* --blis-pj N: cores per A~ group (0: derived) */
+static __thread mb_hwdesc g_hwd;
+static __thread int g_hwd_ok, g_hwd_dom;
+static const mb_hwdesc *hwd_get(int *dom)
+{
+    if (!g_hwd_ok) {
+        const char *f = getenv("MB_HWDESC");
+        const mb_hwdesc *r = f ? mb_hw_row(f) : NULL;
+        g_hwd = *(r ? r : &mb_hw_table[TM == 8 ? MB_HW_K3_A100 : MB_HW_K3_X100]);
+        g_hwd.mr = MBT * TM; g_hwd.nr = NBT * TN; g_hwd.kr = TK;   /* the micro-kernel of this cluster */
+        g_hwd_dom = -1;
+#ifdef MB_HWDESC_SYSFS
+        const int cpu = sched_getcpu();
+        if (cpu >= 0 && !getenv("MB_HWDESC_NOSYSFS") && mb_hwdesc_probe(cpu, &g_hwd, &g_hwd_dom) && !r)
+            for (int i = 0; i < MB_HW_N; i++)       /* name the row whose caches match (e.g. the K1 X60) */
+                if (mb_hw_table[i].vlen_bits == (int)g_vlenb * 8 && mb_hw_table[i].l1d == g_hwd.l1d &&
+                    mb_hw_table[i].l2 == g_hwd.l2) g_hwd.name = mb_hw_table[i].name;
+#endif
+        g_hwd_ok = 1;
+    }
+    *dom = g_hwd_dom;
+    return &g_hwd;
+}
+
+#ifdef K3_NO_IME
+/* functional stand-in of the IME micro-kernel (Spike and other cores without IME): vmadot tile semantics on the same
+ * packed operands, C[i][j] (TM x TN row-major) += A_i (TM x TK) . B_j (TN x TK)^T; exact int32 */
+static void bl_ukr(const int8_t *ap, const int8_t *bp, int ns, int32_t *acc, int first)
+{
+    const int tt = TM * TK, tsz = TM * TN;
+    if (first) memset(acc, 0, sizeof(int32_t) * MBT * NBT * tsz);
+    for (int s = 0; s < ns; s++, ap += MBT * tt, bp += NBT * tt)
+        for (int i = 0; i < MBT; i++)
+            for (int j = 0; j < NBT; j++) {
+                int32_t *c = acc + (i * NBT + j) * tsz;
+                const int8_t *a = ap + i * tt, *b = bp + j * tt;
+                for (int r = 0; r < TM; r++)
+                    for (int q = 0; q < TN; q++) {
+                        int32_t v = 0;
+                        for (int k = 0; k < TK; k++) v += (int32_t)a[r * TK + k] * b[q * TK + k];
+                        c[r * TN + q] += v;
+                    }
+            }
+}
+#else
+#define bl_ukr gemm_kchunk
+#endif
+
+#define BL_MAXW 16
+#define BL_MAXT 8
+typedef struct { int8_t *a; size_t an; int32_t *cw; size_t cn; } bl_buf;
+typedef struct {
+    gemm_ctx *c;
+    int nw;
+    mb_bar gbar;
+    mb_bar tbar[BL_MAXW];     /* per group (indexed by its first unit) */
+    int dom[BL_MAXW];
+    bl_buf *bufs;             /* [BL_MAXW], owned by the calling thread (grow-only) */
+} bl_ctx;
+static __thread bl_buf g_blbufs[BL_MAXW];
+
+static void *bl_grow(void **p, size_t *n, size_t need)
+{
+    if (*n < need) {
+        free(*p);
+        *n = (need + 4095) & ~(size_t)4095;
+        *p = aligned_alloc(64, *n);
+    }
+    return *p;
+}
+
+static void bl_worker(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    init_tiles();
+    (void)u1; (void)wid;
+    bl_ctx *b = vc;
+    gemm_ctx *c = b->c;
+    gemm_w *w = c->w;
+    const int u = (int)u0, nw = b->nw, tt = TM * TK, tsz = TM * TN, n8 = MBT * NBT * tsz;
+    const int ks = c->ks, MB = c->mblk, NB = w->nblk;
+    int dom;
+    const mb_hwdesc *h = hwd_get(&dom);
+    b->dom[u] = dom;
+    {   /* row-scale patterns of every m-tile, split over all workers, before anything reads them */
+        int t0, t1;
+        mb_split(MB * MBT, nw, u, &t0, &t1);
+        for (int t = t0; t < t1; t++) build_pats(c, t);
+    }
+    int gs = 0;
+    mb_bar_wait(&b->gbar, nw, &gs);
+    /* teams: workers of one L2 domain, numbered in order of first appearance; rank = order within the team */
+    int tid[BL_MAXW], tsize[BL_MAXT] = {0}, nt = 0, me_t = 0, me_r = 0;
+    for (int i = 0; i < nw; i++) {
+        int t = -1;
+        for (int j = 0; j < i && t < 0; j++) if (b->dom[j] == b->dom[i]) t = tid[j];
+        if (t < 0) t = nt < BL_MAXT ? nt++ : BL_MAXT - 1;
+        tid[i] = t;
+        if (i == u) { me_t = t; me_r = tsize[t]; }
+        tsize[t]++;
+    }
+    const int P = tsize[me_t];
+    /* the team's part: ic or jc split over the teams in proportion to their sizes */
+    int m0 = 0, m1 = MB, n0 = 0, n1 = NB;
+    if (nt > 1) {
+        if (mb_team_split_n(c->M, w->N, w->K, 1, 1)) mb_split_w(NB, tsize, nt, me_t, &n0, &n1);
+        else mb_split_w(MB, tsize, nt, me_t, &m0, &m1);
+    }
+    const int MR = MBT * TM, NR = NBT * TN;
+    /* the team's cores over jr x ic (BLIS's 2D split): pj cores share one A~ and split the B micro-panels (jr), pi
+     * groups of them take disjoint m ranges (ic), each with its own A~ in its L2 share. Sharing A~ saves the B~
+     * traffic of the other groups, so the team shares (pj as large as the jr loop allows) unless the team's B~ fits
+     * in its L2 share and is read from there by every group anyway: then each core is its own group (no barriers). */
+    int pj, pi;
+    {
+        const int sh = h->l2_share > 0 ? h->l2_share : 1;
+        const double l2t = (double)h->l2 * (P < sh ? P : sh) / sh;
+        if ((double)(n1 - n0) * NR * w->Kp <= k3_blis_f[1] * l2t && m1 - m0 >= 2 * P) { pj = 1; pi = P; }
+        else mb_team_grid(P, n1 - n0, &pj, &pi);
+        if (k3_blis_grid[0] > 0 && P % k3_blis_grid[0] == 0) { pj = k3_blis_grid[0]; pi = P / pj; }   /* --blis-pj */
+    }
+    const int me_g = me_r / pj, me_q = me_r % pj;      /* group, rank in the group */
+    {
+        int g0, g1;
+        mb_split(m1 - m0, pi, me_g, &g0, &g1);
+        m1 = m0 + g1; m0 = m0 + g0;
+    }
+    const mb_blis_blocks bk = mb_blis_derive_f(h, (m1 - m0) * MR, (n1 - n0) * NR, w->Kp, pj, k3_blis_f[0], k3_blis_f[1],
+                                               k3_blis_f[2]);
+    const int kcs = bk.kc / TK, mcb = bk.mc / MR, ncb = bk.nc / NR;
+    if (k3_blis_dbg && u == 0) {
+        static _Atomic int nprint;
+        if (atomic_fetch_add(&nprint, 1) < 64)
+            fprintf(stderr, "BLIS %s l1=%d l2=%d/%d src=%s M=%d N=%d K=%d teams=%d P=%d pj=%d pi=%d part m[%d,%d) "
+                            "n[%d,%d) KC=%d MC=%d NC=%d npc=%d nic=%d njc=%d lay=%d\n", h->name, h->l1d, h->l2, h->l2_share,
+                    h->src, c->M, w->N, w->K, nt, P, pj, pi, m0, m1, n0, n1, bk.kc, bk.mc, bk.nc, bk.npc, bk.nic, bk.njc,
+                    c->op->lay);
+    }
+    const int prepacked = c->op->lay == 2;
+    const size_t mbb = (size_t)ks * MBT * tt;
+    int lead = 0;                                      /* the group's id: its first worker's unit */
+    for (int i = 0, r = 0; i < nw; i++) if (tid[i] == me_t && r++ == me_g * pj) { lead = i; break; }
+    bl_buf *tb = &b->bufs[lead];
+    mb_bar *bar = &b->tbar[lead];
+    int ts = 0;
+    if (me_q == 0) {                          /* the group leader sizes the group's buffers */
+        if (!prepacked) bl_grow((void **)&tb->a, &tb->an, (size_t)mcb * kcs * MBT * tt);
+        if (bk.npc > 1) bl_grow((void **)&tb->cw, &tb->cn, sizeof(int32_t) * (size_t)(m1 - m0) * ncb * n8);
+    }
+    mb_bar_wait(bar, pj, &ts);
+    float *ybuf = scratch(0, sizeof(float) * (MBT * NBT + 1) * TM * TN);
+    int32_t *cbuf = scratch(3, sizeof(int32_t) * n8);
+    for (int jc = n0; jc < n1; jc += ncb) {
+        const int jc1 = jc + ncb < n1 ? jc + ncb : n1;
+        for (int s0 = 0; s0 < ks; s0 += kcs) {
+            const int ns = s0 + kcs < ks ? kcs : ks - s0, first = s0 == 0, last = s0 + ns >= ks;
+            for (int ic = m0; ic < m1; ic += mcb) {
+                const int ic1 = ic + mcb < m1 ? ic + mcb : m1;
+                const int8_t *abase;
+                size_t astr;
+                if (prepacked) {
+                    abase = c->x + (size_t)ic * mbb + (size_t)s0 * MBT * tt;
+                    astr = mbb;
+                } else {                      /* the team packs A~ (MC x KC) together, then all of it reads it */
+                    int p0, p1;
+                    astr = (size_t)ns * MBT * tt;
+                    mb_split(ic1 - ic, pj, me_q, &p0, &p1);
+                    for (int mb = ic + p0; mb < ic + p1; mb++) pack_a_mb_k(c, mb, s0, ns, tb->a + (size_t)(mb - ic) * astr);
+                    abase = tb->a;
+                    mb_bar_wait(bar, pj, &ts);
+                }
+                int qj, qi, j0, j1, i0, i1;          /* the group over jr (ir when the NC chunk is short) */
+                mb_team_grid(pj, jc1 - jc, &qj, &qi);
+                mb_split(jc1 - jc, qj, me_q % qj, &j0, &j1);
+                mb_split(ic1 - ic, qi, me_q / qj, &i0, &i1);
+                for (int nb = jc + j0; nb < jc + j1; nb++) {
+                    const int8_t *bp = w->bp + ((size_t)nb * ks + s0) * NBT * tt;   /* B micro-panel: L1 over ir */
+                    for (int mb = ic + i0; mb < ic + i1; mb++) {
+                        const int8_t *ap = abase + (size_t)(mb - ic) * astr;
+                        if (first && last) {
+                            bl_ukr(ap, bp, ns, cbuf, 1);
+                            block_epilogue(c, cbuf, mb * MBT, nb * NBT, ybuf);
+                        } else {
+                            int32_t *acc = tb->cw + ((size_t)(mb - m0) * ncb + (nb - jc)) * n8;
+                            bl_ukr(ap, bp, ns, acc, first);
+                            if (last) block_epilogue(c, acc, mb * MBT, nb * NBT, ybuf);
+                        }
+                    }
+                }
+                if (!prepacked) mb_bar_wait(bar, pj, &ts);  /* A~ is overwritten by the next pack */
+            }
+        }
+    }
+}
+
+int k3_pool_is_static(void);
+static int bl_run(gemm_ctx *c)
+{
+    const int nw = k3_pool_size();
+    if (nw > BL_MAXW || (nw > 1 && !k3_pool_is_static())) return 0;
+    bl_ctx b;
+    memset(&b, 0, sizeof b);
+    b.c = c;
+    b.nw = nw;
+    b.bufs = g_blbufs;
+    if (nw == 1) bl_worker(&b, 0, 1, 0);
+    else k3_parallel(nw, 1, bl_worker, &b);
+    return 1;
+}
+
 static void gemm_run(k3_graph *g, k3_op *op)
 {
     init_tiles();
 #ifdef K3_NO_IME
-    k3_ref_run(g, op);
-#else
+    if (k3_blis <= 0) { k3_ref_run(g, op); return; }
+#endif
     gemm_w *w = op->prep.wpack;
     gemm_ctx c = {0};
     c.g = g;
@@ -810,6 +1057,8 @@ static void gemm_run(k3_graph *g, k3_op *op)
             c.e16 = &e16;
         }
     }
+    if (k3_blis > 0 && bl_run(&c)) return;
+#ifndef K3_NO_IME
     const int nw = k3_pool_size();
     const size_t mbb = (size_t)c.ks * MBT * TM * TK;
     /* auto: m-chunk order when there are m-blocks for every worker; on the X100 only while one n-block of

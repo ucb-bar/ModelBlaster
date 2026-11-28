@@ -158,6 +158,9 @@ int k3_pool_start(const int *cpus, int n)
  * dispatch's harts) splits its kernels over that team instead of the classic pools */
 __thread void *k3_cur_team;
 int k3_pool_size(void) { return k3_cur_team ? k3mm_team_size(k3_cur_team) : tp->nw; }
+/* every unit of a k3_parallel(n == pool size, grain 1) call runs on its own worker, concurrently (static split or a
+ * multi-model team): kernels may then synchronise inside the call (the BLIS GEMM's team barriers) */
+int k3_pool_is_static(void) { return k3_cur_team ? 1 : tp->mode == 1 || tp->nw == 1; }
 
 void k3_parallel(int64_t n, int64_t grain, k3_range_fn fn, void *ctx)
 {
@@ -665,6 +668,11 @@ static void setup_flags(int argc, char **argv)
       k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "48")); }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
+    { extern int k3_blis, k3_blis_dbg; extern double k3_blis_f[3];
+      k3_blis = atoi(argval(argc, argv, "--blis", "0")); k3_blis_dbg = argflag(argc, argv, "--blis-dbg");
+      const char *bf = argval(argc, argv, "--blis-f", NULL);
+      if (bf) sscanf(bf, "%lf,%lf,%lf", &k3_blis_f[0], &k3_blis_f[1], &k3_blis_f[2]);
+      extern int k3_blis_grid[1]; k3_blis_grid[0] = atoi(argval(argc, argv, "--blis-pj", "0")); }
     k3_layout_mode = atoi(argval(argc, argv, "--layout", "0"));   /* opt-in: in-model gain within noise (k3_kernopt3) */
     { extern int k3_vpack, k3_gload; k3_vpack = atoi(argval(argc, argv, "--vpack", "-1"));
       k3_gload = atoi(argval(argc, argv, "--gload", "-1")); }
