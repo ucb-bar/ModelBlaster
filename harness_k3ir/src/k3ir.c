@@ -680,6 +680,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_i2cs_zip; k3_i2cs_zip = atoi(argval(argc, argv, "--i2cs-zip", "1")); }
 #endif
 #ifndef K3_NO_IME
+    { extern int k3_smvec2; k3_smvec2 = atoi(argval(argc, argv, "--smvec2", "-1")); }
     { extern int k3_smvec; k3_smvec = atoi(argval(argc, argv, "--smvec", "0")); }
 #endif
     { extern int k3_relufuse; k3_relufuse = atoi(argval(argc, argv, "--relufuse", "1")); }
