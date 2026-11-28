@@ -38,7 +38,8 @@ typedef struct mb_hwdesc {
 
 /* Fractions of the BLIS heuristic (Low et al., "Analytical modeling is enough for high-performance BLIS", TOMS 2016,
  * simplified): one B micro-panel takes half of L1 (the other half: A micro-panel stream, C tile, epilogue buffers);
- * A~ takes half of the L2 share; a split K's int32 partial sums at most a quarter. */
+ * A~ takes half of the L2 share. FC > 0 caps NC so a split K's int32 partial sums fit FC of the L2 share (off: a
+ * measured loss on the K1 and the A100, from the A~ re-pack per extra jc chunk). */
 #ifndef MB_BLIS_F1
 #define MB_BLIS_F1 0.5
 #endif
@@ -46,7 +47,7 @@ typedef struct mb_hwdesc {
 #define MB_BLIS_F2 0.5
 #endif
 #ifndef MB_BLIS_FC
-#define MB_BLIS_FC 0.25
+#define MB_BLIS_FC 0.0
 #endif
 
 /* Rows. Cache numbers: K3 and K1 from sysfs on the boards (k3_hwchar, k1_overheads); Chipyard from the configs the
@@ -167,7 +168,8 @@ static inline mb_blis_blocks mb_blis_derive_f(const mb_hwdesc *h, int Mt, int Nt
     /* NC: N without an L3 (B~ streams; each B micro-panel is reused MC / MR times from L1), else the L3's B~ panel;
      * with a split K the int32 partial sums (Mt x NC) are capped at FC of the L2 share */
     int nc_cap = h->l3 ? (int)(0.5 * h->l3 / ((double)b.kc * h->b_elem)) : Nt;
-    if (b.npc > 1) {
+    if (b.npc > 1 && fc > 0) {   /* off by default: as BLIS, C (here the int32 partial sums) lives in memory; its
+                                    traffic per KC chunk, 2 x 4 B per KC MACs, is small next to A~ re-packs per jc */
         const int c2 = (int)(fc * l2t / ((double)mb_round_up(Mt, h->mr) * h->c_elem));
         if (c2 < nc_cap) nc_cap = c2;
     }
