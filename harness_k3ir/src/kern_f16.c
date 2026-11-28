@@ -1725,6 +1725,7 @@ static void dq_run(k3_graph *g, k3_op *op)
 }
 
 /* ---- strided_copy of binary16 rows */
+int k3_tseg = -1;
 static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
 {
     (void)wid;
@@ -1734,15 +1735,85 @@ static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
     const int64_t off = P(0), *d = op->ip + 1, *s = op->ip + 7;
     const h16 *in = IN(0);
     h16 *out = OUT(0);
+    /* a transpose (rows of d5 elements gathered at stride s5, consecutive rows one element apart: s4 == 1):
+     * blocks of 8 rows leave with one strided segment load (8 fields = the 8 rows, 16 B contiguous per source row)
+     * per 16 source rows and 8 unit-stride stores, instead of 2-byte gathers per element (board: DA-V2 X100
+     * interpolation transposes ~46 cycles per element). Same bytes moved: byte-identical. --tseg 0/1 (-1 auto: X100) */
+    const int seg = (k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
+                    s[5] * 2 * 16 <= (1 << 20);        /* 16 source rows of a load within 1 MiB (else page-walk bound) */
     for (int64_t r = r0; r < r1; r++) {
         int64_t t = r, b = off;
         for (int k = 4; k >= 0; k--) { b += (t % d[k]) * s[k]; t /= d[k]; }
         h16 *o = out + (size_t)r * d[5];
+        if (seg && r % d[4] % 8 == 0 && r + 8 <= r1 && r % d[4] + 8 <= d[4]) {
+            const uint16_t *src = (const uint16_t *)in + b;
+            const ptrdiff_t st = (ptrdiff_t)s[5] * 2;
+            for (int64_t i = 0; i < d[5];) {
+                size_t vl = __riscv_vsetvl_e16m1(d[5] - i);
+                vuint16m1x8_t v = __riscv_vlsseg8e16_v_u16m1x8(src + i * s[5], st, vl);
+                uint16_t *dd = (uint16_t *)o + i;
+                __riscv_vse16_v_u16m1(dd + 0 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 0), vl);
+                __riscv_vse16_v_u16m1(dd + 1 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 1), vl);
+                __riscv_vse16_v_u16m1(dd + 2 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 2), vl);
+                __riscv_vse16_v_u16m1(dd + 3 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 3), vl);
+                __riscv_vse16_v_u16m1(dd + 4 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 4), vl);
+                __riscv_vse16_v_u16m1(dd + 5 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 5), vl);
+                __riscv_vse16_v_u16m1(dd + 6 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 6), vl);
+                __riscv_vse16_v_u16m1(dd + 7 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 7), vl);
+                i += (int64_t)vl;
+            }
+            r += 7;
+            continue;
+        }
         if (s[5] == 1) memcpy(o, in + b, (size_t)d[5] * 2);
         else {
             const uint16_t *src = (const uint16_t *)in + b;
             uint16_t *dst = (uint16_t *)o;
             for (int64_t i = 0; i < d[5]; i++) dst[i] = src[i * s[5]];
+        }
+    }
+}
+
+/* the same transpose with few, long output rows (d0..d4 < 8 x workers): units are (8-row block, 1024-column chunk) */
+static void hscopy_trc_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t off = P(0), *d = op->ip + 1, *s = op->ip + 7;
+    const h16 *in = IN(0);
+    h16 *out = OUT(0);
+    const int64_t nrb = (d[0] * d[1] * d[2] * d[3] * d[4] + 7) / 8, ncc = (d[5] + 1023) / 1024;
+    (void)nrb;
+    for (int64_t u = u0; u < u1; u++) {
+        const int64_t rb = u / ncc, c0 = (u % ncc) * 1024, c1 = c0 + 1024 < d[5] ? c0 + 1024 : d[5];
+        const int64_t rtot = d[0] * d[1] * d[2] * d[3] * d[4];
+        for (int64_t r = rb * 8; r < rb * 8 + 8 && r < rtot; r++) {
+            int64_t t = r, b = off;
+            for (int k = 4; k >= 0; k--) { b += (t % d[k]) * s[k]; t /= d[k]; }
+            h16 *o = out + (size_t)r * d[5];
+            if (r % d[4] % 8 == 0 && r + 8 <= rtot && r % d[4] + 8 <= d[4]) {
+                const uint16_t *src = (const uint16_t *)in + b;
+                const ptrdiff_t st = (ptrdiff_t)s[5] * 2;
+                for (int64_t i = c0; i < c1;) {
+                    size_t vl = __riscv_vsetvl_e16m1(c1 - i);
+                    vuint16m1x8_t v = __riscv_vlsseg8e16_v_u16m1x8(src + i * s[5], st, vl);
+                    uint16_t *dd = (uint16_t *)o + i;
+                    __riscv_vse16_v_u16m1(dd + 0 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 0), vl);
+                    __riscv_vse16_v_u16m1(dd + 1 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 1), vl);
+                    __riscv_vse16_v_u16m1(dd + 2 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 2), vl);
+                    __riscv_vse16_v_u16m1(dd + 3 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 3), vl);
+                    __riscv_vse16_v_u16m1(dd + 4 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 4), vl);
+                    __riscv_vse16_v_u16m1(dd + 5 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 5), vl);
+                    __riscv_vse16_v_u16m1(dd + 6 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 6), vl);
+                    __riscv_vse16_v_u16m1(dd + 7 * d[5], __riscv_vget_v_u16m1x8_u16m1(v, 7), vl);
+                    i += (int64_t)vl;
+                }
+                break;                                  /* the block's 8 rows are done for this chunk */
+            }
+            const uint16_t *src = (const uint16_t *)in + b;
+            for (int64_t i = c0; i < c1; i++) ((uint16_t *)o)[i] = src[i * s[5]];
         }
     }
 }
@@ -2032,8 +2103,14 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         break;
     }
     case K_STRIDED_COPY: {
-        const int64_t *d = op->ip + 1;
-        par(d[0] * d[1] * d[2] * d[3] * d[4], d[0] * d[1] * d[2] * d[3] * d[4] * d[5], hscopy_range, &c);
+        const int64_t *d = op->ip + 1, *s = op->ip + 7, rows = d[0] * d[1] * d[2] * d[3] * d[4];
+        if ((k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
+            s[5] * 2 * 16 <= (1 << 20) && rows < 8 * 4 * k3_pool_size() && d[5] >= 4096) {
+            const int64_t nu = (rows + 7) / 8 * ((d[5] + 1023) / 1024);
+            par(nu, rows * d[5], hscopy_trc_range, &c);
+            break;
+        }
+        par(rows, rows * d[5], hscopy_range, &c);
         break;
     }
     case K_QUANTIZE_ROWS_S8:

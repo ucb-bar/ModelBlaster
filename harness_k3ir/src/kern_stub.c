@@ -37,6 +37,7 @@ int k3_vpstore = -1;
 int k3_tcm_minmb = 16;
 int k3_mr3 = 0;
 int k3_i2px_tcm = 1;
+int k3_tseg = -1;
 int k3_gemm_order, k3_mc_kb;
 int k3_apf;
 int k3_fstore16;
