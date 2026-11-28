@@ -86,6 +86,11 @@ extern __thread void *k3_cur_team;
 int k3mm_team_size(void *team);
 void k3mm_team_parallel(void *team, int64_t n, int64_t grain, k3_range_fn fn, void *ctx);
 int k3mm_main(int argc, char **argv);
+/* --pack-prof (k3_pack): GEMM pack phase timers in kern_opt.c, printed with the --prof block */
+extern int k3_pack_prof;
+int k3x_prof_live(void);
+void k3_pack_print(const k3_graph *g, const char *tag, int iters);
+void k3_pack_probe(k3_graph *g, k3_op *op, int iters);
 /* k3ir.c exports used by k3mm.c */
 void k3x_load_graph(k3_graph *g, const char *plan, const char *wb, const char *cb);
 void k3x_prepare(k3_graph *g, const char *tag);

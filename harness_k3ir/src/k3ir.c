@@ -345,6 +345,7 @@ static void load_graph(k3_graph *g, const char *plan, const char *wb, const char
 }
 
 static int g_prof_on;
+int k3x_prof_live(void) { return g_prof_on; }
 /* placement over the two pools: --place-graphs vision=1,prefix=0,step=0 (whole graphs; tags vision /
  * prefix / step / graph) or --place-ops gemm (int8 GEMMs, conv, bmm and fused attention on pool 1, every
  * other op on pool 0) */
@@ -608,6 +609,7 @@ static void print_prof(k3_graph *g, const char *tag, int iters)
     for (int i = 0; i < g->n_ops; i++)
         printf("PROF_OP %s %d %s impl=%d f16=%d us=%.1f\n", tag, i, k3_kind_names[g->ops[i].kind], g->ops[i].impl,
                g->ops[i].f16, g->prof[i] / (double)iters / 1e3);
+    if (k3_pack_prof) k3_pack_print(g, tag, iters);
     printf("PROF_END %s\n", tag);
 }
 
@@ -659,6 +661,7 @@ static void setup_flags(int argc, char **argv)
     k3_check_on = g_check;
     { extern int k3_i2cq_enable; k3_i2cq_enable = atoi(argval(argc, argv, "--fuse-i2cq", "1")); }
     g_prof_on = argflag(argc, argv, "--prof");
+    k3_pack_prof = atoi(argval(argc, argv, "--pack-prof", "0"));   /* k3_pack: needs --prof (counts its iterations) */
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
     k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
     { extern int k3_gemm_order, k3_mc_kb; k3_gemm_order = atoi(argval(argc, argv, "--gemm-order", "-1"));
@@ -1082,6 +1085,8 @@ static int cmd_bench(int argc, char **argv)
     const int M = atoi(argv[2]), K = atoi(argv[3]), N = atoi(argv[4]);
     const int iters = atoi(argval(argc, argv, "--iters", "20"));
     const char *kind = argval(argc, argv, "--kind", "linear_dq_s8");
+    const int probe = !strcmp(kind, "packprobe");      /* k3_pack: pack vs K loop what-if on linear_dq_s8 */
+    if (probe) kind = "linear_dq_s8";
     k3_graph g = {0};
     g.n_tensors = 4;
     g.t = calloc(4, sizeof(k3_tensor));
@@ -1130,6 +1135,12 @@ static int cmd_bench(int argc, char **argv)
     }
     setup(argc, argv);
     op.impl = k3_backend == BK_REF ? 0 : f16 ? (k3_f16_prepare(&g, &op) ? 5 : 0) : k3_opt_prepare(&g, &op);
+    if (probe) {
+        if (op.impl == 1) k3_pack_probe(&g, &op, iters);
+        else printf("RESULT packprobe skipped impl=%d\n", op.impl);
+        k3_pool_stop();
+        return 0;
+    }
     uint64_t *t = calloc(iters, 8);
     for (int i = -2; i < iters; i++) {
         uint64_t t0 = k3_now_ns();
