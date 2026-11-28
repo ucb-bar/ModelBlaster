@@ -803,6 +803,7 @@ int k3_blis = 0;              /* --blis 0/1 (-1 auto) */
 int k3_blis_dbg = 0;          /* --blis-dbg: one line per GEMM call with the derived blocks (first 64 calls) */
 double k3_blis_f[3] = {MB_BLIS_F1, MB_BLIS_F2, MB_BLIS_FC};   /* --blis-f F1,F2,FC */
 int k3_blis_grid[1] = {0};    /* --blis-pj N: cores per A~ group (0: derived) */
+int k3_blis_pf = 1;           /* --blis-pf 0/1: prefetch the next micro-tile's int32 partial sums (split K) */
 static __thread mb_hwdesc g_hwd;
 static __thread int g_hwd_ok, g_hwd_dom;
 static const mb_hwdesc *hwd_get(int *dom)
@@ -983,8 +984,10 @@ static void bl_worker(void *vc, int64_t u0, int64_t u1, int wid)
                         if (first && last) {
                             bl_ukr(ap, bp, ns, cbuf, 1);
                             block_epilogue(c, cbuf, mb * MBT, nb * NBT, ybuf);
-                        } else {
-                            int32_t *acc = tb->cw + ((size_t)(mb - m0) * ncb + (nb - jc)) * n8;
+                        } else {        /* partial sums [nb][mb]: the ir loop walks them as one stream */
+                            int32_t *acc = tb->cw + ((size_t)(nb - jc) * (m1 - m0) + (mb - m0)) * n8;
+                            if (!first && k3_blis_pf && mb + 1 < ic + i1)
+                                for (int o = 0; o < n8; o += 16) __asm__ volatile("prefetch.r 0(%0)" ::"r"(acc + n8 + o));
                             bl_ukr(ap, bp, ns, acc, first);
                             if (last) block_epilogue(c, acc, mb * MBT, nb * NBT, ybuf);
                         }
