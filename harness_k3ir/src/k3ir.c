@@ -676,6 +676,10 @@ static void setup_flags(int argc, char **argv)
 #endif
     { extern int k3_tcm; k3_tcm = atoi(argval(argc, argv, "--tcm", "3")); }
 #ifndef K3_NO_IME
+#ifndef K3_NO_IME
+    { extern int k3_i2cs_zip; k3_i2cs_zip = atoi(argval(argc, argv, "--i2cs-zip", "1")); }
+#endif
+    { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
     { extern int k3_tseg; k3_tseg = atoi(argval(argc, argv, "--tseg", "-1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
     { extern int k3_mr3; k3_mr3 = atoi(argval(argc, argv, "--mr3", "0")); }

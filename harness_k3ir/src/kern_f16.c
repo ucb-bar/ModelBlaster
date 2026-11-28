@@ -1308,6 +1308,9 @@ static int i2px_ok(k3_graph *g, k3_op *op, k3_op *q)
     /* phase 1 visits every input pixel once: worth it when a pixel feeds >= 4 rows on average (KH KW >= 4 SH SW;
      * board: 1x1 / stride-2 3x3 convs 0.8-3x slower per pixel, stride-1 3x3 -23 %) */
     if (P(5) * P(6) < 4 * P(7) * P(8)) { op->i2px = -1; return 0; }
+    /* and the pixels are wide enough for the per-pixel pass (an RGB / depth stem's IC 1 / 3 would run one-element
+     * vectors and a reduction per pixel: the row gather of i2cq_range1 is cheaper) */
+    if (P(0) < 16) { op->i2px = -1; return 0; }
     const int64_t IC = P(0), KK = IC * P(5) * P(6);
     const float *ci = k3_ptr(g, q->in[1]);
     int ok = q->nin > 1 && ci != NULL;
@@ -1412,11 +1415,213 @@ static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
 }
 
 int k3_i2cq_grp = 0;      /* K3_I2CQ_GRP=1: 4-row groups for K >= 1024 (board: slower in-model, op 180 0.9 -> 2.9 ms) */
+/* ---- small-IC NCHW stem (an RGB / depth image's first conv: IC <= 4, stride 1 or 2): im2col + quantize vectorised
+ * across output pixels. Per output image row and chunk of V output pixels:
+ *   amax = max over ic of |c_ic| x (max over the window of |x|), by monotonicity of the fp32 multiply equal to the
+ *          reference's max over the row of |x c| (the SmoothQuant factor of a column depends on ic only: checked);
+ *   s = amax / 127 (1 when 0), inv = 1 / s as vectors (IEEE division, as the scalar path);
+ *   for every column k = (ic, kh, kw): (x c_k) inv in fp32 RNE for the V pixels, then one RMM switch for the chunk;
+ *   the int8 columns leave with strided stores (stride K) into row-major rows.
+ * Same operations per element as hqrows_range: byte-identical. Inputs are read through per-row stride phases (SW
+ * deinterleaved copies, zero margins) so every load is unit-stride. --i2cs 0/1 */
+int k3_i2cs = 1;
+int k3_i2cs_zip = 1;          /* --i2cs-zip 0/1 */
+#ifndef K3_NO_IME
+__asm__(".macro k3_vpack8 vd, vs1, vs2\n"
+        " .word (0x2b | (\\vd<<7) | (0<<12) | (\\vs1<<15) | (\\vs2<<20) | (0x33<<25))\n"
+        ".endm\n");
+#define ZIP8(d, a, b) __asm__ volatile("k3_vpack8 %0, %1, %2" : "=&vr"(d) : "vr"(a), "vr"(b))
+#endif
+static void him2col_range(void *vc, int64_t R0, int64_t R1, int wid);
+static int i2cs_shape_ok(const k3_op *op)
+{
+    return op->ip[13] == 0 && op->ip[0] >= 1 && op->ip[0] <= 4 && op->ip[7] >= 1 && op->ip[7] <= 2 && op->ip[8] >= 1 &&
+           op->ip[8] <= 2 && op->ip[11] == 1 && op->ip[12] == 1 && op->ip[5] * op->ip[6] <= 64 && op->ip[4] >= 16;
+}
+static int i2cs_ok(k3_graph *g, k3_op *op, k3_op *q)
+{
+    if (op->i2px) return op->i2px == 2;
+    const int64_t IC = P(0), T = P(5) * P(6);
+    const float *ci = k3_ptr(g, q->in[1]);
+    int ok = q->nin > 1 && ci && i2cs_shape_ok(op) && !q->lay;
+    for (int64_t ic = 0; ok && ic < IC; ic++)
+        for (int64_t t = 1; ok && t < T; t++) ok = memcmp(&ci[ic * T + t], &ci[ic * T], 4) == 0;
+    op->i2px = ok ? 2 : -1;
+    return ok;
+}
+typedef struct { k3_graph *g; k3_op *op, *q; } i2cs_ctx;
+static void i2cs_range(void *vc, int64_t oh0, int64_t oh1, int wid)
+{
+    (void)wid;
+    i2cs_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op, *q = c->q;
+    const int64_t IC = P(0), IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
+                  PH = P(9), PW = P(10), T = KH * KW, K = IC * T;
+    const h16 *x = IN(0);
+    const float *ci = k3_ptr(g, q->in[1]);
+    int8_t *out = k3_ptr(g, q->out[0]);
+    float *rs = k3_ptr(g, q->out[1]);
+    h16 *y = k3_check_on ? OUT(0) : NULL;
+    const int64_t V = (int64_t)__riscv_vsetvlmax_e32m4();
+    /* phases: for (ic, kh) and phase f < SW, element j = x[ic][ih][j SW + f - PW] (0 outside), j < OW + KW */
+    const int64_t PL = OW + KW + 2;
+    float *ph = scratch(5, sizeof(float) * (size_t)(IC * KH * SW * PL));
+    float *buf = scratch(7, sizeof(float) * (size_t)(K * V));
+    int8_t *qb = (int8_t *)scratch(4, (size_t)(K * V) + 64);
+    float *va = scratch(6, sizeof(float) * (size_t)(3 * V));
+    float *vam = va, *vs = va + V, *vinv = va + 2 * V;
+    for (int64_t oh = oh0; oh < oh1; oh++) {
+        /* vector-built phases (the input is vector-written: scalar reads of it are slow on the A100): the row is
+         * copied into a zero-padded half buffer, then split into SW phases (u32 pairs -> narrowing shifts) and widened */
+        const int64_t PADN = PL * SW + 8;
+        uint16_t *pad = (uint16_t *)scratch(3, sizeof(uint16_t) * (size_t)PADN + 64);
+        for (int64_t ic = 0; ic < IC; ic++)
+            for (int64_t kh = 0; kh < KH; kh++) {
+                const int64_t ih = oh * SH - PH + kh;
+                for (int64_t j = 0; j < PADN;) {
+                    size_t vl = __riscv_vsetvl_e16m8(PADN - j);
+                    __riscv_vse16_v_u16m8(pad + j, __riscv_vmv_v_x_u16m8(0, vl), vl);
+                    j += (int64_t)vl;
+                }
+                if (ih >= 0 && ih < IH) {
+                    const int64_t n = IW < PADN - PW ? IW : PADN - PW;
+                    const uint16_t *xr = (const uint16_t *)x + (ic * IH + ih) * IW;
+                    for (int64_t j = 0; j < n;) {
+                        size_t vl = __riscv_vsetvl_e16m8(n - j);
+                        __riscv_vse16_v_u16m8(pad + PW + j, __riscv_vle16_v_u16m8(xr + j, vl), vl);
+                        j += (int64_t)vl;
+                    }
+                }
+                float *d0 = ph + ((ic * KH + kh) * SW + 0) * PL;
+                if (SW == 1) {
+                    for (int64_t j = 0; j < PL;) {
+                        size_t vl = __riscv_vsetvl_e32m4(PL - j);
+                        __riscv_vse32_v_f32m4(d0 + j, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2((const h16 *)pad + j, vl), vl), vl);
+                        j += (int64_t)vl;
+                    }
+                } else {
+                    float *d1 = d0 + PL;
+                    const uint32_t *p32 = (const uint32_t *)pad;     /* pair j = (pad[2j], pad[2j + 1]) */
+                    for (int64_t j = 0; j < PL;) {
+                        size_t vl = __riscv_vsetvl_e32m4(PL - j);
+                        vuint32m4_t w = __riscv_vle32_v_u32m4(p32 + j, vl);
+                        vfloat16m2_t e = __riscv_vreinterpret_v_u16m2_f16m2(__riscv_vnsrl_wx_u16m2(w, 0, vl));
+                        vfloat16m2_t o = __riscv_vreinterpret_v_u16m2_f16m2(__riscv_vnsrl_wx_u16m2(w, 16, vl));
+                        __riscv_vse32_v_f32m4(d0 + j, __riscv_vfwcvt_f_f_v_f32m4(e, vl), vl);
+                        __riscv_vse32_v_f32m4(d1 + j, __riscv_vfwcvt_f_f_v_f32m4(o, vl), vl);
+                        j += (int64_t)vl;
+                    }
+                }
+            }
+        for (int64_t ow0 = 0; ow0 < OW; ow0 += V) {
+            const size_t vl = __riscv_vsetvl_e32m4(OW - ow0 < V ? OW - ow0 : V);
+            /* amax */
+            vfloat32m4_t am = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            for (int64_t ic = 0; ic < IC; ic++) {
+                vfloat32m4_t mx = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                for (int64_t kh = 0; kh < KH; kh++)
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        /* iw = (ow0 + o) SW + kw - PW = (ow0 + o + kw / SW) SW + kw % SW - PW: phase kw % SW */
+                        const float *src = ph + ((ic * KH + kh) * SW + kw % SW) * PL + ow0 + kw / SW;
+                        mx = __riscv_vfmax_vv_f32m4(mx, __riscv_vfabs_v_f32m4(__riscv_vle32_v_f32m4(src, vl), vl), vl);
+                    }
+                const float cab = fabsf(ci[ic * T]);
+                am = __riscv_vfmax_vv_f32m4(am, __riscv_vfmul_vf_f32m4(mx, cab, vl), vl);
+            }
+            vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(am, 0.0f, vl);
+            vfloat32m4_t sv = __riscv_vfmerge_vfm_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), 0.0f, pos, vl);
+            sv = __riscv_vmerge_vvm_f32m4(sv, __riscv_vfdiv_vf_f32m4(am, 127.0f, vl), pos, vl);
+            const vfloat32m4_t iv = __riscv_vfrdiv_vf_f32m4(sv, 1.0f, vl);
+            __riscv_vse32_v_f32m4(rs + oh * OW + ow0, sv, vl);
+            (void)vam; (void)vs; (void)vinv;
+            /* columns (ic, kh, kw), as the reference: (x c) inv */
+            for (int64_t ic = 0; ic < IC; ic++)
+                for (int64_t kh = 0; kh < KH; kh++)
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        const int64_t k = (ic * KH + kh) * KW + kw;
+                        const float *src = ph + ((ic * KH + kh) * SW + kw % SW) * PL + ow0 + kw / SW;
+                        vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(src, vl), ci[k], vl);
+                        __riscv_vse32_v_f32m4(buf + k * V, __riscv_vfmul_vv_f32m4(v, iv, vl), vl);
+                    }
+            k3_q8_rmm(qb, buf, K * V);                 /* one RMM window for the chunk (asm, k3ir.h) */
+            /* columns -> rows in an L1 tile (strided stores into cold output lines cost ~25 cycles per byte on the
+             * A100, into L1 ~5), then the vl rows (contiguous in the output) leave with unit-stride copies */
+            int8_t *tile = (int8_t *)scratch(2, (size_t)(K * V) + 64);
+            int64_t k0 = 0;
+#ifndef K3_NO_IME
+            if (V == 128 && k3_i2cs_zip) {              /* A100: 8 columns at a time through 3 rounds of byte zips
+                                                           (smt.vpack e8 mode 0): register k = rows 16k..16k+15 x 8
+                                                           bytes, 16 strided 8-byte stores instead of 128 byte ones */
+                for (; k0 + 8 <= K; k0 += 8) {
+                    __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"(128L));
+                    vint8m1_t c0 = __riscv_vle8_v_i8m1(qb + (k0 + 0) * V, 128), c1 = __riscv_vle8_v_i8m1(qb + (k0 + 1) * V, 128);
+                    vint8m1_t c2 = __riscv_vle8_v_i8m1(qb + (k0 + 2) * V, 128), c3 = __riscv_vle8_v_i8m1(qb + (k0 + 3) * V, 128);
+                    vint8m1_t c4 = __riscv_vle8_v_i8m1(qb + (k0 + 4) * V, 128), c5 = __riscv_vle8_v_i8m1(qb + (k0 + 5) * V, 128);
+                    vint8m1_t c6 = __riscv_vle8_v_i8m1(qb + (k0 + 6) * V, 128), c7 = __riscv_vle8_v_i8m1(qb + (k0 + 7) * V, 128);
+                    vint8m2_t p0, p1, p2, p3, q0, q1, q2, q3, o0, o1, o2, o3;
+                    __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"(128L));
+                    ZIP8(p0, c0, c4); ZIP8(p1, c1, c5); ZIP8(p2, c2, c6); ZIP8(p3, c3, c7);
+#define G0(x) __riscv_vget_v_i8m2_i8m1(x, 0)
+#define G1(x) __riscv_vget_v_i8m2_i8m1(x, 1)
+                    /* round 2 pairs (i, i + 4) of [p0.0 p0.1 p1.0 p1.1 p2.0 p2.1 p3.0 p3.1] */
+                    ZIP8(q0, G0(p0), G0(p2)); ZIP8(q1, G1(p0), G1(p2)); ZIP8(q2, G0(p1), G0(p3)); ZIP8(q3, G1(p1), G1(p3));
+                    ZIP8(o0, G0(q0), G0(q2)); ZIP8(o1, G1(q0), G1(q2)); ZIP8(o2, G0(q1), G0(q3)); ZIP8(o3, G1(q1), G1(q3));
+                    const size_t v64 = __riscv_vsetvl_e64m1(16);
+#define ST(reg, kk) __riscv_vsse64_v_u64m1((uint64_t *)(tile + (16 * (kk)) * K + k0), (ptrdiff_t)K,                  \
+                                           __riscv_vreinterpret_v_u8m1_u64m1(__riscv_vreinterpret_v_i8m1_u8m1(reg)), v64)
+                    ST(G0(o0), 0); ST(G1(o0), 1); ST(G0(o1), 2); ST(G1(o1), 3);
+                    ST(G0(o2), 4); ST(G1(o2), 5); ST(G0(o3), 6); ST(G1(o3), 7);
+#undef ST
+#undef G0
+#undef G1
+                }
+            }
+#endif
+            for (int64_t k = k0; k < K; k++) {
+                const size_t v8 = __riscv_vsetvl_e8m1(vl);
+                __riscv_vsse8_v_i8m1(tile + k, (ptrdiff_t)K, __riscv_vle8_v_i8m1(qb + k * V, v8), v8);
+            }
+            {
+                int8_t *dst = out + (oh * OW + ow0) * K;
+                const int64_t nb = (int64_t)vl * K;
+                for (int64_t j = 0; j < nb;) {
+                    size_t v8 = __riscv_vsetvl_e8m8(nb - j);
+                    __riscv_vse8_v_i8m8(dst + j, __riscv_vle8_v_i8m8(tile + j, v8), v8);
+                    j += (int64_t)v8;
+                }
+            }
+            if (y)                                  /* --check: the fp16 im2col matrix for the reference rerun */
+                for (int64_t o = 0; o < (int64_t)vl; o++)
+                    for (int64_t ic = 0; ic < IC; ic++)
+                        for (int64_t kh = 0; kh < KH; kh++)
+                            for (int64_t kw = 0; kw < KW; kw++) {
+                                const int64_t ih = oh * SH - PH + kh, iw = (ow0 + o) * SW - PW + kw;
+                                y[(oh * OW + ow0 + o) * K + (ic * KH + kh) * KW + kw] =
+                                    (ih >= 0 && ih < IH && iw >= 0 && iw < IW) ? x[(ic * IH + ih) * IW + iw] : (h16)0.0f;
+                            }
+        }
+    }
+}
+
 void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
 {
     { static int once; if (!once) { const char *e = getenv("K3_I2CQ_GRP"); k3_i2cq_grp = e ? atoi(e) : 0; once = 1; } }
     i2cq_ctx c = {g, op, &g->ops[op->prep.npad]};
     extern int k3_rowop_w;
+    if (P(13) == 0) {                              /* fused only as a small-IC stem (i2cq_try) */
+        if (i2cs_ok(g, op, c.q)) {
+            i2cs_ctx d = {g, op, c.q};
+            par(P(3), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cs_range, &d);
+            return;
+        }
+        /* fallback: the separate ops' arithmetic (him2col + hqrows) */
+        opctx o1 = {g, op};
+        par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), him2col_range, &o1);
+        opctx o2 = {g, c.q};
+        k3_lay_par(c.q, c.q->ip[0], c.q->ip[0] * c.q->ip[1] * k3_rowop_w, hqrows_range, &o2);
+        return;
+    }
     if (k3_i2cq_px && i2px_ok(g, op, c.q)) {
         const int64_t npx = P(1) * P(2), need = npx * (P(0) + 1) * 4 + 128;
         if ((int64_t)i2px_n < need) { free(i2px_p); i2px_n = ((size_t)need + 4095) & ~(size_t)4095; i2px_p = aligned_alloc(64, i2px_n); }
@@ -1469,7 +1674,7 @@ static void i2cq_try(k3_graph *g, k3_op *op)
     if (p->kind != K_IM2COL || p->impl != 5 || P(1) != p->ip[0] * p->ip[5] * p->ip[6]) return;
     /* NHWC order only: the NCHW gather (KW elements per channel and kernel row) measured slower than the
      * separate ops on the board (ViPlanner's IC 1 stem 1.7 -> 5.4 ms, DA-V2's head convs 1.75x) */
-    if (p->ip[13] != 1) return;
+    if (p->ip[13] != 1 && !(k3_i2cs && i2cs_shape_ok(p))) return;
     if (p->ip[5] * p->ip[6] > 64 || op->in[0] != p->out[0] || g->t[p->out[0]].kind != TK_BUF) return;
     if (P(0) != p->ip[3] * p->ip[4] || g->t[op->out[0]].kind != TK_BUF || g->t[op->out[1]].kind != TK_BUF) return;
     const int t = p->out[0];
