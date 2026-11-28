@@ -477,6 +477,7 @@ static int8_t *tcm_get(void)
     return tcm_p;
 #endif
 }
+int8_t *k3_tcm_get(void) { return tcm_get(); }
 static inline void vcopy8(int8_t *d, const int8_t *s, size_t n)
 {
     for (size_t i = 0; i < n;) {
@@ -512,11 +513,13 @@ static inline void prefetch_block(gemm_ctx *c, int mt0, int nt0)
  * dequantisation runs over the whole block with long vectors (e64 m8), and the fp32 tile rows are
  * copied to the row-major outputs with scalar 64-bit moves: one vector->scalar turnaround per block
  * instead of per tile (the A100 pays ~100+ ns per turnaround and ~10 ns per short vector op). */
+static __thread int g_epi_ni1;
 static inline void block_epilogue(gemm_ctx *c, int32_t *cb, int mt0, int nt0, float *yb)
 {
     gemm_w *w = c->w;
     const int tsz = TM * TN, n4 = NBT * tsz;
-    const int ni = (mt0 + 1) * TM < c->M ? 2 : 1;
+    int ni = (mt0 + 1) * TM < c->M ? 2 : 1;
+    if (g_epi_ni1) ni = 1;                         /* the 3x4 kernel's third m-tile */
     if (k3_skip_epilogue == 1) return;
     if (k3_skip_epilogue == 5) {
         /* --epi-mode 5 (numerics change, opt-in): fp32 epilogue y = fp32(acc) * fp32(rs * ws) (+ bias), e32 only.
@@ -639,6 +642,52 @@ static inline int use_gload(void) { return k3_gload > 0 || (k3_gload < 0 && TM =
         VMADOT(c02, a0, b2); VMADOT(c12, a1, b2); VMADOT(c03, a0, b3); VMADOT(c13, a1, b3); \
     } while (0)
 
+/* X100 (TM 4) 3 x 4 register blocking (--mr3, k3_kernopt3 bench3: 155-162 vs 142-148 MAC/ns per core on L1-resident
+ * operands, unchanged with 4 cores running): m-tiles t, t + 1, t + 2 of the packed A (tile t at block t / 2, slot
+ * t % 2; every tile advances MBT tt per slab) against the block's 4 n-tiles; 12 accumulators + 3 A + 4 B = 31 vector
+ * registers. Same integer sums, same epilogue per m-tile: byte-identical. */
+int k3_mr3 = 0;
+static inline __attribute__((always_inline)) void gemm_tri(gemm_ctx *c, const int8_t *a0p, const int8_t *a1p,
+                                                           const int8_t *a2p, const int8_t *bbase, int mt0, int nb,
+                                                           int n, int32_t *cbuf, float *ybuf)
+{
+    const int tt = TM * TK, ks = c->ks, tsz = TM * TN;
+    size_t vl32 = __riscv_vsetvl_e32m2(tsz);
+    vint32m2_t c00 = __riscv_vmv_v_x_i32m2(0, vl32), c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00,
+               c13 = c00, c20 = c00, c21 = c00, c22 = c00, c23 = c00;
+    const int8_t *bp = bbase;
+    for (int s = 0; s < ks; s++, a0p += MBT * tt, a1p += MBT * tt, a2p += MBT * tt, bp += NBT * tt) {
+        size_t vl8 = __riscv_vsetvl_e8m1(tt);
+        vint8m1_t b0 = __riscv_vle8_v_i8m1(bp, vl8), b1 = __riscv_vle8_v_i8m1(bp + tt, vl8);
+        vint8m1_t b2 = __riscv_vle8_v_i8m1(bp + 2 * tt, vl8), b3 = __riscv_vle8_v_i8m1(bp + 3 * tt, vl8);
+        vint8m1_t a0 = __riscv_vle8_v_i8m1(a0p, vl8);
+        VMADOT(c00, a0, b0); VMADOT(c01, a0, b1); VMADOT(c02, a0, b2); VMADOT(c03, a0, b3);
+        vint8m1_t a1 = __riscv_vle8_v_i8m1(a1p, vl8);
+        VMADOT(c10, a1, b0); VMADOT(c11, a1, b1); VMADOT(c12, a1, b2); VMADOT(c13, a1, b3);
+        vint8m1_t a2 = __riscv_vle8_v_i8m1(a2p, vl8);
+        VMADOT(c20, a2, b0); VMADOT(c21, a2, b1); VMADOT(c22, a2, b2); VMADOT(c23, a2, b3);
+    }
+    vl32 = __riscv_vsetvl_e32m2(tsz);
+    __riscv_vse32_v_i32m2(cbuf + 0 * tsz, c00, vl32); __riscv_vse32_v_i32m2(cbuf + 1 * tsz, c01, vl32);
+    __riscv_vse32_v_i32m2(cbuf + 2 * tsz, c02, vl32); __riscv_vse32_v_i32m2(cbuf + 3 * tsz, c03, vl32);
+    __riscv_vse32_v_i32m2(cbuf + 4 * tsz, c10, vl32); __riscv_vse32_v_i32m2(cbuf + 5 * tsz, c11, vl32);
+    __riscv_vse32_v_i32m2(cbuf + 6 * tsz, c12, vl32); __riscv_vse32_v_i32m2(cbuf + 7 * tsz, c13, vl32);
+    __riscv_vse32_v_i32m2(cbuf + 8 * tsz, c20, vl32); __riscv_vse32_v_i32m2(cbuf + 9 * tsz, c21, vl32);
+    __riscv_vse32_v_i32m2(cbuf + 10 * tsz, c22, vl32); __riscv_vse32_v_i32m2(cbuf + 11 * tsz, c23, vl32);
+    if (n == 1) g_epi_ni1 = 1;
+    block_epilogue(c, cbuf, mt0, nb * NBT, ybuf);                  /* m-tiles mt0 (, mt0 + 1) */
+    g_epi_ni1 = 0;
+    if (n == 3 && (mt0 + 2) * TM < c->M) {
+        g_epi_ni1 = 1;
+        block_epilogue(c, cbuf + 8 * tsz, mt0 + 2, nb * NBT, ybuf);
+        g_epi_ni1 = 0;
+    }
+}
+/* m-blocks [mb0, mb1) of n-block nb, A at abase (block mb at abase + (mb - mb0) mbb): triples of m-tiles, then the
+ * 2 x 4 kernel for a leftover block-aligned pair; a leftover single tile is the 2 x 4 kernel's half path */
+static void gemm_tris(gemm_ctx *c, const int8_t *abase, size_t mbb, const int8_t *bbase, int mb0, int mb1, int nb,
+                      int32_t *cbuf, float *ybuf);
+
 /* one MBT x NBT block: K loop on the packed operands, accumulators out, epilogue */
 static inline __attribute__((always_inline)) void gemm_block(gemm_ctx *c, const int8_t *abase, const int8_t *bbase,
                                                              int mb, int nb, int pf, int32_t *cbuf, float *ybuf,
@@ -699,6 +748,23 @@ static inline __attribute__((always_inline)) void gemm_block(gemm_ctx *c, const 
             block_epilogue(c, cbuf, mt, nt, ybuf);
         }
     }
+}
+
+static void gemm_tris(gemm_ctx *c, const int8_t *abase, size_t mbb, const int8_t *bbase, int mb0, int mb1, int nb,
+                      int32_t *cbuf, float *ybuf)
+{
+    const int tt = TM * TK;
+    int t = mb0 * MBT;
+    const int t1 = mb1 * MBT;
+    int mtv = (c->M + TM - 1) / TM;                      /* m-tiles holding rows */
+    const int tend = t1 < mtv ? t1 : mtv;
+#define TP(tile) (abase + (size_t)((tile) / MBT - mb0) * mbb + (size_t)((tile) % MBT) * tt)
+    for (; t + 3 <= tend; t += 3) gemm_tri(c, TP(t), TP(t + 1), TP(t + 2), bbase, t, nb, 3, cbuf, ybuf);
+    if (t < tend) {                                      /* 1 or 2 leftover tiles (duplicated pointers: unused sums) */
+        const int r = tend - t;
+        gemm_tri(c, TP(t), TP(r > 1 ? t + 1 : t), TP(t), bbase, t, nb, r, cbuf, ybuf);
+    }
+#undef TP
 }
 
 /* K-chunk of one block: slabs [s0, s1) accumulated onto acc (8 int32 tiles; zero when first) */
@@ -796,6 +862,10 @@ static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
             gemm_blocks_kc(c, c->ap + (size_t)mb0 * ks * MBT * tt, (size_t)ks * MBT * tt, bbase, mb0, mb1, nb, cbuf, ybuf);
             continue;
         }
+        if (k3_mr3 && TM == 4) {
+            gemm_tris(c, c->ap + (size_t)mb0 * ks * MBT * tt, (size_t)ks * MBT * tt, bbase, mb0, mb1, nb, cbuf, ybuf);
+            continue;
+        }
         for (int mb = mb0; mb < mb1; mb++)
             gemm_block(c, c->ap + (size_t)mb * ks * MBT * tt, bbase, mb, nb, k3_bpf && mb == mb0, cbuf, ybuf,
                        k3_apf && mb + 1 < mb1 ? c->ap + (size_t)(mb + 1) * ks * MBT * tt : NULL);
@@ -842,6 +912,7 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
         for (int nb = 0; nb < w->nblk; nb++) {
             const int8_t *bbase = w->bp + (size_t)nb * ks * NBT * tt;
             if (use_kc(c, mb1 - mb0)) { gemm_blocks_kc(c, la, mbb, bbase, mb0, mb1, nb, cbuf, ybuf); continue; }
+            if (k3_mr3 && TM == 4) { gemm_tris(c, la, mbb, bbase, mb0, mb1, nb, cbuf, ybuf); continue; }
             for (int mb = mb0; mb < mb1; mb++)
                 gemm_block(c, la + (size_t)(mb - mb0) * mbb, bbase, mb, nb, k3_bpf && mb == mb0, cbuf, ybuf,
                            k3_apf ? la + (size_t)(mb + 1 < mb1 ? mb + 1 - mb0 : 0) * mbb : NULL);
