@@ -49,6 +49,7 @@ __asm__(".macro k3_vpack16 vd, vs1, vs2\n"
 #define E8M1(n) __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"((long)(n)))
 #endif
 int k3_vpack = -1;     /* --vpack 0/1: A100 activation pack through the vpack transpose network (-1 auto: A100) */
+int k3_ntl = 0;                /* --ntl (k3_kernopt7 probe): non-temporal hint before the X100 epilogue stores */
 int k3_xg = 0, k3_xg_kb = 40;  /* --xg G / --xg-kb (k3_kernopt7: n-block groups of the m-chunk order; see xg_groups) */
 int k3_x34 = -1, k3_x34_g = 0, k3_x34_kc = 0, k3_x34_nmin = 0;   /* --x34: -1 auto (X100, >= 8 n-blocks), 0 off */   /* --x34 / --x34-g (k3_kernopt7, X100 3 x 4 blocking; see gemm_x34_range) */
 int k3_gload = -1;     /* --gload 0/1: K loop operands as one e8 m2 (A) + one e8 m4 (B) load per slab (-1 auto: on) */
@@ -620,6 +621,13 @@ static inline void block_epilogue_n(gemm_ctx *c, int32_t *cb, int mt0, int nt0, 
                     if (rows > 5) __riscv_vse64_v_u64m1((uint64_t *)(d0 + 5 * (size_t)ld), __riscv_vget_v_u64m8_u64m1(v, 5), 16);
                     if (rows > 6) __riscv_vse64_v_u64m1((uint64_t *)(d0 + 6 * (size_t)ld), __riscv_vget_v_u64m8_u64m1(v, 6), 16);
                     if (rows > 7) __riscv_vse64_v_u64m1((uint64_t *)(d0 + 7 * (size_t)ld), __riscv_vget_v_u64m8_u64m1(v, 7), 16);
+                } else if (k3_ntl) {                        /* X100, --ntl: Zihintntl NTL.ALL before each row store */
+                    for (int r = 0; r < rows && r < 4; r++) {
+                        vuint64m2_t vr = r == 0 ? __riscv_vget_v_u64m8_u64m2(v, 0) : r == 1 ? __riscv_vget_v_u64m8_u64m2(v, 1)
+                                       : r == 2 ? __riscv_vget_v_u64m8_u64m2(v, 2) : __riscv_vget_v_u64m8_u64m2(v, 3);
+                        __asm__ volatile("add x0, x0, x5");
+                        __riscv_vse64_v_u64m2((uint64_t *)(d0 + (size_t)r * ld), vr, 8);
+                    }
                 } else {                                    /* X100: a row is one m2 register pair (8 pairs) */
                     if (rows > 0) __riscv_vse64_v_u64m2((uint64_t *)(d0 + 0 * (size_t)ld), __riscv_vget_v_u64m8_u64m2(v, 0), 8);
                     if (rows > 1) __riscv_vse64_v_u64m2((uint64_t *)(d0 + 1 * (size_t)ld), __riscv_vget_v_u64m8_u64m2(v, 1), 8);

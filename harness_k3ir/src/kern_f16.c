@@ -1853,6 +1853,7 @@ static inline int epi_out(const k3_epi16 *e, int n, int *ld, int *col)
  * path issues 3 short vector ops per tile row (~200 per A100 block, ~5-10 ns each). Same operations per element
  * (fp32 add a + y, one RNE conversion): byte-identical. */
 int k3_fstore16 = -1;
+extern int k3_ntl;
 static int block_store16_fast(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
 {
     const int TM = e->tm, TN = e->tn, tsz = TM * TN, nbt = e->nbt, n0 = nt0 * TN, span = nbt * TN;
@@ -1904,7 +1905,11 @@ static int block_store16_fast(const k3_epi16 *e, const float *yb, int ni, int mt
                 for (int r = 0; r < rows; r++)
                     __riscv_vse16_v_u16m1((uint16_t *)dst + (size_t)r * ld, __riscv_vle16_v_u16m1((const uint16_t *)t + r * TN, vl), vl);
             } else if (TN == 8) __riscv_vssseg2e64_v_u64m1x2(dst, (ptrdiff_t)ld * 2, __riscv_vlseg2e64_v_u64m1x2(t, rows), rows);
-            else __riscv_vsse64_v_u64m1(dst, (ptrdiff_t)ld * 2, __riscv_vle64_v_u64m1(t, rows), rows);
+            else {
+                const vuint64m1_t tv = __riscv_vle64_v_u64m1(t, rows);
+                if (k3_ntl) __asm__ volatile("add x0, x0, x5");
+                __riscv_vsse64_v_u64m1(dst, (ptrdiff_t)ld * 2, tv, rows);
+            }
         }
     }
     return 1;
