@@ -256,6 +256,27 @@ static inline void k3_q8r_pair(int8_t *o0, const float *s0, size_t a, int8_t *o1
                        [o0] "r"(o0), [o1] "r"(o1)
                      : K3_Q8R_CLOB);
 }
+/* three pieces under one frm switch: o_i[0..n_i) = q8(s_i * inv), n_i <= VLMAX e32 m8 */
+static inline void k3_q8r_tri(int8_t *o0, const float *s0, size_t a, int8_t *o1, const float *s1, size_t b,
+                              int8_t *o2, const float *s2, size_t d, float inv)
+{
+    unsigned long t;
+    __asm__ volatile("vsetvli zero,%[a],e32,m8,ta,ma\n\tvle32.v v8,(%[s0])\n\tvfmul.vf v8,v8,%[inv]\n\t"
+                     "vsetvli zero,%[b],e32,m8,ta,ma\n\tvle32.v v16,(%[s1])\n\tvfmul.vf v16,v16,%[inv]\n\t"
+                     "vsetvli zero,%[d],e32,m8,ta,ma\n\tvle32.v v24,(%[s2])\n\tvfmul.vf v24,v24,%[inv]\n\t"
+                     "frrm %[t]\n\tfsrmi 4\n\t"
+                     "vsetvli zero,%[a],e16,m4,ta,ma\n\tvfncvt.x.f.w v0,v8\n\tvmax.vx v0,v0,%[m]\n\t"
+                     "vsetvli zero,%[a],e8,m2,ta,ma\n\tvnclip.wi v4,v0,0\n\tvse8.v v4,(%[o0])\n\t"
+                     "vsetvli zero,%[b],e16,m4,ta,ma\n\tvfncvt.x.f.w v0,v16\n\tvmax.vx v0,v0,%[m]\n\t"
+                     "vsetvli zero,%[b],e8,m2,ta,ma\n\tvnclip.wi v4,v0,0\n\tvse8.v v4,(%[o1])\n\t"
+                     "vsetvli zero,%[d],e16,m4,ta,ma\n\tvfncvt.x.f.w v0,v24\n\tvmax.vx v0,v0,%[m]\n\t"
+                     "vsetvli zero,%[d],e8,m2,ta,ma\n\tvnclip.wi v4,v0,0\n\tvse8.v v4,(%[o2])\n\t"
+                     "fsrm %[t]"
+                     : [t] "=&r"(t)
+                     : [a] "r"(a), [b] "r"(b), [d] "r"(d), [s0] "r"(s0), [s1] "r"(s1), [s2] "r"(s2), [inv] "f"(inv),
+                       [m] "r"(-127L), [o0] "r"(o0), [o1] "r"(o1), [o2] "r"(o2)
+                     : K3_Q8R_CLOB);
+}
 static inline void k3_q8r_f32(int8_t *o, const float *s, int64_t n, float inv)      /* o = q8(s * inv) */
 {
     for (int64_t k = 0; k < n;) {

@@ -1069,12 +1069,11 @@ static void i2cq_range1(void *vc, int64_t R0, int64_t R1, int wid)
  * (padding taps are zeros: 0) and quantises the stored products. Same fp32 values and the same max => byte-identical
  * q8 and row scales; per im2col element 6 vector ops instead of 12 plus the tap gather. */
 int k3_i2cq_px = 1;                  /* --i2cq-px 0/1 */
-typedef struct { k3_graph *g; k3_op *op, *q; float *pp; float *pm; } i2px_ctx;
+typedef struct { k3_graph *g; k3_op *op, *q; float *pp; float *pm; int64_t nu; } i2px_ctx;
 static __thread void *i2px_p; static __thread size_t i2px_n;
-static void i2px_pix(void *vc, int64_t p0, int64_t p1, int wid)
+/* pixels [p0, p1) -> products at dpp[(p - p0) IC], maxima at dpm[p - p0] */
+static void i2px_pix_to(i2px_ctx *c, int64_t p0, int64_t p1, float *dpp, float *dpm)
 {
-    (void)wid;
-    i2px_ctx *c = vc;
     k3_graph *g = c->g;
     k3_op *op = c->op;
     const int64_t IC = P(0);
@@ -1082,7 +1081,7 @@ static void i2px_pix(void *vc, int64_t p0, int64_t p1, int wid)
     const float *ci = k3_ptr(g, c->q->in[1]);
     for (int64_t p = p0; p < p1; p++) {
         const h16 *xp = x + p * IC;
-        float *d = c->pp + p * IC;
+        float *d = dpp + (p - p0) * IC;
         size_t vlm = __riscv_vsetvlmax_e32m4();
         vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
         for (int64_t k = 0; k < IC;) {
@@ -1092,9 +1091,19 @@ static void i2px_pix(void *vc, int64_t p0, int64_t p1, int wid)
             vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, __riscv_vfabs_v_f32m4(v, vl), vl);
             k += (int64_t)vl;
         }
-        c->pm[p] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vmax, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+        dpm[p - p0] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vmax, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
     }
 }
+static void i2px_pix(void *vc, int64_t p0, int64_t p1, int wid)
+{
+    (void)wid;
+    i2px_ctx *c = vc;
+    const int64_t IC = c->op->ip[0];
+    i2px_pix_to(c, p0, p1, c->pp + p0 * IC, c->pm + p0);
+}
+/* A100 TCM ring of input-pixel rows (products + maxima) for one worker (i2px_tcm_unit); NULL: the shared arrays */
+#define I2PX_RING 8
+typedef struct { int64_t ih[I2PX_RING]; float *pp[I2PX_RING], *pm[I2PX_RING]; int n; } i2px_ring;
 static inline void i2px_q(int8_t *o, const float *src, int64_t n, float inv)
 {
     for (int64_t k = 0; k < n;) {
@@ -1117,10 +1126,14 @@ static inline void i2px_s(float *d, const float *src, int64_t n, float inv)
         k += (int64_t)vl;
     }
 }
+static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring *rg);
 static void i2px_rows(void *vc, int64_t R0, int64_t R1, int wid)
 {
     (void)wid;
-    i2px_ctx *c = vc;
+    i2px_rows_core(vc, R0, R1, NULL);
+}
+static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring *rg)
+{
     k3_graph *g = c->g;
     k3_op *op = c->op, *q = c->q;
     const int64_t IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
@@ -1130,16 +1143,43 @@ static void i2px_rows(void *vc, int64_t R0, int64_t R1, int wid)
     float *rs = k3_ptr(g, q->out[1]);
     h16 *y = k3_check_on ? OUT(0) : NULL;
     const float *pp = c->pp, *pm = c->pm;
+#define PPX(ih, iw) (rg ? rg->pp[(ih) % rg->n] + (iw) * IC : pp + ((ih) * IW + (iw)) * IC)
+#define PMX(ih, iw) (rg ? rg->pm[(ih) % rg->n][iw] : pm[(ih) * IW + (iw)])
     const int64_t kwic = KW * IC;
+    /* per output image row: the KH input rows' product / maxima bases (NULL outside the image), and the column
+     * maxima cm[iw] = max over the KH rows (max is exact and order-free: the same amax as tap by tap) */
+    const float *rpp[16], *rpm[16];
+    float *cm = KH <= 16 ? scratch(5, sizeof(float) * (size_t)(IW + 1)) : NULL;
+    int64_t coh = -1;
     for (int64_t r = R0; r < R1; r++) {
         const int64_t oh = r / OW, ow = r % OW, iw0 = ow * SW - PW;
         float amax = 0.0f;
+        if (cm) {
+            if (oh != coh) {
+                coh = oh;
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    const int in = ih >= 0 && ih < IH;
+                    rpp[kh] = in ? PPX(ih, 0) : NULL;
+                    rpm[kh] = in ? (rg ? rg->pm[ih % rg->n] : pm + ih * IW) : NULL;
+                }
+                for (int64_t iw = 0; iw < IW; iw++) {
+                    float m = 0.0f;
+                    for (int64_t kh = 0; kh < KH; kh++) if (rpm[kh]) { const float v = rpm[kh][iw]; m = v > m ? v : m; }
+                    cm[iw] = m;
+                }
+            }
+            for (int64_t kw = 0; kw < KW; kw++) {
+                const int64_t iw = iw0 + kw * DW;
+                if (iw >= 0 && iw < IW) { const float m = cm[iw]; amax = m > amax ? m : amax; }
+            }
+        } else
         for (int64_t kh = 0; kh < KH; kh++) {
             const int64_t ih = oh * SH - PH + kh * DH;
             if (ih < 0 || ih >= IH) continue;
             for (int64_t kw = 0; kw < KW; kw++) {
                 const int64_t iw = iw0 + kw * DW;
-                if (iw >= 0 && iw < IW) { const float m = pm[ih * IW + iw]; amax = m > amax ? m : amax; }
+                if (iw >= 0 && iw < IW) { const float m = PMX(ih, iw); amax = m > amax ? m : amax; }
             }
         }
         const float s = amax > 0.0f ? amax / 127.0f : 1.0f;
@@ -1155,16 +1195,20 @@ static void i2px_rows(void *vc, int64_t R0, int64_t R1, int wid)
                     vcopy16(d + kw * IC, ih >= 0 && ih < IH && iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC);
                 }
             }
-        if (k3_frm_bits() & 4) {           /* segments (output, products or NULL, length), converted in pairs */
+        if ((k3_frm_bits() & 4) && cm && KH == 3 && DW == 1 && iw0 >= 0 && iw0 + KW <= IW && rpp[0] && rpp[1] && rpp[2] &&
+            kwic <= (int64_t)__riscv_vsetvlmax_e32m8()) {      /* interior 3-row window: one batch, one frm switch */
+            k3_q8r_tri(o, rpp[0] + iw0 * IC, (size_t)kwic, o + kwic, rpp[1] + iw0 * IC, (size_t)kwic,
+                       o + 2 * kwic, rpp[2] + iw0 * IC, (size_t)kwic, inv);
+        } else if (k3_frm_bits() & 4) {           /* segments (output, products or NULL, length), converted in pairs */
             int8_t *so[64]; const float *ss[64]; int64_t sn[64]; int ns = 0;
             int8_t *oq = o;
             for (int64_t kh = 0; kh < KH; kh++, oq += kwic) {
                 const int64_t ih = oh * SH - PH + kh * DH;
                 if (ih < 0 || ih >= IH) { memset(oq, 0, (size_t)kwic); continue; }
-                if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { so[ns] = oq; ss[ns] = pp + (ih * IW + iw0) * IC; sn[ns++] = kwic; continue; }
+                if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { so[ns] = oq; ss[ns] = PPX(ih, iw0); sn[ns++] = kwic; continue; }
                 for (int64_t kw = 0; kw < KW; kw++) {
                     const int64_t iw = iw0 + kw * DW;
-                    if (iw >= 0 && iw < IW) { so[ns] = oq + kw * IC; ss[ns] = pp + (ih * IW + iw) * IC; sn[ns++] = IC; }
+                    if (iw >= 0 && iw < IW) { so[ns] = oq + kw * IC; ss[ns] = PPX(ih, iw); sn[ns++] = IC; }
                     else memset(oq + kw * IC, 0, (size_t)IC);
                 }
             }
@@ -1187,10 +1231,10 @@ static void i2px_rows(void *vc, int64_t R0, int64_t R1, int wid)
             for (int64_t kh = 0; kh < KH; kh++, oq += kwic) {
                 const int64_t ih = oh * SH - PH + kh * DH;
                 if (ih < 0 || ih >= IH) { i2px_q(oq, NULL, kwic, inv); continue; }
-                if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { i2px_q(oq, pp + (ih * IW + iw0) * IC, kwic, inv); continue; }
+                if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { i2px_q(oq, PPX(ih, iw0), kwic, inv); continue; }
                 for (int64_t kw = 0; kw < KW; kw++) {
                     const int64_t iw = iw0 + kw * DW;
-                    i2px_q(oq + kw * IC, iw >= 0 && iw < IW ? pp + (ih * IW + iw) * IC : NULL, IC, inv);
+                    i2px_q(oq + kw * IC, iw >= 0 && iw < IW ? PPX(ih, iw) : NULL, IC, inv);
                 }
             }
         }
@@ -1199,16 +1243,60 @@ static void i2px_rows(void *vc, int64_t R0, int64_t R1, int wid)
         for (int64_t kh = 0; kh < KH && (k3_frm_bits() & 5) == 1; kh++, o_ += kwic) {
             const int64_t ih = oh * SH - PH + kh * DH;
             if (ih < 0 || ih >= IH) { i2px_s(o_, NULL, kwic, inv); continue; }
-            if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { i2px_s(o_, pp + (ih * IW + iw0) * IC, kwic, inv); continue; }
+            if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { i2px_s(o_, PPX(ih, iw0), kwic, inv); continue; }
             for (int64_t kw = 0; kw < KW; kw++) {
                 const int64_t iw = iw0 + kw * DW;
-                i2px_s(o_ + kw * IC, iw >= 0 && iw < IW ? pp + (ih * IW + iw) * IC : NULL, IC, inv);
+                i2px_s(o_ + kw * IC, iw >= 0 && iw < IW ? PPX(ih, iw) : NULL, IC, inv);
             }
         }
         if ((k3_frm_bits() & 5) == 1) {
             k3_q8_i16(o, o0, KK);
         }
         k3_lay_done(q, out, KK, r, P(3) * P(4));
+    }
+#undef PPX
+#undef PMX
+}
+/* A100: each worker takes a contiguous range of output image rows and keeps the input-pixel rows it needs (products
+ * + maxima, computed once per worker; 2 halo rows per range boundary recomputed) in a ring in its own TCM block:
+ * phase 2 reads the products from TCM (35-39 GB/s per core, not through the cluster-shared vector-load path that
+ * the shared array's L2 reads contend on: board, ViPlanner op 6 phase 2 alone 1156 cycles per 576-value row).
+ * Same values, same order of operations: byte-identical. --i2px-tcm 0/1 */
+int k3_i2px_tcm = 1;
+int8_t *k3_tcm_get(void);
+static __thread float *i2px_heap; static __thread size_t i2px_heap_n;
+static __thread float *i2px_pmh; static __thread size_t i2px_pmh_n;
+static void i2px_tcm_unit(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    i2px_ctx *c = vc;
+    k3_op *op = c->op;
+    const int64_t IH = P(1), IW = P(2), OH = P(3), OW = P(4), KH = P(5), SH = P(7), PH = P(9), DH = P(11), IC = P(0);
+    const int64_t nu = c->nu, span = (KH - 1) * DH + 1, n = span + SH;
+    const size_t rowf = (size_t)IW * (size_t)(IC + 1);
+    float *base = (float *)k3_tcm_get();
+    if (!base || rowf * 4 * (size_t)n > (size_t)0x60000) {
+        if (i2px_heap_n < rowf * 4 * (size_t)n) { free(i2px_heap); i2px_heap_n = rowf * 4 * (size_t)n; i2px_heap = aligned_alloc(64, (i2px_heap_n + 63) & ~(size_t)63); }
+        base = i2px_heap;
+    }
+    i2px_ring rg;
+    rg.n = (int)n;
+    /* products in TCM (vector reads), maxima in the heap (the amax loop reads them with scalar loads, which are
+     * uncached on TCM: 6-9 ns each) */
+    const size_t pmn = (size_t)IW * (size_t)n;
+    if (i2px_pmh_n < pmn) { free(i2px_pmh); i2px_pmh_n = pmn; i2px_pmh = aligned_alloc(64, (pmn * 4 + 63) & ~(size_t)63); }
+    for (int k = 0; k < (int)n; k++) { rg.ih[k] = -1; rg.pp[k] = base + (size_t)k * rowf; rg.pm[k] = base == i2px_heap ? rg.pp[k] + (size_t)IW * IC : i2px_pmh + (size_t)k * IW; }
+    for (int64_t u = u0; u < u1; u++) {
+        const int64_t oh0 = u * OH / nu, oh1 = (u + 1) * OH / nu;
+        for (int64_t oh = oh0; oh < oh1; oh++) {
+            for (int64_t kh = 0; kh < KH; kh++) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                if (ih < 0 || ih >= IH || rg.ih[ih % n] == ih) continue;
+                i2px_pix_to(c, ih * IW, (ih + 1) * IW, rg.pp[ih % n], rg.pm[ih % n]);
+                rg.ih[ih % n] = ih;
+            }
+            i2px_rows_core(c, oh * OW, (oh + 1) * OW, &rg);
+        }
     }
 }
 static __thread i2px_ctx i2px_keep;
@@ -1332,8 +1420,24 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
     if (k3_i2cq_px && i2px_ok(g, op, c.q)) {
         const int64_t npx = P(1) * P(2), need = npx * (P(0) + 1) * 4 + 128;
         if ((int64_t)i2px_n < need) { free(i2px_p); i2px_n = ((size_t)need + 4095) & ~(size_t)4095; i2px_p = aligned_alloc(64, i2px_n); }
-        i2px_ctx d = {g, op, c.q, i2px_p, (float *)i2px_p + npx * P(0)};
-        par(npx, npx * P(0) * k3_rowop_w, i2px_pix, &d);
+        i2px_ctx d = {g, op, c.q, i2px_p, (float *)i2px_p + npx * P(0), 0};
+#ifdef K3_NO_IME
+        const int i2t_kind = 0;                     /* no TCM: the ring path only when forced (--i2px-tcm 2) */
+#else
+        const int i2t_kind = __riscv_vlenb() == 128;
+#endif
+        if ((k3_i2px_tcm == 2 || (k3_i2px_tcm == 1 && i2t_kind)) && (!c.q->lay || P(4) % c.q->lay_tm == 0) && P(3) >= 2 &&
+            (P(5) - 1) * P(11) + 1 + P(7) <= I2PX_RING) {
+            const int nw = k3_pool_size();
+            d.nu = nw < P(3) ? nw : P(3);
+            if (d.nu < 2) d.nu = 1;
+            if (d.nu == 1) i2px_tcm_unit(&d, 0, 1, 0); else k3_parallel(d.nu, 1, i2px_tcm_unit, &d);
+            op->i2fuse = 0;
+            return;
+        }
+        { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_I2PX_DBG"); dbg = e ? atoi(e) : 0; }
+          if (!(dbg & 1)) par(npx, npx * P(0) * k3_rowop_w, i2px_pix, &d);    /* K3_I2PX_DBG (timing only): 1 no */
+          if (dbg & 2) return; }                                                /* phase 1, 2 no phase 2 */
         /* the quantised rows feed only the next op's int8 GEMM in its m-chunk order: that GEMM produces each chunk
          * (i2px_prod) right before consuming it, instead of a separate pass writing every row to memory first */
         op->i2fuse = 0;
