@@ -50,7 +50,7 @@ __asm__(".macro k3_vpack16 vd, vs1, vs2\n"
 #endif
 int k3_vpack = -1;     /* --vpack 0/1: A100 activation pack through the vpack transpose network (-1 auto: A100) */
 int k3_xg = 0, k3_xg_kb = 40;  /* --xg G / --xg-kb (k3_kernopt7: n-block groups of the m-chunk order; see xg_groups) */
-int k3_x34 = 0, k3_x34_g = 0, k3_x34_kc = 0, k3_x34_nmin = 0;   /* --x34 / --x34-g (k3_kernopt7, X100 3 x 4 blocking; see gemm_x34_range) */
+int k3_x34 = -1, k3_x34_g = 0, k3_x34_kc = 0, k3_x34_nmin = 0;   /* --x34: -1 auto (X100, >= 8 n-blocks), 0 off */   /* --x34 / --x34-g (k3_kernopt7, X100 3 x 4 blocking; see gemm_x34_range) */
 int k3_gload = -1;     /* --gload 0/1: K loop operands as one e8 m2 (A) + one e8 m4 (B) load per slab (-1 auto: on) */
 
 /* tile geometry follows the executing thread's cluster (vlenb): thread-local, so two pools on the two
@@ -1757,7 +1757,13 @@ static void gemm_run(k3_graph *g, k3_op *op)
         k3_parallel(c.mblk, 1, prod_all_range, cp);
         c.prod = NULL;
     }
-    if (k3_blis > 0 || (k3_blis < 0 && !(k3_x34 > 0 && TM == 4 && w->nblk >= (k3_x34_nmin > 0 ? k3_x34_nmin : 8)))) {
+#ifndef K3_NO_IME
+    const int x34ok = k3_x34 != 0 && TM == 4 && !c.prod && op->lay != 2 && c.mblk >= 2 * k3_pool_size() &&
+                      w->nblk >= (k3_x34_nmin > 0 ? k3_x34_nmin : 8);
+#else
+    const int x34ok = 0;
+#endif
+    if (k3_blis > 0 || (k3_blis < 0 && !x34ok)) {
         /* --x34 takes the X100 GEMMs (>= 8 n-blocks) the BLIS rule would */
         int dom;
         const mb_hwdesc *h = hwd_get(&dom);
@@ -1785,7 +1791,7 @@ static void gemm_run(k3_graph *g, k3_op *op)
         k3_parallel(nw, 1, gemm_t2_range, &c);
         return;
     }
-    if (k3_x34 > 0 && TM == 4 && !c.prod && op->lay != 2 && c.mblk >= 2 * nw && w->nblk >= (k3_x34_nmin > 0 ? k3_x34_nmin : 8)) {
+    if (x34ok) {
         /* K split when one n-block's weights exceed 32 KB: --x34-kc KB of weights per chunk (default 16) */
         c.x34kc = nbb > 32 * 1024 ? (int)((size_t)(k3_x34_kc > 0 ? k3_x34_kc : 16) * 1024 / ((size_t)NBT * TN * TK)) : 0;
         /* units of mper 3-blocks, k units per worker: every unit sweeps all of the weights (from DRAM / the shared L2), so

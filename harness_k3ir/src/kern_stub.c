@@ -36,7 +36,7 @@ int k3_i2cq_enable;
 int k3_i2cq_px = 1;
 int k3_i2gemm = 0;
 int k3_qgelu = 1;
-int k3_hlut = 0;
+int k3_hlut = 0, k3_hlut_dbg;
 int k3_tcm = 0;
 int k3_vpstore = -1;
 int k3_tcm_minmb = 16;
