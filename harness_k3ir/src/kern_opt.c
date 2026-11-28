@@ -1757,6 +1757,8 @@ static void gemm_run(k3_graph *g, k3_op *op)
         k3_parallel(c.mblk, 1, prod_all_range, cp);
         c.prod = NULL;
     }
+    { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_GEMM_SHAPES"); dbg = e ? atoi(e) : 0; }
+      if (dbg) fprintf(stderr, "GEMM M=%d N=%d K=%d tm=%d nblk=%d mblk=%d\n", c.M, w->N, w->K, TM, w->nblk, c.mblk); }
 #ifndef K3_NO_IME
     const int x34ok = k3_x34 != 0 && TM == 4 && !c.prod && op->lay != 2 && c.mblk >= 2 * k3_pool_size() &&
                       w->nblk >= (k3_x34_nmin > 0 ? k3_x34_nmin : 8);
