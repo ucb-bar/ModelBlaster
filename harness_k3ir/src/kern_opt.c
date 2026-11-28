@@ -51,7 +51,8 @@ __asm__(".macro k3_vpack16 vd, vs1, vs2\n"
 int k3_vpack = -1;     /* --vpack 0/1: A100 activation pack through the vpack transpose network (-1 auto: A100) */
 int k3_ntl = 0;                /* --ntl (k3_kernopt7 probe): non-temporal hint before the X100 epilogue stores */
 int k3_xg = 0, k3_xg_kb = 40;  /* --xg G / --xg-kb (k3_kernopt7: n-block groups of the m-chunk order; see xg_groups) */
-int k3_x34 = -1, k3_x34_g = 0, k3_x34_kc = 0, k3_x34_nmin = 0;   /* --x34: -1 auto (X100, >= 8 n-blocks), 0 off */   /* --x34 / --x34-g (k3_kernopt7, X100 3 x 4 blocking; see gemm_x34_range) */
+int k3_x34 = -1, k3_x34_g = 0, k3_x34_kc = 0, k3_x34_nmin = 0;
+int k3_x26 = -1, k3_x26_kc = 32, k3_x26_split = 40, k3_x26_ord = 1, k3_x26_l1 = 64;   /* --x26 (k3_kernopt8, X100 2 x 6 blocking; see gemm_x26_range) */   /* --x34: -1 auto (X100, >= 8 n-blocks), 0 off */   /* --x34 / --x34-g (k3_kernopt7, X100 3 x 4 blocking; see gemm_x34_range) */
 int k3_gload = -1;     /* --gload 0/1: K loop operands as one e8 m2 (A) + one e8 m4 (B) load per slab (-1 auto: on) */
 
 /* tile geometry follows the executing thread's cluster (vlenb): thread-local, so two pools on the two
@@ -139,6 +140,7 @@ static void par(int64_t n, int64_t work, k3_range_fn fn, void *ctx)
 
 typedef struct {
     int8_t *bp;            /* packed weights */
+    int8_t *bp6;           /* --x26 (X100): the weights as [n-pair of 12 tiles][k-slab][2][6][TN x TK], or NULL */
     double *wsp;           /* [nblocks*NBT][TM*TN] w_scale pattern (col = idx % TN) */
     float *wsp32;          /* the same pattern in fp32 (epilogue mode 3) */
     float *bip;            /* [nblocks*NBT][TM*TN] bias pattern, NULL if no bias */
@@ -177,6 +179,20 @@ static int gemm_prepare(k3_op *op, int N, int K)
                     }
                 }
             }
+#ifndef K3_NO_IME
+    if (k3_x26 != 0 && TM == 4 && NBT == 4 && w->nblk % 3 == 0 && w->nblk >= 6) {
+        /* n-pair p = n-tiles 12p .. 12p + 11 (3 n-blocks); per slab the two 6-tile halves back to back (384 B), so a K
+         * chunk of a pair is contiguous */
+        const int npair = w->nblk / 3;
+        w->bp6 = xalloc((size_t)w->Np * w->Kp);
+        for (int pp = 0; pp < npair; pp++)
+            for (int s = 0; s < ks; s++)
+                for (int t = 0; t < 12; t++) {
+                    const int nt = 12 * pp + t, nb = nt / NBT, j = nt % NBT;
+                    memcpy(w->bp6 + (((size_t)pp * ks + s) * 12 + t) * tt, w->bp + (((size_t)nb * ks + s) * NBT + j) * tt, tt);
+                }
+    }
+#endif
     const float *ws = op->wp[2], *bias = op->wp[1];
     const int ntl = w->nblk * NBT, tsz = TM * TN;
     w->wsp = xalloc(sizeof(double) * (size_t)ntl * tsz);
@@ -1069,6 +1085,113 @@ static void gemm_x34_range(void *vc, int64_t u0, int64_t u1, int wid)
 }
 #endif
 
+#ifndef K3_NO_IME
+/* --x26 (k3_kernopt8, X100): 2 x 6 register blocking. The K loop runs 2 m-tiles (the 8-row m-blocks of the 2 x 4 path,
+ * packed by pack_a_mb) against 6 n-tiles: A by one e8 m2 load (v2 v3), B tiles 0-3 by one e8 m4 load (v4..v7), tiles 4-5
+ * by one e8 m2 load (v0 v1), 12 int32 accumulator tiles acc(i, j) = v(8 + 4 j + 2 i): 3 loads and 64 A bytes per 12
+ * vmadots (3 x 4: 96 A bytes), so 1/3 less of the A stream that 4 cores pull from the shared L2. The vmadots need vtype
+ * e8 m1 (they trap under m2). Two 6-tile halves form an n-pair of 12 tiles = 3 n-blocks; the tiles go to cb as
+ * [n-block q][m-tile i][4 tiles], so the epilogue runs per n-block (block_epilogue_n, nt0 a multiple of 4) unchanged:
+ * exact int32 sums per tile, the same epilogue: byte-identical. Weights: gemm_w.bp6 (pair-interleaved, 384 B per slab).
+ * xbench (scripts/xbench.c kern 27, C1 shape): 200 MAC/ns from L1 (3 x 4 188), unit order on 4 cores 155-162 (3 x 4 143). */
+#define X26_ACC_LD(o, r) "addi t0, %[c], " #o "\n vle32.v " #r ", (t0)\n"
+#define X26_ACC_ST(o, r) "addi t0, %[c], " #o "\n vse32.v " #r ", (t0)\n"
+/* byte offsets of acc(i, j) in cb for half h: tile (6 h + j) -> n-block q = t / 4, column tile t % 4: ((q * 2 + i) * 4 + t % 4) * 64 */
+#define X26_ACC(OP, a00, a01, a02, a03, a04, a05, a10, a11, a12, a13, a14, a15) \
+    OP(a00, v8) OP(a01, v12) OP(a02, v16) OP(a03, v20) OP(a04, v24) OP(a05, v28) \
+    OP(a10, v10) OP(a11, v14) OP(a12, v18) OP(a13, v22) OP(a14, v26) OP(a15, v30)
+#define X26_H0(OP) X26_ACC(OP, 0, 64, 128, 192, 512, 576, 256, 320, 384, 448, 768, 832)
+#define X26_H1(OP) X26_ACC(OP, 640, 704, 1024, 1088, 1152, 1216, 896, 960, 1280, 1344, 1408, 1472)
+#define X26_BODY(HALF)                                                                                                  \
+    __asm__ volatile(                                                                                                   \
+        "vsetivli zero, 16, e32, m2, ta, ma\n"                                                                          \
+        "beqz %[f], 5f\n"                                                                                               \
+        "vmv.v.i v8, 0\n vmv.v.i v10, 0\n vmv.v.i v12, 0\n vmv.v.i v14, 0\n vmv.v.i v16, 0\n vmv.v.i v18, 0\n"          \
+        "vmv.v.i v20, 0\n vmv.v.i v22, 0\n vmv.v.i v24, 0\n vmv.v.i v26, 0\n vmv.v.i v28, 0\n vmv.v.i v30, 0\n"          \
+        "j 6f\n"                                                                                                        \
+        "5:\n" HALF(X26_ACC_LD)                                                                                         \
+        "6:\n"                                                                                                          \
+        "li t1, 64\n li t2, 32\n li t3, 128\n"                                                                          \
+        "1:\n"                                                                                                          \
+        "vsetvli zero, t3, e8, m4, ta, ma\n"                                                                            \
+        "vle8.v v4, (%[b])\n"                                                                                           \
+        "vsetvli zero, t1, e8, m2, ta, ma\n"                                                                            \
+        "vle8.v v2, (%[a])\n"                                                                                           \
+        "addi t0, %[b], 128\n"                                                                                          \
+        "vle8.v v0, (t0)\n"                                                                                             \
+        "vsetvli zero, t2, e8, m1, ta, ma\n"                                                                            \
+        "k3_vmadot_s8 v8, v2, v4\n k3_vmadot_s8 v10, v3, v4\n k3_vmadot_s8 v12, v2, v5\n k3_vmadot_s8 v14, v3, v5\n"    \
+        "k3_vmadot_s8 v16, v2, v6\n k3_vmadot_s8 v18, v3, v6\n k3_vmadot_s8 v20, v2, v7\n k3_vmadot_s8 v22, v3, v7\n"   \
+        "k3_vmadot_s8 v24, v2, v0\n k3_vmadot_s8 v26, v3, v0\n k3_vmadot_s8 v28, v2, v1\n k3_vmadot_s8 v30, v3, v1\n"   \
+        "addi %[a], %[a], 64\n addi %[b], %[b], 384\n addi %[n], %[n], -1\n bnez %[n], 1b\n"                            \
+        "vsetivli zero, 16, e32, m2, ta, ma\n" HALF(X26_ACC_ST)                                                         \
+        : [a] "+r"(ap), [b] "+r"(bp), [n] "+r"(n)                                                                       \
+        : [c] "r"(cb), [f] "r"(first)                                                                                   \
+        : "t0", "t1", "t2", "t3", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",       \
+          "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",       \
+          "v28", "v29", "v30", "v31", "memory")
+/* K loop of half h of an n-pair over n slabs (ap: the m-block's slab 0 of the range, bp: the pair's slab 0 + h halves) */
+static inline void x26_kloop(const int8_t *ap, const int8_t *bp, long n, int32_t *cb, long first, int h)
+{
+    if (h == 0) X26_BODY(X26_H0);
+    else X26_BODY(X26_H1);
+}
+static inline void x26_epi(gemm_ctx *c, int32_t *cb, int mb, int pp, float *ybuf)
+{
+    const int mt0 = mb * MBT, tsz = TM * TN;
+    const int nv = (c->M - mt0 * TM + TM - 1) / TM >= 2 ? 2 : 1;      /* m-tiles of the block that hold rows */
+    for (int q = 0; q < 3; q++) block_epilogue_n(c, cb + (size_t)q * MBT * NBT * tsz, mt0, 12 * pp + q * NBT, ybuf, nv);
+}
+static void gemm_x26_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    init_tiles();
+    (void)wid;
+    gemm_ctx *c = vc;
+    gemm_w *w = c->w;
+    const int tt = TM * TK, ks = c->ks, tsz = TM * TN, npair = w->nblk / 3, n24 = 24 * tsz;
+    const size_t mbb = (size_t)ks * MBT * tt, pb = (size_t)ks * 12 * tt;
+    float *ybuf = scratch(0, sizeof(float) * (MBT * NBT + 1) * tsz);
+    int32_t *cbuf = scratch(3, sizeof(int32_t) * n24);
+    int8_t *la = scratch(1, mbb * c->mper);
+    const int kcs = c->x34kc > 0 && c->x34kc < ks ? c->x34kc : ks;
+    for (int64_t u = u0; u < u1; u++) {
+        const int b0 = (int)u * c->mper, b1 = b0 + c->mper < c->mblk ? b0 + c->mper : c->mblk;
+        for (int b = b0; b < b1; b++) pack_a_mb(c, b, la + (size_t)(b - b0) * mbb);
+        if (kcs == ks && k3_x26_ord == 0) {      /* per m-block: both halves over the whole K, then the epilogue */
+            for (int pp = 0; pp < npair; pp++)
+                for (int b = b0; b < b1; b++) {
+                    const int8_t *ap = la + (size_t)(b - b0) * mbb, *bp = w->bp6 + (size_t)pp * pb;
+                    x26_kloop(ap, bp, ks, cbuf, 1, 0);
+                    x26_kloop(ap, bp + 6 * tt, ks, cbuf, 1, 1);
+                    x26_epi(c, cbuf, b, pp, ybuf);
+                }
+            continue;
+        }
+        /* K chunks of kcs slabs (both halves of the pair per chunk, A chunk re-read from L1 for half 1), or (--x26-ord 1)
+         * half-major over the whole K; the 24 int32 tiles of each m-block wait in an L1 buffer */
+        int32_t *acc = scratch(4, sizeof(int32_t) * (size_t)n24 * (b1 - b0));
+        for (int pp = 0; pp < npair; pp++) {
+            const int8_t *bpp = w->bp6 + (size_t)pp * pb;
+            if (kcs == ks) {
+                for (int h = 0; h < 2; h++)
+                    for (int b = b0; b < b1; b++)
+                        x26_kloop(la + (size_t)(b - b0) * mbb, bpp + h * 6 * tt, ks, acc + (size_t)(b - b0) * n24, 1, h);
+            } else {
+                for (int s0 = 0; s0 < ks; s0 += kcs) {
+                    const int ns = s0 + kcs < ks ? kcs : ks - s0;
+                    for (int b = b0; b < b1; b++) {
+                        const int8_t *ap = la + (size_t)(b - b0) * mbb + (size_t)s0 * MBT * tt, *bp = bpp + (size_t)s0 * 12 * tt;
+                        x26_kloop(ap, bp, ns, acc + (size_t)(b - b0) * n24, s0 == 0, 0);
+                        x26_kloop(ap, bp + 6 * tt, ns, acc + (size_t)(b - b0) * n24, s0 == 0, 1);
+                    }
+                }
+            }
+            for (int b = b0; b < b1; b++) x26_epi(c, acc + (size_t)(b - b0) * n24, b, pp, ybuf);
+        }
+    }
+}
+#endif
+
 /* --t2-ovl (k3_kernopt6, A100 auto): gemm_block's grouped-load K loop with a copy stream folded in: each slab stores the
  * 512 B loaded at the previous slab and issues the next 512 B load of the following n-block's weights (DRAM -> the other
  * TCM B slot), so the copy's DRAM latency hides behind the slab's vmadots (in-order core: a load stalls only at its first
@@ -1799,6 +1922,23 @@ static void gemm_run(k3_graph *g, k3_op *op)
         if (k3_t2_dma > 0) dma_mirror(w, (size_t)w->nblk * nbb);
 #endif
         k3_parallel(nw, 1, gemm_t2_range, &c);
+        return;
+    }
+    /* --x26 -1 (auto): when a worker's packed activations exceed the L1 (--x26-l1 KB, default 64), i.e. when the A stream
+     * comes from the shared L2 (board kernopt8 p2: DA-V2 at 8 X100, K 384 (A chunk 27 KB) 3 x 4 faster, K 1536 2 x 6) */
+    if (x34ok && w->bp6 && (k3_x26 > 0 || (k3_x26 < 0 && (size_t)((c.mblk + nw - 1) / nw) * mbb > (size_t)k3_x26_l1 * 1024))) {
+        /* --x26: K split when a pair's weights (K x 48 B) exceed --x26-split KB, chunks of --x26-kc KB of the pair;
+         * units of mper m-blocks as --x34 (fewest whose packed chunk fits --mc-kb) */
+        const size_t pbb = (size_t)c.ks * 12 * TN * TK;
+        c.x34kc = pbb > (size_t)k3_x26_split * 1024 ? (int)((size_t)k3_x26_kc * 1024 / ((size_t)12 * TN * TK)) : 0;
+        const size_t cap = (size_t)(k3_mc_kb > 0 ? k3_mc_kb : 512) * 1024;
+        int k = 1;
+        while ((size_t)((c.mblk + nw * k - 1) / (nw * k)) * mbb > cap && (c.mblk + nw * k - 1) / (nw * k) > 1) k++;
+        c.mper = (c.mblk + nw * k - 1) / (nw * k);
+        { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_X34_DBG"); dbg = e ? atoi(e) : 0; }
+          if (dbg) fprintf(stderr, "X26 M=%d N=%d K=%d nblk=%d mblk=%d mper=%d units=%d kc=%d\n", c.M, w->N, w->K, w->nblk, c.mblk,
+                           c.mper, (c.mblk + c.mper - 1) / c.mper, c.x34kc); }
+        k3_parallel((c.mblk + c.mper - 1) / c.mper, 1, gemm_x26_range, &c);
         return;
     }
     if (x34ok) {

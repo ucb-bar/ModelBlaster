@@ -54,6 +54,7 @@ int k3_fstore16;
 int k3_kc_kb;
 int k3_xg, k3_xg_kb, k3_ntl;
 int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin;
+int k3_x26, k3_x26_kc, k3_x26_split, k3_x26_ord, k3_x26_l1;
 
 int k3_vpack, k3_gload;
 int k3_layout_mode;

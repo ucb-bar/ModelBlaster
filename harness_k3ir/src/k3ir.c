@@ -705,6 +705,10 @@ static void setup_flags(int argc, char **argv)
       k3_x34_nmin = atoi(argval(argc, argv, "--x34-nmin", "0"));
       k3_x34_kc = atoi(argval(argc, argv, "--x34-kc", "0"));
       k3_x34_g = atoi(argval(argc, argv, "--x34-g", "0")); }
+    { extern int k3_x26, k3_x26_kc, k3_x26_split, k3_x26_ord, k3_x26_l1; k3_x26 = atoi(argval(argc, argv, "--x26", "-1"));
+      k3_x26_l1 = atoi(argval(argc, argv, "--x26-l1", "64"));
+      k3_x26_kc = atoi(argval(argc, argv, "--x26-kc", "32")); k3_x26_split = atoi(argval(argc, argv, "--x26-split", "40"));
+      k3_x26_ord = atoi(argval(argc, argv, "--x26-ord", "1")); }
     { extern int k3_ntl; k3_ntl = atoi(argval(argc, argv, "--ntl", "0")); }
     { extern int k3_xg, k3_xg_kb; k3_xg = atoi(argval(argc, argv, "--xg", "0"));
       k3_xg_kb = atoi(argval(argc, argv, "--xg-kb", "40")); }
