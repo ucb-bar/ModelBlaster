@@ -926,6 +926,9 @@ static volatile uint32_t *g_abell;
 static uint32_t g_ahwirq;
 static int g_aid_state;                    /* 0 untried, 1 ok, -1 unavailable */
 static uint64_t g_dma_req, g_dma_bytes, g_dma_wait_ns, g_dma_fallback;
+/* timing of the probe (k3_kernopt6 rerun): per-slot submit time and length; requests the worker had to wait for give the
+ * DMA latency submit -> completion (the poll sees it within ~0.1 us); core copies of the same units timed alongside */
+static uint64_t g_dsub[8], g_dlen[8], g_dstall_n, g_dstall_bytes, g_dstall_ns, g_dpre_n, g_cp_bytes, g_cp_ns;
 static int aid_init(void)
 {
     if (g_aid_state) return g_aid_state > 0;
@@ -963,6 +966,7 @@ static void dma_submit(int slot, const void *src, void *dst, size_t n)
     memset((void *)&R->p, 0, sizeof R->p);
     R->p.src = (void *)src; R->p.dst = dst; R->p.pid = getpid(); R->p.size = n;
     __sync_synchronize();
+    g_dlen[slot] = n; g_dsub[slot] = k3_now_ns();
     R->status = 1;
     __sync_synchronize();
     *g_abell = g_ahwirq;
@@ -971,6 +975,16 @@ static void dma_submit(int slot, const void *src, void *dst, size_t n)
 static void dma_wait(int slot)
 {
     const uint64_t t0 = k3_now_ns();
+    if (g_aring[slot].status == 3) __atomic_add_fetch(&g_dpre_n, 1, __ATOMIC_RELAXED);
+    else {
+        while (g_aring[slot].status != 3)
+            if (k3_now_ns() - t0 > 2000000000ull) break;
+        if (g_aring[slot].status == 3) {
+            __atomic_add_fetch(&g_dstall_n, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_dstall_bytes, g_dlen[slot], __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_dstall_ns, k3_now_ns() - g_dsub[slot], __ATOMIC_RELAXED);
+        }
+    }
     while (g_aring[slot].status != 3)
         if (k3_now_ns() - t0 > 2000000000ull) {
             fprintf(stderr, "k3ir: AI DMA timeout (slot %d status %u)\n", slot, g_aring[slot].status);
@@ -986,6 +1000,10 @@ void k3_t2_dma_summary(void)
 {
     if (k3_t2_dma) printf("T2DMA requests=%llu MB=%.1f wait_ms=%.3f fallback_units=%llu\n", (unsigned long long)g_dma_req,
                           g_dma_bytes / 1e6, g_dma_wait_ns / 1e6, (unsigned long long)g_dma_fallback);
+    if (k3_t2_dma) printf("T2DMA_RATE stalled=%llu prefinished=%llu dma_GBps_per_req=%.3f core_copy_GBps_per_worker=%.3f core_copy_MB=%.1f\n",
+                          (unsigned long long)g_dstall_n, (unsigned long long)g_dpre_n,
+                          g_dstall_ns ? (double)g_dstall_bytes / g_dstall_ns : 0.0, g_cp_ns ? (double)g_cp_bytes / g_cp_ns : 0.0,
+                          g_cp_bytes / 1e6);
 }
 #endif
 
@@ -1036,7 +1054,12 @@ static void gemm_t2_range(void *vc, int64_t u0, int64_t u1, int wid)
                 __atomic_add_fetch(&g_dma_bytes, (uint64_t)q * nbb, __ATOMIC_RELAXED);
                 for (int nb = nb0; nb < nb1; nb++) {
                     const int8_t *bbase;
-                    if (nb < nd) { vcopy8(bt, w->bp + (size_t)nb * nbb, nbb); bbase = bt; }
+                    if (nb < nd) {
+                        const uint64_t c0 = k3_now_ns();
+                        vcopy8(bt, w->bp + (size_t)nb * nbb, nbb); bbase = bt;
+                        __atomic_add_fetch(&g_cp_ns, k3_now_ns() - c0, __ATOMIC_RELAXED);
+                        __atomic_add_fetch(&g_cp_bytes, (uint64_t)nbb, __ATOMIC_RELAXED);
+                    }
                     else { if (nb == nd) dma_wait(wid); bbase = dr + (size_t)(nb - nd) * nbb; }
                     for (int mb = mb0; mb < mb1; mb++) gemm_block(c, abase + (size_t)(mb - mb0) * mbb, bbase, mb, nb, 0, cbuf, ybuf, NULL);
                 }
