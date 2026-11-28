@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "k3ir.h"
+int k3_frm_once = -1, k3_frm_a100 = 0;
 #include "mb_placement.h"
 
 const char *k3_kind_names[K_NKINDS] = {
@@ -531,7 +532,10 @@ static void run_op_here(k3_graph *g, k3_op *op, int idx)
     else if (op->impl) k3_opt_run(g, op);
     else k3_ref_run(g, op);
     if (g_prof_on) g->prof[idx] += k3_now_ns() - t0;
-    if (g_check && op->impl == 4) check_op(g, &g->ops[op->prep.npad], op->prep.npad);
+    if (g_check && op->impl == 4 && !op->i2fuse) check_op(g, &g->ops[op->prep.npad], op->prep.npad);
+    /* a GEMM that produced its im2col + quantize rows: the quantize is checked once they exist */
+    if (g_check && idx >= 2 && g->ops[idx - 2].impl == 4 && g->ops[idx - 2].i2fuse && g->ops[idx - 2].prep.npad == idx - 1)
+        check_op(g, &g->ops[idx - 1], idx - 1);
     if (g_check && ((op->impl == 1 && is_s8_kind(op->kind)) || (op->impl == 5 && k3_f16_exact_kind(op->kind))))
         check_op(g, op, idx);
 }
@@ -661,6 +665,13 @@ static void setup_flags(int argc, char **argv)
     g_check = argflag(argc, argv, "--check");
     k3_check_on = g_check;
     { extern int k3_i2cq_enable; k3_i2cq_enable = atoi(argval(argc, argv, "--fuse-i2cq", "1")); }
+    k3_frm_once = atoi(argval(argc, argv, "--frm-once", "-1"));
+    k3_frm_a100 = atoi(argval(argc, argv, "--frm-a100", "4"));
+#if defined(__riscv)
+    { unsigned long fr; __asm__ volatile("frrm %0" : "=r"(fr)); if (fr != 0) { fprintf(stderr, "k3ir: frm %lu != RNE at start-up: --frm-once off\n", fr); k3_frm_once = 0; } }
+#endif
+    k3_i2gemm = atoi(argval(argc, argv, "--i2gemm", "0"));
+    { extern int k3_i2cq_px; k3_i2cq_px = atoi(argval(argc, argv, "--i2cq-px", "1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
     k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
