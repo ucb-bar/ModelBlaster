@@ -26,7 +26,8 @@ int k3_attn_mode = 0;
 int k3_attn_i8_min = 128;     /* --attn 5: int8 path when N >= this, fp32 fused below */
 static int g_dbg = -1;          /* K3_ATTN_DBG bits: 1 no K smoothing, 2 fp32 P V (int8 Q K^T only) */
 static uint64_t g_tprep, g_tmask, g_tunit;
-static uint64_t g_ph[16][6];    /* per worker: q, qk, softmax, ppack, pv */
+static uint64_t g_ph[16][6];
+int k3_smvec = 0;            /* --smvec 0/1: strided-vector per-row softmax loops (board: A100 CLIPSeg 109.5 -> 112.4 ms, strided ops element-serial; X100 neutral): off */    /* per worker: q, qk, softmax, ppack, pv */
 static long g_ncall;
 
 #ifndef K3_NO_IME
@@ -814,6 +815,16 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         const float pq = p16 ? 65535.0f : 255.0f;
         for (int i = 0; i < MBT; i++) {
             float *sqp = pat, *rmp = pat + 2 * T, *red = pat + 4 * T;
+            /* lane e of a 2-tile chunk belongs to row (e % T) / TN; --smvec: the per-row fills, maxima and sums
+             * as strided vector ops over the TM rows (column j = lanes h T + c, c < TN, stride TN), in the scalar
+             * loops' exact order (sums: lanes added column by column, h then c; vfrdiv = 1 / x): the A100 spent ~30 %
+             * of its softmax in the scalar loops (board kernopt4 t3) */
+            const int smv = k3_smvec > 0 || (k3_smvec < 0 && TM == 8);
+            if (smv) {
+                const size_t vr = __riscv_vsetvl_e32m1(TM);
+                const vfloat32m1_t vq = __riscv_vle32_v_f32m1(sq + i * TM, vr);
+                for (int j = 0; j < 2 * TN; j++) __riscv_vsse32_v_f32m1(sqp + (j / TN) * T + j % TN, TN * 4, vq, vr);
+            } else
             for (int e = 0; e < 2 * T; e++) sqp[e] = sq[i * TM + (e % T) / TN];
             const float *mpi = mpb ? mpb + (size_t)i * NKT * T : a->mp;
             float *st = (float *)(sacc + (size_t)i * NKT * T);
@@ -835,6 +846,14 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                 vmx1 = __riscv_vfmax_vv_f32m4(vmx1, t1, vl);
             }
             __riscv_vse32_v_f32m4(red, __riscv_vfmax_vv_f32m4(vmx0, vmx1, vl), vl);
+            if (smv) {                                  /* max is exact and order-free; vfmax(NaN, -126) = -126 */
+                const size_t vr = __riscv_vsetvl_e32m1(TM);
+                vfloat32m1_t m = __riscv_vfmv_v_f_f32m1(-INFINITY, vr);
+                for (int j = 0; j < 2 * TN; j++)
+                    m = __riscv_vfmax_vv_f32m1(m, __riscv_vlse32_v_f32m1(red + (j / TN) * T + j % TN, TN * 4, vr), vr);
+                m = __riscv_vfmax_vf_f32m1(m, -126.0f, vr);
+                for (int j = 0; j < 2 * TN; j++) __riscv_vsse32_v_f32m1(rmp + (j / TN) * T + j % TN, TN * 4, m, vr);
+            } else {
             float rm[8];
             for (int r = 0; r < TM; r++) {
                 float m = -INFINITY;
@@ -843,6 +862,7 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                 rm[r] = m > -126.0f ? m : -126.0f;
             }
             for (int e = 0; e < 2 * T; e++) rmp[e] = rm[(e % T) / TN];
+            }
             const vfloat32m4_t vrm = __riscv_vle32_v_f32m4(rmp, vl);
             vfloat32m4_t vs0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), vs1 = vs0;
             uint8_t *pi = p8 + (size_t)i * NKT * T, *pl = p8lo + (size_t)i * NKT * T;
@@ -864,6 +884,16 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                 }
             }
             __riscv_vse32_v_f32m4(red, __riscv_vfadd_vv_f32m4(vs0, vs1, vl), vl);
+            if (smv) {
+                const size_t vr = __riscv_vsetvl_e32m1(TM);
+                vfloat32m1_t sv = __riscv_vfmv_v_f_f32m1(0.0f, vr);
+                for (int j = 0; j < 2 * TN; j++)
+                    sv = __riscv_vfadd_vv_f32m1(sv, __riscv_vlse32_v_f32m1(red + (j / TN) * T + j % TN, TN * 4, vr), vr);
+                const vbool32_t pos = __riscv_vmfgt_vf_f32m1_b32(sv, 0.0f, vr);
+                vfloat32m1_t rv = __riscv_vfrdiv_vf_f32m1(__riscv_vfmul_vf_f32m1(sv, pq, vr), 1.0f, vr);
+                rv = __riscv_vmerge_vvm_f32m1(__riscv_vfmv_v_f_f32m1(0.0f, vr), rv, pos, vr);
+                __riscv_vse32_v_f32m1(spv + i * TM, rv, vr);
+            } else
             for (int r = 0; r < TM; r++) {
                 float s = 0.0f;
                 for (int h = 0; h < 2; h++)
