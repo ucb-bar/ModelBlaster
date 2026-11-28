@@ -29,6 +29,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "gpu_eval" / "harness"))
 
+import os
+NCHW_TO_NHWC = os.environ.get("NHWC_TRANSPOSE_IN", "1") == "1"   # NCHW-sourced KxK int8 convs
 EW = {"relu", "add"}                 # elementwise, layout-agnostic (same element count, same layout on all inputs)
 
 
@@ -100,6 +102,12 @@ def nhwc(g: dict, w: dict) -> tuple[dict, dict, dict]:
             lay[ins[0]] = (C, H, W)
             rep["dropped_nchw"] += 1
             continue
+        if (k == "im2col" and ins[0] not in lay and NCHW_TO_NHWC and sh["KH"] * sh["KW"] > 1
+                and sh.get("layout", "nchw") != "nhwc" and sh.get("N", 1) == 1
+                and all(_base(c["op"]) == "quantize_rows_s8" for c in cons.get(op["outputs"][0], []))):
+            # an int8 KxK conv on an NCHW tensor: one transpose to NHWC (1 / (KH KW) of the im2col's output)
+            # lets it take the NHWC im2col (+ the fused quantize); bit-identical as for any NHWC conv
+            ins[0] = op["inputs"][0] = to_nhwc(ins[0], sh["IC"], sh["IH"], sh["IW"])
         if k == "im2col" and ins[0] in lay:
             C, H, W = lay[ins[0]]
             assert (sh["IC"], sh["IH"], sh["IW"]) == (C, H, W), op["name"]

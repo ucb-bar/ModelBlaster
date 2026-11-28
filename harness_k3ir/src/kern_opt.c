@@ -87,8 +87,8 @@ static void *xalloc(size_t n)
 }
 
 /* per-thread grow-only scratch */
-static __thread void *scr_p[6];
-static __thread size_t scr_n[6];
+static __thread void *scr_p[8];
+static __thread size_t scr_n[8];
 static void *scratch(int i, size_t n)
 {
     if (scr_n[i] < n) {
@@ -202,6 +202,8 @@ typedef struct {
     const float *addend;
     int mgroups, mper;
     const k3_epi16 *e16;   /* binary16 output(s) or addend: the block store of kern_f16.c (NULL: all fp32) */
+    k3_rowprod_fn prod;    /* fused producer of the (packed) activation rows and their scales (NULL: in memory) */
+    void *pctx;
 } gemm_ctx;
 
 #ifndef K3_NO_IME
@@ -766,9 +768,18 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
         const int mb0 = (int)u * c->mper, mb1 = mb0 + c->mper < c->mblk ? mb0 + c->mper : c->mblk;
         if (c->op->lay == 2) {                 /* activations already in this layout (k3_layout_plan) */
             la = (int8_t *)c->x + (size_t)mb0 * mbb;
+            if (c->prod) {                     /* produced here, consumed while in L1 / L2 */
+                const int64_t r0 = (int64_t)mb0 * MBT * TM, r1 = (int64_t)mb1 * MBT * TM;
+                c->prod(c->pctx, r0, r1 < c->M ? r1 : c->M);
+            }
             for (int mb = mb0; mb < mb1; mb++) for (int i = 0; i < MBT; i++) build_pats(c, mb * MBT + i);
-        } else
-        if (!(dbg & 1)) for (int mb = mb0; mb < mb1; mb++) pack_a_mb(c, mb, la + (size_t)(mb - mb0) * mbb);
+        } else {
+            if (c->prod) {                     /* rows produced here, packed below while still in L1 / L2 */
+                const int64_t r0 = (int64_t)mb0 * MBT * TM, r1 = (int64_t)mb1 * MBT * TM;
+                c->prod(c->pctx, r0, r1 < c->M ? r1 : c->M);
+            }
+            if (!(dbg & 1)) for (int mb = mb0; mb < mb1; mb++) pack_a_mb(c, mb, la + (size_t)(mb - mb0) * mbb);
+        }
         if (dbg & 2) continue;
         for (int nb = 0; nb < w->nblk; nb++) {
             const int8_t *bbase = w->bp + (size_t)nb * ks * NBT * tt;
@@ -1018,6 +1029,53 @@ static int bl_run(gemm_ctx *c)
     return 1;
 }
 
+/* fused producer handoff (k3_gemm_set_producer -> the next gemm_run on this thread) */
+static __thread struct { k3_op *op; k3_rowprod_fn fn; void *ctx; } g_prod;
+int k3_i2gemm = 0;                 /* --i2gemm 0/1: im2col + quantize rows produced inside the GEMM's m-chunks (board:
+                                       ViPlanner 8 A100 86.0 -> 96.2 ms, DA-V2 8 X100 137.4 -> 142.5 ms: off) */
+void k3_gemm_set_producer(k3_op *gemm, k3_rowprod_fn fn, void *ctx) { g_prod.op = gemm; g_prod.fn = fn; g_prod.ctx = ctx; }
+static void prod_all_range(void *vc, int64_t b0, int64_t b1, int wid)
+{
+    (void)wid;
+    gemm_ctx *c = vc;
+    init_tiles();
+    const int64_t r0 = b0 * MBT * TM, r1 = b1 * MBT * TM;
+    c->prod(c->pctx, r0, r1 < c->M ? r1 : c->M);
+}
+int k3_pool_is_static(void);
+/* gemm_run's path choice for this GEMM: 1 when it takes the m-chunk order with activations in the GEMM layout */
+static int gemm_mc_taken(const gemm_ctx *c)
+{
+#ifdef K3_NO_IME
+    (void)c;
+    return 0;
+#else
+    const gemm_w *w = c->w;
+    const int nw = k3_pool_size();
+    if (k3_blis != 0) {
+        int dom;
+        const mb_hwdesc *h = hwd_get(&dom);
+        if ((k3_blis > 0 || mb_blis_select(h, w->Kp)) && !(nw > BL_MAXW || (nw > 1 && !k3_pool_is_static()))) return 0;
+    }
+    const size_t nbb = (size_t)c->ks * NBT * TN * TK;
+    return (c->op->lay == 2 || c->op->lay == 0) &&
+           (k3_gemm_order == 1 || (k3_gemm_order < 0 && c->mblk >= 4 * nw && w->nblk > 1 && (TM == 8 || nbb <= 48 * 1024)));
+#endif
+}
+int k3_gemm_mc_fusable(k3_graph *g, k3_op *op)
+{
+    (void)g;
+    init_tiles();
+    if (!k3_i2gemm || !TM || op->kind != K_LINEAR_DQ_S8 || !op->prep.wpack || op->impl == 0) return 0;
+    gemm_ctx c = {0};
+    c.op = op;
+    c.w = op->prep.wpack;
+    c.M = (int)P(0);
+    c.ks = c.w->Kp / TK;
+    c.mblk = (c.M + MBT * TM - 1) / (MBT * TM);
+    return gemm_mc_taken(&c);
+}
+
 static void gemm_run(k3_graph *g, k3_op *op)
 {
     init_tiles();
@@ -1029,6 +1087,7 @@ static void gemm_run(k3_graph *g, k3_op *op)
     c.g = g;
     c.op = op;
     c.w = w;
+    if (g_prod.op == op) { c.prod = g_prod.fn; c.pctx = g_prod.ctx; g_prod.op = NULL; }
     c.x = IN(0);
     c.rs = IN(1);
     c.M = (int)P(0);
@@ -1063,6 +1122,11 @@ static void gemm_run(k3_graph *g, k3_op *op)
             e16.tm = TM; e16.tn = TN; e16.nbt = NBT;
             c.e16 = &e16;
         }
+    }
+    if (c.prod && !gemm_mc_taken(&c)) {       /* not the m-chunk path after all: produce every row first */
+        gemm_ctx *cp = &c;
+        k3_parallel(c.mblk, 1, prod_all_range, cp);
+        c.prod = NULL;
     }
     if (k3_blis != 0) {
         int dom;
@@ -1130,6 +1194,17 @@ static void qrows_range(void *vc, int64_t m0, int64_t m1, int wid)
         const float inv = 1.0f / s;
         rs[m] = s;
         int8_t *orow = k3_lay_row(op, out, K, m);
+        if (k3_frm_bits() & 4) k3_q8r_f32c(orow, x, ci, K, inv);
+        else if (k3_frm_bits() & 1) {
+            float *sb = scratch(6, sizeof(float) * (size_t)K);
+            for (int k = 0; k < K;) {
+                size_t vl = __riscv_vsetvl_e32m4(K - k);
+                vfloat32m4_t v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
+                __riscv_vse32_v_f32m4(sb + k, __riscv_vfmul_vf_f32m4(v, inv, vl), vl);
+                k += (int)vl;
+            }
+            k3_q8_i32(orow, sb, K);
+        } else
         for (int k = 0; k < K;) {
             size_t vl = __riscv_vsetvl_e32m4(K - k);
             vfloat32m4_t v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
@@ -1543,7 +1618,7 @@ static inline vfloat32m4_t vexp(vfloat32m4_t x, size_t vl)
     /* exp(x) = 2^n * p(r), r = x - n ln2, |r| <= ln2/2; degree-6 polynomial (rel. err ~2e-7) */
     x = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(x, -87.3f, vl), 88.3f, vl);
     vfloat32m4_t t = __riscv_vfmul_vf_f32m4(x, 1.44269504088896341f, vl);
-    vint32m4_t n = __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl);
+    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl));
     vfloat32m4_t nf = __riscv_vfcvt_f_x_v_f32m4(n, vl);
     vfloat32m4_t r = __riscv_vfnmsac_vf_f32m4(x, 0.693359375f, nf, vl);
     r = __riscv_vfnmsac_vf_f32m4(r, -2.12194440e-4f, nf, vl);
