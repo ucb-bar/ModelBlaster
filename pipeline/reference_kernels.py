@@ -2021,6 +2021,21 @@ void kernel_linear_s8(const int8_t *input, const int8_t *weight,
             ),
         ),
         AlgorithmCandidate(
+            name="rvv_blis",
+            target_affinity=("rvv",),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            description=(
+                "BLIS-style cache-blocked linear_s8 for Saturn RVV: the loop "
+                "nest jc (NC) / pc (KC) / ic (MC) / jr (NR) / ir (MR) with "
+                "KC, MC, NC from mb_blis_derive on the saturn row of "
+                "runtime/mb_hwdesc.h (L1 / L2 sizes of the Chipyard config), "
+                "register tiles 2x2 and 1x4 vectorised over k, no packing "
+                "(both operands are K-contiguous). Hand-written in "
+                "kernels/rvv/rvv_linear_s8_rvv_blis.c; bit-exact."
+            ),
+            reference_impl="(use the scalar reference_impl)",
+        ),
+        AlgorithmCandidate(
             name="ime_vmadot_8x16x8",
             target_affinity=("ime_k3_a100",),
             accuracy_class=AccuracyClass.BIT_EXACT,

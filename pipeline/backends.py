@@ -117,6 +117,10 @@ RVV = Backend(
         # weights are IHWOC-packed. Target-specific RVV algorithms
         # unconditionally assume IHWOC (declared via weight_layout field).
         "-DMODELBLASTER_RVV_IHWOC_WEIGHTS=1",
+        # runtime/mb_hwdesc.h (per-target cache rows + BLIS block sizes) for
+        # kernels/rvv/rvv_linear_s8_rvv_blis.c; an include path only, no
+        # codegen change.
+        "-isystem<repo_root>/runtime",
     ),
     kernel_includes=("<riscv_vector.h>",),
     prj_conf_overlay="rvv.conf",
