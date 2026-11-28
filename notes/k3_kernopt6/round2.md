@@ -37,3 +37,28 @@ C1 (485 x 768 x 3072): 1 X100 12.23 ms (93.5 MAC/ns; no epilogue 9.05 -> K loop 
 epilogue 2.72 -> K loop 105); pack negligible. Product of measured factors 147 x 0.86 x 0.83 x 0.79 = 83: explained.
 C2 (485 x 3072 x 768): 1 X100 99 MAC/ns, 4 X100 57 per core, 4.87-5.26 ms under every order / blocking: the cluster's
 shared operand path.
+
+## AI DMA rerun after the K3 reboot (2026-11-28 09:23 PST; binary k3ir_s15 = ModelBlaster dccde1d9)
+k3ir_s15 = k3ir_r6 + timing in the --t2-dma path only: submit time per request, and for requests the worker had to wait
+for, submit -> completion latency; the worker's own m8 copies of the same units are timed too. The default path is unchanged
+(SmolVLA default output byte-identical to s3sv).
+
+| measurement | stuck engine (dmr2 / s11) | after reboot | log |
+|---|---|---|---|
+| d1 args: 256K x1 tcm1 / x4 buf / x4 tcm0 / x7 tcm0, GB/s | 2.76 / 2.83 / 3.00 / 3.14 | 6.97 / 10.22 / 8.89 / 12.29 (rep 2: 6.69 / 6.36 / 9.56 / 10.67) | dmr3 |
+| SmolVLA chunk, --t2-dma 0 / 15 / 30 / 50 % | 127.2 / 148.3 / 187.4 / 228.7 ms | 123.0 / 136.3 / 148.4 / 151.1 ms (final default 122.7) | s15sv |
+| DMA wait over 4 chunks, 15 / 30 / 50 % | 0.50 / 1.61 / 2.92 s | 0.17 / 0.50 / 0.71 s | s15sv |
+| bytes per request, 15 / 30 / 50 % | 40 / 61 / 108 KB | same | s15sv |
+| DMA per request (waited-for requests), 15 / 30 / 50 % | ~0.4 GB/s (derived) | 0.29 / 0.48 / 0.94 GB/s (3856 / 10739 / 11131 of 6776 / 12040 / 12040 requests waited for) | s15sv |
+| worker's core m8 copy, same runs | ~2.5 GB/s (derived) | 5.8 / 4.5 / 4.6 GB/s | s15sv |
+| CLIPSeg 8 A100, 0 / 15 / 30 / 50 % | - | 75.8 / 75.95 / 76.2 / 76.0 ms; 20 / 106 / 372 of 1848 requests waited for; core copies 16 GB/s | s15cl |
+| ViPlanner 8 A100, 0 / 30 % | - | 54.8 / 55.1 ms (126 requests, 2.1 MB) | s15cl |
+| outputs vs default | identical | identical (all runs, cmp) | s15sv, s15cl |
+
+Reading: the reboot cleared the stuck controller (hdma0 counting again; d1-level rates), and the staging penalty on SmolVLA
+went from +17 / +47 / +80 % to +11 / +20 / +23 %, but it is still a penalty at every fraction. Each worker's request is
+40-110 KB, and its submit -> completion latency (~100-140 us; kick -> driver -> engine -> status) is 5-15x what the worker
+needs to copy the same bytes itself (4.5-5.8 GB/s per worker in situ). The engine's 7-12 GB/s needs 256 KB requests from
+several submitters at once; the per-unit n-block share is too small for that. On CLIPSeg the DMA mostly finishes in the
+shadow of the core-copied blocks, so it is neutral (core copies there run at 16 GB/s from cache). IRQ counts rose on
+hdma0-6 throughout; hdma7 is never used with <= 7 requests. No reboot by this agent.
