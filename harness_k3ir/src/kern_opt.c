@@ -488,7 +488,7 @@ static inline void vcopy8(int8_t *d, const int8_t *s, size_t n)
 }
 int k3_t2_parts = 0;          /* --t2-parts H: m-parts per n-group of --gemm-order 2 (0 auto: smallest H whose A part fits next to a B block) */
 int k3_gemm_order = -1;      /* -1 auto, 0 n-block order, 1 m-chunk order (gemm_mc_range) */
-int k3_mc_kb = 48;           /* --mc-kb: packed activation chunk per worker */
+int k3_mc_kb = -1;           /* --mc-kb: packed activation chunk per worker (KB; -1 auto: A100 48, X100 96, board kernopt5 x3) */
 int k3_skip_epilogue;
 static inline void prefetch_block(gemm_ctx *c, int mt0, int nt0)
 {
@@ -629,7 +629,10 @@ static inline void block_epilogue(gemm_ctx *c, int32_t *cb, int mt0, int nt0, fl
 /* --gload: one slab's two A tiles with one e8 m2 load and its four B tiles with one e8 m4 load (2 load instructions
  * per 8 vmadots instead of 6; bench3 L1: A100 245 -> 325 MAC/ns, X100 147 -> 150), then vtype back to m1 for the
  * vmadots. Same operands, same order of accumulation: byte-identical. */
-static inline int use_gload(void) { return k3_gload > 0 || (k3_gload < 0 && TM == 8); }   /* auto: A100 (X100 in-model 1 % slower) */
+static __thread int g_gl_bigm;     /* the current GEMM has >= 16 m-blocks (set per range call) */
+/* auto: A100; X100 for GEMMs of >= 16 m-blocks (board kernopt5 x3: CLIPSeg 4 X100 216.4 -> 209.8 ms with --mc-kb 96, the
+ * student's 8-m-block GEMMs 8.43 -> 8.53 ms: off there) */
+static inline int use_gload(void) { return k3_gload > 0 || (k3_gload < 0 && (TM == 8 || g_gl_bigm)); }
 #define SLAB_GLOAD(AP, BP) do { \
         vint8m2_t A2 = __riscv_vle8_v_i8m2((AP), __riscv_vsetvl_e8m2(2 * tt)); \
         vint8m4_t B4 = __riscv_vle8_v_i8m4((BP), __riscv_vsetvl_e8m4(4 * tt)); \
@@ -784,6 +787,7 @@ static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
     init_tiles();
     (void)wid;
     gemm_ctx *c = vc;
+    g_gl_bigm = c->mblk >= 16;
     gemm_w *w = c->w;
     const int tt = TM * TK, ks = c->ks;
     float *ybuf = scratch(0, sizeof(float) * (MBT * NBT + 1) * TM * TN);
@@ -817,6 +821,7 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
     init_tiles();
     (void)wid;
     gemm_ctx *c = vc;
+    g_gl_bigm = c->mblk >= 16;
     gemm_w *w = c->w;
     const int tt = TM * TK, ks = c->ks;
     const size_t mbb = (size_t)ks * MBT * tt;
@@ -865,6 +870,7 @@ static void gemm_t2_range(void *vc, int64_t u0, int64_t u1, int wid)
     init_tiles();
     (void)wid;
     gemm_ctx *c = vc;
+    g_gl_bigm = c->mblk >= 16;
     gemm_w *w = c->w;
     const int tt = TM * TK, ks = c->ks, H = c->mgroups, G = c->mper;
     const size_t mbb = (size_t)ks * MBT * tt, nbb = (size_t)ks * NBT * tt;
@@ -1263,7 +1269,7 @@ static void gemm_run(k3_graph *g, k3_op *op)
         return;
     }
     if (k3_gemm_order != 2 && (k3_gemm_order == 1 || (k3_gemm_order < 0 && c.mblk >= 4 * nw && w->nblk > 1 && (TM == 8 || nbb <= 48 * 1024)))) {
-        int cmax = (int)((size_t)k3_mc_kb * 1024 / mbb);
+        int cmax = (int)((size_t)(k3_mc_kb > 0 ? k3_mc_kb : TM == 8 ? 48 : 96) * 1024 / mbb);
         if (cmax < 1) cmax = 1;
         int units = (c.mblk + cmax - 1) / cmax;          /* a multiple of the pool size (static split) */
         units = (units + nw - 1) / nw * nw;
