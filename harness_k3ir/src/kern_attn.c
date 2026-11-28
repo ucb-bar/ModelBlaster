@@ -27,6 +27,7 @@ int k3_attn_i8_min = 128;     /* --attn 5: int8 path when N >= this, fp32 fused 
 static int g_dbg = -1;          /* K3_ATTN_DBG bits: 1 no K smoothing, 2 fp32 P V (int8 Q K^T only) */
 static uint64_t g_tprep, g_tmask, g_tunit;
 static uint64_t g_ph[16][6];
+int k3_smvec2 = -1;           /* --smvec2 0/1: per-row softmax max / sums by register slides (-1 auto: A100) */
 int k3_smvec = 0;            /* --smvec 0/1: strided-vector per-row softmax loops (board: A100 CLIPSeg 109.5 -> 112.4 ms, strided ops element-serial; X100 neutral): off */    /* per worker: q, qk, softmax, ppack, pv */
 static long g_ncall;
 
@@ -819,7 +820,7 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
              * as strided vector ops over the TM rows (column j = lanes h T + c, c < TN, stride TN), in the scalar
              * loops' exact order (sums: lanes added column by column, h then c; vfrdiv = 1 / x): the A100 spent ~30 %
              * of its softmax in the scalar loops (board kernopt4 t3) */
-            const int smv = k3_smvec > 0 || (k3_smvec < 0 && TM == 8);
+            const int smv = k3_smvec == 1 || (k3_smvec < 0 && TM == 8), smv2 = k3_smvec2 > 0 || (k3_smvec2 < 0 && TM == 8);
             if (smv) {
                 const size_t vr = __riscv_vsetvl_e32m1(TM);
                 const vfloat32m1_t vq = __riscv_vle32_v_f32m1(sq + i * TM, vr);
@@ -846,6 +847,18 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                 vmx1 = __riscv_vfmax_vv_f32m4(vmx1, t1, vl);
             }
             __riscv_vse32_v_f32m4(red, __riscv_vfmax_vv_f32m4(vmx0, vmx1, vl), vl);
+            if (smv2) {                                 /* register slides, no strided ops (A100) */
+                const size_t vl2 = __riscv_vsetvl_e32m4(2 * T);
+                vfloat32m4_t v = __riscv_vle32_v_f32m4(red, vl2);
+                vfloat32m4_t w = __riscv_vfmax_vv_f32m4(v, __riscv_vslidedown_vx_f32m4(v, T, vl2), vl2);   /* h folded */
+                for (int sh = TN / 2; sh >= 1; sh /= 2) w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, sh, vl2), vl2);
+                w = __riscv_vfmax_vf_f32m4(w, -126.0f, vl2);          /* lane r TN: row r's clamped max */
+                const vuint32m4_t id = __riscv_vand_vx_u32m4(__riscv_vid_v_u32m4(vl2), TN - 1, vl2);
+                for (int sh = 1; sh < TN; sh *= 2)                    /* spread lane r TN over its TN lanes */
+                    w = __riscv_vmerge_vvm_f32m4(w, __riscv_vslideup_vx_f32m4(w, w, sh, vl2), __riscv_vmsgeu_vx_u32m4_b8(id, sh, vl2), vl2);
+                w = __riscv_vslideup_vx_f32m4(w, w, T, vl2);          /* second key tile: the same rows */
+                __riscv_vse32_v_f32m4(rmp, w, vl2);
+            } else
             if (smv) {                                  /* max is exact and order-free; vfmax(NaN, -126) = -126 */
                 const size_t vr = __riscv_vsetvl_e32m1(TM);
                 vfloat32m1_t m = __riscv_vfmv_v_f_f32m1(-INFINITY, vr);
@@ -884,6 +897,19 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                 }
             }
             __riscv_vse32_v_f32m4(red, __riscv_vfadd_vv_f32m4(vs0, vs1, vl), vl);
+            if (smv2) {                                 /* row sums in the scalar loop's order: column j of every row
+                                                           lands on lane r TN by a slide; added j = 0 .. 2 TN - 1 */
+                const size_t vl2 = __riscv_vsetvl_e32m4(2 * T);
+                vfloat32m4_t v = __riscv_vle32_v_f32m4(red, vl2);
+                vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl2);
+                for (int j = 0; j < 2 * TN; j++)
+                    acc = __riscv_vfadd_vv_f32m4(acc, __riscv_vslidedown_vx_f32m4(v, (j / TN) * T + j % TN, vl2), vl2);
+                const vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(acc, 0.0f, vl2);
+                vfloat32m4_t rv = __riscv_vfrdiv_vf_f32m4(__riscv_vfmul_vf_f32m4(acc, pq, vl2), 1.0f, vl2);
+                rv = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(0.0f, vl2), rv, pos, vl2);
+                __riscv_vse32_v_f32m4(red, rv, vl2);
+                for (int r = 0; r < TM; r++) spv[i * TM + r] = red[r * TN];
+            } else
             if (smv) {
                 const size_t vr = __riscv_vsetvl_e32m1(TM);
                 vfloat32m1_t sv = __riscv_vfmv_v_f_f32m1(0.0f, vr);
