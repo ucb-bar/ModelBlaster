@@ -41,7 +41,17 @@ __asm__(".macro k3a_vmadot vd, vs1, vs2\n"
         ".endr\n");
 #define VMADOT(c, a, b) __asm__ volatile("k3a_vmadot %0, %1, %2" : "+vr"(c) : "vr"(a), "vr"(b))
 #define VMADOTUS(c, a, b) __asm__ volatile("k3a_vmadotus %0, %1, %2" : "+vr"(c) : "vr"(a), "vr"(b))
+/* A100 only (k3_kernopt3 probes): smt.vpack.vv vd, vs1, vs2, imm (f7 0x33): vd|vd+1 = vs1, vs2 interleaved in chunks
+ * of SEW bytes (imm 0) or 16 bytes (imm 1) */
+__asm__(".macro k3a_vpack0 vd, vs1, vs2\n"
+        " .word (0x2b | (\\vd<<7) | (0<<12) | (\\vs1<<15) | (\\vs2<<20) | (0x33<<25))\n"
+        ".endm\n");
+#define ZIP_SEW(d, a, b) __asm__ volatile("k3a_vpack0 %0, %1, %2" : "=&vr"(d) : "vr"(a), "vr"(b))
+#define A_E8M1(n) __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"((long)(n)))
+#define A_E64M1(n) __asm__ volatile("vsetvli zero, %0, e64, m1, ta, ma" ::"r"((long)(n)))
 #endif
+extern int k3_vpack, k3_gload;
+void k3_pack_vpack_rows(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_t dstr);
 
 #define NBT 4
 #define MBT 2
@@ -700,6 +710,32 @@ static inline void store_rows(float *dst, int64_t ld, const float *y, int rows, 
     __riscv_vse32_v_i32m2(cb_ + 6 * T, c12, vl32_); __riscv_vse32_v_i32m2(cb_ + 7 * T, c13, vl32_);           \
 } while (0)
 
+/* the same block with one e8 m2 A load and one e8 m4 B load per slab (kern_opt.c --gload; A100 auto); requires the
+ * A tiles and the four B tiles of a slab contiguous (tt == bt_) */
+#define IME_BLOCK_G(OP, A, B, KS, CB) do {                                                                     \
+    size_t vl32_ = __riscv_vsetvl_e32m2(T);                                                                    \
+    vint32m2_t c00 = __riscv_vmv_v_x_i32m2(0, vl32_), c01 = c00, c02 = c00, c03 = c00;                         \
+    vint32m2_t c10 = c00, c11 = c00, c12 = c00, c13 = c00;                                                     \
+    const int8_t *pa_ = (A), *pb_ = (B);                                                                       \
+    for (int s_ = 0; s_ < (KS); s_++, pa_ += MBT * tt, pb_ += NBT * bt_) {                                     \
+        vint8m2_t A2 = __riscv_vle8_v_i8m2(pa_, __riscv_vsetvl_e8m2(2 * tt));                                  \
+        vint8m4_t B4 = __riscv_vle8_v_i8m4(pb_, __riscv_vsetvl_e8m4(4 * bt_));                                 \
+        vint8m1_t a0 = __riscv_vget_v_i8m2_i8m1(A2, 0), a1 = __riscv_vget_v_i8m2_i8m1(A2, 1);                  \
+        vint8m1_t b0 = __riscv_vget_v_i8m4_i8m1(B4, 0), b1 = __riscv_vget_v_i8m4_i8m1(B4, 1);                  \
+        vint8m1_t b2 = __riscv_vget_v_i8m4_i8m1(B4, 2), b3 = __riscv_vget_v_i8m4_i8m1(B4, 3);                  \
+        A_E8M1(tt);                                                                                            \
+        OP(c00, a0, b0); OP(c10, a1, b0); OP(c01, a0, b1); OP(c11, a1, b1);                                    \
+        OP(c02, a0, b2); OP(c12, a1, b2); OP(c03, a0, b3); OP(c13, a1, b3);                                    \
+    }                                                                                                          \
+    vl32_ = __riscv_vsetvl_e32m2(T);                                                                           \
+    int32_t *cb_ = (CB);                                                                                       \
+    __riscv_vse32_v_i32m2(cb_ + 0 * T, c00, vl32_); __riscv_vse32_v_i32m2(cb_ + 1 * T, c01, vl32_);           \
+    __riscv_vse32_v_i32m2(cb_ + 2 * T, c02, vl32_); __riscv_vse32_v_i32m2(cb_ + 3 * T, c03, vl32_);           \
+    __riscv_vse32_v_i32m2(cb_ + 4 * T, c10, vl32_); __riscv_vse32_v_i32m2(cb_ + 5 * T, c11, vl32_);           \
+    __riscv_vse32_v_i32m2(cb_ + 6 * T, c12, vl32_); __riscv_vse32_v_i32m2(cb_ + 7 * T, c13, vl32_);           \
+} while (0)
+#define IME_BLK(OP, A, B, KS, CB) do { if (gl) IME_BLOCK_G(OP, A, B, KS, CB); else IME_BLOCK(OP, A, B, KS, CB); } while (0)
+
 static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
 {
     tiles();
@@ -709,6 +745,8 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
     const int T = TM * TN, NKT = a->NKT, ksq = a->ksq, ksp = a->ksp, RB = a->RB, tt = TM * TK, bt_ = TN * TK;
     const int p16 = a->mode == 3 || a->mode == 6;           /* P as 16 bits = two u8 IME passes */
     const int q16 = a->mode == 6;                           /* Q as 16 bits too (s8 high byte, u8 low byte) */
+    const int gl = k3_gload > 0 || (k3_gload < 0 && TM == 8);    /* grouped operand loads (A100 auto) */
+    const int vp = k3_vpack != 0 && TM == 8;                   /* vpack pack networks (A100) */
     const float *q = k3_ptr(g, a->qt);
     float *o = k3_ptr(g, a->ot);
     int8_t *ap = scratch(1, 4 * (size_t)RB * a->Dp + 64), *qrows = ap + (size_t)RB * a->Dp;
@@ -738,6 +776,11 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
             }
         } else
             for (int r = 0; r < nrow; r++) quant_row(Q + (int64_t)r * a->qsm, a->D, NULL, iq[r], NULL, qrows + (size_t)r * a->Dp);
+        if (vp)                                                /* A100: the vpack network, same bytes */
+            for (int h = 0; h <= q16; h++)
+                for (int i = 0; i < MBT; i++)
+                    k3_pack_vpack_rows((h ? qlo : qrows) + (size_t)i * TM * a->Dp, (size_t)a->Dp, TM, (h ? aplo : ap) + (size_t)i * tt, (size_t)MBT * tt);
+        else
         for (int h = 0; h <= q16; h++)
             for (int r = 0; r < RB; r++)
                 for (int sl = 0; sl < ksq; sl++) {
@@ -750,10 +793,10 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         /* 2. scores on the IME -> sacc [MBT][NKT][T] */
         const int8_t *kb = a->k8 + (size_t)bt * a->Npad * a->Dp;
         for (int nb = 0; nb < a->Npad / (NBT * TN); nb++) {
-            IME_BLOCK(VMADOT, ap, kb + (size_t)nb * ksq * NBT * bt_, ksq, cb);
+            IME_BLK(VMADOT, ap, kb + (size_t)nb * ksq * NBT * bt_, ksq, cb);
             if (q16) {                                         /* acc = 256 acc_hi + acc_lo, exact in int32 */
                 int32_t *cl = cb + MBT * NBT * T;
-                IME_BLOCK(VMADOTUS, aplo, kb + (size_t)nb * ksq * NBT * bt_, ksq, cl);
+                IME_BLK(VMADOTUS, aplo, kb + (size_t)nb * ksq * NBT * bt_, ksq, cl);
                 for (int e = 0; e < MBT * NBT * T;) {
                     size_t vl = __riscv_vsetvl_e32m4(MBT * NBT * T - e);
                     __riscv_vse32_v_i32m4(cb + e, __riscv_vadd_vv_i32m4(__riscv_vsll_vx_i32m4(__riscv_vle32_v_i32m4(cb + e, vl), 8, vl), __riscv_vle32_v_i32m4(cl + e, vl), vl), vl);
@@ -829,6 +872,22 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         }
         PH(2);
         /* 4. P tiles -> A layout [ksp][MBT][TM][TK] (a slab = TK / TN = 2 key tiles side by side) */
+        if (vp) {                                              /* A100: slab = zip8(key tile 2sl, key tile 2sl + 1) */
+            for (int h = 0; h <= p16; h++) {
+                const uint8_t *src = h ? p8lo : p8;
+                int8_t *dst = h ? ap2lo : ap2;
+                for (int sl = 0; sl < ksp; sl++)
+                    for (int i = 0; i < MBT; i++) {
+                        const uint8_t *s0 = src + ((size_t)i * NKT + sl * 2) * T;
+                        const size_t v64 = __riscv_vsetvl_e8m1(T);
+                        vint8m1_t x = __riscv_vle8_v_i8m1((const int8_t *)s0, v64), y = __riscv_vle8_v_i8m1((const int8_t *)s0 + T, v64);
+                        vint8m2_t z;
+                        A_E64M1(16);
+                        ZIP_SEW(z, x, y);
+                        __riscv_vse8_v_i8m1(dst + ((size_t)sl * MBT + i) * TM * TK, __riscv_vget_v_i8m2_i8m1(z, 0), __riscv_vsetvl_e8m1(128));
+                    }
+            }
+        } else
         for (int h = 0; h <= p16; h++) {
             const uint8_t *src = h ? p8lo : p8;
             int8_t *dst = h ? ap2lo : ap2;
@@ -849,8 +908,8 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         float *O = o + obase(a, bt) + (int64_t)m0 * a->osm, *yb = pat + 4 * T;
         for (int dvb = 0; dvb < a->ndvb; dvb++) {
             const int8_t *bb = vb + (size_t)dvb * ksp * NBT * bt_;
-            IME_BLOCK(VMADOTUS, ap2, bb, ksp, cb);
-            if (p16) IME_BLOCK(VMADOTUS, ap2lo, bb, ksp, cb + MBT * NBT * T);
+            IME_BLK(VMADOTUS, ap2, bb, ksp, cb);
+            if (p16) IME_BLK(VMADOTUS, ap2lo, bb, ksp, cb + MBT * NBT * T);
             const size_t vl32 = __riscv_vsetvl_e32m2(T);
             for (int i = 0; i < MBT; i++) {
                 const int rows = nrow - i * TM < TM ? nrow - i * TM : TM;
