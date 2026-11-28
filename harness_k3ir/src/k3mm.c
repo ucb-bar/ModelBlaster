@@ -892,6 +892,9 @@ static void write_trace(mm_table *T, const char *path)
 int k3mm_main(int argc, char **argv)
 {
     k3x_setup_flags(argc, argv);
+    /* activation layouts: off in the walker by default (a graph is prepared per kind and shares its tensors, so a
+     * packed tensor's producer and readers can land on different kinds; hand-offs stay row-major) */
+    k3_layout_mode = atoi(k3x_argval(argc, argv, "--layout", "0"));
     { extern int k3_pool_mode; k3_pool_mode = 1; }
     const char *mf = k3x_argval(argc, argv, "--models", NULL), *tf = k3x_argval(argc, argv, "--tables", NULL);
     const char *out = k3x_argval(argc, argv, "--out", "mm");

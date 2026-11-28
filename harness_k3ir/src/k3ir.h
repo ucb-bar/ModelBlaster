@@ -54,6 +54,8 @@ typedef struct k3_op {
                                      5 = optimised fp16 (kern_f16.c) */
     int f16;                      /* fp16 storage op: some float tensor or weight of it is DT_F16 */
     float *wf32[K3_NW];           /* reference kernels: fp16 weights widened once (exact) */
+    int lay, lay_tm, lay_tk;      /* layout plan (k3_layout_plan): 1 = this quantize writes out[0] in the packed IME
+                                     A layout of tile lay_tm x lay_tk, 2 = this int8 GEMM reads in[0] so packed */
 } k3_op;
 /* fp16 ops (f16_ir.py, ModelBlaster's _f16 contract): ip[K3_IP_WN + j] = element count of weight j,
  * bit j of ip[K3_IP_WF16] set when weight j is stored as binary16 */
@@ -131,6 +133,19 @@ void k3_rowq_run(k3_graph *g, k3_op *op);
 int k3_attn_fuse(k3_graph *g);                           /* marks chains; returns the number fused */
 void k3_attn_run(k3_graph *g, k3_op *op);
 void k3_attn_report(k3_graph *g, const char *tag);       /* fused groups, for the log */
+
+/* compile-time activation layout (kern_opt.c): int8 activation tensors whose producer is a quantize_rows_s8
+ * (plain, row-op fused, im2col fused) and whose readers are all int8 GEMMs of the same pool get the GEMMs'
+ * packed A layout [m-block][k-slab][2][TM x TK] (per core kind: A100 8x16, X100 4x8); the producer writes it
+ * through a per-thread m-tile staging buffer, the GEMMs skip their runtime pack. Byte-identical. */
+extern int k3_layout_mode;
+int k3_layout_plan(k3_graph *g);
+int8_t *k3_lay_row(const k3_op *q, int8_t *out, int64_t K, int64_t m);
+void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M);
+void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx);
+void k3_lay_unpack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk);
+void k3_lay_pack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk);
+size_t k3_lay_bytes(int64_t M, int64_t K, int tm, int tk);
 
 /* shared fp32 RVV GEMM (kern_opt.c): C[m, n] (+)= sum_k A[m*lda + k] B[k*ldb + n], rows [m0, m1) */
 void k3_sgemm_rows(const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc, int m0, int m1,

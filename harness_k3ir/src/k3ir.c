@@ -389,6 +389,7 @@ static void prepare_tag(k3_graph *g, const char *tag)
         k3_attn_report(g, tag);
     }
     if (k3_backend != BK_REF && k3_rowq_mode) printf("ROWQ %s fused=%d\n", tag, k3_rowq_fuse(g));
+    if (k3_backend != BK_REF && k3_layout_mode) printf("LAYOUT %s packed_tensors=%d\n", tag, k3_layout_plan(g));
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
 }
 #define prepare(g) prepare_tag(g, #g)
@@ -402,28 +403,71 @@ static int is_s8_kind(int k)
     return k == K_QUANTIZE_ROWS_S8 || k == K_LINEAR_DQ_S8 || k == K_LINEAR3_DQ_S8 || k == K_LINEAR_DQ_ADD_S8;
 }
 
+/* packed IME A layout [m-block of 2 tiles][k-slab][2][tm x tk] (kern_opt.c gemm_run), zero padded */
+size_t k3_lay_bytes(int64_t M, int64_t K, int tm, int tk)
+{
+    const int64_t mb = (M + 2 * tm - 1) / (2 * tm), ks = (K + tk - 1) / tk;
+    return (size_t)(mb * 2 * tm) * (size_t)(ks * tk);
+}
+static inline size_t lay_off(int64_t m, int64_t k, int64_t ks, int tm, int tk)
+{
+    const int64_t mb = m / (2 * tm), i = (m / tm) % 2, r = m % tm, s = k / tk, kk = k % tk;
+    return (size_t)(((mb * ks + s) * 2 + i) * tm * tk + r * tk + kk);
+}
+void k3_lay_unpack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk)
+{
+    const int64_t ks = (K + tk - 1) / tk;
+    for (int64_t m = 0; m < M; m++)
+        for (int64_t k = 0; k < K; k++) dst[m * K + k] = src[lay_off(m, k, ks, tm, tk)];
+}
+void k3_lay_pack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk)
+{
+    const int64_t ks = (K + tk - 1) / tk;
+    memset(dst, 0, k3_lay_bytes(M, K, tm, tk));
+    for (int64_t m = 0; m < M; m++)
+        for (int64_t k = 0; k < K; k++) dst[lay_off(m, k, ks, tm, tk)] = src[m * K + k];
+}
+
 static void check_op(k3_graph *g, k3_op *op, int idx) __attribute__((unused));
 static void check_op(k3_graph *g, k3_op *op, int idx)
 {
     /* re-run the reference kernel into scratch outputs and compare byte for byte */
     void *save[K3_NOUT];
     void *tmp[K3_NOUT];
+    void *in0 = NULL, *in0_save = NULL;
+    /* packed layouts (k3_layout_plan): the reference reads / writes row-major; the packed tensor is unpacked for it
+     * and the producer's packed result is compared after unpacking (every row-major byte checked) */
+    if (op->lay == 2) {                           /* GEMM: ip[1] = K; the whole tensor (rowinv may shorten ip[0]) */
+        k3_tensor *t = &g->t[op->in[0]];
+        in0_save = t->data;
+        in0 = malloc((size_t)t->nelem + 64);
+        k3_lay_unpack(t->data, in0, t->nelem / op->ip[1], op->ip[1], op->lay_tm, op->lay_tk);
+        t->data = in0;
+    }
+    void *packed_un = NULL;
     for (int j = 0; j < op->nout; j++) {
         k3_tensor *t = &g->t[op->out[j]];
         size_t sz = (size_t)t->nelem * k3_esz(t->dtype);
         save[j] = t->data;
         tmp[j] = malloc(sz + 64);
+        if (j == 0 && op->lay == 1) {             /* the packed result as row-major, the reference's starting point */
+            packed_un = malloc(sz + 64);
+            k3_lay_unpack(t->data, packed_un, t->nelem / op->ip[1], op->ip[1], op->lay_tm, op->lay_tk);
+            memcpy(tmp[j], packed_un, sz);
+        } else
         memcpy(tmp[j], t->data, sz);              /* ops run on a row prefix (rowinv.c) leave the rest as is */
         t->data = tmp[j];
     }
     k3_ref_run(g, op);
+    if (in0) { g->t[op->in[0]].data = in0_save; free(in0); }
     for (int j = 0; j < op->nout; j++) {
         k3_tensor *t = &g->t[op->out[j]];
         size_t sz = (size_t)t->nelem * k3_esz(t->dtype);
         t->data = save[j];
-        if (memcmp(save[j], tmp[j], sz)) {
+        const void *got = j == 0 && packed_un ? packed_un : save[j];
+        if (memcmp(got, tmp[j], sz)) {
             long nb = 0;
-            for (size_t b = 0; b < sz; b++) nb += ((uint8_t *)save[j])[b] != ((uint8_t *)tmp[j])[b];
+            for (size_t b = 0; b < sz; b++) nb += ((const uint8_t *)got)[b] != ((uint8_t *)tmp[j])[b];
             if (g_check_bad < 20)
                 fprintf(stderr, "CHECK_MISMATCH op %d (%s) out %d: %ld bytes differ\n", idx,
                         k3_kind_names[op->kind], j, nb);
@@ -431,6 +475,7 @@ static void check_op(k3_graph *g, k3_op *op, int idx)
         }
         free(tmp[j]);
     }
+    free(packed_un);
 }
 
 static volatile int g_cur_op = -1, g_cur_kind = -1;
@@ -620,6 +665,9 @@ static void setup_flags(int argc, char **argv)
       k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "48")); }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
+    k3_layout_mode = atoi(argval(argc, argv, "--layout", "0"));   /* opt-in: in-model gain within noise (k3_kernopt3) */
+    { extern int k3_vpack, k3_gload; k3_vpack = atoi(argval(argc, argv, "--vpack", "-1"));
+      k3_gload = atoi(argval(argc, argv, "--gload", "-1")); }
     { extern int k3_fstore16; k3_fstore16 = atoi(argval(argc, argv, "--fstore16", "-1")); }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
     k3_skip_epilogue = argflag(argc, argv, "--no-epilogue") ? 1 : atoi(argval(argc, argv, "--epi-mode", "3"));
@@ -840,6 +888,7 @@ static int cmd_feed(int argc, char **argv)
     int64_t n;
     uint8_t *f = read_file(argval(argc, argv, "--feed", NULL), &n);   /* before placement: see read_file */
     setup(argc, argv);
+    k3_layout_mode = 0;                    /* the dump compares row-major tensors */
     prepare(&g);
     void **ref = calloc(g.n_tensors, sizeof(void *));
     int64_t cnt = *(int64_t *)f;

@@ -36,7 +36,17 @@ __asm__(".macro k3_vmadot_s8 vd, vs1, vs2\n"
         " .set v\\n, \\n\n"
         ".endr\n");
 #define VMADOT(c, a, b) __asm__ volatile("k3_vmadot_s8 %0, %1, %2" : "+vr"(c) : "vr"(a), "vr"(b))
+/* smt.vpack.vv vd, vs1, vs2, 1 (A100 only; SpacemiT binutils encoding f7 0x33, f3 1; probe k3_kernopt3
+ * scripts/k3_ime_variants_probe.c): vd|vd+1 = vs1[0:16] vs2[0:16] vs1[16:32] vs2[16:32] ... (16-byte chunks) */
+__asm__(".macro k3_vpack16 vd, vs1, vs2\n"
+        " .word (0x2b | (\\vd<<7) | (1<<12) | (\\vs1<<15) | (\\vs2<<20) | (0x33<<25))\n"
+        ".endm\n");
+#define ZIP16(d, a, b) __asm__ volatile("k3_vpack16 %0, %1, %2" : "=&vr"(d) : "vr"(a), "vr"(b))
+/* vmadot traps unless vtype has LMUL 1 (probe: LMUL 2 SIGILL); the grouped operand loads leave e8 m2 / m4 */
+#define E8M1(n) __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"((long)(n)))
 #endif
+int k3_vpack = -1;     /* --vpack 0/1: A100 activation pack through the vpack transpose network (-1 auto: A100) */
+int k3_gload = -1;     /* --gload 0/1: K loop operands as one e8 m2 (A) + one e8 m4 (B) load per slab (-1 auto: on) */
 
 /* tile geometry follows the executing thread's cluster (vlenb): thread-local, so two pools on the two
  * clusters can run in one process */
@@ -128,6 +138,7 @@ typedef struct {
     float *bip;            /* [nblocks*NBT][TM*TN] bias pattern, NULL if no bias */
     int N, K, Np, Kp, nblk;
     int N0, N1, N2;        /* output split (linear3) */
+    int tm, tk;            /* tile of the preparing cluster */
 } gemm_w;
 
 static int gemm_prepare(k3_op *op, int N, int K)
@@ -142,6 +153,7 @@ static int gemm_prepare(k3_op *op, int N, int K)
     w->Np = (N + nbw - 1) / nbw * nbw;
     w->Kp = (K + TK - 1) / TK * TK;
     w->nblk = w->Np / nbw;
+    w->tm = TM; w->tk = TK;
     const int ks = w->Kp / TK, tt = TN * TK;
     const int8_t *src = op->wp[0];
     w->bp = xalloc((size_t)w->Np * w->Kp);
@@ -189,6 +201,50 @@ typedef struct {
     const k3_epi16 *e16;   /* binary16 output(s) or addend: the block store of kern_f16.c (NULL: all fp32) */
 } gemm_ctx;
 
+#ifndef K3_NO_IME
+/* A100 (TM 8, TK 16): an m-tile's 8 rows x 128 B (8 k-slabs) -> its 8 [8 x 16] tiles with 8 unit-stride row loads,
+ * 12 vpacks (3 rounds of 16-byte zips pairing registers (i, i+4): output register k = tile of k-slab k, see
+ * k3_kernopt3 scripts/vpack_net.py) and 8 tile stores; the scalar 64-bit path below moves 1.3 GB/s per core, this
+ * 13.5 GB/s (L2) / 4.4 GB/s (DRAM) (k3_kernopt3 results, bench3). Same bytes: byte-identical. */
+static const int8_t g_zero128[128] __attribute__((aligned(64)));
+static void pack_vpack_rows(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_t dstr)
+{
+    const int8_t *rp[8];
+    for (int r = 0; r < 8; r++) rp[r] = r < nrows ? r0 + (size_t)r * K : NULL;   /* rows past M read zeros */
+    const size_t ks = (K + 15) / 16;
+    for (size_t kb = 0; kb < K; kb += 128) {
+        const size_t rem = K - kb < 128 ? K - kb : 128, vl = __riscv_vsetvl_e8m1(rem);
+        /* a short last block: tail-undisturbed loads onto zero registers, so bytes past K are 0 (the padding) */
+        vint8m1_t z = __riscv_vmv_v_x_i8m1(0, __riscv_vsetvl_e8m1(128));
+#define LR(r) (rp[r] ? __riscv_vle8_v_i8m1_tu(z, rp[r] + kb, vl) : z)
+        vint8m1_t a0 = LR(0), a1 = LR(1), a2 = LR(2), a3 = LR(3), a4 = LR(4), a5 = LR(5), a6 = LR(6), a7 = LR(7);
+#undef LR
+        E8M1(128);                    /* the zips at e8, vl = VLMAX (a short last block left vl < 128) */
+        vint8m2_t p0, p1, p2, p3, q0, q1, q2, q3, o0, o1, o2, o3;
+        ZIP16(p0, a0, a4); ZIP16(p1, a1, a5); ZIP16(p2, a2, a6); ZIP16(p3, a3, a7);
+        ZIP16(q0, __riscv_vget_v_i8m2_i8m1(p0, 0), __riscv_vget_v_i8m2_i8m1(p2, 0));
+        ZIP16(q1, __riscv_vget_v_i8m2_i8m1(p0, 1), __riscv_vget_v_i8m2_i8m1(p2, 1));
+        ZIP16(q2, __riscv_vget_v_i8m2_i8m1(p1, 0), __riscv_vget_v_i8m2_i8m1(p3, 0));
+        ZIP16(q3, __riscv_vget_v_i8m2_i8m1(p1, 1), __riscv_vget_v_i8m2_i8m1(p3, 1));
+        ZIP16(o0, __riscv_vget_v_i8m2_i8m1(q0, 0), __riscv_vget_v_i8m2_i8m1(q2, 0));
+        ZIP16(o1, __riscv_vget_v_i8m2_i8m1(q0, 1), __riscv_vget_v_i8m2_i8m1(q2, 1));
+        ZIP16(o2, __riscv_vget_v_i8m2_i8m1(q1, 0), __riscv_vget_v_i8m2_i8m1(q3, 0));
+        ZIP16(o3, __riscv_vget_v_i8m2_i8m1(q1, 1), __riscv_vget_v_i8m2_i8m1(q3, 1));
+        int8_t *d = d0 + (kb / 16) * dstr;
+        const size_t ns = ks - kb / 16 < 8 ? ks - kb / 16 : 8, v128 = __riscv_vsetvl_e8m1(128);
+        __riscv_vse8_v_i8m1(d + 0 * dstr, __riscv_vget_v_i8m2_i8m1(o0, 0), v128);
+        if (ns > 1) __riscv_vse8_v_i8m1(d + 1 * dstr, __riscv_vget_v_i8m2_i8m1(o0, 1), v128);
+        if (ns > 2) __riscv_vse8_v_i8m1(d + 2 * dstr, __riscv_vget_v_i8m2_i8m1(o1, 0), v128);
+        if (ns > 3) __riscv_vse8_v_i8m1(d + 3 * dstr, __riscv_vget_v_i8m2_i8m1(o1, 1), v128);
+        if (ns > 4) __riscv_vse8_v_i8m1(d + 4 * dstr, __riscv_vget_v_i8m2_i8m1(o2, 0), v128);
+        if (ns > 5) __riscv_vse8_v_i8m1(d + 5 * dstr, __riscv_vget_v_i8m2_i8m1(o2, 1), v128);
+        if (ns > 6) __riscv_vse8_v_i8m1(d + 6 * dstr, __riscv_vget_v_i8m2_i8m1(o3, 0), v128);
+        if (ns > 7) __riscv_vse8_v_i8m1(d + 7 * dstr, __riscv_vget_v_i8m2_i8m1(o3, 1), v128);
+    }
+}
+#endif
+
+static void build_pats(gemm_ctx *c, int mt);
 /* pack m-block mb of the int8 activations to dst ([k-slab][MBT][TM x TK]) and its row-scale patterns */
 static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
 {
@@ -199,7 +255,15 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
     const int vec = !(K & 7) && !((uintptr_t)c->x & 7) && (TK == 16 || TK == 8);
     for (int i = 0; i < MBT; i++) {
         const int mt = (int)mb * MBT + i;
-        for (int r = 0; r < TM; r++) {
+        int s0 = 0;                                       /* slabs already packed by the vpack network */
+#ifndef K3_NO_IME
+        if (TM == 8 && k3_vpack != 0) {            /* every slab and row of the m-tile, padding included */
+            const int nr = c->M - mt * TM < 0 ? 0 : c->M - mt * TM > TM ? TM : c->M - mt * TM;
+            pack_vpack_rows(c->x + (size_t)mt * TM * K, (size_t)K, nr, dst + (size_t)i * tt, dstr);
+            s0 = ks;
+        }
+#endif
+        for (int r = 0; r < TM && s0 < ks; r++) {
             const int m = mt * TM + r;
             int8_t *d0 = dst + (size_t)i * tt + r * TK;
             if (m >= c->M) {
@@ -207,7 +271,7 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
                 continue;
             }
             const int8_t *row = c->x + (size_t)m * K;
-            int s = 0;
+            int s = s0;
             if (vec && TK == 8) {                         /* X100: one 64-bit element per slab, strided store
                                                              (board: ViPlanner 8 X100 124 -> 114 ms) */
                 while (s < nfull) {
@@ -220,8 +284,8 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
                 /* scalar 64-bit moves, pointer-stepped and unrolled (the A100's strided / segment vector loads
                  * and stores are element-serial: 10-100x slower than this); unaligned rows (K % 8 != 0) use the
                  * core's misaligned 64-bit loads as the original loop did */
-                const uint64_t *sp = (const uint64_t *)row;
-                uint8_t *dp = (uint8_t *)d0;
+                const uint64_t *sp = (const uint64_t *)(row + (size_t)s * TK);
+                uint8_t *dp = (uint8_t *)(d0 + (size_t)s * dstr);
                 const int w8 = TK / 8;                    /* 64-bit words per slab chunk: 2 (A100) or 1 (X100) */
                 if (w8 == 2) {
                     for (; s + 2 <= nfull; s += 2, sp += 4, dp += 2 * dstr) {
@@ -240,6 +304,14 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
                 for (int kk = 0; kk < TK; kk++) d[kk] = k0 + kk < K ? row[k0 + kk] : 0;
             }
         }
+        build_pats(c, mt);
+    }
+}
+
+/* row-scale patterns of m-tile mt (pack_a_mb; alone when the activations arrive packed) */
+static void build_pats(gemm_ctx *c, int mt)
+{
+    {
         const int tsz = TM * TN;
         double *rp = c->rsp + (size_t)mt * tsz * NBT;      /* NBT copies: one per n-tile of a block */
         for (int e = 0; e < tsz; e++) {
@@ -258,6 +330,13 @@ static void pack_a_range(void *vc, int64_t b0, int64_t b1, int wid)
     (void)wid;
     gemm_ctx *c = vc;
     for (int64_t mb = b0; mb < b1; mb++) pack_a_mb(c, mb, c->ap + (size_t)mb * c->ks * MBT * TM * TK);
+}
+static void pats_range(void *vc, int64_t b0, int64_t b1, int wid)    /* pre-packed activations: patterns only */
+{
+    init_tiles();
+    (void)wid;
+    gemm_ctx *c = vc;
+    for (int64_t mb = b0; mb < b1; mb++) for (int i = 0; i < MBT; i++) build_pats(c, (int)mb * MBT + i);
 }
 
 /* write one fp32 tile (row-major TM x TN in `y`) to the outputs. Rows go out as scalar 64-bit copies:
@@ -475,6 +554,21 @@ static inline void block_epilogue(gemm_ctx *c, int32_t *cb, int mt0, int nt0, fl
         for (int j = 0; j < NBT; j++) store_tile(c, yb + (i * NBT + j) * tsz, mt0 + i, nt0 + j);
 }
 
+/* --gload: one slab's two A tiles with one e8 m2 load and its four B tiles with one e8 m4 load (2 load instructions
+ * per 8 vmadots instead of 6; bench3 L1: A100 245 -> 325 MAC/ns, X100 147 -> 150), then vtype back to m1 for the
+ * vmadots. Same operands, same order of accumulation: byte-identical. */
+static inline int use_gload(void) { return k3_gload > 0 || (k3_gload < 0 && TM == 8); }   /* auto: A100 (X100 in-model 1 % slower) */
+#define SLAB_GLOAD(AP, BP) do { \
+        vint8m2_t A2 = __riscv_vle8_v_i8m2((AP), __riscv_vsetvl_e8m2(2 * tt)); \
+        vint8m4_t B4 = __riscv_vle8_v_i8m4((BP), __riscv_vsetvl_e8m4(4 * tt)); \
+        vint8m1_t a0 = __riscv_vget_v_i8m2_i8m1(A2, 0), a1 = __riscv_vget_v_i8m2_i8m1(A2, 1); \
+        vint8m1_t b0 = __riscv_vget_v_i8m4_i8m1(B4, 0), b1 = __riscv_vget_v_i8m4_i8m1(B4, 1); \
+        vint8m1_t b2 = __riscv_vget_v_i8m4_i8m1(B4, 2), b3 = __riscv_vget_v_i8m4_i8m1(B4, 3); \
+        E8M1(tt); \
+        VMADOT(c00, a0, b0); VMADOT(c10, a1, b0); VMADOT(c01, a0, b1); VMADOT(c11, a1, b1); \
+        VMADOT(c02, a0, b2); VMADOT(c12, a1, b2); VMADOT(c03, a0, b3); VMADOT(c13, a1, b3); \
+    } while (0)
+
 /* one MBT x NBT block: K loop on the packed operands, accumulators out, epilogue */
 static inline __attribute__((always_inline)) void gemm_block(gemm_ctx *c, const int8_t *abase, const int8_t *bbase,
                                                              int mb, int nb, int pf, int32_t *cbuf, float *ybuf,
@@ -489,6 +583,7 @@ static inline __attribute__((always_inline)) void gemm_block(gemm_ctx *c, const 
             vint32m2_t c10 = c00, c11 = c00, c12 = c00, c13 = c00;
             const int8_t *ap = abase, *bp = bbase;
             const int half = k3_mtail && (mb * MBT + 1) * TM >= c->M;
+            const int gl = use_gload();
             if (half) {                 /* second m-tile all padding (e.g. M = 50 on the A100): 4 vmadots per slab */
                 for (int s = 0; s < ks; s++, ap += MBT * tt, bp += NBT * tt) {
                     size_t vl8 = __riscv_vsetvl_e8m1(tt);
@@ -506,6 +601,7 @@ static inline __attribute__((always_inline)) void gemm_block(gemm_ctx *c, const 
                 size_t vl8 = __riscv_vsetvl_e8m1(tt);
                 if (pf) for (int o = 0; o < NBT * tt; o += 64) __asm__ volatile("prefetch.r 0(%0)" ::"r"(bp + k3_bpf * NBT * tt + o));
                 if (anext) for (int o = 0; o < MBT * tt; o += 64) __asm__ volatile("prefetch.r 0(%0)" ::"r"(anext + (size_t)s * MBT * tt + o));
+                if (gl) { SLAB_GLOAD(ap, bp); continue; }
                 vint8m1_t a0 = __riscv_vle8_v_i8m1(ap, vl8), a1 = __riscv_vle8_v_i8m1(ap + tt, vl8);
                 vint8m1_t b0 = __riscv_vle8_v_i8m1(bp, vl8), b1 = __riscv_vle8_v_i8m1(bp + tt, vl8);
                 VMADOT(c00, a0, b0);
@@ -550,8 +646,10 @@ static inline __attribute__((always_inline)) void gemm_kchunk(const int8_t *ap, 
         c10 = __riscv_vle32_v_i32m2(acc + 4 * tsz, vl32); c11 = __riscv_vle32_v_i32m2(acc + 5 * tsz, vl32);
         c12 = __riscv_vle32_v_i32m2(acc + 6 * tsz, vl32); c13 = __riscv_vle32_v_i32m2(acc + 7 * tsz, vl32);
     }
+    const int gl = use_gload();
     for (int s = 0; s < ns; s++, ap += MBT * tt, bp += NBT * tt) {
         size_t vl8 = __riscv_vsetvl_e8m1(tt);
+        if (gl) { SLAB_GLOAD(ap, bp); continue; }
         vint8m1_t a0 = __riscv_vle8_v_i8m1(ap, vl8), a1 = __riscv_vle8_v_i8m1(ap + tt, vl8);
         vint8m1_t b0 = __riscv_vle8_v_i8m1(bp, vl8), b1 = __riscv_vle8_v_i8m1(bp + tt, vl8);
         VMADOT(c00, a0, b0);
@@ -649,6 +747,10 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
     if (dbg < 0) { const char *e = getenv("K3_GEMM_DBG"); dbg = e ? atoi(e) : 0; }
     for (int64_t u = u0; u < u1; u++) {
         const int mb0 = (int)u * c->mper, mb1 = mb0 + c->mper < c->mblk ? mb0 + c->mper : c->mblk;
+        if (c->op->lay == 2) {                 /* activations already in this layout (k3_layout_plan) */
+            la = (int8_t *)c->x + (size_t)mb0 * mbb;
+            for (int mb = mb0; mb < mb1; mb++) for (int i = 0; i < MBT; i++) build_pats(c, mb * MBT + i);
+        } else
         if (!(dbg & 1)) for (int mb = mb0; mb < mb1; mb++) pack_a_mb(c, mb, la + (size_t)(mb - mb0) * mbb);
         if (dbg & 2) continue;
         for (int nb = 0; nb < w->nblk; nb++) {
@@ -722,8 +824,14 @@ static void gemm_run(k3_graph *g, k3_op *op)
         k3_parallel((c.mblk + c.mper - 1) / c.mper, 1, gemm_mc_range, &c);
         return;
     }
+    if (op->lay == 2) {                        /* activations already in this layout (k3_layout_plan) */
+        c.ap = (int8_t *)c.x;
+        k3_parallel(c.mblk, 1, pats_range, &c);
+    } else {
     c.ap = shared_scratch(0, (size_t)c.Mp * w->Kp);
-    k3_parallel(c.mblk, 1, pack_a_range, &c);
+    { static int nopack = -1; if (nopack < 0) { const char *e = getenv("K3_GEMM_DBG"); nopack = e ? atoi(e) & 1 : 0; }
+      if (!nopack) k3_parallel(c.mblk, 1, pack_a_range, &c); }   /* K3_GEMM_DBG=1: no pack (timing what-if only) */
+    }
     /* units: n-blocks x m-groups; enough units for every worker, n-block weights reused over the group */
     c.mgroups = 1;
     while (c.mgroups < c.mblk && w->nblk * c.mgroups < 4 * nw) c.mgroups++;
@@ -761,6 +869,7 @@ static void qrows_range(void *vc, int64_t m0, int64_t m1, int wid)
         const float s = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float inv = 1.0f / s;
         rs[m] = s;
+        int8_t *orow = k3_lay_row(op, out, K, m);
         for (int k = 0; k < K;) {
             size_t vl = __riscv_vsetvl_e32m4(K - k);
             vfloat32m4_t v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
@@ -768,9 +877,10 @@ static void qrows_range(void *vc, int64_t m0, int64_t m1, int wid)
             vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
             q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
             vint16m2_t q16 = __riscv_vnsra_wx_i16m2(q, 0, vl);
-            __riscv_vse8_v_i8m1(out + (size_t)m * K + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
+            __riscv_vse8_v_i8m1(orow + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
             k += (int)vl;
         }
+        k3_lay_done(op, out, K, m, P(0));
     }
 }
 
@@ -1539,7 +1649,7 @@ void k3_rowq_run(k3_graph *g, k3_op *op)
     k3_op *q = &g->ops[op->prep.npad];
     rowq_ctx c = {g, op, q, q->ip[1], 0};
     c.rows = 16384 / (4 * c.K) > 1 ? 16384 / (4 * c.K) : 1;
-    par(q->ip[0], q->ip[0] * q->ip[1] * k3_rowop_w, rowq_range, &c);
+    k3_lay_par(q, q->ip[0], q->ip[0] * q->ip[1] * k3_rowop_w, rowq_range, &c);
 }
 
 static int ewise_costly(int kind)
@@ -1584,7 +1694,7 @@ void k3_opt_run(k3_graph *g, k3_op *op)
     opctx c = {g, op};
     switch (op->kind) {
     case K_LINEAR_DQ_S8: case K_LINEAR_DQ_ADD_S8: case K_LINEAR3_DQ_S8: gemm_run(g, op); break;
-    case K_QUANTIZE_ROWS_S8: par(P(0), P(0) * P(1) * k3_rowop_w, qrows_range, &c); break;
+    case K_QUANTIZE_ROWS_S8: k3_lay_par(op, P(0), P(0) * P(1) * k3_rowop_w, qrows_range, &c); break;
     case K_LINEAR: linear_run(g, op); break;
     case K_BMM_STRIDED: bmm_run(g, op); break;
     case K_CONV2D: conv_run(g, op); break;
@@ -1618,4 +1728,147 @@ void k3_opt_run(k3_graph *g, k3_op *op)
     }
     default: k3_ref_run(g, op);
     }
+}
+
+/* ======================================================================== compile-time activation layout */
+/* k3_layout_plan: for each int8 activation tensor t (TK_BUF, not a graph input / output, no alias view) produced
+ * as out[0] of a quantize_rows_s8 (plain impl 1, fp16 impl 5 incl. the im2col-fused one, or fused into a row op:
+ * impl 2) whose readers are all int8 GEMMs (in[0] = t, same M and K, prepared on the producer's pool, one tile
+ * shape): t is reallocated in the GEMMs' packed A layout, the producer gets lay 1 (rows staged per m-tile and
+ * packed by the producing worker), the GEMMs lay 2 (no runtime pack; only the row-scale patterns are built).
+ * Tensors that fail a test stay row-major: the consumer packs at run time (the relayout of a cross-pool or
+ * multi-layout hand-off). --layout 0 turns the pass off; the feed / dump mode and K3_NO_IME builds never plan. */
+int k3_layout_mode = 1;
+static int lay_reader_ok(k3_graph *g, k3_op *r, int t, const k3_op *q, int *tm, int *tk)
+{
+    if (r->kind != K_LINEAR_DQ_S8 && r->kind != K_LINEAR3_DQ_S8 && r->kind != K_LINEAR_DQ_ADD_S8) return 0;
+    if (r->impl != 1 && !(r->impl == 5 && k3_f16_epi)) return 0;
+    if (r->in[0] != t || r->cl != q->cl || !r->prep.wpack) return 0;
+    for (int j = 1; j < r->nin; j++) if (r->in[j] == t) return 0;
+    const gemm_w *w = r->prep.wpack;
+    if (r->ip[0] != q->ip[0] || w->K != q->ip[1]) return 0;
+    if (*tm && (*tm != w->tm || *tk != w->tk)) return 0;
+    *tm = w->tm; *tk = w->tk;
+    (void)g;
+    return 1;
+}
+int k3_layout_plan(k3_graph *g)
+{
+#ifdef K3_NO_IME
+    (void)g;
+    return 0;
+#else
+    extern int k3_i2cq_grp;
+    if (!k3_layout_mode || k3_i2cq_grp) return 0;
+    int n = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        k3_op *q = &g->ops[i];
+        if (q->kind != K_QUANTIZE_ROWS_S8 || q->lay) continue;
+        if (q->impl != 1 && q->impl != 2 && q->impl != 5) continue;
+        if (q->impl == 2 && !(i > 0 && g->ops[i - 1].impl == 4 && g->ops[i - 1].prep.npad == i)) continue;
+        const int t = q->out[0];
+        k3_tensor *tt = &g->t[t];
+        if (tt->kind != TK_BUF || tt->dtype != DT_I8 || tt->nelem != q->ip[0] * q->ip[1]) continue;
+        int bad = 0;
+        for (int j = 0; j < g->n_in && !bad; j++) bad = g->inputs[j] == t;
+        for (int j = 0; j < g->n_out && !bad; j++) bad = g->outputs[j] == t;
+        for (int j = 0; j < g->n_tensors && !bad; j++) bad = g->t[j].kind == TK_ALIAS && g->t[j].a == t;
+        int tm = 0, tk = 0, nr = 0;
+        for (int j = 0; j < g->n_ops && !bad; j++) {
+            k3_op *r = &g->ops[j];
+            if (r == q) continue;
+            int reads = 0;
+            for (int e = 0; e < r->nin; e++) reads |= r->in[e] == t;
+            for (int e = 0; e < r->nout; e++) bad |= r->out[e] == t;      /* a second writer */
+            if (!reads) continue;
+            if (!lay_reader_ok(g, r, t, q, &tm, &tk)) bad = 1;
+            nr++;
+        }
+        if (bad || !nr) continue;
+        const size_t nb = k3_lay_bytes(q->ip[0], q->ip[1], tm, tk);
+        free(tt->data);
+        tt->data = aligned_alloc(64, (nb + 127) & ~(size_t)63);
+        memset(tt->data, 0, (nb + 127) & ~(size_t)63);
+        q->lay = 1; q->lay_tm = tm; q->lay_tk = tk;
+        for (int j = 0; j < g->n_ops; j++)
+            if (&g->ops[j] != q && g->ops[j].nin && g->ops[j].in[0] == t) { g->ops[j].lay = 2; g->ops[j].lay_tm = tm; g->ops[j].lay_tk = tk; }
+        n++;
+    }
+    return n;
+#endif
+}
+
+/* producer side: row m of the quantize output goes to the worker's m-tile staging rows; the tile is packed when its
+ * last row (or the op's last row M - 1) is done. Ranges are tile-aligned (k3_lay_par). */
+static __thread int8_t *lay_stage;
+static __thread size_t lay_stage_n;
+int8_t *k3_lay_row(const k3_op *q, int8_t *out, int64_t K, int64_t m)
+{
+    if (!q->lay) return out + (size_t)m * K;
+    const size_t need = (size_t)q->lay_tm * K + 128;
+    if (lay_stage_n < need) { free(lay_stage); lay_stage_n = (need + 4095) & ~(size_t)4095; lay_stage = aligned_alloc(64, lay_stage_n); }
+    return lay_stage + (size_t)(m % q->lay_tm) * K;
+}
+#ifndef K3_NO_IME
+/* X100 (TK 8): rows of a staged m-tile -> [k-slab][MBT][TM x TK] tiles (one 64-bit element per slab, strided
+ * store; tail slab zero-padded; rows past nrows zero) */
+static void pack_rows_x100(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_t dstr)
+{
+    const int ks = (int)((K + 7) / 8), nfull = (int)(K / 8);
+    for (int r = 0; r < TM; r++) {
+        int8_t *d = d0 + (size_t)r * TK;
+        if (r >= nrows) {
+            const size_t vl = __riscv_vsetvl_e64m4(ks);
+            for (int s = 0; s < ks;) {
+                const size_t v = __riscv_vsetvl_e64m4(ks - s);
+                __riscv_vsse64_v_u64m4((uint64_t *)(d + (size_t)s * dstr), (ptrdiff_t)dstr, __riscv_vmv_v_x_u64m4(0, v), v);
+                s += (int)v;
+            }
+            (void)vl;
+            continue;
+        }
+        const int8_t *row = r0 + (size_t)r * K;
+        for (int s = 0; s < nfull;) {
+            const size_t v = __riscv_vsetvl_e64m4(nfull - s);
+            __riscv_vsse64_v_u64m4((uint64_t *)(d + (size_t)s * dstr), (ptrdiff_t)dstr,
+                                   __riscv_vle64_v_u64m4((const uint64_t *)(row + (size_t)s * 8), v), v);
+            s += (int)v;
+        }
+        if (nfull < ks) {
+            int8_t *dt = d + (size_t)nfull * dstr;
+            for (int kk = 0; kk < 8; kk++) dt[kk] = (size_t)nfull * 8 + kk < K ? row[nfull * 8 + kk] : 0;
+        }
+    }
+}
+#endif
+void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M)
+{
+#ifdef K3_NO_IME
+    (void)q; (void)out; (void)K; (void)m; (void)M;
+#else
+    if (!q->lay) return;
+    const int tm = q->lay_tm;
+    if (m % tm != tm - 1 && m != M - 1) return;
+    init_tiles();
+    const int64_t mt = m / tm;
+    const int nrows = (int)(m - mt * tm + 1);
+    const size_t ks = (size_t)((K + TK - 1) / TK), tt = (size_t)TM * TK, dstr = MBT * tt;
+    int8_t *d0 = out + (size_t)(mt / MBT) * ks * MBT * tt + (size_t)(mt % MBT) * tt;
+    if (TM == 8) pack_vpack_rows(lay_stage, (size_t)K, nrows, d0, dstr);
+    else pack_rows_x100(lay_stage, (size_t)K, nrows, d0, dstr);
+#endif
+}
+/* tile-aligned split of a packed producer's rows */
+typedef struct { k3_range_fn fn; void *ctx; int64_t M; int tm; } lay_tramp;
+static void lay_tramp_fn(void *vc, int64_t t0, int64_t t1, int wid)
+{
+    lay_tramp *c = vc;
+    const int64_t r1 = t1 * c->tm < c->M ? t1 * c->tm : c->M;
+    c->fn(c->ctx, t0 * c->tm, r1, wid);
+}
+void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx)
+{
+    if (!q->lay) { par(M, work, fn, ctx); return; }
+    lay_tramp c = {fn, ctx, M, q->lay_tm};
+    par((M + q->lay_tm - 1) / q->lay_tm, work, lay_tramp_fn, &c);
 }
