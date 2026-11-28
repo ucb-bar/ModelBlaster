@@ -60,6 +60,8 @@ typedef struct k3_op {
     int i2fuse;                   /* im2col (impl 4): its quantised rows were left to the next GEMM (this run) */
     int relu_to;                  /* > 0: this fp16 GEMM / add also applies the next op's relu and writes its output
                                      (that relu, index relu_to, has relu_to = -1 and is skipped) */
+    void *dconv;                  /* --dconv (opt-in numerics): this int8 GEMM runs as a direct conv (kern_opt.c dconv_d), its
+                                     im2col (+ quantize) skipped */
     int fuse3;                    /* fp16 x * sigmoid(c x) chain: > 0 on the mul_scalar (index of the final mul), -1 on
                                      the sigmoid and the mul (computed by the mul_scalar) */
 } k3_op;
