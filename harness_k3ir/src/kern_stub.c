@@ -9,6 +9,7 @@ double k3_blis_f[3];
 int k3_blis_grid[1];
 int k3_blis_pf;
 int k3_attn_mode;
+int k3_t2_parts;
 int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_m1lm, k3_attn_m1rb;
 int k3_attn_fuse(k3_graph *g) { (void)g; return 0; }
 void k3_attn_run(k3_graph *g, k3_op *op) { (void)g; (void)op; }
