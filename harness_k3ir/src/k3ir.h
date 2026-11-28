@@ -58,6 +58,8 @@ typedef struct k3_op {
                                      A layout of tile lay_tm x lay_tk, 2 = this int8 GEMM reads in[0] so packed */
     int i2px;                     /* fused im2col + quantize: 0 unchecked, 1 per-pixel path usable, -1 not */
     int i2fuse;                   /* im2col (impl 4): its quantised rows were left to the next GEMM (this run) */
+    int relu_to;                  /* > 0: this fp16 GEMM / add also applies the next op's relu and writes its output
+                                     (that relu, index relu_to, has relu_to = -1 and is skipped) */
     int fuse3;                    /* fp16 x * sigmoid(c x) chain: > 0 on the mul_scalar (index of the final mul), -1 on
                                      the sigmoid and the mul (computed by the mul_scalar) */
 } k3_op;
@@ -125,6 +127,7 @@ typedef struct {
     const void *addend;
     int add16;
     int M, N, N0, N1, N2, tm, tn, nbt;
+    int relu;                     /* max(y, 0) before the rounding (= relu of the rounded value: rounding is monotonic) */
 } k3_epi16;
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0);
 

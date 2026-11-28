@@ -39,6 +39,7 @@ int k3_mr3 = 0;
 int k3_i2px_tcm = 1;
 int k3_tseg = -1;
 int k3_i2cs = 1;
+int k3_relufuse = 1;
 int k3_i2cs_zip = 1;
 int k3_gemm_order, k3_mc_kb;
 int k3_apf;

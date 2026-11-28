@@ -1179,6 +1179,10 @@ static void gemm_run(k3_graph *g, k3_op *op)
             e16.addend = IN(2);
             any |= e16.add16 = g->t[op->in[2]].dtype == DT_F16;
         }
+        if (any && op->relu_to > 0 && op->nout == 1 && e16.is16[0]) {    /* fused relu (k3_f16_prepare) */
+            e16.out[0] = k3_ptr(g, g->ops[op->relu_to].out[0]);
+            e16.relu = 1;
+        }
         if (any) {
             e16.M = c.M; e16.N = w->N; e16.N0 = w->N0; e16.N1 = w->N1; e16.N2 = w->N2;
             e16.tm = TM; e16.tn = TN; e16.nbt = NBT;

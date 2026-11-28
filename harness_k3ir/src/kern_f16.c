@@ -585,6 +585,8 @@ static inline vfloat32m4_t verf(vfloat32m4_t x, size_t vl)
 static inline vfloat32m4_t ld16(const h16 *p, size_t vl) { return __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(p, vl), vl); }
 static inline void st16(h16 *p, vfloat32m4_t v, size_t vl) { __riscv_vse16_v_f16m2(p, __riscv_vfncvt_f_f_w_f16m2(v, vl), vl); }
 
+extern int k3_check_on, k3_f16_epi;
+static int all_f16(k3_graph *g, k3_op *op);
 /* ======================================================================== elementwise */
 static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
@@ -594,13 +596,17 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
     k3_op *op = c->op;
     const h16 *a = IN(0), *b = op->nin > 1 ? IN(1) : NULL;
     h16 *y = OUT(0);
+    h16 *yr = op->relu_to > 0 ? k3_ptr(g, g->ops[op->relu_to].out[0]) : NULL;   /* fused add -> relu */
     const float sc = (float)op->fp[0];
     switch (op->kind) {
     case K_ADD: case K_MUL: case K_RELU:                 /* native binary16: equal to fp32 math + one rounding */
         for (int64_t i = i0; i < i1;) {
             size_t vl = __riscv_vsetvl_e16m8(i1 - i);
             vfloat16m8_t x = __riscv_vle16_v_f16m8(a + i, vl), r;
-            if (op->kind == K_ADD) r = __riscv_vfadd_vv_f16m8(x, __riscv_vle16_v_f16m8(b + i, vl), vl);
+            if (op->kind == K_ADD) {
+                r = __riscv_vfadd_vv_f16m8(x, __riscv_vle16_v_f16m8(b + i, vl), vl);
+                if (yr) { __riscv_vse16_v_f16m8(yr + i, __riscv_vfmax_vf_f16m8(r, (h16)0.0f, vl), vl); if (!k3_check_on) { i += (int64_t)vl; continue; } }
+            }
             else if (op->kind == K_MUL) r = __riscv_vfmul_vv_f16m8(x, __riscv_vle16_v_f16m8(b + i, vl), vl);
             else r = __riscv_vfmax_vf_f16m8(x, (h16)0.0f, vl);
             __riscv_vse16_v_f16m8(y + i, r, vl);
@@ -699,6 +705,26 @@ static void qgelu_try(k3_graph *g, k3_op *op)
     ms->fuse3 = i;
     sg->fuse3 = -1;
     op->fuse3 = -1;
+}
+
+/* relu after an fp16 GEMM (its epilogue applies max(y, 0) before the rounding) or after a native fp16 add (one
+ * pass): byte-identical (rounding is monotonic and f16(+0) = +0; vfmax(NaN, 0) = 0 both ways). Off under --check
+ * (the producer's check compares its own output, which the fusion does not write). --relufuse 0/1 */
+int k3_relufuse = 1;
+static void relu_try(k3_graph *g, k3_op *op)
+{
+    const int i = (int)(op - g->ops);
+    if (!k3_relufuse || k3_check_on || i < 1 || op->relu_to) return;
+    k3_op *p = &g->ops[i - 1];
+    if (p->impl != 5 || p->relu_to || p->nout != 1 || p->out[0] != op->in[0] || !only_reader(g, p->out[0], i)) return;
+    if (g->t[op->out[0]].kind != TK_BUF) return;
+    if (p->kind == K_ADD) {
+        if (!all_f16(g, p) || p->ip[0] != P(0)) return;
+    } else if (p->kind == K_LINEAR_DQ_S8 || p->kind == K_LINEAR_DQ_ADD_S8) {
+        if (!k3_f16_epi || g->t[p->out[0]].dtype != DT_F16 || p->ip[0] * p->ip[2] != P(0)) return;
+    } else return;
+    p->relu_to = i;
+    op->relu_to = -1;
 }
 
 /* ewise2 add / mul with innermost unit or zero strides: native binary16 */
@@ -1769,7 +1795,9 @@ static int block_store16_fast(const k3_epi16 *e, const float *yb, int ni, int mt
     }
     for (int k = 0; k < nel;) {
         size_t vl = __riscv_vsetvl_e32m4(nel - k);
-        __riscv_vse16_v_f16m2(t16 + k, __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(src + k, vl), vl), vl);
+        vfloat32m4_t vv = __riscv_vle32_v_f32m4(src + k, vl);
+        if (e->relu) vv = __riscv_vfmax_vf_f32m4(vv, 0.0f, vl);
+        __riscv_vse16_v_f16m2(t16 + k, __riscv_vfncvt_f_f_w_f16m2(vv, vl), vl);
         k += (int)vl;
     }
     for (int i = 0; i < ni; i++) {
@@ -1836,6 +1864,7 @@ static int block_store_vp(const k3_epi16 *e, const float *yb, int ni, int mt0, i
                     : __riscv_vle32_v_f32m1((const float *)e->addend + m * e->N + n0, vl);                        \
                 v = __riscv_vfadd_vv_f32m1(a, v, vl);                                                             \
             }                                                                                                     \
+            if (e->relu) v = __riscv_vfmax_vf_f32m1(v, 0.0f, vl);                                                \
             if (e->is16[o]) __riscv_vse16_v_f16mf2((h16 *)e->out[o] + m * ld + col, __riscv_vfncvt_f_f_w_f16mf2(v, vl), vl); \
             else __riscv_vse32_v_f32m1((float *)e->out[o] + m * ld + col, v, vl);                                  \
         }
@@ -1875,6 +1904,7 @@ void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int
                             : __riscv_vle32_v_f32m1((const float *)e->addend + m * e->N + n0, vl);
                         v = __riscv_vfadd_vv_f32m1(a, v, vl);
                     }
+                    if (e->relu) v = __riscv_vfmax_vf_f32m1(v, 0.0f, vl);
                     if (e->is16[o]) __riscv_vse16_v_f16mf2((h16 *)e->out[o] + m * ld + col, __riscv_vfncvt_f_f_w_f16mf2(v, vl), vl);
                     else __riscv_vse32_v_f32m1((float *)e->out[o] + m * ld + col, v, vl);
                 }
@@ -1886,6 +1916,7 @@ void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int
                     const int n = n0 + q, oo = epi_out(e, n, &ld, &col);
                     float v = y[r * TN + q];
                     if (e->addend) v = (e->add16 ? (float)((const h16 *)e->addend)[m * e->N + n] : ((const float *)e->addend)[m * e->N + n]) + v;
+                    if (e->relu) v = v > 0.0f ? v : 0.0f;
                     if (e->is16[oo]) ((h16 *)e->out[oo])[m * ld + col] = (h16)v;
                     else ((float *)e->out[oo])[m * ld + col] = v;
                 }
@@ -2257,6 +2288,7 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     case K_MUL_SCALAR: case K_SILU: case K_TANH: case K_SOFTPLUS: case K_RELU: case K_SIGMOID: case K_STRIDED_COPY:
     case K_MAXPOOL2D: case K_UPSAMPLE_NEAREST: case K_IM2COL:
         if (op->kind == K_MUL && all_f16(g, op)) qgelu_try(g, op);
+        if (op->kind == K_RELU && all_f16(g, op)) relu_try(g, op);
         return all_f16(g, op);
     case K_LAYER_NORM: case K_RMS_NORM:
         return all_f16(g, op) && (!op->wp[0] || (P(K3_IP_WF16) & 1)) && (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
@@ -2274,8 +2306,8 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
 
 void k3_f16_run(k3_graph *g, k3_op *op)
 {
-    if (op->fuse3 < 0) return;                    /* computed by the chain's mul_scalar (hqgelu_range) */
-    if (op->fuse3 > 0) {
+    if (op->fuse3 < 0 || op->relu_to < 0) return;   /* computed by the chain's mul_scalar / the producer */
+    if (op->fuse3 > 0 && op->kind == K_MUL_SCALAR) {
         opctx c0 = {g, op};
         if (P(0) < k3_par_min) hqgelu_range(&c0, 0, P(0), 0); else k3_parallel(P(0), 8192, hqgelu_range, &c0);
         return;
