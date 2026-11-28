@@ -58,6 +58,8 @@ typedef struct k3_op {
                                      A layout of tile lay_tm x lay_tk, 2 = this int8 GEMM reads in[0] so packed */
     int i2px;                     /* fused im2col + quantize: 0 unchecked, 1 per-pixel path usable, -1 not */
     int i2fuse;                   /* im2col (impl 4): its quantised rows were left to the next GEMM (this run) */
+    int fuse3;                    /* fp16 x * sigmoid(c x) chain: > 0 on the mul_scalar (index of the final mul), -1 on
+                                     the sigmoid and the mul (computed by the mul_scalar) */
 } k3_op;
 /* fp16 ops (f16_ir.py, ModelBlaster's _f16 contract): ip[K3_IP_WN + j] = element count of weight j,
  * bit j of ip[K3_IP_WF16] set when weight j is stored as binary16 */

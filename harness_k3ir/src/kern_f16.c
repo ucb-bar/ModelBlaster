@@ -646,6 +646,61 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
     }
 }
 
+/* x * sigmoid(c x) (QuickGELU) as one pass: mul_scalar -> sigmoid -> mul, each step with the separate ops' operations
+ * and binary16 roundings (t16 = f16(x c); s16 = f16(1 / (1 + exp(-t16))); y = x16 * s16 in binary16), so the output
+ * is byte-identical; the two intermediates are written only under --check (their ops' checks read them). */
+extern int k3_check_on;
+int k3_qgelu = 1;                  /* --qgelu 0/1 */
+static void hqgelu_range(void *vc, int64_t i0, int64_t i1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op, *sg = op + 1, *ml = &g->ops[op->fuse3];
+    const h16 *a = IN(0);
+    h16 *y = k3_ptr(g, ml->out[0]);
+    h16 *tt = k3_check_on ? k3_ptr(g, op->out[0]) : NULL, *ss = k3_check_on ? k3_ptr(g, sg->out[0]) : NULL;
+    const float sc = (float)op->fp[0];
+    for (int64_t i = i0; i < i1;) {
+        size_t vl = __riscv_vsetvl_e32m4(i1 - i);
+        vfloat16m2_t x16 = __riscv_vle16_v_f16m2(a + i, vl);
+        vfloat16m2_t t16 = __riscv_vfncvt_f_f_w_f16m2(__riscv_vfmul_vf_f32m4(__riscv_vfwcvt_f_f_v_f32m4(x16, vl), sc, vl), vl);
+        vfloat32m4_t t = __riscv_vfwcvt_f_f_v_f32m4(t16, vl);
+        vfloat32m4_t r = __riscv_vfrdiv_vf_f32m4(__riscv_vfadd_vf_f32m4(vexp(__riscv_vfneg_v_f32m4(t, vl), vl), 1.0f, vl), 1.0f, vl);
+        vfloat16m2_t s16 = __riscv_vfncvt_f_f_w_f16m2(r, vl);
+        __riscv_vse16_v_f16m2(y + i, __riscv_vfmul_vv_f16m2(x16, s16, vl), vl);
+        if (tt) { __riscv_vse16_v_f16m2(tt + i, t16, vl); __riscv_vse16_v_f16m2(ss + i, s16, vl); }
+        i += (int64_t)vl;
+    }
+}
+static int only_reader(k3_graph *g, int t, int reader)
+{
+    for (int j = 0; j < g->n_ops; j++) {
+        if (j == reader) continue;
+        for (int k = 0; k < g->ops[j].nin; k++) {
+            const int u = g->ops[j].in[k];
+            if (u == t || (g->t[u].kind == TK_ALIAS && g->t[u].a == t)) return 0;
+        }
+    }
+    for (int o = 0; o < g->n_out; o++) if (g->outputs[o] == t) return 0;
+    return g->t[t].kind == TK_BUF;
+}
+static void qgelu_try(k3_graph *g, k3_op *op)
+{
+    const int i = (int)(op - g->ops);
+    if (!k3_qgelu || i < 2) return;
+    k3_op *ms = &g->ops[i - 2], *sg = &g->ops[i - 1];
+    if (ms->kind != K_MUL_SCALAR || sg->kind != K_SIGMOID || ms->impl != 5 || sg->impl != 5 || ms->fuse3 || sg->fuse3) return;
+    if (sg->in[0] != ms->out[0] || op->nin != 2) return;
+    const int x = ms->in[0], s = sg->out[0];
+    if (!((op->in[0] == x && op->in[1] == s) || (op->in[0] == s && op->in[1] == x))) return;
+    if (ms->ip[0] != P(0) || sg->ip[0] != P(0)) return;
+    if (!only_reader(g, ms->out[0], i - 1) || !only_reader(g, s, i)) return;
+    ms->fuse3 = i;
+    sg->fuse3 = -1;
+    op->fuse3 = -1;
+}
+
 /* ewise2 add / mul with innermost unit or zero strides: native binary16 */
 static void hew2_range(void *vc, int64_t r0, int64_t r1, int wid)
 {
@@ -1425,8 +1480,71 @@ static int block_store16_fast(const k3_epi16 *e, const float *yb, int ni, int mt
     return 1;
 }
 
+#ifndef K3_NO_IME
+/* A100 (TN 8, NBT 4): the block's 4 fp32 tiles of an m-tile are transposed in registers to 8 rows of 32 floats
+ * (one m1 register each) with 8 smt.vpack zips of 32-byte chunks (mode 2, A100 only; k3_kernopt3 imevar map), then
+ * each row leaves with (addend +) one conversion and one 64 / 128-byte store: ~30 vector ops per m-tile instead of
+ * 96 short ones (board stbench: the A100 costs ~8-13 cycles per vector op at any vl). Same fp32 add and RNE
+ * conversion per element: byte-identical. --vpstore 0/1 (-1 auto: A100) */
+__asm__(".macro k3_vpack32 vd, vs1, vs2\n"
+        " .word (0x2b | (\\vd<<7) | (2<<12) | (\\vs1<<15) | (\\vs2<<20) | (0x33<<25))\n"
+        ".endm\n"
+        ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+        " .set v\\n, \\n\n"
+        ".endr\n");
+#define ZIP32(d, a, b) __asm__ volatile("k3_vpack32 %0, %1, %2" : "=&vr"(d) : "vr"(a), "vr"(b))
+int k3_vpstore = -1;
+static int block_store_vp(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
+{
+    const int TM = e->tm, TN = e->tn, n0 = nt0 * TN, span = 32;
+    if (!k3_vpstore || TN != 8 || e->nbt != 4 || __riscv_vlenb() != 128 || n0 + span > e->N) return 0;
+    int ld, col, ld1, col1;
+    const int o = epi_out(e, n0, &ld, &col), o1 = epi_out(e, n0 + span - 1, &ld1, &col1);
+    if (o != o1) return 0;
+    for (int i = 0; i < ni; i++) {
+        const int mt = mt0 + i, rows = e->M - mt * TM < TM ? e->M - mt * TM : TM;
+        const int8_t *yt = (const int8_t *)(yb + (size_t)i * 4 * 64);        /* tile j: 256 B at yt + 256 j */
+        __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"(128L));
+        vint8m1_t a0 = __riscv_vle8_v_i8m1(yt + 0, 128), a1 = __riscv_vle8_v_i8m1(yt + 256, 128);
+        vint8m1_t a2 = __riscv_vle8_v_i8m1(yt + 512, 128), a3 = __riscv_vle8_v_i8m1(yt + 768, 128);
+        vint8m1_t b0 = __riscv_vle8_v_i8m1(yt + 128, 128), b1 = __riscv_vle8_v_i8m1(yt + 384, 128);
+        vint8m1_t b2 = __riscv_vle8_v_i8m1(yt + 640, 128), b3 = __riscv_vle8_v_i8m1(yt + 896, 128);
+        vint8m2_t x0, y0, x1, y1, r01, r23, r45, r67;
+        __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"(128L));
+        ZIP32(x0, a0, a2); ZIP32(y0, a1, a3);                 /* rows 0-3: [t0 r][t2 r] / [t1 r][t3 r] chunk pairs */
+        ZIP32(r01, __riscv_vget_v_i8m2_i8m1(x0, 0), __riscv_vget_v_i8m2_i8m1(y0, 0));
+        ZIP32(r23, __riscv_vget_v_i8m2_i8m1(x0, 1), __riscv_vget_v_i8m2_i8m1(y0, 1));
+        ZIP32(x1, b0, b2); ZIP32(y1, b1, b3);                 /* rows 4-7 */
+        ZIP32(r45, __riscv_vget_v_i8m2_i8m1(x1, 0), __riscv_vget_v_i8m2_i8m1(y1, 0));
+        ZIP32(r67, __riscv_vget_v_i8m2_i8m1(x1, 1), __riscv_vget_v_i8m2_i8m1(y1, 1));
+#define VPROW(r, reg)                                                                                              \
+        if ((r) < rows) {                                                                                         \
+            const size_t m = (size_t)(mt * TM + (r));                                                             \
+            vfloat32m1_t v = __riscv_vreinterpret_v_i32m1_f32m1(__riscv_vreinterpret_v_i8m1_i32m1(reg));            \
+            if (e->addend) {                                                                                      \
+                vfloat32m1_t a = e->add16                                                                         \
+                    ? __riscv_vfwcvt_f_f_v_f32m1(__riscv_vle16_v_f16mf2((const h16 *)e->addend + m * e->N + n0, vl), vl) \
+                    : __riscv_vle32_v_f32m1((const float *)e->addend + m * e->N + n0, vl);                        \
+                v = __riscv_vfadd_vv_f32m1(a, v, vl);                                                             \
+            }                                                                                                     \
+            if (e->is16[o]) __riscv_vse16_v_f16mf2((h16 *)e->out[o] + m * ld + col, __riscv_vfncvt_f_f_w_f16mf2(v, vl), vl); \
+            else __riscv_vse32_v_f32m1((float *)e->out[o] + m * ld + col, v, vl);                                  \
+        }
+        const size_t vl = __riscv_vsetvl_e32m1(span);
+        VPROW(0, __riscv_vget_v_i8m2_i8m1(r01, 0)) VPROW(1, __riscv_vget_v_i8m2_i8m1(r01, 1))
+        VPROW(2, __riscv_vget_v_i8m2_i8m1(r23, 0)) VPROW(3, __riscv_vget_v_i8m2_i8m1(r23, 1))
+        VPROW(4, __riscv_vget_v_i8m2_i8m1(r45, 0)) VPROW(5, __riscv_vget_v_i8m2_i8m1(r45, 1))
+        VPROW(6, __riscv_vget_v_i8m2_i8m1(r67, 0)) VPROW(7, __riscv_vget_v_i8m2_i8m1(r67, 1))
+#undef VPROW
+    }
+    return 1;
+}
+#endif
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
 {
+#ifndef K3_NO_IME
+    if (block_store_vp(e, yb, ni, mt0, nt0)) return;
+#endif
     if (block_store16_fast(e, yb, ni, mt0, nt0)) return;
     const int TM = e->tm, TN = e->tn, tsz = TM * TN;
     for (int i = 0; i < ni; i++) {
@@ -1758,6 +1876,7 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     case K_SOFTMAX: case K_ROPE_HALF: case K_SILU_MUL: case K_GELU_EXACT: case K_GELU: case K_ADD: case K_MUL:
     case K_MUL_SCALAR: case K_SILU: case K_TANH: case K_SOFTPLUS: case K_RELU: case K_SIGMOID: case K_STRIDED_COPY:
     case K_MAXPOOL2D: case K_UPSAMPLE_NEAREST: case K_IM2COL:
+        if (op->kind == K_MUL && all_f16(g, op)) qgelu_try(g, op);
         return all_f16(g, op);
     case K_LAYER_NORM: case K_RMS_NORM:
         return all_f16(g, op) && (!op->wp[0] || (P(K3_IP_WF16) & 1)) && (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
@@ -1775,6 +1894,12 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
 
 void k3_f16_run(k3_graph *g, k3_op *op)
 {
+    if (op->fuse3 < 0) return;                    /* computed by the chain's mul_scalar (hqgelu_range) */
+    if (op->fuse3 > 0) {
+        opctx c0 = {g, op};
+        if (P(0) < k3_par_min) hqgelu_range(&c0, 0, P(0), 0); else k3_parallel(P(0), 8192, hqgelu_range, &c0);
+        return;
+    }
     opctx c = {g, op};
     switch (op->kind) {
     case K_CAST: {
