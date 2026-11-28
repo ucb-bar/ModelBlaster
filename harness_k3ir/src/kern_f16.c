@@ -302,6 +302,103 @@ static void hmatmul_range(void *vc, int64_t u0, int64_t u1, int wid)
     hgemm(IN(0), K, IN(1), N, OUT(0), N, m0, m1, K, N, NULL, 0, 1);
 }
 
+
+/* ---- matmul with a constant B of <= 2 nonzeros per column (k3_kernopt8, --hsmm; the bilinear interpolations of DA-V2's
+ * DPT head run as A x B with B [K, N] holding the two tap weights of each output column: 8960 x 216 x 378 in 7.0 ms on
+ * 8 X100). hgemm's accumulator per element is acc = +0, then acc = acc + a_k b_k (vfwmacc: exact binary16 product, one
+ * fp32 rounding) for k = 0 .. K-1. A zero b_k leaves acc unchanged (acc is never -0: it starts at +0 and an exact-zero
+ * sum rounds to +0 in RNE), so the same vfwmacc sequence over the nonzero taps in k order gives the same fp32 acc and
+ * the same binary16 output. Not identical only when a skipped a_k is inf / NaN (the dense product 0 x inf is NaN). */
+int k3_hsmm = -1;   /* --hsmm 0 off, 1 indexed loads, 2 window load + register gathers (-1 auto: 2 where every column chunk fits the window, else 1) */
+typedef struct { int K, N, nch; uint16_t *o0, *o1; h16 *w0, *w1; int *cn0, *cvl, *ckb; uint16_t *l0, *l1; } hsmm_w;
+static hsmm_w *hsmm_prepare(k3_graph *g, k3_op *op)
+{
+    if (k3_hsmm == 0 || g->t[op->in[1]].kind != TK_CONST) return NULL;
+    const int K = (int)P(1), N = (int)P(2);
+    if ((int64_t)K * 2 > 65535) return NULL;
+    const h16 *B = g->t[op->in[1]].data;
+    hsmm_w *w = calloc(1, sizeof(hsmm_w));
+    w->K = K; w->N = N;
+    w->o0 = xalloc(sizeof(uint16_t) * N); w->o1 = xalloc(sizeof(uint16_t) * N);
+    w->w0 = xalloc(sizeof(h16) * N); w->w1 = xalloc(sizeof(h16) * N);
+    for (int n = 0; n < N; n++) {
+        int t = 0;
+        for (int k = 0; k < K; k++) {
+            const h16 b = B[(size_t)k * N + n];
+            if ((float)b == 0.0f) continue;
+            if (t == 2) { free(w->o0); free(w->o1); free(w->w0); free(w->w1); free(w); return NULL; }
+            if (t == 0) { w->o0[n] = (uint16_t)(2 * k); w->w0[n] = b; } else { w->o1[n] = (uint16_t)(2 * k); w->w1[n] = b; }
+            t++;
+        }
+        if (t < 2) { w->o1[n] = w->o0[n]; w->w1[n] = (h16)0; }   /* +0 tap: acc + (+-0) = acc */
+        if (t < 1) w->w0[n] = (h16)0;
+    }
+    /* --hsmm 2: column chunks whose taps lie in a window of <= VLMAX(e16 m2) consecutive A elements (one load + register
+     * gathers with window-local indices) */
+    const int vm = (int)__riscv_vsetvlmax_e16m2();
+    w->cn0 = xalloc(sizeof(int) * (N + 1)); w->cvl = xalloc(sizeof(int) * (N + 1)); w->ckb = xalloc(sizeof(int) * (N + 1));
+    w->l0 = xalloc(sizeof(uint16_t) * N); w->l1 = xalloc(sizeof(uint16_t) * N);
+    for (int n0 = 0; n0 < N;) {
+        int lo = w->o0[n0] / 2, hi = lo, n = n0;
+        while (n < N && n - n0 < vm) {
+            const int a0 = w->o0[n] / 2, a1 = w->o1[n] / 2, l2 = a0 < lo ? a0 : lo, h2 = a1 > hi ? a1 : hi;
+            if (h2 - l2 >= vm || (a1 < a0 ? a1 : a0) < l2) break;
+            lo = l2; hi = h2 > a0 ? h2 : a0; n++;
+        }
+        if (n == n0) { w->nch = -1; break; }               /* a column alone spans more than the window */
+        for (int j = n0; j < n; j++) { w->l0[j] = (uint16_t)(w->o0[j] / 2 - lo); w->l1[j] = (uint16_t)(w->o1[j] / 2 - lo); }
+        w->cn0[w->nch] = n0; w->cvl[w->nch] = n - n0; w->ckb[w->nch] = lo; w->nch++;
+        n0 = n;
+    }
+    if (getenv("K3_HSMM_DBG")) {
+        int mx = 0; for (int ch = 0; ch < w->nch; ch++) if (w->cvl[ch] > mx) mx = w->cvl[ch];
+        fprintf(stderr, "HSMM M=%d K=%d N=%d nch=%d maxvl=%d taps n0 %d,%d n1 %d,%d nlast %d,%d\n", (int)P(0), K, N, w->nch, mx,
+                w->o0[0] / 2, w->o1[0] / 2, w->o0[1] / 2, w->o1[1] / 2, w->o0[N - 1] / 2, w->o1[N - 1] / 2);
+    }
+    return w;
+}
+static void hsmm_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const hsmm_w *w = op->prep.wpack;
+    const int M = (int)P(0), K = w->K, N = w->N;
+    const h16 *A = IN(0);
+    h16 *C = OUT(0);
+    const int m0 = (int)u0 * 16, m1 = (int)u1 * 16 < M ? (int)u1 * 16 : M;
+    if (k3_hsmm != 1 && w->nch > 0) {           /* auto (board kernopt8 hs4: 397 1.52-2.06 -> 1.29-1.33 ms) */
+        for (int ch = 0; ch < w->nch; ch++) {
+            const int n0 = w->cn0[ch], kb = w->ckb[ch];
+            const size_t vl = (size_t)w->cvl[ch], wl = __riscv_vsetvl_e16m2(K - kb);
+            const vuint16m2_t i0 = __riscv_vle16_v_u16m2(w->l0 + n0, vl), i1 = __riscv_vle16_v_u16m2(w->l1 + n0, vl);
+            const vfloat16m2_t b0 = __riscv_vle16_v_f16m2(w->w0 + n0, vl), b1 = __riscv_vle16_v_f16m2(w->w1 + n0, vl);
+            const vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            for (int m = m0; m < m1; m++) {
+                const vfloat16m2_t win = __riscv_vle16_v_f16m2(A + (size_t)m * K + kb, wl);
+                vfloat32m4_t acc = __riscv_vfwmacc_vv_f32m4(z, __riscv_vrgatherei16_vv_f16m2(win, i0, vl), b0, vl);
+                acc = __riscv_vfwmacc_vv_f32m4(acc, __riscv_vrgatherei16_vv_f16m2(win, i1, vl), b1, vl);
+                __riscv_vse16_v_f16m2(C + (size_t)m * N + n0, __riscv_vfncvt_f_f_w_f16m2(acc, vl), vl);
+            }
+        }
+        return;
+    }
+    for (int n0 = 0; n0 < N;) {
+        const size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        const vuint16m2_t i0 = __riscv_vle16_v_u16m2(w->o0 + n0, vl), i1 = __riscv_vle16_v_u16m2(w->o1 + n0, vl);
+        const vfloat16m2_t b0 = __riscv_vle16_v_f16m2(w->w0 + n0, vl), b1 = __riscv_vle16_v_f16m2(w->w1 + n0, vl);
+        const vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        for (int m = m0; m < m1; m++) {
+            const h16 *a = A + (size_t)m * K;
+            vfloat32m4_t acc = __riscv_vfwmacc_vv_f32m4(z, __riscv_vluxei16_v_f16m2(a, i0, vl), b0, vl);
+            acc = __riscv_vfwmacc_vv_f32m4(acc, __riscv_vluxei16_v_f16m2(a, i1, vl), b1, vl);
+            __riscv_vse16_v_f16m2(C + (size_t)m * N + n0, __riscv_vfncvt_f_f_w_f16m2(acc, vl), vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
 /* ---- bmm_strided: unit k-stride A, unit n-stride C, B with unit n- or k-stride (the latter transposed) */
 typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; h16 *bt; } hbmm_ctx;
 
@@ -2376,7 +2473,7 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     switch (op->kind) {
     case K_CAST: return 1;
     case K_LINEAR: return all_f16(g, op) && hlinear_prepare(op);
-    case K_MATMUL: return all_f16(g, op);
+    case K_MATMUL: if (!all_f16(g, op)) return 0; op->prep.wpack = hsmm_prepare(g, op); return 1;
     case K_BMM_STRIDED: return all_f16(g, op) && hbmm_ok(op);
     case K_CONV2D: return all_f16(g, op) && hconv_prepare(op);
     case K_CONV_T2D: return all_f16(g, op) && hconvt_prepare(op);
@@ -2420,7 +2517,9 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         break;
     }
     case K_LINEAR: hlinear_run(g, op); break;
-    case K_MATMUL: par((P(0) + 15) / 16, P(0) * P(1) * P(2) / 8, hmatmul_range, &c); break;
+    case K_MATMUL:
+        if (op->prep.wpack) { par((P(0) + 15) / 16, P(0) * P(2) * 4, hsmm_range, &c); break; }
+        par((P(0) + 15) / 16, P(0) * P(1) * P(2) / 8, hmatmul_range, &c); break;
     case K_BMM_STRIDED: hbmm_run(g, op); break;
     case K_CONV2D: hconv_run(g, op); break;
     case K_CONV_T2D: hconvt_run(g, op); break;

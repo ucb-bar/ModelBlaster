@@ -747,6 +747,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_attn_smf; k3_attn_smf = atoi(argval(argc, argv, "--attn-smf", "-1")); }
     { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
     { extern int k3_attn_xpd; k3_attn_xpd = atoi(argval(argc, argv, "--attn-xpd", "-1")); }
+    { extern int k3_hsmm; k3_hsmm = atoi(argval(argc, argv, "--hsmm", "-1")); }
     { extern int k3_t2_parts; k3_t2_parts = atoi(argval(argc, argv, "--t2-parts", "0")); }
     { extern int k3_t2_ovl; k3_t2_ovl = atoi(argval(argc, argv, "--t2-ovl", "0")); }
     { extern int k3_dconv, k3_dconv_wkb; k3_dconv = atoi(argval(argc, argv, "--dconv", "0")); k3_dconv_wkb = atoi(argval(argc, argv, "--dconv-wkb", "32")); }
@@ -1148,6 +1149,43 @@ static int cmd_bench(int argc, char **argv)
     const int M = atoi(argv[2]), K = atoi(argv[3]), N = atoi(argv[4]);
     const int iters = atoi(argval(argc, argv, "--iters", "20"));
     const char *kind = argval(argc, argv, "--kind", "linear_dq_s8");
+    if (!strcmp(kind, "matmul_bil")) {   /* fp16 A [M, K] x constant bilinear (align corners) B [K, N] (k3_kernopt8 --hsmm check) */
+        k3_graph g = {0};
+        g.n_tensors = 3;
+        g.t = calloc(3, sizeof(k3_tensor));
+        const int64_t ne[3] = {(int64_t)M * K, (int64_t)K * N, (int64_t)M * N};
+        for (int i = 0; i < 3; i++) {
+            g.t[i].dtype = DT_F16; g.t[i].nelem = ne[i]; g.t[i].kind = i == 1 ? TK_CONST : TK_BUF;
+            g.t[i].data = aligned_alloc(64, ((size_t)ne[i] * 2 + 127) & ~63ull);
+            memset(g.t[i].data, 0, (size_t)ne[i] * 2);
+        }
+        srand(1);
+        _Float16 *a = g.t[0].data, *b = g.t[1].data;
+        for (int64_t i = 0; i < ne[0]; i++) a[i] = (_Float16)((rand() % 2001 - 1000) / 37.0f);
+        a[0] = (_Float16)-0.0f; a[1] = (_Float16)65504.0f; a[2] = (_Float16)-65504.0f; a[3] = (_Float16)6e-8f; a[4] = (_Float16)0.0f;
+        for (int n = 0; n < N; n++) {           /* src = n (K - 1) / (N - 1): taps floor, floor + 1 */
+            const double x = N > 1 ? (double)n * (K - 1) / (N - 1) : 0.0;
+            const int k0 = (int)x; const double f = x - k0;
+            b[(size_t)k0 * N + n] = (_Float16)(1.0 - f);
+            if (k0 + 1 < K && f > 0) b[(size_t)(k0 + 1) * N + n] = (_Float16)f;
+        }
+        k3_op op = {0};
+        op.kind = K_MATMUL; op.nin = 2; op.nout = 1; op.in[0] = 0; op.in[1] = 1; op.out[0] = 2;
+        op.ip[0] = M; op.ip[1] = K; op.ip[2] = N; op.f16 = 1;
+        setup(argc, argv);
+        op.impl = k3_backend == BK_REF ? 0 : (k3_f16_prepare(&g, &op) ? 5 : 0);
+        uint64_t *t = calloc(iters, 8);
+        for (int i = -1; i < iters; i++) {
+            uint64_t t0 = k3_now_ns();
+            if (op.impl == 5) k3_f16_run(&g, &op); else k3_ref_run(&g, &op);
+            if (i >= 0) t[i] = k3_now_ns() - t0;
+        }
+        if (g_check) check_op(&g, &op, 0);
+        printf("RESULT bench matmul_bil M=%d K=%d N=%d impl=%d sparse=%d ms=%.4f check_mismatches=%ld\n", M, K, N, op.impl,
+               op.prep.wpack != NULL, median(t, iters) / 1e6, g_check_bad);
+        k3_pool_stop();
+        return 0;
+    }
     k3_graph g = {0};
     g.n_tensors = 4;
     g.t = calloc(4, sizeof(k3_tensor));
