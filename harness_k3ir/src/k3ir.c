@@ -672,6 +672,7 @@ static void setup_flags(int argc, char **argv)
     { unsigned long fr; __asm__ volatile("frrm %0" : "=r"(fr)); if (fr != 0) { fprintf(stderr, "k3ir: frm %lu != RNE at start-up: --frm-once off\n", fr); k3_frm_once = 0; } }
 #endif
     k3_i2gemm = atoi(argval(argc, argv, "--i2gemm", "0"));
+    { extern int k3_i2gemm_r; k3_i2gemm_r = atoi(argval(argc, argv, "--i2gemm-row", "0")); }
 #ifndef K3_NO_IME
     { extern int k3_vpstore; k3_vpstore = atoi(argval(argc, argv, "--vpstore", "-1")); }
 #endif

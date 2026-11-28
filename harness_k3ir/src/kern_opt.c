@@ -353,17 +353,25 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
 /* row-scale patterns of m-tile mt (pack_a_mb; alone when the activations arrive packed) */
 static void build_pats(gemm_ctx *c, int mt)
 {
-    {
-        const int tsz = TM * TN;
-        double *rp = c->rsp + (size_t)mt * tsz * NBT;      /* NBT copies: one per n-tile of a block */
-        for (int e = 0; e < tsz; e++) {
-            const int m = mt * TM + e / TN;
-            rp[e] = m < c->M ? (double)c->rs[m] : 0.0;
+    const int tsz = TM * TN;
+    float *rq = c->rsp32 + (size_t)mt * tsz * 2;          /* two copies: one m4 chunk = 2 tiles */
+    if (!c->rsp) {                                         /* (k3_kernopt8) the fp64 pattern only for the epilogue modes
+                                                              that read it (0, 2): it was 4 x 16 doubles per m-tile written
+                                                              for every GEMM (DA-V2 105840 x 32 -> 1: 57 MB, 3 ms on 8 X100) */
+        for (int r = 0; r < TM; r++) {
+            const int m = mt * TM + r;
+            const float v = m < c->M ? c->rs[m] : 0.0f;  /* (float)(double)rs = rs */
+            for (int q = 0; q < TN; q++) rq[r * TN + q] = rq[tsz + r * TN + q] = v;
         }
-        for (int j = 1; j < NBT; j++) memcpy(rp + j * tsz, rp, sizeof(double) * tsz);
-        float *rq = c->rsp32 + (size_t)mt * tsz * 2;      /* two copies: one m4 chunk = 2 tiles */
-        for (int e = 0; e < tsz; e++) rq[e] = rq[e + tsz] = (float)rp[e];
+        return;
     }
+    double *rp = c->rsp + (size_t)mt * tsz * NBT;          /* NBT copies: one per n-tile of a block */
+    for (int e = 0; e < tsz; e++) {
+        const int m = mt * TM + e / TN;
+        rp[e] = m < c->M ? (double)c->rs[m] : 0.0;
+    }
+    for (int j = 1; j < NBT; j++) memcpy(rp + j * tsz, rp, sizeof(double) * tsz);
+    for (int e = 0; e < tsz; e++) rq[e] = rq[e + tsz] = (float)rp[e];
 }
 
 static void pack_a_range(void *vc, int64_t b0, int64_t b1, int wid)
@@ -1694,7 +1702,8 @@ int k3_gemm_mc_fusable(k3_graph *g, k3_op *op)
 {
     (void)g;
     init_tiles();
-    if (!k3_i2gemm || !TM || op->kind != K_LINEAR_DQ_S8 || !op->prep.wpack || op->impl == 0) return 0;
+    extern int k3_i2gemm_r;
+    if ((!k3_i2gemm && k3_i2gemm_r <= 0) || !TM || op->kind != K_LINEAR_DQ_S8 || !op->prep.wpack || op->impl == 0) return 0;
     gemm_ctx c = {0};
     c.op = op;
     c.w = op->prep.wpack;
@@ -1848,7 +1857,7 @@ static void gemm_run(k3_graph *g, k3_op *op)
     const int mbr = MBT * TM;
     c.mblk = (c.M + mbr - 1) / mbr;
     c.Mp = c.mblk * mbr;
-    c.rsp = shared_scratch(1, sizeof(double) * (size_t)c.mblk * MBT * TM * TN * NBT);
+    c.rsp = (k3_skip_epilogue == 0 || k3_skip_epilogue == 2) ? shared_scratch(1, sizeof(double) * (size_t)c.mblk * MBT * TM * TN * NBT) : NULL;
     c.rsp32 = shared_scratch(3, sizeof(float) * (size_t)c.mblk * MBT * TM * TN * 2);
     if (op->kind == K_LINEAR3_DQ_S8) {
         w->N0 = (int)P(2); w->N1 = (int)P(3); w->N2 = (int)P(4);

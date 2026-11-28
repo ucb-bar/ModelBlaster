@@ -63,3 +63,4 @@ int8_t *k3_lay_row(const k3_op *q, int8_t *out, int64_t K, int64_t m) { (void)q;
 void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M) { (void)q; (void)out; (void)K; (void)m; (void)M; }
 void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx) { (void)q; (void)work; fn(ctx, 0, M, 0); }
 int k3_hsmm;
+int k3_i2gemm_r;

@@ -1820,11 +1820,18 @@ static void i2cs_range(void *vc, int64_t oh0, int64_t oh1, int wid)
     }
 }
 
+static __thread i2cq_ctx i2cq_keep;
+static void i2cq_prod(void *vc, int64_t r0, int64_t r1) { i2cq_range1(vc, r0, r1, 0); }
+int k3_i2gemm_r = 0;     /* --i2gemm-row 0/1 (k3_kernopt8) */
+static int k3_i2gemm_row(int64_t rows) { (void)rows; return k3_i2gemm_r > 0; }
 void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
 {
     { static int once; if (!once) { const char *e = getenv("K3_I2CQ_GRP"); k3_i2cq_grp = e ? atoi(e) : 0; once = 1; } }
     i2cq_ctx c = {g, op, &g->ops[op->prep.npad]};
     extern int k3_rowop_w;
+    { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_I2CQ_DBG"); dbg = e ? atoi(e) : 0; }
+      if (dbg) fprintf(stderr, "I2CQ IC=%d IH=%d IW=%d K=%dx%d S=%d P13=%d lay=%d px_ok=%d\n", (int)P(0), (int)P(1), (int)P(2), (int)P(5),
+                       (int)P(6), (int)P(7), (int)P(13), c.q->lay, P(13) ? i2px_ok(g, op, c.q) : -9); }
     if (P(13) == 0) {                              /* fused only as a small-IC stem (i2cq_try) */
         if (i2cs_ok(g, op, c.q)) {
             i2cs_ctx d = {g, op, c.q};
@@ -1875,6 +1882,21 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
         if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2px_rows, &d);
         else par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2px_rows, &d);
         return;
+    }
+    /* --i2gemm (k3_kernopt8: also the row path): the next int8 GEMM produces each m-chunk's rows (i2cq_range1) right before
+     * packing them, so the rows are read back from L1 / L2 instead of DRAM */
+    op->i2fuse = 0;
+    {
+        const int qi = op->prep.npad;
+        if (k3_i2gemm_row(P(4) * P(3)) && !c.q->lay && qi + 1 < g->n_ops) {
+            k3_op *gm = &g->ops[qi + 1];
+            if (gm->nin >= 2 && gm->in[0] == c.q->out[0] && gm->in[1] == c.q->out[1] && k3_gemm_mc_fusable(g, gm)) {
+                i2cq_keep = c;
+                k3_gemm_set_producer(gm, i2cq_prod, &i2cq_keep);
+                op->i2fuse = 1;
+                return;
+            }
+        }
     }
     if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_range1, &c);
     else par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, k3_i2cq_grp && P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
