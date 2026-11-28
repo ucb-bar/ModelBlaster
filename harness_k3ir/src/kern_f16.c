@@ -588,7 +588,7 @@ static inline void st16(h16 *p, vfloat32m4_t v, size_t vl) { __riscv_vse16_v_f16
 extern int k3_check_on, k3_f16_epi;
 static int all_f16(k3_graph *g, k3_op *op);
 /* ======================================================================== elementwise */
-static inline vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float sc, size_t vl);
+static inline __attribute__((always_inline)) vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float sc, size_t vl);
 static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
@@ -624,7 +624,7 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
 }
 
 /* the fp32 math of hew_range's unary / silu_mul kinds on one vector (shared with the f16 lookup tables below) */
-static inline vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float sc, size_t vl)
+static inline __attribute__((always_inline)) vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float sc, size_t vl)
 {
     vfloat32m4_t r;
     {
@@ -666,7 +666,7 @@ static inline vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float
  * is byte-identical; the two intermediates are written only under --check (their ops' checks read them). */
 extern int k3_check_on;
 int k3_qgelu = 1;                  /* --qgelu 0/1 */
-static inline vfloat16m2_t hqgelu_vec(vfloat16m2_t x16, float sc, vfloat16m2_t *t16o, vfloat16m2_t *s16o, size_t vl)
+static inline __attribute__((always_inline)) vfloat16m2_t hqgelu_vec(vfloat16m2_t x16, float sc, vfloat16m2_t *t16o, vfloat16m2_t *s16o, size_t vl)
 {
     vfloat16m2_t t16 = __riscv_vfncvt_f_f_w_f16m2(__riscv_vfmul_vf_f32m4(__riscv_vfwcvt_f_f_v_f32m4(x16, vl), sc, vl), vl);
     vfloat32m4_t t = __riscv_vfwcvt_f_f_v_f32m4(t16, vl);
