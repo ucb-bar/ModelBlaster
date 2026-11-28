@@ -1279,6 +1279,72 @@ static void i2cq_range1(void *vc, int64_t R0, int64_t R1, int wid)
     }
 }
 
+
+/* --i2cq-batch (k3_kernopt8, X100 auto): i2cq_range1 over batches of rows: each row's gather, x * c products and absmax as
+ * there, then the batch's scales s = amax / 127 (1 when amax is not > 0) and 1 / s by vector divisions (the same IEEE
+ * operations as the scalar ones), each row scaled in RNE, and one RMM window (k3_q8_rmm) over the batch's contiguous
+ * rows instead of one per row: byte-identical. Board (DA-V2 head 1x1 conv, 32-element rows): ~366 cycles per row, mostly
+ * the per-row frm pair, vector -> scalar move and two scalar divisions. */
+int k3_i2cq_batch = -1;   /* --i2cq-batch 0/1 (-1 auto: X100) */
+static void i2cq_rangeB(void *vc, int64_t R0, int64_t R1, int wid)
+{
+    (void)wid;
+    i2cq_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op, *q = c->q;
+    const int64_t IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
+                  PH = P(9), PW = P(10), DH = P(11), DW = P(12), IC = P(0), KK = IC * KH * KW;
+    const h16 *x = IN(0);
+    const float *ci = k3_ptr(g, q->in[1]);
+    int8_t *out = k3_ptr(g, q->out[0]);
+    float *rs = k3_ptr(g, q->out[1]);
+    h16 *y = k3_check_on ? OUT(0) : NULL;
+    const int RBm = KK <= 64 ? 32 : KK <= 512 ? 8 : 4;
+    h16 *row = scratch(4, sizeof(h16) * (size_t)KK + 64);
+    float *prod = scratch(5, sizeof(float) * (size_t)KK * RBm);
+    float amx[32];
+    const int64_t kwic = KW * IC;
+    for (int64_t rb = R0; rb < R1; rb += RBm) {
+        const int nb = R1 - rb < RBm ? (int)(R1 - rb) : RBm;
+        for (int j = 0; j < nb; j++) {
+            const int64_t r = rb + j, oh = r / OW, ow = r % OW, iw0 = ow * SW - PW;
+            h16 *d = row;
+            for (int64_t kh = 0; kh < KH; kh++, d += kwic) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                if (ih < 0 || ih >= IH) { vcopy16(d, NULL, kwic); continue; }
+                if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { vcopy16(d, x + (ih * IW + iw0) * IC, kwic); continue; }
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    const int64_t iw = iw0 + kw * DW;
+                    vcopy16(d + kw * IC, iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC);
+                }
+            }
+            if (y) memcpy(y + r * KK, row, (size_t)KK * 2);
+            float *pj = prod + (size_t)j * KK;
+            size_t vlm = __riscv_vsetvlmax_e32m4();
+            vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
+            for (int64_t k = 0; k < KK;) {
+                size_t vl = __riscv_vsetvl_e32m4(KK - k);
+                vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(row + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
+                __riscv_vse32_v_f32m4(pj + k, v, vl);
+                vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, __riscv_vfabs_v_f32m4(v, vl), vl);
+                k += (int64_t)vl;
+            }
+            amx[j] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vmax, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+        }
+        for (int j = 0; j < nb;) {                         /* s, 1 / s: the scalar code's divisions, vectorised */
+            const size_t vl = __riscv_vsetvl_e32m4(nb - j);
+            const vfloat32m4_t a = __riscv_vle32_v_f32m4(amx + j, vl);
+            const vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(a, 0.0f, vl);
+            const vfloat32m4_t sv = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), __riscv_vfdiv_vf_f32m4(a, 127.0f, vl), pos, vl);
+            __riscv_vse32_v_f32m4(rs + rb + j, sv, vl);
+            __riscv_vse32_v_f32m4(amx + j, __riscv_vfrdiv_vf_f32m4(sv, 1.0f, vl), vl);
+            j += (int)vl;
+        }
+        for (int j = 0; j < nb; j++) k3_scale_f32(prod + (size_t)j * KK, prod + (size_t)j * KK, KK, amx[j]);
+        k3_q8_i16(out + rb * KK, prod, (int64_t)nb * KK);
+    }
+}
+
 /* per-pixel variant (k3_i2cq_px, default on when the SmoothQuant factors repeat with period IC, as every conv
  * im2col's do): phase 1 forms each input pixel's products x * c (fp32, the same multiply the row loop does) and their
  * absmax once per pixel instead of once per tap; phase 2 takes a row's absmax as the max over its taps' pixel maxima
@@ -1899,6 +1965,9 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
         }
     }
     if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_range1, &c);
+    else if ((k3_i2cq_batch > 0 || (k3_i2cq_batch < 0 && __riscv_vlenb() == 32)) && (k3_frm_bits() & 1) && !(k3_frm_bits() & 4) &&
+             !k3_i2cq_grp)
+        par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_rangeB, &c);
     else par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, k3_i2cq_grp && P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
 }
 

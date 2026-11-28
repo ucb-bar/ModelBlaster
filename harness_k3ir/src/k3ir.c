@@ -749,6 +749,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
     { extern int k3_attn_xpd; k3_attn_xpd = atoi(argval(argc, argv, "--attn-xpd", "-1")); }
     { extern int k3_hsmm; k3_hsmm = atoi(argval(argc, argv, "--hsmm", "-1")); }
+    { extern int k3_i2cq_batch; k3_i2cq_batch = atoi(argval(argc, argv, "--i2cq-batch", "-1")); }
     { extern int k3_t2_parts; k3_t2_parts = atoi(argval(argc, argv, "--t2-parts", "0")); }
     { extern int k3_t2_ovl; k3_t2_ovl = atoi(argval(argc, argv, "--t2-ovl", "0")); }
     { extern int k3_dconv, k3_dconv_wkb; k3_dconv = atoi(argval(argc, argv, "--dconv", "0")); k3_dconv_wkb = atoi(argval(argc, argv, "--dconv-wkb", "32")); }
@@ -1150,6 +1151,47 @@ static int cmd_bench(int argc, char **argv)
     const int M = atoi(argv[2]), K = atoi(argv[3]), N = atoi(argv[4]);
     const int iters = atoi(argval(argc, argv, "--iters", "20"));
     const char *kind = argval(argc, argv, "--kind", "linear_dq_s8");
+    if (!strcmp(kind, "i2cq")) {         /* fp16 NHWC im2col (KxK = argv[4], IC = argv[3], IH = IW = argv[2]) + quantize_rows_s8,
+                                            fused path vs the reference ops: q8 and row scales compared byte for byte (k3_kernopt8) */
+        const int IH = M, IC = K, KS = N, OH = IH, rows = OH * OH, KK = IC * KS * KS;
+        k3_graph g = {0};
+        g.n_tensors = 7; g.t = calloc(7, sizeof(k3_tensor));
+        const int64_t ne[7] = {(int64_t)IH * IH * IC, (int64_t)rows * KK, KK, (int64_t)rows * KK, rows, (int64_t)rows * KK, rows};
+        const int dts[7] = {DT_F16, DT_F16, DT_F32, DT_I8, DT_F32, DT_I8, DT_F32};
+        for (int i = 0; i < 7; i++) {
+            g.t[i].dtype = dts[i]; g.t[i].nelem = ne[i]; g.t[i].kind = i == 2 ? TK_CONST : TK_BUF;
+            g.t[i].data = aligned_alloc(64, ((size_t)ne[i] * 4 + 127) & ~63ull); memset(g.t[i].data, 0, (size_t)ne[i] * 4);
+        }
+        srand(3);
+        _Float16 *x = g.t[0].data; float *ci = g.t[2].data;
+        for (int64_t i = 0; i < ne[0]; i++) x[i] = (_Float16)((rand() % 4001 - 2000) / (1.0f + rand() % 300));
+        for (int i = 0; i < 64 && i < ne[0]; i++) x[i * 7 % ne[0]] = (_Float16)0.0f;     /* some zero rows' worth */
+        for (int k = 0; k < KK; k++) ci[k] = 0.25f + (rand() % 1000) / 500.0f;
+        g.n_ops = 2; g.ops = calloc(2, sizeof(k3_op));
+        k3_op *im = &g.ops[0], *qo = &g.ops[1];
+        im->kind = K_IM2COL; im->nin = 1; im->nout = 1; im->in[0] = 0; im->out[0] = 1; im->f16 = 1;
+        const int64_t ip[14] = {IC, IH, IH, OH, OH, KS, KS, 1, 1, KS / 2, KS / 2, 1, 1, 1};
+        memcpy(im->ip, ip, sizeof ip);
+        qo->kind = K_QUANTIZE_ROWS_S8; qo->nin = 2; qo->nout = 2; qo->in[0] = 1; qo->in[1] = 2; qo->out[0] = 3; qo->out[1] = 4; qo->f16 = 1;
+        qo->ip[0] = rows; qo->ip[1] = KK;
+        setup(argc, argv);
+        im->impl = k3_f16_prepare(&g, im) ? 5 : 0;
+        qo->impl = k3_f16_prepare(&g, qo) ? 5 : 0;
+        uint64_t *t = calloc(iters, 8);
+        for (int i = -1; i < iters; i++) {
+            uint64_t t0 = k3_now_ns();
+            if (im->impl == 4) k3_rowq_run(&g, im); else { k3_ref_run(&g, im); k3_ref_run(&g, qo); }
+            if (i >= 0) t[i] = k3_now_ns() - t0;
+        }
+        /* reference into tensors 5, 6 */
+        k3_op r1 = *im, r2 = *qo; r2.out[0] = 5; r2.out[1] = 6;
+        k3_ref_run(&g, &r1); k3_ref_run(&g, &r2);
+        long bad = (long)(memcmp(g.t[3].data, g.t[5].data, (size_t)rows * KK) != 0) + (long)(memcmp(g.t[4].data, g.t[6].data, (size_t)rows * 4) != 0);
+        printf("RESULT bench i2cq IH=%d IC=%d K=%d rows=%d impl=%d ms=%.4f check_mismatches=%ld\n", IH, IC, KS, rows, im->impl,
+               median(t, iters) / 1e6, bad);
+        k3_pool_stop();
+        return 0;
+    }
     if (!strcmp(kind, "matmul_bil")) {   /* fp16 A [M, K] x constant bilinear (align corners) B [K, N] (k3_kernopt8 --hsmm check) */
         k3_graph g = {0};
         g.n_tensors = 3;
