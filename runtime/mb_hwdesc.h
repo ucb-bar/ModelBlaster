@@ -58,8 +58,15 @@ static const mb_hwdesc mb_hw_table[MB_HW_N] = {
     {"k3_x100",    256,  64 << 10, 4 << 20,        4,    0, 0,  0,   0,  8,  16, 8,  1, 1, 4, "table (k3 sysfs 2026-11-27)"},
     {"k3_a100",    1024, 64 << 10, 1 << 20,        4,    0, 0,  0,   0,  16, 32, 16, 1, 1, 4, "table (k3 sysfs 2026-11-27)"},
     {"k1_x60",     256,  32 << 10, 512 << 10,      4,    0, 0,  0,   0,  8,  16, 8,  1, 1, 4, "table (k1 sysfs, spacemit_k1.json)"},
-    {"saturn_rvv", 512,  32 << 10, 512 << 10,      1,    0, 0,  0,   0,  4,  0,  1,  1, 1, 4, "chipyard config (nr = VLEN/8 at run time)"},
-    {"gemmini",    0,    32 << 10, 512 << 10,      1,    0, 0,  256 << 10, 64 << 10, 16, 16, 16, 1, 1, 4, "gemmini default config"},
+    /* Saturn: chipyard REFV256D128DualRocketGemmini*Config (deployed FireSim image): WithRocketVectorUnit(256, 128)
+     * = VLEN 256 / DLEN 128; WithNHugeCores L1D 64 sets x 8 ways x 64 B = 32 KiB; WithInclusiveCache default 512 KiB,
+     * 8 ways, 1 bank, shared by the 2 harts (4 on the Quad configs: MB_SATURN_L2_SHARE). The Shuttle + OPU tile
+     * (GemminiAndOPUShuttleConfig, VLEN 128) has a 16 KiB L1D (ShuttleDCacheParams 64 x 4 x 64 B). Tile of
+     * rvv_linear_s8_rvv_blis: 2 x 2, k step VLEN / 8 (set at run time). */
+    {"saturn_rvv", 256,  32 << 10, 512 << 10,      2,    0, 0,  0,   0,  2,  2,  32, 1, 1, 4, "chipyard REFV256D128DualRocket config"},
+    /* Gemmini Q31GemminiConfig (q31Config): DIM 16 x 16, sp 256 KiB, acc 64 KiB, on the same Rocket tile (32 KiB L1D,
+     * 512 KiB shared L2); Q31Ws32x32Acc: DIM 32, sp 256 KiB, acc 128 KiB */
+    {"gemmini",    0,    32 << 10, 512 << 10,      2,    0, 0,  256 << 10, 64 << 10, 16, 16, 16, 1, 1, 4, "gemmini Q31GemminiConfig"},
 };
 
 static inline const mb_hwdesc *mb_hw_row(const char *name)
