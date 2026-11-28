@@ -52,7 +52,7 @@ int k3_gemm_order, k3_mc_kb;
 int k3_apf;
 int k3_fstore16;
 int k3_kc_kb;
-int k3_xg, k3_xg_kb;
+int k3_xg, k3_xg_kb, k3_ntl;
 int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin;
 
 int k3_vpack, k3_gload;

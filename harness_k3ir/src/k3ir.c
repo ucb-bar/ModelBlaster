@@ -705,6 +705,7 @@ static void setup_flags(int argc, char **argv)
       k3_x34_nmin = atoi(argval(argc, argv, "--x34-nmin", "0"));
       k3_x34_kc = atoi(argval(argc, argv, "--x34-kc", "0"));
       k3_x34_g = atoi(argval(argc, argv, "--x34-g", "0")); }
+    { extern int k3_ntl; k3_ntl = atoi(argval(argc, argv, "--ntl", "0")); }
     { extern int k3_xg, k3_xg_kb; k3_xg = atoi(argval(argc, argv, "--xg", "0"));
       k3_xg_kb = atoi(argval(argc, argv, "--xg-kb", "40")); }
     { extern int k3_blis, k3_blis_dbg; extern double k3_blis_f[3];
