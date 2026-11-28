@@ -2140,6 +2140,20 @@ void kernel_linear_s8(const int8_t *input, const int8_t *weight,
             ),
         ),
         AlgorithmCandidate(
+            name="ime_blis",
+            target_affinity=("ime", "ime_x60"),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            description=(
+                "BLIS-style blocked linear_s8 on the K1 IME (smt.vmadot 4x4x8): "
+                "2x4 register blocking (MR x NR = 8 x 16), weights packed once "
+                "and cached by pointer, A packed per MC block with MC from the "
+                "k1_x60 row of runtime/mb_hwdesc.h, KC = K (the row's split_k "
+                "0). Same Q0.31 tail as ime_vmadot_4x4x8: bit-exact. "
+                "Hand-written in kernels/ime/ime_linear_s8_ime_blis.c."
+            ),
+            reference_impl="(use the scalar reference_impl)",
+        ),
+        AlgorithmCandidate(
             name="gemmini_tiled_matmul",
             target_affinity=("gemmini", "gemmini_q31"),
             # Bit-exact accumulator (gemmini's 32-bit acc with full_C
