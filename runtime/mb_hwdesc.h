@@ -34,6 +34,11 @@ typedef struct mb_hwdesc {
     int mr, nr, kr;     /* micro-kernel register tile: rows of A, columns of B, k step */
     int a_elem, b_elem, c_elem;  /* bytes per packed-A, packed-B and partial-sum element */
     const char *src;    /* where the cache numbers come from */
+    /* selection (per target, measured: k3_hwchar PLAN.md "Selection rule"): split_k 0 = never split K (KC = K: the
+     * full-K B micro-panel streams from L2 instead); fsel: a GEMM takes the blocked path only when its full-K B
+     * micro-panel (K x NR x b_elem) exceeds fsel x L1 (0: always) */
+    int split_k;
+    double fsel;
 } mb_hwdesc;
 
 /* Fractions of the BLIS heuristic (Low et al., "Analytical modeling is enough for high-performance BLIS", TOMS 2016,
@@ -55,18 +60,18 @@ typedef struct mb_hwdesc {
 enum { MB_HW_K3_X100, MB_HW_K3_A100, MB_HW_K1_X60, MB_HW_SATURN, MB_HW_GEMMINI, MB_HW_N };
 static const mb_hwdesc mb_hw_table[MB_HW_N] = {
     /* name        vlen  l1d       l2              share l3 tcm spad acc mr  nr  kr  a b c */
-    {"k3_x100",    256,  64 << 10, 4 << 20,        4,    0, 0,  0,   0,  8,  16, 8,  1, 1, 4, "table (k3 sysfs 2026-11-27)"},
-    {"k3_a100",    1024, 64 << 10, 1 << 20,        4,    0, 0,  0,   0,  16, 32, 16, 1, 1, 4, "table (k3 sysfs 2026-11-27)"},
-    {"k1_x60",     256,  32 << 10, 512 << 10,      4,    0, 0,  0,   0,  8,  16, 8,  1, 1, 4, "table (k1 sysfs, spacemit_k1.json)"},
+    {"k3_x100",    256,  64 << 10, 4 << 20,        4,    0, 0,  0,   0,  8,  16, 8,  1, 1, 4, "table (k3 sysfs 2026-11-27)", 1, 0.25},
+    {"k3_a100",    1024, 64 << 10, 1 << 20,        4,    0, 0,  0,   0,  16, 32, 16, 1, 1, 4, "table (k3 sysfs 2026-11-27)", 1, 0.25},
+    {"k1_x60",     256,  32 << 10, 512 << 10,      4,    0, 0,  0,   0,  8,  16, 8,  1, 1, 4, "table (k1 sysfs, spacemit_k1.json)", 0, 0.0},
     /* Saturn: chipyard REFV256D128DualRocketGemmini*Config (deployed FireSim image): WithRocketVectorUnit(256, 128)
      * = VLEN 256 / DLEN 128; WithNHugeCores L1D 64 sets x 8 ways x 64 B = 32 KiB; WithInclusiveCache default 512 KiB,
      * 8 ways, 1 bank, shared by the 2 harts (4 on the Quad configs: MB_SATURN_L2_SHARE). The Shuttle + OPU tile
      * (GemminiAndOPUShuttleConfig, VLEN 128) has a 16 KiB L1D (ShuttleDCacheParams 64 x 4 x 64 B). Tile of
      * rvv_linear_s8_rvv_blis: 2 x 2, k step VLEN / 8 (set at run time). */
-    {"saturn_rvv", 256,  32 << 10, 512 << 10,      2,    0, 0,  0,   0,  2,  2,  32, 1, 1, 4, "chipyard REFV256D128DualRocket config"},
+    {"saturn_rvv", 256,  32 << 10, 512 << 10,      2,    0, 0,  0,   0,  2,  2,  32, 1, 1, 4, "chipyard REFV256D128DualRocket config", 1, 0.0},
     /* Gemmini Q31GemminiConfig (q31Config): DIM 16 x 16, sp 256 KiB, acc 64 KiB, on the same Rocket tile (32 KiB L1D,
      * 512 KiB shared L2); Q31Ws32x32Acc: DIM 32, sp 256 KiB, acc 128 KiB */
-    {"gemmini",    0,    32 << 10, 512 << 10,      2,    0, 0,  256 << 10, 64 << 10, 16, 16, 16, 1, 1, 4, "gemmini Q31GemminiConfig"},
+    {"gemmini",    0,    32 << 10, 512 << 10,      2,    0, 0,  256 << 10, 64 << 10, 16, 16, 16, 1, 1, 4, "gemmini Q31GemminiConfig", 1, 0.0},
 };
 
 static inline const mb_hwdesc *mb_hw_row(const char *name)
@@ -165,6 +170,7 @@ static inline mb_blis_blocks mb_blis_derive_f(const mb_hwdesc *h, int Mt, int Nt
     /* KC: one B micro-panel (KC x NR) in F1 of L1 */
     const int kc_cap = (int)(f1 * h->l1d / ((double)h->nr * h->b_elem));
     b.kc = mb_balance(mb_imax(K, 1), kc_cap, h->kr);
+    if (!h->split_k) b.kc = mb_round_up(mb_imax(K, 1), h->kr);   /* row says: never split K */
     b.npc = (K + b.kc - 1) / b.kc;
     /* MC: A~ (MC x KC) in F2 of the team's share of the L2 (the other cores on the L2 may run other work) */
     const int share = h->l2_share > 0 ? h->l2_share : 1;
@@ -183,6 +189,11 @@ static inline mb_blis_blocks mb_blis_derive_f(const mb_hwdesc *h, int Mt, int Nt
     b.nc = mb_balance(mb_imax(Nt, 1), nc_cap, h->nr);
     b.njc = (Nt + b.nc - 1) / b.nc;
     return b;
+}
+/* the selection rule of the row: take the blocked path for this K? */
+static inline int mb_blis_select(const mb_hwdesc *h, int K)
+{
+    return (double)K * h->nr * h->b_elem > h->fsel * h->l1d;
 }
 static inline mb_blis_blocks mb_blis_derive(const mb_hwdesc *h, int Mt, int Nt, int K, int team)
 {

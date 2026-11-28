@@ -414,6 +414,8 @@ IME = Backend(
         "-mabi=lp64d",
         "-DMODELBLASTER_RVV_IHWOC_WEIGHTS=1",
         "-I<repo_root>/kernels/rvv",
+        # runtime/mb_hwdesc.h for kernels/ime/ime_linear_s8_ime_blis.c (include path only)
+        "-isystem<repo_root>/runtime",
     ),
     kernel_includes=("<riscv_vector.h>", '"mb_rvv_vxrm_compat.h"'),
     prj_conf_overlay="rvv.conf",
