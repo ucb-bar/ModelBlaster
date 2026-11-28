@@ -696,7 +696,7 @@ static void setup_flags(int argc, char **argv)
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
     k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
     { extern int k3_gemm_order, k3_mc_kb; k3_gemm_order = atoi(argval(argc, argv, "--gemm-order", "-1"));
-      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "48")); }
+      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
     { extern int k3_blis, k3_blis_dbg; extern double k3_blis_f[3];
