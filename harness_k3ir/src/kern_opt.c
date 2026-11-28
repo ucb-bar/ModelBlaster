@@ -49,6 +49,8 @@ __asm__(".macro k3_vpack16 vd, vs1, vs2\n"
 #define E8M1(n) __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"((long)(n)))
 #endif
 int k3_vpack = -1;     /* --vpack 0/1: A100 activation pack through the vpack transpose network (-1 auto: A100) */
+int k3_xg = 0, k3_xg_kb = 40;  /* --xg G / --xg-kb (k3_kernopt7: n-block groups of the m-chunk order; see xg_groups) */
+int k3_x34 = 0, k3_x34_g = 0, k3_x34_kc = 0, k3_x34_nmin = 0;   /* --x34 / --x34-g (k3_kernopt7, X100 3 x 4 blocking; see gemm_x34_range) */
 int k3_gload = -1;     /* --gload 0/1: K loop operands as one e8 m2 (A) + one e8 m4 (B) load per slab (-1 auto: on) */
 
 /* tile geometry follows the executing thread's cluster (vlenb): thread-local, so two pools on the two
@@ -206,6 +208,7 @@ typedef struct {
     const k3_epi16 *e16;   /* binary16 output(s) or addend: the block store of kern_f16.c (NULL: all fp32) */
     k3_rowprod_fn prod;    /* fused producer of the (packed) activation rows and their scales (NULL: in memory) */
     void *pctx;
+    int x34kc;             /* --x34: K chunk in slabs (0: whole K) */
 } gemm_ctx;
 
 #ifndef K3_NO_IME
@@ -521,11 +524,10 @@ static inline void prefetch_block(gemm_ctx *c, int mt0, int nt0)
  * dequantisation runs over the whole block with long vectors (e64 m8), and the fp32 tile rows are
  * copied to the row-major outputs with scalar 64-bit moves: one vector->scalar turnaround per block
  * instead of per tile (the A100 pays ~100+ ns per turnaround and ~10 ns per short vector op). */
-static inline void block_epilogue(gemm_ctx *c, int32_t *cb, int mt0, int nt0, float *yb)
+static inline void block_epilogue_n(gemm_ctx *c, int32_t *cb, int mt0, int nt0, float *yb, const int ni)
 {
     gemm_w *w = c->w;
     const int tsz = TM * TN, n4 = NBT * tsz;
-    const int ni = (mt0 + 1) * TM < c->M ? 2 : 1;
     if (k3_skip_epilogue == 1) return;
     if (k3_skip_epilogue == 5) {
         /* --epi-mode 5 (numerics change, opt-in): fp32 epilogue y = fp32(acc) * fp32(rs * ws) (+ bias), e32 only.
@@ -630,6 +632,11 @@ static inline void block_epilogue(gemm_ctx *c, int32_t *cb, int mt0, int nt0, fl
     }
     for (int i = 0; i < ni; i++)
         for (int j = 0; j < NBT; j++) store_tile(c, yb + (i * NBT + j) * tsz, mt0 + i, nt0 + j);
+}
+
+static inline void block_epilogue(gemm_ctx *c, int32_t *cb, int mt0, int nt0, float *yb)
+{
+    block_epilogue_n(c, cb, mt0, nt0, yb, (mt0 + 1) * TM < c->M ? 2 : 1);
 }
 
 #ifndef K3_NO_IME
@@ -789,6 +796,41 @@ static inline int use_kc(gemm_ctx *c, int nmb)
     return nbb > (TM == 8 ? (size_t)512 * 1024 : (size_t)32 * 1024);
 }
 
+/* --xg G (k3_kernopt7): n-block groups. Inside a unit, G n-blocks' weights (G x nbb, or G K chunks) stay in L1 while
+ * each m-block of the unit runs against all G of them back to back, so the packed activations are read from L2 once
+ * per group instead of once per n-block (the X100 cluster's L2 delivers ~42 GB/s to 4 IME cores; the A re-stream is
+ * the 4-core loss). Same blocks, same K loop, same epilogue per block: byte-identical. -1 auto, 0 / 1 off. */
+static inline int xg_groups(size_t bbytes)
+{
+    if (k3_xg > 1) return k3_xg;
+    if (k3_xg >= 0) return 1;
+    int g = (int)((size_t)k3_xg_kb * 1024 / (bbytes ? bbytes : 1));
+    return g < 1 ? 1 : g > 8 ? 8 : g;
+}
+/* gemm_blocks_kc over G n-blocks [nb0, nb0 + ng): per K chunk, every m-block against the ng chunks */
+static void gemm_blocks_kc_g(gemm_ctx *c, const int8_t *abase0, size_t astride, int nb0, int ng, int mb0, int mb1,
+                             int32_t *cbuf, float *ybuf)
+{
+    const int tt = TM * TK, ks = c->ks, tsz = TM * TN, n8 = MBT * NBT * tsz;
+    int kcs = (int)((size_t)g_kc_kb * 1024 / ((size_t)NBT * tt));
+    if (kcs < 1) kcs = 1;
+    const size_t nbs = (size_t)ks * NBT * tt;
+    int32_t *acc = scratch(4, sizeof(int32_t) * (size_t)n8 * (mb1 - mb0) * ng);
+    for (int s0 = 0; s0 < ks; s0 += kcs) {
+        const int ns = s0 + kcs < ks ? kcs : ks - s0;
+        for (int mb = mb0; mb < mb1; mb++)
+            for (int g = 0; g < ng; g++)
+                gemm_kchunk(abase0 + (size_t)(mb - mb0) * astride + (size_t)s0 * MBT * tt,
+                            c->w->bp + (size_t)(nb0 + g) * nbs + (size_t)s0 * NBT * tt, ns,
+                            acc + ((size_t)(mb - mb0) * ng + g) * n8, s0 == 0);
+    }
+    for (int mb = mb0; mb < mb1; mb++)
+        for (int g = 0; g < ng; g++) {
+            memcpy(cbuf, acc + ((size_t)(mb - mb0) * ng + g) * n8, sizeof(int32_t) * n8);
+            block_epilogue(c, cbuf, mb * MBT, (nb0 + g) * NBT, ybuf);
+        }
+}
+
 static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     init_tiles();
@@ -856,6 +898,22 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
             if (!(dbg & 1)) for (int mb = mb0; mb < mb1; mb++) pack_a_mb(c, mb, la + (size_t)(mb - mb0) * mbb);
         }
         if (dbg & 2) continue;
+        {
+            const size_t nbb = (size_t)ks * NBT * tt;
+            const int kc = use_kc(c, mb1 - mb0);
+            const int G = TM == 4 ? xg_groups(kc ? (size_t)g_kc_kb * 1024 : nbb) : 1;
+            if (G > 1) {
+                for (int nb0 = 0; nb0 < w->nblk; nb0 += G) {
+                    const int ng = nb0 + G <= w->nblk ? G : w->nblk - nb0;
+                    if (kc) { gemm_blocks_kc_g(c, la, mbb, nb0, ng, mb0, mb1, cbuf, ybuf); continue; }
+                    for (int mb = mb0; mb < mb1; mb++)
+                        for (int g = 0; g < ng; g++)
+                            gemm_block(c, la + (size_t)(mb - mb0) * mbb, w->bp + (size_t)(nb0 + g) * nbb, mb, nb0 + g, 0,
+                                       cbuf, ybuf, NULL);
+                }
+                continue;
+            }
+        }
         for (int nb = 0; nb < w->nblk; nb++) {
             const int8_t *bbase = w->bp + (size_t)nb * ks * NBT * tt;
             if (use_kc(c, mb1 - mb0)) { gemm_blocks_kc(c, la, mbb, bbase, mb0, mb1, nb, cbuf, ybuf); continue; }
@@ -865,6 +923,143 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
         }
     }
 }
+
+#ifndef K3_NO_IME
+/* --x34 (k3_kernopt7, X100): 3 x 4 register blocking over 12-row activation blocks. The activations of a unit are packed
+ * as [3-block][k-slab][3][TM x TK] (one A stream per block, unlike pass 4's 3 x 4 over two 2-tile m-blocks, which needed
+ * three streams and lost in situ), the weights keep their [n-block][k-slab][4][TN x TK] layout. K loop in asm: 12 int32
+ * accumulator tiles (v8..v31), A tiles 0-1 by one e8 m2 load (v2 v3) and tile 2 by one e8 m1 load (v1), the 4 B tiles
+ * by one e8 m4 load (v4..v7): 3 loads per 12 vmadots (2 x 4 grouped: 2 per 8). Microbenchmark (scripts/xbench.c, X100
+ * K loop, C1 shape): 3 x 4 189 vs 2 x 4 150 MAC/ns from L1, 181 vs 144 in the in-situ order on one core. Exact int32
+ * sums per tile, the same epilogue per tile (block_epilogue_n): byte-identical. --x34-g G: n-block groups (G n-blocks'
+ * weights reused from L1 while each 3-block runs against all of them: A re-read from L2 once per group). */
+#define MB3 3
+static void pack_a_x3(gemm_ctx *c, int b3, int8_t *dst)
+{
+    const int K = c->w->K, ks = c->ks, nfull = K / TK;
+    const size_t dstr = (size_t)MB3 * TM * TK;
+    const int vec = !(K & 7) && !((uintptr_t)c->x & 7);
+    for (int r = 0; r < MB3 * TM; r++) {
+        const int m = b3 * MB3 * TM + r;
+        int8_t *d0 = dst + (size_t)r * TK;               /* tile r / 4 at 32 (r / 4), row r % 4 at 8 (r % 4) */
+        if (m >= c->M) {
+            for (int s = 0; s < ks; s++) memset(d0 + s * dstr, 0, TK);
+            continue;
+        }
+        const int8_t *row = c->x + (size_t)m * K;
+        int s = 0;
+        if (vec)
+            while (s < nfull) {
+                size_t vl = __riscv_vsetvl_e64m4(nfull - s);
+                vuint64m4_t v = __riscv_vle64_v_u64m4((const uint64_t *)(row + (size_t)s * 8), vl);
+                __riscv_vsse64_v_u64m4((uint64_t *)(d0 + s * dstr), (ptrdiff_t)dstr, v, vl);
+                s += (int)vl;
+            }
+        else
+            for (; s < nfull; s++) memcpy(d0 + s * dstr, row + (size_t)s * 8, 8);
+        for (; s < ks; s++) {
+            int8_t *d = d0 + s * dstr;
+            const int k0 = s * TK;
+            for (int kk = 0; kk < TK; kk++) d[kk] = k0 + kk < K ? row[k0 + kk] : 0;
+        }
+    }
+}
+/* K loop of one 3 x 4 block over ks slabs; the 12 tiles to cb as [i][j] (block_epilogue_n's order) */
+static inline void x34_kloop(const int8_t *ap, const int8_t *bp, long n, int32_t *cb, long first)
+{
+    __asm__ volatile(
+        "vsetivli zero, 16, e32, m2, ta, ma\n"
+        "beqz %[f], 5f\n"
+        "vmv.v.i v8, 0\n vmv.v.i v10, 0\n vmv.v.i v12, 0\n vmv.v.i v14, 0\n vmv.v.i v16, 0\n vmv.v.i v18, 0\n"
+        "vmv.v.i v20, 0\n vmv.v.i v22, 0\n vmv.v.i v24, 0\n vmv.v.i v26, 0\n vmv.v.i v28, 0\n vmv.v.i v30, 0\n"
+        "j 6f\n"
+        "5:\n"                                  /* continue a K split: the 12 tiles from cb ([i][j] order) */
+        "vle32.v v8, (%[c])\n addi t0, %[c], 64\n vle32.v v14, (t0)\n addi t0, %[c], 128\n vle32.v v20, (t0)\n"
+        "addi t0, %[c], 192\n vle32.v v26, (t0)\n addi t0, %[c], 256\n vle32.v v10, (t0)\n addi t0, %[c], 320\n vle32.v v16, (t0)\n"
+        "addi t0, %[c], 384\n vle32.v v22, (t0)\n addi t0, %[c], 448\n vle32.v v28, (t0)\n addi t0, %[c], 512\n vle32.v v12, (t0)\n"
+        "addi t0, %[c], 576\n vle32.v v18, (t0)\n addi t0, %[c], 640\n vle32.v v24, (t0)\n addi t0, %[c], 704\n vle32.v v30, (t0)\n"
+        "6:\n"
+        "li t1, 64\n li t2, 32\n li t3, 128\n"
+        "1:\n"
+        "vsetvli zero, t3, e8, m4, ta, ma\n"
+        "vle8.v v4, (%[b])\n"
+        "vsetvli zero, t1, e8, m2, ta, ma\n"
+        "vle8.v v2, (%[a])\n"
+        "addi t0, %[a], 64\n"
+        "vsetvli zero, t2, e8, m1, ta, ma\n"
+        "vle8.v v1, (t0)\n"
+        "k3_vmadot_s8 v8, v2, v4\n k3_vmadot_s8 v10, v3, v4\n k3_vmadot_s8 v12, v1, v4\n"
+        "k3_vmadot_s8 v14, v2, v5\n k3_vmadot_s8 v16, v3, v5\n k3_vmadot_s8 v18, v1, v5\n"
+        "k3_vmadot_s8 v20, v2, v6\n k3_vmadot_s8 v22, v3, v6\n k3_vmadot_s8 v24, v1, v6\n"
+        "k3_vmadot_s8 v26, v2, v7\n k3_vmadot_s8 v28, v3, v7\n k3_vmadot_s8 v30, v1, v7\n"
+        "addi %[a], %[a], 96\n addi %[b], %[b], 128\n addi %[n], %[n], -1\n bnez %[n], 1b\n"
+        "vsetivli zero, 16, e32, m2, ta, ma\n"
+        "vse32.v v8, (%[c])\n addi t0, %[c], 64\n vse32.v v14, (t0)\n addi t0, %[c], 128\n vse32.v v20, (t0)\n"
+        "addi t0, %[c], 192\n vse32.v v26, (t0)\n addi t0, %[c], 256\n vse32.v v10, (t0)\n addi t0, %[c], 320\n vse32.v v16, (t0)\n"
+        "addi t0, %[c], 384\n vse32.v v22, (t0)\n addi t0, %[c], 448\n vse32.v v28, (t0)\n addi t0, %[c], 512\n vse32.v v12, (t0)\n"
+        "addi t0, %[c], 576\n vse32.v v18, (t0)\n addi t0, %[c], 640\n vse32.v v24, (t0)\n addi t0, %[c], 704\n vse32.v v30, (t0)\n"
+        : [a] "+r"(ap), [b] "+r"(bp), [n] "+r"(n)
+        : [c] "r"(cb), [f] "r"(first)
+        : "t0", "t1", "t2", "t3", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+          "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+          "memory");
+}
+static inline void x34_block(gemm_ctx *c, const int8_t *ap, const int8_t *bp, int b3, int nb, int32_t *cbuf, float *ybuf)
+{
+    const int mt0 = b3 * MB3, tsz = TM * TN;
+    x34_kloop(ap, bp, c->ks, cbuf, 1);
+    const int nv = (c->M - mt0 * TM + TM - 1) / TM;      /* m-tiles of the block that hold rows */
+    block_epilogue_n(c, cbuf, mt0, nb * NBT, ybuf, nv >= 2 ? 2 : 1);
+    if (nv >= 3) block_epilogue_n(c, cbuf + 2 * NBT * tsz, mt0 + 2, nb * NBT, ybuf, 1);
+}
+static void gemm_x34_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    init_tiles();
+    (void)wid;
+    gemm_ctx *c = vc;
+    gemm_w *w = c->w;
+    const int tt = TM * TK, ks = c->ks, tsz = TM * TN, nb3 = (c->M + MB3 * TM - 1) / (MB3 * TM);
+    const size_t bbb = (size_t)ks * MB3 * tt, nbb = (size_t)ks * NBT * tt;
+    float *ybuf = scratch(0, sizeof(float) * (MBT * NBT + 1) * tsz);
+    int32_t *cbuf = scratch(3, sizeof(int32_t) * MB3 * NBT * tsz);
+    int8_t *la = scratch(1, bbb * c->mper);
+    const int G = k3_x34_g > 1 ? k3_x34_g : 1;
+    for (int64_t u = u0; u < u1; u++) {
+        const int b0 = (int)u * c->mper, b1 = b0 + c->mper < nb3 ? b0 + c->mper : nb3;
+        for (int b = b0; b < b1; b++) {
+            pack_a_x3(c, b, la + (size_t)(b - b0) * bbb);
+            for (int i = 0; i < MB3; i++)
+                if ((b * MB3 + i) * TM < c->M) build_pats(c, b * MB3 + i);
+        }
+        if (c->x34kc > 0 && c->x34kc < ks) {    /* K split: per n-block, chunks of kcs slabs over the unit's 3-blocks, the
+                                                   int32 tiles of each 3-block wait in an L1 buffer between chunks */
+            const int kcs = c->x34kc, n12 = MB3 * NBT * tsz;
+            int32_t *acc = scratch(4, sizeof(int32_t) * (size_t)n12 * (b1 - b0));
+            for (int nb = 0; nb < w->nblk; nb++) {
+                for (int s0 = 0; s0 < ks; s0 += kcs) {
+                    const int ns = s0 + kcs < ks ? kcs : ks - s0;
+                    for (int b = b0; b < b1; b++)
+                        x34_kloop(la + (size_t)(b - b0) * bbb + (size_t)s0 * MB3 * tt, w->bp + (size_t)nb * nbb + (size_t)s0 * NBT * tt,
+                                  ns, acc + (size_t)(b - b0) * n12, s0 == 0);
+                }
+                for (int b = b0; b < b1; b++) {
+                    int32_t *cb = acc + (size_t)(b - b0) * n12;
+                    const int mt0 = b * MB3, nv = (c->M - mt0 * TM + TM - 1) / TM;
+                    block_epilogue_n(c, cb, mt0, nb * NBT, ybuf, nv >= 2 ? 2 : 1);
+                    if (nv >= 3) block_epilogue_n(c, cb + 2 * NBT * tsz, mt0 + 2, nb * NBT, ybuf, 1);
+                }
+            }
+            continue;
+        }
+        for (int nb0 = 0; nb0 < w->nblk; nb0 += G) {
+            const int ng = nb0 + G <= w->nblk ? G : w->nblk - nb0;
+            for (int b = b0; b < b1; b++)
+                for (int g = 0; g < ng; g++)
+                    x34_block(c, la + (size_t)(b - b0) * bbb, w->bp + (size_t)(nb0 + g) * nbb, b, nb0 + g, cbuf, ybuf);
+        }
+    }
+}
+#endif
 
 /* --t2-ovl (k3_kernopt6, A100 auto): gemm_block's grouped-load K loop with a copy stream folded in: each slab stores the
  * 512 B loaded at the previous slab and issues the next 512 B load of the following n-block's weights (DRAM -> the other
@@ -1562,7 +1757,8 @@ static void gemm_run(k3_graph *g, k3_op *op)
         k3_parallel(c.mblk, 1, prod_all_range, cp);
         c.prod = NULL;
     }
-    if (k3_blis != 0) {
+    if (k3_blis > 0 || (k3_blis < 0 && !(k3_x34 > 0 && TM == 4 && w->nblk >= (k3_x34_nmin > 0 ? k3_x34_nmin : 8)))) {
+        /* --x34 takes the X100 GEMMs (>= 8 n-blocks) the BLIS rule would */
         int dom;
         const mb_hwdesc *h = hwd_get(&dom);
         if ((k3_blis > 0 || mb_blis_select(h, w->Kp)) && bl_run(&c)) return;
@@ -1587,6 +1783,23 @@ static void gemm_run(k3_graph *g, k3_op *op)
         if (k3_t2_dma > 0) dma_mirror(w, (size_t)w->nblk * nbb);
 #endif
         k3_parallel(nw, 1, gemm_t2_range, &c);
+        return;
+    }
+    if (k3_x34 > 0 && TM == 4 && !c.prod && op->lay != 2 && c.mblk >= 2 * nw && w->nblk >= (k3_x34_nmin > 0 ? k3_x34_nmin : 8)) {
+        /* K split when one n-block's weights exceed 32 KB: --x34-kc KB of weights per chunk (default 16) */
+        c.x34kc = nbb > 32 * 1024 ? (int)((size_t)(k3_x34_kc > 0 ? k3_x34_kc : 16) * 1024 / ((size_t)NBT * TN * TK)) : 0;
+        /* units of mper 3-blocks, k units per worker: every unit sweeps all of the weights (from DRAM / the shared L2), so
+         * the fewest units whose packed chunk fits --mc-kb (default 512 KB, half a core's L2 share; board kernopt7 x34d:
+         * C2 4 X100 7.9 ms at 2 units per worker (256 KB), 3.5 ms at 1) */
+        const int nb3 = (c.M + MB3 * TM - 1) / (MB3 * TM);
+        const size_t bbb = (size_t)c.ks * MB3 * TM * TK, cap = (size_t)(k3_mc_kb > 0 ? k3_mc_kb : 512) * 1024;
+        int k = 1;
+        while ((size_t)((nb3 + nw * k - 1) / (nw * k)) * bbb > cap && (nb3 + nw * k - 1) / (nw * k) > 1) k++;
+        c.mper = (nb3 + nw * k - 1) / (nw * k);
+        { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_X34_DBG"); dbg = e ? atoi(e) : 0; }
+          if (dbg) fprintf(stderr, "X34 M=%d N=%d K=%d nblk=%d nb3=%d mper=%d units=%d kc=%d\n", c.M, w->N, w->K, w->nblk, nb3,
+                           c.mper, (nb3 + c.mper - 1) / c.mper, c.x34kc); }
+        k3_parallel((nb3 + c.mper - 1) / c.mper, 1, gemm_x34_range, &c);
         return;
     }
     if (k3_gemm_order != 2 && (k3_gemm_order == 1 || (k3_gemm_order < 0 && c.mblk >= 4 * nw && w->nblk > 1 && (TM == 8 || nbb <= 48 * 1024)))) {
