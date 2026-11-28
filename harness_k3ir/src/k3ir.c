@@ -727,6 +727,13 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_vstore, k3_bpf, k3_mtail; k3_vstore = atoi(argval(argc, argv, "--vstore", "-1"));
       k3_bpf = atoi(argval(argc, argv, "--bpf", "0")); k3_mtail = argflag(argc, argv, "--mtail"); }
     k3_attn_check = argflag(argc, argv, "--attn-check");
+    { extern int k3_attn_h16; k3_attn_h16 = atoi(argval(argc, argv, "--attn-h16", "1")); }
+    { extern int k3_attn_grp; k3_attn_grp = atoi(argval(argc, argv, "--attn-grp", "-1")); }
+    { extern int k3_attn_qkf; k3_attn_qkf = atoi(argval(argc, argv, "--attn-qkf", "-1")); }
+    { extern int k3_attn_pvst; k3_attn_pvst = atoi(argval(argc, argv, "--attn-pvst", "-1")); }
+    { extern int k3_attn_smf; k3_attn_smf = atoi(argval(argc, argv, "--attn-smf", "-1")); }
+    { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
+    { extern int k3_attn_m1lm, k3_attn_m1rb; k3_attn_m1lm = atoi(argval(argc, argv, "--attn-m1lm", "1")); k3_attn_m1rb = atoi(argval(argc, argv, "--attn-m1rb", "0")); }
     { extern int k3_f16_epi; k3_f16_epi = atoi(argval(argc, argv, "--f16-epi", "1")); }
 }
 

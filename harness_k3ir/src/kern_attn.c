@@ -25,7 +25,7 @@
 int k3_attn_mode = 0;
 int k3_attn_i8_min = 128;     /* --attn 5: int8 path when N >= this, fp32 fused below */
 static int g_dbg = -1;          /* K3_ATTN_DBG bits: 1 no K smoothing, 2 fp32 P V (int8 Q K^T only) */
-static uint64_t g_tprep, g_tmask, g_tunit;
+static uint64_t g_tprep, g_tprepa, g_tmask, g_tunit, g_tcvt, g_tm1, g_nm1, g_tm1p;
 static uint64_t g_ph[16][6];
 int k3_smvec2 = -1;           /* --smvec2 0/1: per-row softmax max / sums by register slides (-1 auto: A100) */
 int k3_smvec = 0;            /* --smvec 0/1: strided-vector per-row softmax loops (board: A100 CLIPSeg 109.5 -> 112.4 ms, strided ops element-serial; X100 neutral): off */    /* per worker: q, qk, softmax, ppack, pv */
@@ -104,6 +104,7 @@ typedef struct {
     float *mp;                              /* [nmask][MBT][NKT][T] additive pattern (log2 domain), or [NKT][T] */
     int nmask;
     float *kt32;                            /* fp32 mode: [NB][D][N] */
+    float *vt32;                            /* fp32 mode, binary16 V: [NB][N][DV] */
     /* binary16 operands (fp16 / mixed builds): Q, K, V, mask, O widened to fp32 views per call (exact), the
      * fused fp32 or int8 kernel runs on the views, O rounded once to fp16. The chain's fp16 intermediates
      * (scores, probabilities) stay fp32 inside the fused op: a numerics change held to the --attn-check
@@ -290,6 +291,7 @@ static void geometry(attn_d *a)
         a->RB = 32;
         a->nrb = (a->M + 31) / 32;
         a->kt32 = xalloc(sizeof(float) * (size_t)a->NB * a->D * a->N);
+        a->vt32 = xalloc(sizeof(float) * (size_t)a->NB * a->N * a->DV);   /* binary16 V widened per call */
     }
 }
 
@@ -388,20 +390,98 @@ static inline int64_t kbase(attn_d *a, int bt) { return a->ko + (int64_t)(bt / a
 static inline int64_t vbase(attn_d *a, int bt) { return a->vo + (int64_t)(bt / a->B1) * a->vs0 + (int64_t)(bt % a->B1) * a->vs1; }
 static inline int64_t obase(attn_d *a, int bt) { return a->oo + (int64_t)(bt / a->B1) * a->os0 + (int64_t)(bt % a->B1) * a->os1; }
 
-typedef struct { k3_graph *g; attn_d *a; } actx;
+typedef struct { k3_graph *g; attn_d *a; int h, rb; } actx;   /* rb: rows per fp32-mode unit */   /* h: binary16 tensors read / written in place (bits AH_*) */
+#define AH_Q 1
+#define AH_K 2
+#define AH_V 4
+#define AH_M 8
+#define AH_O 16
+extern int k3_attn_check;
+int k3_attn_qkf = -1;         /* --attn-qkf 0/1 (-1 auto: A100): fused 16-bit Q K passes, scores stored in place */
+int k3_attn_smf = -1;         /* --attn-smf 0/1 (-1 auto: A100): register-resident softmax rows, P packed in the softmax */
+int k3_attn_xpp = -1;         /* --attn-xpp 0/1 (-1 auto: on): X100 P tiles -> A layout by e32 segment load / strided store */
+int k3_attn_pvst = -1;        /* --attn-pvst 0/1 (-1 auto: on): P V output tiles through the GEMM fp16 / fp32 block store */
+int k3_attn_grp = -1;         /* --attn-grp 0/1 (-1 auto: A100): grouped K / V key-block quantisation */
+int k3_attn_h16 = 1;          /* --attn-h16 0/1: int8 modes read binary16 Q / K / V / mask and write binary16 O in place
+                                 (exact widening on load, the conversion pass's RNE narrowing on store) instead of whole-
+                                 tensor fp32 views per call: byte-identical */
+/* element i of a tensor of fp32 (h 0) or binary16 (h 1) */
+#define FP(p, h, i) ((const void *)((const char *)(p) + ((int64_t)(i) << ((h) ? 1 : 2))))
+static inline vfloat32m4_t ldf(const void *p, int h, size_t vl)
+{
+    return h ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2((const _Float16 *)p, vl), vl) : __riscv_vle32_v_f32m4((const float *)p, vl);
+}
 
 /* ======================================================================== fp32 fused */
+/* k3_sgemm_rows at LMUL 4 (--attn-m1lm, auto): the same per-element fmacc chain over k (so the same bytes), half the
+ * column chunks (N = 73 keys: one chunk instead of 64 + 9 on the A100) */
+int k3_attn_m1lm = 0;         /* board kernopt5 sv2: SmolVLA fp32-mode attention 80.0 (m4) vs 77.5 ms (m2) */
+int k3_attn_m1rb = 0;         /* --attn-m1rb: rows per fp32-mode unit (0 auto: 8 when 32-row units leave workers idle) */
+static void sgemm_rows4(const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc, int m0, int m1,
+                        int K, int N)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        int m = m0;
+        for (; m + 4 <= m1; m += 4) {
+            vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), c1 = c0, c2 = c0, c3 = c0;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+            const float *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t bv = __riscv_vle32_v_f32m4(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, a0[k], bv, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, a1[k], bv, vl);
+                c2 = __riscv_vfmacc_vf_f32m4(c2, a2[k], bv, vl);
+                c3 = __riscv_vfmacc_vf_f32m4(c3, a3[k], bv, vl);
+            }
+            __riscv_vse32_v_f32m4(C + (size_t)m * ldc + n0, c0, vl);
+            __riscv_vse32_v_f32m4(C + (size_t)(m + 1) * ldc + n0, c1, vl);
+            __riscv_vse32_v_f32m4(C + (size_t)(m + 2) * ldc + n0, c2, vl);
+            __riscv_vse32_v_f32m4(C + (size_t)(m + 3) * ldc + n0, c3, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            const float *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m4(c0, a0[k], __riscv_vle32_v_f32m4(b, vl), vl);
+            __riscv_vse32_v_f32m4(C + (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+static inline void sgemm_att(const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc, int nr, int K, int N)
+{
+    if (k3_attn_m1lm) sgemm_rows4(A, lda, B, ldb, C, ldc, 0, nr, K, N);
+    else k3_sgemm_rows(A, lda, B, ldb, C, ldc, 0, nr, K, N, NULL, 0);
+}
+/* rows x n binary16 (row stride ld) -> fp32 rows of n (exact widening) */
+static void widen_rows(const _Float16 *x, int64_t ld, int rows, int n, float *y)
+{
+    for (int r = 0; r < rows; r++)
+        for (int k = 0; k < n;) {
+            size_t vl = __riscv_vsetvl_e32m4(n - k);
+            __riscv_vse32_v_f32m4(y + (size_t)r * n + k, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x + r * ld + k, vl), vl), vl);
+            k += (int)vl;
+        }
+}
 static void f32_tr(void *vc, int64_t b0, int64_t b1, int wid)
 {
     (void)wid;
     actx *c = vc;
     attn_d *a = c->a;
-    const float *k = k3_ptr(c->g, a->kt);
+    const void *k = k3_ptr(c->g, a->kt), *v = k3_ptr(c->g, a->vt);
+    const int hk = !!(c->h & AH_K), hv = !!(c->h & AH_V);
     for (int64_t bt = b0; bt < b1; bt++) {
-        const float *K = k + kbase(a, (int)bt);
         float *d = a->kt32 + bt * a->D * a->N;
-        for (int n = 0; n < a->N; n++)
-            for (int j = 0; j < a->D; j++) d[(size_t)j * a->N + n] = K[n * a->ksn + j];
+        if (hk) {
+            const _Float16 *K = (const _Float16 *)k + kbase(a, (int)bt);
+            for (int n = 0; n < a->N; n++)
+                for (int j = 0; j < a->D; j++) d[(size_t)j * a->N + n] = (float)K[n * a->ksn + j];
+        } else {
+            const float *K = (const float *)k + kbase(a, (int)bt);
+            for (int n = 0; n < a->N; n++)
+                for (int j = 0; j < a->D; j++) d[(size_t)j * a->N + n] = K[n * a->ksn + j];
+        }
+        if (hv) widen_rows((const _Float16 *)v + vbase(a, (int)bt), a->vsn, a->N, a->DV, a->vt32 + (size_t)bt * a->N * a->DV);
     }
 }
 
@@ -411,24 +491,41 @@ static void f32_unit(void *vc, int64_t u0, int64_t u1, int wid)
     actx *c = vc;
     attn_d *a = c->a;
     k3_graph *g = c->g;
-    const float *q = k3_ptr(g, a->qt), *v = k3_ptr(g, a->vt), *mk = a->mt >= 0 ? k3_ptr(g, a->mt) : NULL;
-    float *o = k3_ptr(g, a->ot);
-    const int N = a->N;
-    float *S = scratch(0, sizeof(float) * 32 * (size_t)N);
+    const int hq = !!(c->h & AH_Q), hv = !!(c->h & AH_V), hm = !!(c->h & AH_M), ho = !!(c->h & AH_O);
+    const void *q = k3_ptr(g, a->qt), *v = k3_ptr(g, a->vt), *mk = a->mt >= 0 ? k3_ptr(g, a->mt) : NULL;
+    void *o = k3_ptr(g, a->ot);
+    const int N = a->N, RB = c->rb, nrb = (a->M + RB - 1) / RB;
+    float *S = scratch(0, sizeof(float) * (size_t)RB * N);
+    float *qs = hq ? scratch(1, sizeof(float) * (size_t)RB * a->D) : NULL;
+    float *os = ho ? scratch(2, sizeof(float) * (size_t)RB * a->DV) : NULL;
+    float *mrow = hm ? scratch(3, sizeof(float) * ((size_t)N + 64)) : NULL;
     for (int64_t u = u0; u < u1; u++) {
-        const int bt = (int)(u / a->nrb), i0 = (int)(u % a->nrb) * 32, i1 = i0 + 32 < a->M ? i0 + 32 : a->M;
+        const int bt = (int)(u / nrb), i0 = (int)(u % nrb) * RB, i1 = i0 + RB < a->M ? i0 + RB : a->M;
         const int nr = i1 - i0;
-        k3_sgemm_rows(q + qbase(a, bt) + (int64_t)i0 * a->qsm, a->qsm, a->kt32 + (size_t)bt * a->D * N, N, S, N, 0, nr,
-                      a->D, N, NULL, 0);
+        const float *Qa;
+        int64_t lda;
+        if (hq) { widen_rows((const _Float16 *)q + qbase(a, bt) + (int64_t)i0 * a->qsm, a->qsm, nr, a->D, qs); Qa = qs; lda = a->D; }
+        else { Qa = (const float *)q + qbase(a, bt) + (int64_t)i0 * a->qsm; lda = a->qsm; }
+        sgemm_att(Qa, lda, a->kt32 + (size_t)bt * a->D * N, N, S, N, nr, a->D, N);
         for (int r = 0; r < nr; r++) {
             float *y = S + (size_t)r * N;
-            const float *mr = mk ? mk + a->mrow[(int64_t)bt * a->M + i0 + r] : NULL;
+            const float *mr = NULL;
+            if (mk) {
+                const int64_t mo = a->mrow[(int64_t)bt * a->M + i0 + r];
+                if (hm) {                              /* the row's mask values widened (exact) */
+                    const _Float16 *m16 = (const _Float16 *)mk + mo;
+                    if (a->msn) for (int k = 0; k < N; k++) mrow[k] = (float)m16[k * a->msn];
+                    else mrow[0] = (float)m16[0];
+                    mr = mrow;
+                } else mr = (const float *)mk + mo;
+            }
+            const int msn = hm && a->msn ? 1 : (int)a->msn;
             size_t vlm = __riscv_vsetvlmax_e32m4();
             vfloat32m4_t vm = __riscv_vfmv_v_f_f32m4(-INFINITY, vlm);
             for (int k = 0; k < N;) {
                 size_t vl = __riscv_vsetvl_e32m4(N - k);
                 vfloat32m4_t t = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), a->scale, vl);
-                if (mr) t = __riscv_vfadd_vv_f32m4(t, a->msn ? __riscv_vle32_v_f32m4(mr + k, vl) : __riscv_vfmv_v_f_f32m4(mr[0], vl), vl);
+                if (mr) t = __riscv_vfadd_vv_f32m4(t, msn ? __riscv_vle32_v_f32m4(mr + k, vl) : __riscv_vfmv_v_f_f32m4(mr[0], vl), vl);
                 __riscv_vse32_v_f32m4(y + k, t, vl);
                 vm = __riscv_vfmax_vv_f32m4_tu(vm, vm, t, vl);
                 k += (int)vl;
@@ -449,8 +546,18 @@ static void f32_unit(void *vc, int64_t u0, int64_t u1, int wid)
                 k += (int)vl;
             }
         }
-        k3_sgemm_rows(S, N, v + vbase(a, bt), a->vsn, o + obase(a, bt) + (int64_t)i0 * a->osm, a->osm, 0, nr, N, a->DV,
-                      NULL, 0);
+        const float *Vb = hv ? a->vt32 + (size_t)bt * N * a->DV : (const float *)v + vbase(a, bt);
+        const int64_t ldv = hv ? a->DV : a->vsn;
+        if (ho) {                                      /* fp32 rows, then the conversion pass's narrowing */
+            sgemm_att(S, N, Vb, ldv, os, a->DV, nr, N, a->DV);
+            _Float16 *O = (_Float16 *)o + obase(a, bt) + (int64_t)i0 * a->osm;
+            for (int r = 0; r < nr; r++)
+                for (int k = 0; k < a->DV;) {
+                    size_t vl = __riscv_vsetvl_e32m4(a->DV - k);
+                    __riscv_vse16_v_f16m2(O + r * a->osm + k, __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(os + (size_t)r * a->DV + k, vl), vl), vl);
+                    k += (int)vl;
+                }
+        } else sgemm_att(S, N, Vb, ldv, (float *)o + obase(a, bt) + (int64_t)i0 * a->osm, a->osm, nr, N, a->DV);
     }
 }
 
@@ -478,15 +585,15 @@ static inline void tr8(uint64_t x[8])      /* 8x8 byte transpose: byte c of x[r]
 }
 
 /* absmax of each of n rows (x + r*ld - sub) -> amax[r], without a vector->scalar move per row */
-static void rows_absmax(const float *x, int64_t ld, int n, int D, const float *sub, float *amax)
+static void rows_absmax(const void *x, int h, int64_t ld, int n, int D, const float *sub, float *amax)
 {
     for (int r = 0; r < n; r++) {
-        const float *xr = x + (int64_t)r * ld;
+        const void *xr = FP(x, h, (int64_t)r * ld);
         size_t vlm = __riscv_vsetvlmax_e32m4();
         vfloat32m4_t m = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
         for (int k = 0; k < D;) {
             size_t vl = __riscv_vsetvl_e32m4(D - k);
-            vfloat32m4_t v = __riscv_vle32_v_f32m4(xr + k, vl);
+            vfloat32m4_t v = ldf(FP(xr, h, k), h, vl);
             if (sub) v = __riscv_vfsub_vv_f32m4(v, __riscv_vle32_v_f32m4(sub + k, vl), vl);
             m = __riscv_vfmax_vv_f32m4_tu(m, m, __riscv_vfabs_v_f32m4(v, vl), vl);
             k += (int)vl;
@@ -511,11 +618,11 @@ static void scales(const float *amax, int n, float *s, float *inv)
 }
 
 /* q8[0..n) = round((x - sub) * inv) clamped to +-127 (inv a vector when vinv) */
-static inline void quant_row(const float *x, int n, const float *sub, float inv, const float *vinv, int8_t *q8)
+static inline void quant_row(const void *x, int h, int n, const float *sub, float inv, const float *vinv, int8_t *q8)
 {
     for (int k = 0; k < n;) {
         size_t vl = __riscv_vsetvl_e32m4(n - k);
-        vfloat32m4_t v = __riscv_vle32_v_f32m4(x + k, vl);
+        vfloat32m4_t v = ldf(FP(x, h, k), h, vl);
         if (sub) v = __riscv_vfsub_vv_f32m4(v, __riscv_vle32_v_f32m4(sub + k, vl), vl);
         v = vinv ? __riscv_vfmul_vv_f32m4(v, __riscv_vle32_v_f32m4(vinv + k, vl), vl) : __riscv_vfmul_vf_f32m4(v, inv, vl);
         vint32m4_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(v, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RNE, vl);
@@ -526,11 +633,11 @@ static inline void quant_row(const float *x, int n, const float *sub, float inv,
 }
 
 /* 16-bit row quantisation split in bytes: q16 = round(x * inv) in +-32767, hi = q16 >> 8 (s8), lo = q16 & 255 (u8) */
-static inline void quant_row16(const float *x, int n, float inv, int8_t *hi, uint8_t *lo)
+static inline void quant_row16(const void *x, int h, int n, float inv, int8_t *hi, uint8_t *lo)
 {
     for (int k = 0; k < n;) {
         size_t vl = __riscv_vsetvl_e32m4(n - k);
-        vfloat32m4_t vq = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(x + k, vl), inv, vl);
+        vfloat32m4_t vq = __riscv_vfmul_vf_f32m4(ldf(FP(x, h, k), h, vl), inv, vl);
         vint32m4_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(vq, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(vq, __RISCV_FRM_RNE, vl);
         q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 32767, vl), -32767, vl);
         __riscv_vse8_v_i8m1(hi + k, __riscv_vnsra_wx_i8m1(__riscv_vnsra_wx_i16m2(q, 8, vl), 0, vl), vl);
@@ -552,20 +659,21 @@ static void i8_prepA(void *vc, int64_t b0, int64_t b1, int wid)
     attn_d *a = c->a;
     k3_graph *g = c->g;
     const int T = TM * TN, N = a->N, D = a->D, DV = a->DV;
-    const float *k = k3_ptr(g, a->kt), *v = k3_ptr(g, a->vt);
+    const void *k = k3_ptr(g, a->kt), *v = k3_ptr(g, a->vt);
+    const int hk = !!(c->h & AH_K), hv = !!(c->h & AH_V);
     float *vmax = scratch(1, sizeof(float) * (a->DVp + 64));
     for (int64_t bt = b0; bt < b1; bt++) {
-        const float *K = k + kbase(a, (int)bt), *V = v + vbase(a, (int)bt);
+        const void *K = FP(k, hk, kbase(a, (int)bt)), *V = FP(v, hv, vbase(a, (int)bt));
         float *mean = a->kmean + bt * a->Dp;
         for (int j = 0; j < D;) {
             size_t vl = __riscv_vsetvl_e32m4(D - j);
             vfloat32m4_t s0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), s1 = s0;
             int n = 0;
             for (; n + 1 < N; n += 2) {
-                s0 = __riscv_vfadd_vv_f32m4(s0, __riscv_vle32_v_f32m4(K + (int64_t)n * a->ksn + j, vl), vl);
-                s1 = __riscv_vfadd_vv_f32m4(s1, __riscv_vle32_v_f32m4(K + (int64_t)(n + 1) * a->ksn + j, vl), vl);
+                s0 = __riscv_vfadd_vv_f32m4(s0, ldf(FP(K, hk, (int64_t)n * a->ksn + j), hk, vl), vl);
+                s1 = __riscv_vfadd_vv_f32m4(s1, ldf(FP(K, hk, (int64_t)(n + 1) * a->ksn + j), hk, vl), vl);
             }
-            if (n < N) s0 = __riscv_vfadd_vv_f32m4(s0, __riscv_vle32_v_f32m4(K + (int64_t)n * a->ksn + j, vl), vl);
+            if (n < N) s0 = __riscv_vfadd_vv_f32m4(s0, ldf(FP(K, hk, (int64_t)n * a->ksn + j), hk, vl), vl);
             __riscv_vse32_v_f32m4(mean + j, __riscv_vfmul_vf_f32m4(__riscv_vfadd_vv_f32m4(s0, s1, vl), (g_dbg & 1) ? 0.0f : 1.0f / N, vl), vl);
             j += (int)vl;
         }
@@ -574,10 +682,10 @@ static void i8_prepA(void *vc, int64_t b0, int64_t b1, int wid)
             vfloat32m4_t m0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), m1 = m0;
             int n = 0;
             for (; n + 1 < N; n += 2) {
-                m0 = __riscv_vfmax_vv_f32m4(m0, __riscv_vfabs_v_f32m4(__riscv_vle32_v_f32m4(V + (int64_t)n * a->vsn + j, vl), vl), vl);
-                m1 = __riscv_vfmax_vv_f32m4(m1, __riscv_vfabs_v_f32m4(__riscv_vle32_v_f32m4(V + (int64_t)(n + 1) * a->vsn + j, vl), vl), vl);
+                m0 = __riscv_vfmax_vv_f32m4(m0, __riscv_vfabs_v_f32m4(ldf(FP(V, hv, (int64_t)n * a->vsn + j), hv, vl), vl), vl);
+                m1 = __riscv_vfmax_vv_f32m4(m1, __riscv_vfabs_v_f32m4(ldf(FP(V, hv, (int64_t)(n + 1) * a->vsn + j), hv, vl), vl), vl);
             }
-            if (n < N) m0 = __riscv_vfmax_vv_f32m4(m0, __riscv_vfabs_v_f32m4(__riscv_vle32_v_f32m4(V + (int64_t)n * a->vsn + j, vl), vl), vl);
+            if (n < N) m0 = __riscv_vfmax_vv_f32m4(m0, __riscv_vfabs_v_f32m4(ldf(FP(V, hv, (int64_t)n * a->vsn + j), hv, vl), vl), vl);
             __riscv_vse32_v_f32m4(vmax + j, __riscv_vfmax_vv_f32m4(m0, m1, vl), vl);
             j += (int)vl;
         }
@@ -592,6 +700,96 @@ static void i8_prepA(void *vc, int64_t b0, int64_t b1, int wid)
     }
 }
 
+
+/* ---- A100 (VLEN 1024) grouped K / V key-block quantisation (--attn-grp): 4 rows of 64 channels per e32m8 group, so
+ * one vector op covers 4 keys; per-row absmax by a slide tree inside each 64-lane segment (max is exact and
+ * order-free), per-row / per-channel factors as tiled patterns. Same values, same RNE conversions, same clamps as
+ * rows_absmax / quant_row: byte-identical. */
+#define GQ 4
+static inline vfloat32m8_t ld_rows4(const void *X, int h, int64_t ld, int r0, int nr)
+{
+    if (h) {
+        vfloat16m4_t c = __riscv_vfmv_v_f_f16m4(0, 256);
+        const _Float16 *x = X;
+        if (r0 + 0 < nr) c = __riscv_vset_v_f16m1_f16m4(c, 0, __riscv_vle16_v_f16m1(x + (int64_t)(r0 + 0) * ld, 64));
+        if (r0 + 1 < nr) c = __riscv_vset_v_f16m1_f16m4(c, 1, __riscv_vle16_v_f16m1(x + (int64_t)(r0 + 1) * ld, 64));
+        if (r0 + 2 < nr) c = __riscv_vset_v_f16m1_f16m4(c, 2, __riscv_vle16_v_f16m1(x + (int64_t)(r0 + 2) * ld, 64));
+        if (r0 + 3 < nr) c = __riscv_vset_v_f16m1_f16m4(c, 3, __riscv_vle16_v_f16m1(x + (int64_t)(r0 + 3) * ld, 64));
+        return __riscv_vfwcvt_f_f_v_f32m8(c, 256);
+    }
+    vfloat32m8_t c = __riscv_vfmv_v_f_f32m8(0.0f, 256);
+    const float *x = X;
+    if (r0 + 0 < nr) c = __riscv_vset_v_f32m2_f32m8(c, 0, __riscv_vle32_v_f32m2(x + (int64_t)(r0 + 0) * ld, 64));
+    if (r0 + 1 < nr) c = __riscv_vset_v_f32m2_f32m8(c, 1, __riscv_vle32_v_f32m2(x + (int64_t)(r0 + 1) * ld, 64));
+    if (r0 + 2 < nr) c = __riscv_vset_v_f32m2_f32m8(c, 2, __riscv_vle32_v_f32m2(x + (int64_t)(r0 + 2) * ld, 64));
+    if (r0 + 3 < nr) c = __riscv_vset_v_f32m2_f32m8(c, 3, __riscv_vle32_v_f32m2(x + (int64_t)(r0 + 3) * ld, 64));
+    return c;
+}
+/* per-row absmax of rows [0, nr) (x - sub; sub a tiled 256-lane pattern or NULL): one vfredmax per row on its m2 part
+ * of the group (cheaper than a slide tree on the A100: board kernopt5 a4t) */
+static void absmax_rows4(const void *X, int h, int64_t ld, int nr, const float *subp, float *amax, float *pat)
+{
+    const size_t vl = 256;
+    const vfloat32m1_t z = __riscv_vfmv_s_f_f32m1(0.0f, 1);
+    for (int r0 = 0; r0 < nr; r0 += GQ) {
+        vfloat32m8_t v = ld_rows4(X, h, ld, r0, nr);
+        if (subp) v = __riscv_vfsub_vv_f32m8(v, __riscv_vle32_v_f32m8(subp, vl), vl);
+        v = __riscv_vfabs_v_f32m8(v, vl);
+        __riscv_vse32_v_f32m1(pat + 0, __riscv_vfredmax_vs_f32m2_f32m1(__riscv_vget_v_f32m8_f32m2(v, 0), z, 64), 1);
+        __riscv_vse32_v_f32m1(pat + 1, __riscv_vfredmax_vs_f32m2_f32m1(__riscv_vget_v_f32m8_f32m2(v, 1), z, 64), 1);
+        __riscv_vse32_v_f32m1(pat + 2, __riscv_vfredmax_vs_f32m2_f32m1(__riscv_vget_v_f32m8_f32m2(v, 2), z, 64), 1);
+        __riscv_vse32_v_f32m1(pat + 3, __riscv_vfredmax_vs_f32m2_f32m1(__riscv_vget_v_f32m8_f32m2(v, 3), z, 64), 1);
+        for (int g = 0; g < GQ && r0 + g < nr; g++) amax[r0 + g] = pat[g];
+    }
+}
+/* the (x - sub) x factor of rows [0, nr) as a 256-lane group: factor = tiled per-channel pattern vinvp, or the per-row
+ * inverses inv[] tiled through pat */
+static inline vfloat32m8_t scaled_rows4(const void *X, int h, int64_t ld, int r0, int nr, const float *subp, const float *vinvp,
+                                        const float *inv, float *pat)
+{
+    const size_t vl = 256;
+    vfloat32m8_t v = ld_rows4(X, h, ld, r0, nr);
+    if (subp) v = __riscv_vfsub_vv_f32m8(v, __riscv_vle32_v_f32m8(subp, vl), vl);
+    vfloat32m8_t f;
+    if (vinvp) f = __riscv_vle32_v_f32m8(vinvp, vl);
+    else {
+        for (int g = 0; g < GQ; g++) __riscv_vse32_v_f32m2(pat + g * 64, __riscv_vfmv_v_f_f32m2(r0 + g < nr ? inv[r0 + g] : 0.0f, 64), 64);
+        f = __riscv_vle32_v_f32m8(pat, vl);
+    }
+    return __riscv_vfmul_vv_f32m8(v, f, vl);
+}
+/* rows [0, nr) -> q8 rows of 64 bytes (quant_row's conversion and clamp; rows >= nr not written) */
+static void quant_rows4(const void *X, int h, int64_t ld, int nr, const float *subp, const float *vinvp, const float *inv,
+                        int8_t *q8, float *pat)
+{
+    const size_t vl = 256;
+    for (int r0 = 0; r0 < nr; r0 += GQ) {
+        const vfloat32m8_t v = scaled_rows4(X, h, ld, r0, nr, subp, vinvp, inv, pat);
+        vint32m8_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m8(v, vl) : __riscv_vfcvt_x_f_v_i32m8_rm(v, __RISCV_FRM_RNE, vl);
+        q = __riscv_vmax_vx_i32m8(__riscv_vmin_vx_i32m8(q, 127, vl), -127, vl);
+        const vint8m2_t b = __riscv_vnsra_wx_i8m2(__riscv_vnsra_wx_i16m4(q, 0, vl), 0, vl);
+        __riscv_vse8_v_i8m2(q8 + (size_t)r0 * 64, b, (size_t)(nr - r0 < GQ ? nr - r0 : GQ) * 64);
+    }
+}
+/* quant_row16 on rows [0, nr): hi / lo rows of 64 bytes */
+static void quant_rows4_16(const void *X, int h, int64_t ld, int nr, const float *inv, int8_t *hi, uint8_t *lo, float *pat)
+{
+    const size_t vl = 256;
+    for (int r0 = 0; r0 < nr; r0 += GQ) {
+        const vfloat32m8_t v = scaled_rows4(X, h, ld, r0, nr, NULL, NULL, inv, pat);
+        vint32m8_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m8(v, vl) : __riscv_vfcvt_x_f_v_i32m8_rm(v, __RISCV_FRM_RNE, vl);
+        q = __riscv_vmax_vx_i32m8(__riscv_vmin_vx_i32m8(q, 32767, vl), -32767, vl);
+        const size_t n = (size_t)(nr - r0 < GQ ? nr - r0 : GQ) * 64;
+        __riscv_vse8_v_i8m2(hi + (size_t)r0 * 64, __riscv_vnsra_wx_i8m2(__riscv_vnsra_wx_i16m4(q, 8, vl), 0, vl), n);
+        const vuint32m8_t l = __riscv_vand_vx_u32m8(__riscv_vreinterpret_v_i32m8_u32m8(q), 255, vl);
+        __riscv_vse8_v_u8m2(lo + (size_t)r0 * 64, __riscv_vnsrl_wx_u8m2(__riscv_vnsrl_wx_u16m4(l, 0, vl), 0, vl), n);
+    }
+}
+static inline void tile4(float *d, const float *x)   /* 64 values -> 4 copies */
+{
+    for (int g = 0; g < GQ; g++) memcpy(d + g * 64, x, 64 * sizeof(float));
+}
+
 /* phase B, per (batch, key block of NBT*TN keys): K quantised per key -> IME B layout (n = key, k = d);
  * V quantised per channel -> IME B layout (n = dv, k = key) through 8x8 byte transposes */
 static void i8_prepB(void *vc, int64_t u0, int64_t u1, int wid)
@@ -603,18 +801,71 @@ static void i8_prepB(void *vc, int64_t u0, int64_t u1, int wid)
     k3_graph *g = c->g;
     const int T = TM * TN, N = a->N, D = a->D, DV = a->DV, ksq = a->ksq, ksp = a->ksp, KB = NBT * TN;
     const int nkb = a->Npad / KB;
-    const float *k = k3_ptr(g, a->kt), *v = k3_ptr(g, a->vt);
+    const void *k = k3_ptr(g, a->kt), *v = k3_ptr(g, a->vt);
+    const int hk = !!(c->h & AH_K), hv = !!(c->h & AH_V);
     float *amax = scratch(1, sizeof(float) * 3 * (KB + 16)), *sk = amax + KB + 16, *ik = sk + KB + 16;
     int8_t *rows = scratch(2, (size_t)KB * (a->Dp > a->DVp ? a->Dp : a->DVp) + 64);
+    const int grp = (k3_attn_grp > 0 || (k3_attn_grp < 0 && TM == 8)) && __riscv_vlenb() == 128 && D == 64 && a->Dp == 64 &&
+                    DV == 64 && a->DVp == 64;
+    float *gp = grp ? scratch(0, sizeof(float) * 4 * 256 + 64) : NULL;   /* mean, vinv, row-factor patterns */
+    int gbt = -1;
     for (int64_t u = u0; u < u1; u++) {
         const int bt = (int)(u / nkb), kb0 = (int)(u % nkb) * KB, nk = N - kb0 < KB ? (N - kb0 > 0 ? N - kb0 : 0) : KB;
-        const float *K = k + kbase(a, bt) + (int64_t)kb0 * a->ksn, *V = v + vbase(a, bt) + (int64_t)kb0 * a->vsn;
+        if (grp) {
+            const void *K = FP(k, hk, kbase(a, bt) + (int64_t)kb0 * a->ksn), *V = FP(v, hv, vbase(a, bt) + (int64_t)kb0 * a->vsn);
+            if (bt != gbt) { tile4(gp, a->kmean + (size_t)bt * a->Dp); tile4(gp + 256, a->vinv + (size_t)bt * a->DVp); gbt = bt; }
+            memset(rows, 0, (size_t)KB * a->Dp);
+            absmax_rows4(K, hk, a->ksn, nk, gp, amax, gp + 512);
+            scales(amax, nk, sk, ik);
+            quant_rows4(K, hk, a->ksn, nk, gp, NULL, ik, rows, gp + 512);
+            int8_t *kb = a->k8 + (size_t)bt * a->Npad * a->Dp + (size_t)(kb0 / KB) * ksq * NBT * TN * TK;
+            for (int jj = 0; jj < NBT; jj++)               /* [slab][jj][TN rows][TK]: the vpack network per 8 keys */
+                k3_pack_vpack_rows(rows + (size_t)jj * TN * a->Dp, (size_t)a->Dp, TN, kb + (size_t)jj * TN * TK, (size_t)NBT * TN * TK);
+            float *skp = a->skp + ((size_t)bt * a->NKT + kb0 / TN) * T;
+            const float cs = a->scale * 1.44269504088896341f;
+            for (int t = 0; t < NBT; t++)
+                for (int e = 0; e < T; e++) {
+                    const int r = t * TN + e % TN;
+                    skp[t * T + e] = r < nk ? sk[r] * cs : 0.0f;
+                }
+            memset(rows, 0, (size_t)KB * a->DVp);
+            quant_rows4(V, hv, a->vsn, nk, NULL, gp + 256, NULL, rows, gp + 512);
+            int8_t *vb = a->v8 + (size_t)bt * a->DVp * a->Npad;
+            /* 8 keys x 64 channels -> per channel 8 key bytes through 3 rounds of byte zips (smt.vpack e8, as the
+             * fp16 im2col's columns -> rows): register kk = channels 16 kk .. 16 kk + 15 x 8 bytes, which land at a
+             * 16-byte stride in the B layout (n = dv: TK bytes per channel row) */
+            for (int kg = 0; kg < KB; kg += 8) {
+                const int key = kb0 + kg, sl = key / TK, kk0 = key % TK;
+                const int8_t *rq = rows + (size_t)kg * a->DVp;
+                A_E8M1(128);
+                vint8m1_t c0 = __riscv_vle8_v_i8m1(rq + 0 * 64, 64), c1 = __riscv_vle8_v_i8m1(rq + 1 * 64, 64);
+                vint8m1_t c2 = __riscv_vle8_v_i8m1(rq + 2 * 64, 64), c3 = __riscv_vle8_v_i8m1(rq + 3 * 64, 64);
+                vint8m1_t c4 = __riscv_vle8_v_i8m1(rq + 4 * 64, 64), c5 = __riscv_vle8_v_i8m1(rq + 5 * 64, 64);
+                vint8m1_t c6 = __riscv_vle8_v_i8m1(rq + 6 * 64, 64), c7 = __riscv_vle8_v_i8m1(rq + 7 * 64, 64);
+                vint8m2_t p0, p1, p2, p3, q0, q1, q2, q3, o0, o1;
+                A_E8M1(128);
+                ZIP_SEW(p0, c0, c4); ZIP_SEW(p1, c1, c5); ZIP_SEW(p2, c2, c6); ZIP_SEW(p3, c3, c7);
+#define G0(x) __riscv_vget_v_i8m2_i8m1(x, 0)
+#define G1(x) __riscv_vget_v_i8m2_i8m1(x, 1)
+                ZIP_SEW(q0, G0(p0), G0(p2)); ZIP_SEW(q1, G1(p0), G1(p2)); ZIP_SEW(q2, G0(p1), G0(p3)); ZIP_SEW(q3, G1(p1), G1(p3));
+                ZIP_SEW(o0, G0(q0), G0(q2)); ZIP_SEW(o1, G1(q0), G1(q2));
+                const size_t v64 = __riscv_vsetvl_e64m1(16);
+#define STV(reg, kk) __riscv_vsse64_v_u64m1((uint64_t *)(vb + (((size_t)((16 * (kk)) / KB) * ksp + sl) * NBT * TN + (16 * (kk)) % KB) * TK + kk0), \
+                                            (ptrdiff_t)TK, __riscv_vreinterpret_v_u8m1_u64m1(__riscv_vreinterpret_v_i8m1_u8m1(reg)), v64)
+                STV(G0(o0), 0); STV(G1(o0), 1); STV(G0(o1), 2); STV(G1(o1), 3);
+#undef STV
+#undef G0
+#undef G1
+            }
+            continue;
+        }
+        const void *K = FP(k, hk, kbase(a, bt) + (int64_t)kb0 * a->ksn), *V = FP(v, hv, vbase(a, bt) + (int64_t)kb0 * a->vsn);
         const float *mean = a->kmean + (size_t)bt * a->Dp;
         /* K */
-        rows_absmax(K, a->ksn, nk, D, mean, amax);
+        rows_absmax(K, hk, a->ksn, nk, D, mean, amax);
         scales(amax, nk, sk, ik);
         memset(rows, 0, (size_t)KB * a->Dp);
-        for (int r = 0; r < nk; r++) quant_row(K + (int64_t)r * a->ksn, D, mean, ik[r], NULL, rows + (size_t)r * a->Dp);
+        for (int r = 0; r < nk; r++) quant_row(FP(K, hk, (int64_t)r * a->ksn), hk, D, mean, ik[r], NULL, rows + (size_t)r * a->Dp);
         int8_t *kb = a->k8 + (size_t)bt * a->Npad * a->Dp + (size_t)(kb0 / KB) * ksq * NBT * TN * TK;
         for (int r = 0; r < KB; r++) {
             const int jj = r / TN, cc = r % TN;
@@ -635,7 +886,7 @@ static void i8_prepB(void *vc, int64_t u0, int64_t u1, int wid)
         /* V: rows [KB][DVp] int8, then [dv][key] 8x8 blocks into the B layout */
         memset(rows, 0, (size_t)KB * a->DVp);
         const float *vi = a->vinv + (size_t)bt * a->DVp;
-        for (int r = 0; r < nk; r++) quant_row(V + (int64_t)r * a->vsn, DV, NULL, 0.0f, vi, rows + (size_t)r * a->DVp);
+        for (int r = 0; r < nk; r++) quant_row(FP(V, hv, (int64_t)r * a->vsn), hv, DV, NULL, 0.0f, vi, rows + (size_t)r * a->DVp);
         int8_t *vb = a->v8 + (size_t)bt * a->DVp * a->Npad;
         for (int kg = 0; kg < KB; kg += 8)
             for (int dg = 0; dg < a->DVp; dg += 8) {
@@ -658,7 +909,8 @@ static void i8_mask(void *vc, int64_t u0, int64_t u1, int wid)
     (void)wid;
     actx *c = vc;
     attn_d *a = c->a;
-    const float *mk = k3_ptr(c->g, a->mt);
+    const void *mk = k3_ptr(c->g, a->mt);
+    const int hm = !!(c->h & AH_M);
     const int T = TM * TN;
     for (int64_t u = u0; u < u1; u++) {
         const int bt = a->mask_shared ? 0 : (int)(u / a->nrb), rb = (int)(u % a->nrb);
@@ -666,9 +918,10 @@ static void i8_mask(void *vc, int64_t u0, int64_t u1, int wid)
         for (int i = 0; i < MBT; i++)
             for (int r = 0; r < TM; r++) {
                 const int m = rb * a->RB + i * TM + r;
-                const float *mr = m < a->M ? mk + a->mrow[(int64_t)bt * a->M + m] : NULL;
+                const void *mr = m < a->M ? FP(mk, hm, a->mrow[(int64_t)bt * a->M + m]) : NULL;
                 for (int n = 0; n < a->Npad; n++) {
-                    const float val = n >= a->N ? -INFINITY : mr ? mr[n * a->msn] * 1.44269504088896341f : 0.0f;
+                    const float mv = !mr || n >= a->N ? 0.0f : hm ? (float)((const _Float16 *)mr)[n * a->msn] : ((const float *)mr)[n * a->msn];
+                    const float val = n >= a->N ? -INFINITY : mr ? mv * 1.44269504088896341f : 0.0f;
                     mp[((size_t)i * a->NKT + n / TN) * T + r * TN + n % TN] = val;
                 }
             }
@@ -739,6 +992,129 @@ static inline void store_rows(float *dst, int64_t ld, const float *y, int rows, 
 } while (0)
 #define IME_BLK(OP, A, B, KS, CB) do { if (gl) IME_BLOCK_G(OP, A, B, KS, CB); else IME_BLOCK(OP, A, B, KS, CB); } while (0)
 
+/* Q K^T block with the 16-bit Q split fused (--attn-qkf, A100 grouped loads): acc = 0, the s8 high-byte pass, acc <<= 8,
+ * the u8 low-byte pass onto the same accumulators (= 256 acc_hi + acc_lo, exact in int32 as the separate passes and
+ * vadd), tiles stored straight to the score buffer rows of m-tiles 0 / 1 (distinct lines: no repeated stores to one
+ * scratch block, which cost the A100 80-155 cycles each, board lmulbench) */
+#define QK_SLABS(OP, A) do {                                                                                   \
+    const int8_t *pa_ = (A), *pb_ = kbb;                                                                       \
+    for (int s_ = 0; s_ < ksq; s_++, pa_ += MBT * tt, pb_ += NBT * bt_) {                                      \
+        vint8m2_t A2 = __riscv_vle8_v_i8m2(pa_, __riscv_vsetvl_e8m2(2 * tt));                                  \
+        vint8m4_t B4 = __riscv_vle8_v_i8m4(pb_, __riscv_vsetvl_e8m4(4 * bt_));                                 \
+        vint8m1_t a0 = __riscv_vget_v_i8m2_i8m1(A2, 0), a1 = __riscv_vget_v_i8m2_i8m1(A2, 1);                  \
+        vint8m1_t b0 = __riscv_vget_v_i8m4_i8m1(B4, 0), b1 = __riscv_vget_v_i8m4_i8m1(B4, 1);                  \
+        vint8m1_t b2 = __riscv_vget_v_i8m4_i8m1(B4, 2), b3 = __riscv_vget_v_i8m4_i8m1(B4, 3);                  \
+        A_E8M1(tt);                                                                                            \
+        OP(c00, a0, b0); OP(c10, a1, b0); OP(c01, a0, b1); OP(c11, a1, b1);                                    \
+        OP(c02, a0, b2); OP(c12, a1, b2); OP(c03, a0, b3); OP(c13, a1, b3);                                    \
+    }                                                                                                          \
+} while (0)
+
+/* the chunk's u8 bytes [key tile 2 sl | key tile 2 sl + 1] (128 B) -> the A tile of slab sl (8-byte row zip): vl / vtype
+ * saved and restored inside the asm (GCC does not re-issue vsetvli after an asm that changes them) */
+#define PK64(dst, h) do { vint8m1_t t_; vint8m2_t z_; const vuint8m1_t h_ = (h);                                \
+    __asm__ volatile("csrr t0, vl\n\tcsrr t1, vtype\n\tvsetivli zero, 16, e64, m1, ta, ma\n\t"                  \
+                     "vslidedown.vi %0, %2, 8\n\tk3a_vpack0 %1, %2, %0\n\tli t2, 128\n\t"                     \
+                     "vsetvli zero, t2, e8, m1, ta, ma\n\tvse8.v %1, (%3)\n\tvsetvl zero, t0, t1"             \
+                     : "=&vr"(t_), "=&vr"(z_) : "vr"(h_), "r"(dst) : "t0", "t1", "t2", "memory"); } while (0)
+/* four chunks in one vtype window */
+#define PK64X4(D0, H0, D1, H1, D2, H2, D3, H3) do { vint8m1_t t_; vint8m2_t z_;                                  \
+    const vuint8m1_t h0_ = (H0), h1_ = (H1), h2_ = (H2), h3_ = (H3);                                            \
+    __asm__ volatile("csrr t0, vl\n\tcsrr t1, vtype\n\tli t2, 128\n\t"                                         \
+                     "vsetivli zero, 16, e64, m1, ta, ma\n\tvslidedown.vi %0, %2, 8\n\tk3a_vpack0 %1, %2, %0\n\t"   \
+                     "vsetvli zero, t2, e8, m1, ta, ma\n\tvse8.v %1, (%6)\n\t"                                   \
+                     "vsetivli zero, 16, e64, m1, ta, ma\n\tvslidedown.vi %0, %3, 8\n\tk3a_vpack0 %1, %3, %0\n\t"   \
+                     "vsetvli zero, t2, e8, m1, ta, ma\n\tvse8.v %1, (%7)\n\t"                                   \
+                     "vsetivli zero, 16, e64, m1, ta, ma\n\tvslidedown.vi %0, %4, 8\n\tk3a_vpack0 %1, %4, %0\n\t"   \
+                     "vsetvli zero, t2, e8, m1, ta, ma\n\tvse8.v %1, (%8)\n\t"                                   \
+                     "vsetivli zero, 16, e64, m1, ta, ma\n\tvslidedown.vi %0, %5, 8\n\tk3a_vpack0 %1, %5, %0\n\t"   \
+                     "vsetvli zero, t2, e8, m1, ta, ma\n\tvse8.v %1, (%9)\n\tvsetvl zero, t0, t1"               \
+                     : "=&vr"(t_), "=&vr"(z_) : "vr"(h0_), "vr"(h1_), "vr"(h2_), "vr"(h3_), "r"(D0), "r"(D1), "r"(D2), "r"(D3) \
+                     : "t0", "t1", "t2", "memory"); } while (0)
+
+/* --attn-smf (A100: TM = TN = 8, TK = 16, T = 64, MBT = 2): the smvec2 softmax of one m-tile with the geometry as
+ * constants (no thread-local tile loads or divisions in the loops), its row maxima / sums kept in registers (no
+ * scratch round trips), the rounding-mode choice hoisted, and P written straight in the P V A layout (one byte zip
+ * of each chunk's two key tiles, what phase 4 did from the u8 tiles). Same values, same order, same bytes. */
+#define S_T 64
+#define S_TN 8
+static inline __attribute__((always_inline)) vfloat32m4_t vexp2_d(vfloat32m4_t t, size_t vl, const int dyn)
+{
+    t = __riscv_vfmax_vf_f32m4(t, -125.0f, vl);
+    vint32m4_t n = dyn ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl);
+    vfloat32m4_t f = __riscv_vfsub_vv_f32m4(t, __riscv_vfcvt_f_x_v_f32m4(n, vl), vl);
+    vfloat32m4_t p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vf_f32m4(f, 9.6181291e-3f, vl), 5.5504109e-2f, vl);
+    p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, f, vl), 2.4022651e-1f, vl);
+    p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, f, vl), 6.9314718e-1f, vl);
+    p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, f, vl), 1.0f, vl);
+    vint32m4_t bits = __riscv_vadd_vv_i32m4(__riscv_vreinterpret_v_f32m4_i32m4(p), __riscv_vsll_vx_i32m4(n, 23, vl), vl);
+    return __riscv_vreinterpret_v_i32m4_f32m4(bits);
+}
+static inline __attribute__((always_inline)) void smf_tile(float *st, const float *skp, const float *mpi, const int mk,
+                                                           const int N, const int NKT, const float *sqp, const float pq,
+                                                           const int p16, int8_t *ap2i, int8_t *ap2loi, float *ppat_i,
+                                                           const int dyn)
+{
+    const size_t vl = __riscv_vsetvl_e32m4(2 * S_T);
+    const vfloat32m4_t vsq = __riscv_vle32_v_f32m4(sqp, vl);
+    vfloat32m4_t vmx0 = __riscv_vfmv_v_f_f32m4(-INFINITY, vl), vmx1 = vmx0;
+    const int nfull = N / S_TN * S_T, ne = NKT * S_T;
+    for (int e = 0; e < ne; e += 4 * S_T) {
+        vfloat32m4_t t0 = __riscv_vfcvt_f_x_v_f32m4(__riscv_vle32_v_i32m4((const int32_t *)st + e, vl), vl);
+        vfloat32m4_t t1 = __riscv_vfcvt_f_x_v_f32m4(__riscv_vle32_v_i32m4((const int32_t *)st + e + 2 * S_T, vl), vl);
+        t0 = __riscv_vfmul_vv_f32m4(t0, __riscv_vfmul_vv_f32m4(vsq, __riscv_vle32_v_f32m4(skp + e, vl), vl), vl);
+        t1 = __riscv_vfmul_vv_f32m4(t1, __riscv_vfmul_vv_f32m4(vsq, __riscv_vle32_v_f32m4(skp + e + 2 * S_T, vl), vl), vl);
+        if (mk || e + 4 * S_T > nfull) {
+            t0 = __riscv_vfadd_vv_f32m4(t0, __riscv_vle32_v_f32m4(mpi + e, vl), vl);
+            t1 = __riscv_vfadd_vv_f32m4(t1, __riscv_vle32_v_f32m4(mpi + e + 2 * S_T, vl), vl);
+        }
+        __riscv_vse32_v_f32m4(st + e, t0, vl);
+        __riscv_vse32_v_f32m4(st + e + 2 * S_T, t1, vl);
+        vmx0 = __riscv_vfmax_vv_f32m4(vmx0, t0, vl);
+        vmx1 = __riscv_vfmax_vv_f32m4(vmx1, t1, vl);
+    }
+    const vuint32m4_t id = __riscv_vand_vx_u32m4(__riscv_vid_v_u32m4(vl), S_TN - 1, vl);
+    vfloat32m4_t w = __riscv_vfmax_vv_f32m4(vmx0, vmx1, vl);
+    w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, S_T, vl), vl);
+    w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, 4, vl), vl);
+    w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, 2, vl), vl);
+    w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, 1, vl), vl);
+    w = __riscv_vfmax_vf_f32m4(w, -126.0f, vl);
+    w = __riscv_vmerge_vvm_f32m4(w, __riscv_vslideup_vx_f32m4(w, w, 1, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 1, vl), vl);
+    w = __riscv_vmerge_vvm_f32m4(w, __riscv_vslideup_vx_f32m4(w, w, 2, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 2, vl), vl);
+    w = __riscv_vmerge_vvm_f32m4(w, __riscv_vslideup_vx_f32m4(w, w, 4, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 4, vl), vl);
+    const vfloat32m4_t vrm = __riscv_vslideup_vx_f32m4(w, w, S_T, vl);
+    vfloat32m4_t vs0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), vs1 = vs0;
+    for (int e = 0; e < ne; e += 4 * S_T) {
+        vfloat32m4_t x0 = vexp2_d(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(st + e, vl), vrm, vl), vl, dyn);
+        vfloat32m4_t x1 = vexp2_d(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(st + e + 2 * S_T, vl), vrm, vl), vl, dyn);
+        vs0 = __riscv_vfadd_vv_f32m4(vs0, x0, vl);
+        vs1 = __riscv_vfadd_vv_f32m4(vs1, x1, vl);
+        vuint16m2_t h0 = dyn ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x0, pq, vl), __RISCV_FRM_RNE, vl);
+        vuint16m2_t h1 = dyn ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x1, pq, vl), __RISCV_FRM_RNE, vl);
+        const int sl = e >> 7;                     /* e / (2 T) */
+        int8_t *d0 = ap2i + (size_t)sl * 256, *d1 = d0 + 256;   /* slab tile (sl MBT + i) TM TK, i folded in ap2i */
+        if (p16) {
+            int8_t *l0 = ap2loi + (size_t)sl * 256, *l1 = l0 + 256;
+            PK64X4(d0, __riscv_vnsrl_wx_u8m1(h0, 8, vl), d1, __riscv_vnsrl_wx_u8m1(h1, 8, vl),
+                   l0, __riscv_vnsrl_wx_u8m1(h0, 0, vl), l1, __riscv_vnsrl_wx_u8m1(h1, 0, vl));
+        } else {
+            PK64(d0, __riscv_vnsrl_wx_u8m1(h0, 0, vl)); PK64(d1, __riscv_vnsrl_wx_u8m1(h1, 0, vl));
+        }
+    }
+    const vfloat32m4_t v = __riscv_vfadd_vv_f32m4(vs0, vs1, vl);
+    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    for (int j = 0; j < 2 * S_TN; j++)
+        acc = __riscv_vfadd_vv_f32m4(acc, __riscv_vslidedown_vx_f32m4(v, (j / S_TN) * S_T + j % S_TN, vl), vl);
+    const vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(acc, 0.0f, vl);
+    vfloat32m4_t rv = __riscv_vfrdiv_vf_f32m4(__riscv_vfmul_vf_f32m4(acc, pq, vl), 1.0f, vl);
+    rv = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(0.0f, vl), rv, pos, vl);
+    rv = __riscv_vmerge_vvm_f32m4(rv, __riscv_vslideup_vx_f32m4(rv, rv, 1, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 1, vl), vl);
+    rv = __riscv_vmerge_vvm_f32m4(rv, __riscv_vslideup_vx_f32m4(rv, rv, 2, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 2, vl), vl);
+    rv = __riscv_vmerge_vvm_f32m4(rv, __riscv_vslideup_vx_f32m4(rv, rv, 4, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 4, vl), vl);
+    __riscv_vse32_v_f32m4(ppat_i, rv, __riscv_vsetvl_e32m4(S_T));
+}
+
 static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
 {
     tiles();
@@ -750,8 +1126,12 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
     const int q16 = a->mode == 6;                           /* Q as 16 bits too (s8 high byte, u8 low byte) */
     const int gl = k3_gload > 0 || (k3_gload < 0 && TM == 8);    /* grouped operand loads (A100 auto) */
     const int vp = k3_vpack != 0 && TM == 8;                   /* vpack pack networks (A100) */
-    const float *q = k3_ptr(g, a->qt);
-    float *o = k3_ptr(g, a->ot);
+    const void *q = k3_ptr(g, a->qt);
+    void *o = k3_ptr(g, a->ot);
+    const int hq = !!(c->h & AH_Q), ho = !!(c->h & AH_O);
+    const int smf = (k3_attn_smf > 0 || (k3_attn_smf < 0 && TM == 8)) && vp && TM == 8 && TN == 8 && TK == 16 && !(NKT & 3);
+    const int qkf = k3_attn_qkf != 0;            /* grouped loads in QK_SLABS on both clusters */
+    const int grpq = (k3_attn_grp > 0 || (k3_attn_grp < 0 && TM == 8)) && __riscv_vlenb() == 128 && a->D == 64 && a->Dp == 64;
     int8_t *ap = scratch(1, 4 * (size_t)RB * a->Dp + 64), *qrows = ap + (size_t)RB * a->Dp;
     int8_t *aplo = qrows + (size_t)RB * a->Dp, *qlo = aplo + (size_t)RB * a->Dp;
     int32_t *sacc = scratch(2, sizeof(int32_t) * (size_t)MBT * NKT * T + 64);
@@ -760,25 +1140,34 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
     float *pat = scratch(5, sizeof(float) * 8 * T + 64);
     float *sq = scratch(6, sizeof(float) * 3 * (RB + 16)), *iq = sq + RB + 16, *amx = iq + RB + 16;
     int32_t *cb = scratch(7, sizeof(int32_t) * 2 * MBT * NBT * T + 64);
+    float *ybt = (float *)scratch(0, sizeof(float) * (MBT * NBT + 2) * T + 64), *ppat = ybt + MBT * NBT * T;
     for (int64_t u = u0; u < u1; u++) {
         const int bt = (int)(u / a->nrb), rb = (int)(u % a->nrb), m0 = rb * RB;
         const int nrow = a->M - m0 < RB ? a->M - m0 : RB;
         uint64_t p0 = k3_now_ns(), p1;
 #define PH(k) do { p1 = k3_now_ns(); g_ph[wid & 15][k] += p1 - p0; p0 = p1; } while (0)
         /* 1. Q rows -> int8 per-row scale, A layout [ksq][MBT][TM][TK] */
-        const float *Q = q + qbase(a, bt) + (int64_t)m0 * a->qsm;
-        rows_absmax(Q, a->qsm, nrow, a->D, NULL, amx);
+        const void *Q = FP(q, hq, qbase(a, bt) + (int64_t)m0 * a->qsm);
+        if (grpq) absmax_rows4(Q, hq, a->qsm, nrow, NULL, amx, pat);
+        else rows_absmax(Q, hq, a->qsm, nrow, a->D, NULL, amx);
         scales(amx, nrow, sq, iq);
         for (int r = nrow; r < RB; r++) sq[r] = 0.0f;
         memset(qrows, 0, (size_t)RB * a->Dp);
+        if (grpq) {                                            /* grouped rows (A100, D 64): same values */
+            if (q16) {
+                memset(qlo, 0, (size_t)RB * a->Dp);
+                for (int r = 0; r < nrow; r++) { sq[r] *= 127.0f / 32767.0f; iq[r] = 1.0f / sq[r]; }
+                quant_rows4_16(Q, hq, a->qsm, nrow, iq, qrows, (uint8_t *)qlo, pat);
+            } else quant_rows4(Q, hq, a->qsm, nrow, NULL, NULL, iq, qrows, pat);
+        } else
         if (q16) {
             memset(qlo, 0, (size_t)RB * a->Dp);
             for (int r = 0; r < nrow; r++) {
                 sq[r] *= 127.0f / 32767.0f;
-                quant_row16(Q + (int64_t)r * a->qsm, a->D, 1.0f / sq[r], qrows + (size_t)r * a->Dp, (uint8_t *)qlo + (size_t)r * a->Dp);
+                quant_row16(FP(Q, hq, (int64_t)r * a->qsm), hq, a->D, 1.0f / sq[r], qrows + (size_t)r * a->Dp, (uint8_t *)qlo + (size_t)r * a->Dp);
             }
         } else
-            for (int r = 0; r < nrow; r++) quant_row(Q + (int64_t)r * a->qsm, a->D, NULL, iq[r], NULL, qrows + (size_t)r * a->Dp);
+            for (int r = 0; r < nrow; r++) quant_row(FP(Q, hq, (int64_t)r * a->qsm), hq, a->D, NULL, iq[r], NULL, qrows + (size_t)r * a->Dp);
         if (vp)                                                /* A100: the vpack network, same bytes */
             for (int h = 0; h <= q16; h++)
                 for (int i = 0; i < MBT; i++)
@@ -795,6 +1184,29 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         PH(0);
         /* 2. scores on the IME -> sacc [MBT][NKT][T] */
         const int8_t *kb = a->k8 + (size_t)bt * a->Npad * a->Dp;
+        if (qkf) {
+            for (int nb = 0; nb < a->Npad / (NBT * TN); nb++) {
+                const int8_t *kbb = kb + (size_t)nb * ksq * NBT * bt_;
+                size_t v32 = __riscv_vsetvl_e32m2(T);
+                vint32m2_t c00 = __riscv_vmv_v_x_i32m2(0, v32), c01 = c00, c02 = c00, c03 = c00;
+                vint32m2_t c10 = c00, c11 = c00, c12 = c00, c13 = c00;
+                QK_SLABS(VMADOT, ap);
+                if (q16) {
+                    v32 = __riscv_vsetvl_e32m2(T);
+                    c00 = __riscv_vsll_vx_i32m2(c00, 8, v32); c01 = __riscv_vsll_vx_i32m2(c01, 8, v32);
+                    c02 = __riscv_vsll_vx_i32m2(c02, 8, v32); c03 = __riscv_vsll_vx_i32m2(c03, 8, v32);
+                    c10 = __riscv_vsll_vx_i32m2(c10, 8, v32); c11 = __riscv_vsll_vx_i32m2(c11, 8, v32);
+                    c12 = __riscv_vsll_vx_i32m2(c12, 8, v32); c13 = __riscv_vsll_vx_i32m2(c13, 8, v32);
+                    QK_SLABS(VMADOTUS, aplo);
+                }
+                v32 = __riscv_vsetvl_e32m2(T);
+                int32_t *s0 = sacc + (size_t)nb * NBT * T, *s1 = sacc + ((size_t)NKT + nb * NBT) * T;
+                __riscv_vse32_v_i32m2(s0 + 0 * T, c00, v32); __riscv_vse32_v_i32m2(s0 + 1 * T, c01, v32);
+                __riscv_vse32_v_i32m2(s0 + 2 * T, c02, v32); __riscv_vse32_v_i32m2(s0 + 3 * T, c03, v32);
+                __riscv_vse32_v_i32m2(s1 + 0 * T, c10, v32); __riscv_vse32_v_i32m2(s1 + 1 * T, c11, v32);
+                __riscv_vse32_v_i32m2(s1 + 2 * T, c12, v32); __riscv_vse32_v_i32m2(s1 + 3 * T, c13, v32);
+            }
+        } else
         for (int nb = 0; nb < a->Npad / (NBT * TN); nb++) {
             IME_BLK(VMADOT, ap, kb + (size_t)nb * ksq * NBT * bt_, ksq, cb);
             if (q16) {                                         /* acc = 256 acc_hi + acc_lo, exact in int32 */
@@ -814,6 +1226,19 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         const float *mpb = a->mt < 0 ? NULL : a->mp + (size_t)((a->mask_shared ? 0 : bt) * a->nrb + rb) * MBT * NKT * T;
         float spv[16];
         const float pq = p16 ? 65535.0f : 255.0f;
+        if (smf) {
+            /* --attn-smf (A100 auto): smf_tile per m-tile, then the P V row-scale pattern */
+            const int dyn = k3_frm_bits() & 2, mk = mpb != NULL;
+            for (int i = 0; i < MBT; i++) {
+                float *sqp = pat;
+                for (int e = 0; e < 2 * T; e++) sqp[e] = sq[i * TM + (e % T) / TN];
+                const float *mpi = mpb ? mpb + (size_t)i * NKT * T : a->mp;
+                float *st = (float *)(sacc + (size_t)i * NKT * T);
+                if (dyn) smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, 1);
+                else smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, 0);
+            }
+            memcpy(pat, ppat, sizeof(float) * 2 * T);
+        } else
         for (int i = 0; i < MBT; i++) {
             float *sqp = pat, *rmp = pat + 2 * T, *red = pat + 4 * T;
             /* lane e of a 2-tile chunk belongs to row (e % T) / TN; --smvec: the per-row fills, maxima and sums
@@ -929,7 +1354,8 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         }
         PH(2);
         /* 4. P tiles -> A layout [ksp][MBT][TM][TK] (a slab = TK / TN = 2 key tiles side by side) */
-        if (vp) {                                              /* A100: slab = zip8(key tile 2sl, key tile 2sl + 1) */
+        if (smf) ;                                             /* written by the softmax */
+        else if (vp) {                                              /* A100: slab = zip8(key tile 2sl, key tile 2sl + 1) */
             for (int h = 0; h <= p16; h++) {
                 const uint8_t *src = h ? p8lo : p8;
                 int8_t *dst = h ? ap2lo : ap2;
@@ -942,6 +1368,28 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                         A_E64M1(16);
                         ZIP_SEW(z, x, y);
                         __riscv_vse8_v_i8m1(dst + ((size_t)sl * MBT + i) * TM * TK, __riscv_vget_v_i8m2_i8m1(z, 0), __riscv_vsetvl_e8m1(128));
+                    }
+            }
+        } else if (TN == 4 && TK == 8 && k3_attn_xpp != 0) {
+            /* X100: a slab's two key tiles (4 rows x 4 bytes each, 32 contiguous bytes) as 8 e32 segment fields,
+             * stored as fields (0 4 1 5 2 6 3 7) at the A layout's slab stride: same bytes as the copies below */
+            for (int h = 0; h <= p16; h++) {
+                const uint8_t *src = h ? p8lo : p8;
+                int8_t *dst = h ? ap2lo : ap2;
+                for (int i = 0; i < MBT; i++)
+                    for (int sl0 = 0; sl0 < ksp; sl0 += 8) {
+                        const size_t vs = __riscv_vsetvl_e32m1(ksp - sl0 < 8 ? ksp - sl0 : 8);
+                        const vuint32m1x8_t f = __riscv_vlseg8e32_v_u32m1x8((const uint32_t *)(src + ((size_t)i * NKT + sl0 * 2) * T), vs);
+                        vuint32m1x8_t o8 = f;
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 0, __riscv_vget_v_u32m1x8_u32m1(f, 0));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 1, __riscv_vget_v_u32m1x8_u32m1(f, 4));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 2, __riscv_vget_v_u32m1x8_u32m1(f, 1));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 3, __riscv_vget_v_u32m1x8_u32m1(f, 5));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 4, __riscv_vget_v_u32m1x8_u32m1(f, 2));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 5, __riscv_vget_v_u32m1x8_u32m1(f, 6));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 6, __riscv_vget_v_u32m1x8_u32m1(f, 3));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 7, __riscv_vget_v_u32m1x8_u32m1(f, 7));
+                        __riscv_vssseg8e32_v_u32m1x8((uint32_t *)(dst + ((size_t)sl0 * MBT + i) * TM * TK), (ptrdiff_t)MBT * TM * TK, o8, vs);
                     }
             }
         } else
@@ -961,13 +1409,39 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         /* 5. O = P V on the IME: y = (256 acc_hi + acc_lo) sp sv */
         const int8_t *vb = a->v8 + (size_t)bt * a->DVp * a->Npad;
         const float *svp = a->svp + (size_t)bt * (a->DVp / TN) * T;
-        for (int e = 0; e < 2 * T; e++) pat[e] = spv[(e / T) * TM + (e % T) / TN];
-        float *O = o + obase(a, bt) + (int64_t)m0 * a->osm, *yb = pat + 4 * T;
+        if (!smf) for (int e = 0; e < 2 * T; e++) pat[e] = spv[(e / T) * TM + (e % T) / TN];
+        const int64_t Oi = obase(a, bt) + (int64_t)m0 * a->osm;
+        float *yb = pat + 4 * T;
+        k3_epi16 eo;
+        const int pvst = k3_attn_pvst != 0 && a->DV % (NBT * TN) == 0;
+        if (pvst) {                            /* the unit's O rows as a GEMM output: row stride osm, columns dv */
+            memset(&eo, 0, sizeof eo);
+            eo.out[0] = (char *)o + (Oi << (ho ? 1 : 2));
+            eo.is16[0] = ho;
+            eo.M = nrow; eo.N = a->DV; eo.N0 = (int)a->osm; eo.tm = TM; eo.tn = TN; eo.nbt = NBT;
+        }
         for (int dvb = 0; dvb < a->ndvb; dvb++) {
             const int8_t *bb = vb + (size_t)dvb * ksp * NBT * bt_;
             IME_BLK(VMADOTUS, ap2, bb, ksp, cb);
             if (p16) IME_BLK(VMADOTUS, ap2lo, bb, ksp, cb + MBT * NBT * T);
             const size_t vl32 = __riscv_vsetvl_e32m2(T);
+            if (pvst) {                        /* same y per element into 8 distinct tile slots, one block store */
+                float *yt = ybt;
+                const int ni = nrow > TM ? 2 : 1;
+                for (int i = 0; i < ni; i++) {
+                    const vfloat32m2_t vsp = __riscv_vle32_v_f32m2(pat + i * T, vl32);
+                    for (int j = 0; j < NBT; j++) {
+                        const int dv0 = (dvb * NBT + j) * TN;
+                        const int32_t *ch = cb + (size_t)(i * NBT + j) * T;
+                        vfloat32m2_t y = __riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(ch, vl32), vl32);
+                        if (p16) y = __riscv_vfmacc_vf_f32m2(__riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(ch + MBT * NBT * T, vl32), vl32), 256.0f, y, vl32);
+                        y = __riscv_vfmul_vv_f32m2(y, __riscv_vfmul_vv_f32m2(vsp, __riscv_vle32_v_f32m2(svp + (size_t)(dv0 / TN) * T, vl32), vl32), vl32);
+                        __riscv_vse32_v_f32m2(yt + (size_t)(i * NBT + j) * T, y, vl32);
+                    }
+                }
+                k3_f16_block_store(&eo, yt, ni, 0, dvb * NBT);
+                continue;
+            }
             for (int i = 0; i < MBT; i++) {
                 const int rows = nrow - i * TM < TM ? nrow - i * TM : TM;
                 if (rows <= 0) break;
@@ -979,8 +1453,17 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                     vfloat32m2_t y = __riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(ch, vl32), vl32);
                     if (p16) y = __riscv_vfmacc_vf_f32m2(__riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(ch + MBT * NBT * T, vl32), vl32), 256.0f, y, vl32);
                     y = __riscv_vfmul_vv_f32m2(y, __riscv_vfmul_vv_f32m2(vsp, __riscv_vle32_v_f32m2(svp + (size_t)(dv0 / TN) * T, vl32), vl32), vl32);
-                    __riscv_vse32_v_f32m2(yb, y, vl32);
-                    store_rows(O + (int64_t)(i * TM) * a->osm + dv0, a->osm, yb, rows, a->DV - dv0 < TN ? a->DV - dv0 : TN);
+                    const int64_t oe = Oi + (int64_t)(i * TM) * a->osm + dv0;
+                    const int cols = a->DV - dv0 < TN ? a->DV - dv0 : TN;
+                    if (ho) {                          /* the conversion pass's narrowing (dynamic frm), rows of TN halves */
+                        _Float16 *y16 = (_Float16 *)yb;
+                        __riscv_vse16_v_f16m1(y16, __riscv_vfncvt_f_f_w_f16m1(y, vl32), vl32);
+                        _Float16 *d = (_Float16 *)o + oe;
+                        for (int r = 0; r < rows; r++) memcpy(d + (int64_t)r * a->osm, y16 + r * TN, sizeof(_Float16) * cols);
+                    } else {
+                        __riscv_vse32_v_f32m2(yb, y, vl32);
+                        store_rows((float *)o + oe, a->osm, yb, rows, cols);
+                    }
                 }
             }
         }
@@ -991,32 +1474,44 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
 #endif
 
 /* ======================================================================== run */
-static void attn_run32(k3_graph *g, k3_op *op);
+static void attn_run32(k3_graph *g, k3_op *op, int hf);
 void k3_attn_run(k3_graph *g, k3_op *op)
 {
     attn_d *a = op->prep.wpack;
-    if (!a->f16) { attn_run32(g, op); return; }
+    if (!a->f16) { attn_run32(g, op, 0); return; }
+    int hf = 0;                                   /* tensors the int8 kernels read / write as binary16 in place */
+    if (k3_attn_h16 && (a->mode >= 3 || (a->mode == 1 && k3_attn_h16 != 2)) && !k3_attn_check) {
+        const int ids[5] = {a->qt, a->kt, a->vt, a->mt, a->ot}, bit[5] = {AH_Q, AH_K, AH_V, AH_M, AH_O};
+        for (int k = 0; k < 5; k++) if (ids[k] >= 0 && g->t[ids[k]].dtype == DT_F16) hf |= bit[k];
+    }
     void *orig[5];
+    const uint64_t tc0 = k3_now_ns();
     for (int h = 0; h < a->nh; h++) {             /* O too: elements the chain does not write round-trip exactly */
         k3_tensor *t = &g->t[a->hid[h]];
+        if (hf && (a->hid[h] == a->qt || a->hid[h] == a->kt || a->hid[h] == a->vt || a->hid[h] == a->mt || a->hid[h] == a->ot)) continue;
         orig[h] = t->data;
         k3_f16_convert(t->data, a->hbuf[h], t->nelem, 0);
         t->data = a->hbuf[h];
         t->dtype = DT_F32;
     }
-    attn_run32(g, op);
+    const uint64_t tc1 = k3_now_ns();
+    attn_run32(g, op, hf);
+    const uint64_t tc2 = k3_now_ns();
+    if (a->mode == 1) { g_tm1 += tc2 - tc1; g_nm1++; }
     for (int h = 0; h < a->nh; h++) {
         k3_tensor *t = &g->t[a->hid[h]];
+        if (hf && (a->hid[h] == a->qt || a->hid[h] == a->kt || a->hid[h] == a->vt || a->hid[h] == a->mt || a->hid[h] == a->ot)) continue;
         if (a->hid[h] == a->ot) k3_f16_convert(t->data, orig[h], t->nelem, 1);
         t->data = orig[h];
         t->dtype = DT_F16;
     }
+    g_tcvt += (tc1 - tc0) + (k3_now_ns() - tc2);
 }
-static void attn_run32(k3_graph *g, k3_op *op)
+static void attn_run32(k3_graph *g, k3_op *op, int hf)
 {
     tiles();
     attn_d *a = op->prep.wpack;
-    actx c = {g, a};
+    actx c = {g, a, hf};
     const int nw = k3_pool_size();
     const int64_t nu = (int64_t)a->NB * a->nrb;
     if (g_dbg < 0) { const char *e = getenv("K3_ATTN_DBG"); g_dbg = e ? atoi(e) : 0; }
@@ -1026,6 +1521,7 @@ static void attn_run32(k3_graph *g, k3_op *op)
 #ifndef K3_NO_IME
     if (a->mode >= 3) {
         PAR(a->NB, i8_prepA);
+        g_tprepa += k3_now_ns() - t0;
         PAR((int64_t)a->NB * (a->Npad / (NBT * TN)), i8_prepB);
         t1 = k3_now_ns();
         if (a->mt >= 0) PAR(a->nmask, i8_mask);
@@ -1035,9 +1531,14 @@ static void attn_run32(k3_graph *g, k3_op *op)
         return;
     }
 #endif
+    c.rb = 32;                                    /* rows per unit; per-row results do not depend on it */
+    if (k3_attn_m1rb > 0) c.rb = k3_attn_m1rb;
+    else if ((int64_t)a->NB * ((a->M + 31) / 32) < 4 * nw) c.rb = 8;
+    const int64_t nu1 = (int64_t)a->NB * ((a->M + c.rb - 1) / c.rb);
     PAR(a->NB, f32_tr);
     t1 = k3_now_ns();
-    PAR(nu, f32_unit);
+    g_tm1p += t1 - t0;
+    PAR(nu1, f32_unit);
     g_tprep += t1 - t0; g_tunit += k3_now_ns() - t1;
 #undef PAR
 }
@@ -1091,8 +1592,8 @@ void k3_attn_verify(k3_graph *g, k3_op *op)
 void k3_attn_summary(void)
 {
     if (g_ncall)
-        printf("ATTN_TIME calls=%ld prep_ms=%.3f mask_ms=%.3f units_ms=%.3f (totals) dbg=%d\n", g_ncall, g_tprep / 1e6,
-               g_tmask / 1e6, g_tunit / 1e6, g_dbg);
+        printf("ATTN_TIME calls=%ld prep_ms=%.3f (A %.3f) mask_ms=%.3f units_ms=%.3f f16views_ms=%.3f mode1 calls=%ld ms=%.3f (prep %.3f) (totals) dbg=%d\n", g_ncall, g_tprep / 1e6, g_tprepa / 1e6,
+               g_tmask / 1e6, g_tunit / 1e6, g_tcvt / 1e6, (long)g_nm1, g_tm1 / 1e6, g_tm1p / 1e6, g_dbg);
     if (g_ncall) {
         double t[5] = {0};
         for (int w = 0; w < 16; w++) for (int k = 0; k < 5; k++) t[k] += g_ph[w][k] / 1e6;
