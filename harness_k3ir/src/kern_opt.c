@@ -434,6 +434,57 @@ int k3_cbozero = 1;
 int k3_kc_kb = -1;           /* --kc-kb: K chunk of the weights (gemm_blocks_kc); -1 auto, 0 off */
 static __thread int g_kc_kb = 32;
 int k3_apf = 0;              /* --apf: prefetch.r the next m-block's packed activations during the K loop */
+/* ---- A100 TCM (k3_hwchar hwchar_tcm.md): 8 x 384 KiB blocks, block b fast only from CPUs 8 + b's pair; IME
+ * operands read from the own pair's TCM run 335 MAC/ns per core and scale to 8 cores (vs 190-240 from L1 / L2 with
+ * neighbours sharing the cluster's vector-load path). Each A100 worker maps block (cpu - 8), its own, once; the
+ * mapping is direct (/dev/tcm, block i at offset i x 0x60000). No atomics on TCM (they fault). --tcm 0/1/2 */
+int k3_tcm = 3;
+int k3_tcm_minmb = 16;       /* --tcm-minmb: B n-blocks go to TCM for GEMMs of >= this many m-blocks (board: SmolVLA
+                                prefix / step GEMMs, M <= 150, slower with it) and units of >= 2 m-blocks */
+#define TCM_BLK ((size_t)0x60000)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/file.h>
+#include <sched.h>
+#include <unistd.h>
+static __thread int8_t *tcm_p;
+static __thread int tcm_cpu = -1, tcm_bad;
+static int8_t *tcm_get(void)
+{
+#ifdef K3_NO_IME
+    return NULL;
+#else
+    if (!k3_tcm || tcm_bad) return NULL;
+    const int cpu = sched_getcpu();
+    if (tcm_p && cpu == tcm_cpu) return tcm_p;
+    if (tcm_p) { tcm_bad = 1; return NULL; }          /* thread moved: stop using TCM on it */
+    if (cpu < 8 || cpu > 15 || TM != 8) { tcm_bad = 1; return NULL; }
+    /* one user per block: a process-wide claim (ordinary memory, CAS) and a per-CPU lock file across processes
+     * (flock, held for the process lifetime); a thread that loses either does not use TCM */
+    static int claimed[8];
+    if (__atomic_exchange_n(&claimed[cpu - 8], 1, __ATOMIC_ACQ_REL)) { tcm_bad = 1; return NULL; }
+    char lk[256];
+    const char *ld = getenv("K3IR_TCM_LOCKDIR");      /* default: the working directory */
+    snprintf(lk, sizeof lk, "%s/.k3ir_tcm_cpu%d.lock", ld ? ld : ".", cpu);
+    const int lfd = open(lk, O_RDWR | O_CREAT, 0666);
+    if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) != 0) { if (lfd >= 0) close(lfd); tcm_bad = 1; return NULL; }
+    const int fd = open("/dev/tcm", O_RDWR | O_SYNC);
+    if (fd < 0) { tcm_bad = 1; return NULL; }
+    void *m = mmap(NULL, TCM_BLK, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)(cpu - 8) * (off_t)TCM_BLK);
+    close(fd);
+    if (m == MAP_FAILED) { tcm_bad = 1; return NULL; }
+    tcm_p = m; tcm_cpu = cpu;
+    return tcm_p;
+#endif
+}
+static inline void vcopy8(int8_t *d, const int8_t *s, size_t n)
+{
+    for (size_t i = 0; i < n;) {
+        size_t vl = __riscv_vsetvl_e8m8(n - i);
+        __riscv_vse8_v_i8m8(d + i, __riscv_vle8_v_i8m8(s + i, vl), vl);
+        i += vl;
+    }
+}
 int k3_gemm_order = -1;      /* -1 auto, 0 n-block order, 1 m-chunk order (gemm_mc_range) */
 int k3_mc_kb = 48;           /* --mc-kb: packed activation chunk per worker */
 int k3_skip_epilogue;
@@ -736,6 +787,11 @@ static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
         const int nb = (int)(u / c->mgroups), mg = (int)(u % c->mgroups);
         const int mb0 = mg * c->mper, mb1 = mb0 + c->mper < c->mblk ? mb0 + c->mper : c->mblk;
         const int8_t *bbase = w->bp + (size_t)nb * ks * NBT * tt;
+        if (k3_tcm & 1) {                   /* the unit's B n-block, reused over its m-blocks, read from TCM */
+            const size_t nbb = (size_t)ks * NBT * tt;
+            int8_t *tp = nbb <= TCM_BLK && mb1 - mb0 >= 2 && c->mblk >= k3_tcm_minmb ? tcm_get() : NULL;
+            if (tp) { vcopy8(tp, bbase, nbb); bbase = tp; }
+        }
         if (use_kc(c, mb1 - mb0)) {
             gemm_blocks_kc(c, c->ap + (size_t)mb0 * ks * MBT * tt, (size_t)ks * MBT * tt, bbase, mb0, mb1, nb, cbuf, ybuf);
             continue;
@@ -761,7 +817,9 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
     const size_t mbb = (size_t)ks * MBT * tt;
     float *ybuf = scratch(0, sizeof(float) * (MBT * NBT + 1) * TM * TN);
     int32_t *cbuf = scratch(3, sizeof(int32_t) * MBT * NBT * TM * TN);
-    int8_t *la = scratch(1, mbb * c->mper);
+    int8_t *la = NULL;
+    if ((k3_tcm & 2) && mbb * c->mper <= TCM_BLK) la = tcm_get();   /* the worker's packed m-chunk in its TCM */
+    if (!la) la = scratch(1, mbb * c->mper);
     static int dbg = -1;                       /* K3_GEMM_DBG (timing only, wrong results): 1 no pack, 2 no K loop */
     if (dbg < 0) { const char *e = getenv("K3_GEMM_DBG"); dbg = e ? atoi(e) : 0; }
     for (int64_t u = u0; u < u1; u++) {

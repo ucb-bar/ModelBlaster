@@ -671,6 +671,14 @@ static void setup_flags(int argc, char **argv)
     { unsigned long fr; __asm__ volatile("frrm %0" : "=r"(fr)); if (fr != 0) { fprintf(stderr, "k3ir: frm %lu != RNE at start-up: --frm-once off\n", fr); k3_frm_once = 0; } }
 #endif
     k3_i2gemm = atoi(argval(argc, argv, "--i2gemm", "0"));
+#ifndef K3_NO_IME
+    { extern int k3_vpstore; k3_vpstore = atoi(argval(argc, argv, "--vpstore", "-1")); }
+#endif
+    { extern int k3_tcm; k3_tcm = atoi(argval(argc, argv, "--tcm", "3")); }
+#ifndef K3_NO_IME
+    { extern int k3_tcm_minmb; k3_tcm_minmb = atoi(argval(argc, argv, "--tcm-minmb", "16")); }
+#endif
+    { extern int k3_qgelu; k3_qgelu = atoi(argval(argc, argv, "--qgelu", "1")); }
     { extern int k3_i2cq_px; k3_i2cq_px = atoi(argval(argc, argv, "--i2cq-px", "1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
