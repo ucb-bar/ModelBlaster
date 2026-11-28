@@ -207,7 +207,7 @@ typedef struct {
  * k3_kernopt3 scripts/vpack_net.py) and 8 tile stores; the scalar 64-bit path below moves 1.3 GB/s per core, this
  * 13.5 GB/s (L2) / 4.4 GB/s (DRAM) (k3_kernopt3 results, bench3). Same bytes: byte-identical. */
 static const int8_t g_zero128[128] __attribute__((aligned(64)));
-static void pack_vpack_rows(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_t dstr)
+void k3_pack_vpack_rows(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_t dstr)
 {
     const int8_t *rp[8];
     for (int r = 0; r < 8; r++) rp[r] = r < nrows ? r0 + (size_t)r * K : NULL;   /* rows past M read zeros */
@@ -259,7 +259,7 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
 #ifndef K3_NO_IME
         if (TM == 8 && k3_vpack != 0) {            /* every slab and row of the m-tile, padding included */
             const int nr = c->M - mt * TM < 0 ? 0 : c->M - mt * TM > TM ? TM : c->M - mt * TM;
-            pack_vpack_rows(c->x + (size_t)mt * TM * K, (size_t)K, nr, dst + (size_t)i * tt, dstr);
+            k3_pack_vpack_rows(c->x + (size_t)mt * TM * K, (size_t)K, nr, dst + (size_t)i * tt, dstr);
             s0 = ks;
         }
 #endif
@@ -1854,7 +1854,7 @@ void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M)
     const int nrows = (int)(m - mt * tm + 1);
     const size_t ks = (size_t)((K + TK - 1) / TK), tt = (size_t)TM * TK, dstr = MBT * tt;
     int8_t *d0 = out + (size_t)(mt / MBT) * ks * MBT * tt + (size_t)(mt % MBT) * tt;
-    if (TM == 8) pack_vpack_rows(lay_stage, (size_t)K, nrows, d0, dstr);
+    if (TM == 8) k3_pack_vpack_rows(lay_stage, (size_t)K, nrows, d0, dstr);
     else pack_rows_x100(lay_stage, (size_t)K, nrows, d0, dstr);
 #endif
 }
