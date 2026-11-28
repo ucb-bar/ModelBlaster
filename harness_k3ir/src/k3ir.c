@@ -394,6 +394,7 @@ static void prepare_tag(k3_graph *g, const char *tag)
     }
     if (k3_backend != BK_REF && k3_rowq_mode) printf("ROWQ %s fused=%d\n", tag, k3_rowq_fuse(g));
     if (k3_backend != BK_REF && k3_layout_mode) printf("LAYOUT %s packed_tensors=%d\n", tag, k3_layout_plan(g));
+    { extern int k3_dconv, k3_dconv_plan(k3_graph *); if (k3_backend != BK_REF && k3_dconv && !g_check) printf("DCONV %s convs=%d\n", tag, k3_dconv_plan(g)); }
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
 }
 #define prepare(g) prepare_tag(g, #g)
@@ -734,6 +735,9 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_attn_smf; k3_attn_smf = atoi(argval(argc, argv, "--attn-smf", "-1")); }
     { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
     { extern int k3_t2_parts; k3_t2_parts = atoi(argval(argc, argv, "--t2-parts", "0")); }
+    { extern int k3_t2_ovl; k3_t2_ovl = atoi(argval(argc, argv, "--t2-ovl", "0")); }
+    { extern int k3_dconv, k3_dconv_wkb; k3_dconv = atoi(argval(argc, argv, "--dconv", "0")); k3_dconv_wkb = atoi(argval(argc, argv, "--dconv-wkb", "32")); }
+    { extern int k3_t2_dma; k3_t2_dma = atoi(argval(argc, argv, "--t2-dma", "0")); }
     { extern int k3_attn_m1lm, k3_attn_m1rb; k3_attn_m1lm = atoi(argval(argc, argv, "--attn-m1lm", "1")); k3_attn_m1rb = atoi(argval(argc, argv, "--attn-m1rb", "0")); }
     { extern int k3_attn_m1f; k3_attn_m1f = atoi(argval(argc, argv, "--attn-m1f", "-1")); }
     { extern int k3_f16_epi; k3_f16_epi = atoi(argval(argc, argv, "--f16-epi", "1")); }
@@ -906,7 +910,7 @@ static int cmd_run(int argc, char **argv)
         wall[i] = k3_now_ns() - t0;
     }
     if (g_prof_on) print_prof(&g, "graph", iters);
-    { extern void k3_attn_summary(void); k3_attn_summary(); }
+    { extern void k3_attn_summary(void), k3_t2_dma_summary(void); k3_attn_summary(); k3_t2_dma_summary(); }
     uint64_t mn = wall[0], mx = wall[0];
     for (int i = 0; i < iters; i++) { mn = wall[i] < mn ? wall[i] : mn; mx = wall[i] > mx ? wall[i] : mx; }
     printf("RESULT wall_ms_median=%.3f min=%.3f max=%.3f iters=%d check_mismatches=%ld\n",
@@ -979,7 +983,7 @@ static int cmd_feed(int argc, char **argv)
         }
     }
     fclose(d);
-    { extern void k3_attn_summary(void); k3_attn_summary(); }
+    { extern void k3_attn_summary(void), k3_t2_dma_summary(void); k3_attn_summary(); k3_t2_dma_summary(); }
     printf("RESULT feed_ops=%d check_mismatches=%ld\n", g.n_ops, g_check_bad);
     k3_pool_stop();
     return g_check_bad ? 1 : 0;
@@ -1094,7 +1098,7 @@ static int cmd_chunk(int argc, char **argv)
         print_prof(&Pg, "prefix", iters);
         print_prof(&S, "step", iters * steps);
     }
-    { extern void k3_attn_summary(void); k3_attn_summary(); }
+    { extern void k3_attn_summary(void), k3_t2_dma_summary(void); k3_attn_summary(); k3_t2_dma_summary(); }
     const double mv = median(tv, nt) / 1e6, mp = median(tp, nt) / 1e6, ms = median(ts, nts) / 1e6,
                  mc = median(tc, nt) / 1e6, mcmin = tc[0] / 1e6, mcmax = tc[nt - 1] / 1e6;
     printf("RESULT chunk nobs=%d iters=%d vision_ms=%.3f prefix_ms=%.3f step_ms=%.3f chunk_ms=%.3f "
@@ -1289,7 +1293,7 @@ static int cmd_ddpm(int argc, char **argv)
         memcpy(out + (size_t)w * n, x, n * 4);
     }
     if (pon) print_prof(&G, "step", iters * steps);
-    { extern void k3_attn_summary(void); k3_attn_summary(); }
+    { extern void k3_attn_summary(void), k3_t2_dma_summary(void); k3_attn_summary(); k3_t2_dma_summary(); }
     const double mstep = median(ts, nts) / 1e6, mact = median(ta, nta) / 1e6;
     printf("RESULT ddpm windows=%d steps=%d iters=%d step_ms=%.3f action_ms=%.3f check_mismatches=%ld\n", nw, steps, iters, mstep, mact, g_check_bad);
     const char *outp = argval(argc, argv, "--out", NULL);

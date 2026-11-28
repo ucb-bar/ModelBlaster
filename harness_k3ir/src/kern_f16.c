@@ -2365,3 +2365,40 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     default: k3_ref_run(g, op);
     }
 }
+
+/* --dconv (kern_opt.c): input rows [r0, r1) of an NHWC binary16 map quantised per pixel (s = absmax / 127, round to
+ * nearest even in the dynamic mode (no frm writes), clamp +-127) into q [nsl][Hp][Wp][16] (border offset PH, PW) and the
+ * scale replicated 8 times into s8 [Hp][Wp][8]. IC <= 64 at e32 m2 (A100 reductions cost by LMUL: vfredmax m2 54 cycles,
+ * m4 103) */
+void k3_f16_dconv_q(const uint16_t *x, int IW, int IC, int PH, int PW, int Hp, int Wp, int nsl, int8_t *q, float *s8, int64_t r0, int64_t r1)
+{
+    const size_t plane = (size_t)Hp * Wp * 16;
+    int8_t tmp[512] __attribute__((aligned(64)));
+    for (int64_t r = r0; r < r1; r++)
+        for (int iw = 0; iw < IW; iw++) {
+            const _Float16 *px = (const _Float16 *)x + ((size_t)r * IW + iw) * IC;
+            float s;
+            if (IC <= 64 && __riscv_vsetvlmax_e32m2() >= (size_t)IC) {
+                const size_t vl = __riscv_vsetvl_e32m2(IC);
+                vfloat32m2_t v = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(px, vl), vl);
+                const float amax = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m2_f32m1(__riscv_vfabs_v_f32m2(v, vl), __riscv_vfmv_s_f_f32m1(0.0f, 1), vl));
+                s = amax > 0.0f ? amax / 127.0f : 1.0f;
+                vint32m2_t qv = __riscv_vfcvt_x_f_v_i32m2(__riscv_vfmul_vf_f32m2(v, 1.0f / s, vl), vl);
+                qv = __riscv_vmax_vx_i32m2(__riscv_vmin_vx_i32m2(qv, 127, vl), -127, vl);
+                __riscv_vse8_v_i8mf2(tmp, __riscv_vnsra_wx_i8mf2(__riscv_vnsra_wx_i16m1(qv, 0, vl), 0, vl), vl);
+            } else {
+                const size_t vl = __riscv_vsetvl_e32m4(IC);
+                vfloat32m4_t v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(px, vl), vl);
+                const float amax = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(v, vl), __riscv_vfmv_s_f_f32m1(0.0f, 1), vl));
+                s = amax > 0.0f ? amax / 127.0f : 1.0f;
+                vint32m4_t qv = __riscv_vfcvt_x_f_v_i32m4(__riscv_vfmul_vf_f32m4(v, 1.0f / s, vl), vl);
+                qv = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(qv, 127, vl), -127, vl);
+                __riscv_vse8_v_i8m1(tmp, __riscv_vnsra_wx_i8m1(__riscv_vnsra_wx_i16m2(qv, 0, vl), 0, vl), vl);
+            }
+            const size_t pix = (size_t)(r + PH) * Wp + iw + PW;
+            const size_t v16 = __riscv_vsetvl_e8m1(16);
+            for (int j = 0; j < nsl; j++) __riscv_vse8_v_i8m1(q + j * plane + pix * 16, __riscv_vle8_v_i8m1(tmp + 16 * j, v16), v16);
+            const size_t v8 = __riscv_vsetvl_e32m1(8);
+            __riscv_vse32_v_f32m1(s8 + pix * 8, __riscv_vfmv_v_f_f32m1(s, v8), v8);
+        }
+}

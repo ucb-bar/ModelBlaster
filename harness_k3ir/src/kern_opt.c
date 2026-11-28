@@ -142,6 +142,8 @@ typedef struct {
     int N, K, Np, Kp, nblk;
     int N0, N1, N2;        /* output split (linear3) */
     int tm, tk;            /* tile of the preparing cluster */
+    int8_t *bpd;           /* --t2-dma: copy of bp in a /dev/ai_dma buffer (physically contiguous), or NULL */
+    int dmatry;
 } gemm_w;
 
 static int gemm_prepare(k3_op *op, int N, int K)
@@ -444,6 +446,7 @@ int k3_tcm_minmb = 16;       /* --tcm-minmb: B n-blocks go to TCM for GEMMs of >
 #define TCM_BLK ((size_t)0x60000)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/file.h>
 #include <sched.h>
 #include <unistd.h>
@@ -486,6 +489,10 @@ static inline void vcopy8(int8_t *d, const int8_t *s, size_t n)
         i += vl;
     }
 }
+int k3_t2_ovl = 0, k3_t2_dma = 0;   /* --t2-ovl (board kernopt6: SmolVLA step 14.46 -> 14.76 ms, off), --t2-dma (opt-in probe: slower) */
+#if defined(K3_NO_IME) || !defined(MODELBLASTER_PLATFORM_LINUX)
+void k3_t2_dma_summary(void) {}
+#endif
 int k3_t2_parts = 0;          /* --t2-parts H: m-parts per n-group of --gemm-order 2 (0 auto: smallest H whose A part fits next to a B block) */
 int k3_gemm_order = -1;      /* -1 auto, 0 n-block order, 1 m-chunk order (gemm_mc_range) */
 int k3_mc_kb = -1;           /* --mc-kb: packed activation chunk per worker (KB; -1 auto: A100 48, X100 96, board kernopt5 x3) */
@@ -859,6 +866,129 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
     }
 }
 
+/* --t2-ovl (k3_kernopt6, A100 auto): gemm_block's grouped-load K loop with a copy stream folded in: each slab stores the
+ * 512 B loaded at the previous slab and issues the next 512 B load of the following n-block's weights (DRAM -> the other
+ * TCM B slot), so the copy's DRAM latency hides behind the slab's vmadots (in-order core: a load stalls only at its first
+ * use). The weights were copied before the K loop (copy, then compute: board kernopt6, SmolVLA step 720 x 4096 = 16
+ * n-blocks x (9.2 us copy + 4.4 us IME) per worker). Same K loop, same epilogue: byte-identical. */
+typedef struct { const int8_t *s; int8_t *d; size_t n; } cpstream;
+static inline __attribute__((always_inline)) void gemm_block_cp(gemm_ctx *c, const int8_t *abase, const int8_t *bbase,
+                                                                int mb, int nb, int32_t *cbuf, float *ybuf, cpstream *cp)
+{
+    const int tt = TM * TK, ks = c->ks;
+    size_t vl32 = __riscv_vsetvl_e32m2(TM * TN);
+    vint32m2_t c00 = __riscv_vmv_v_x_i32m2(0, vl32), c01 = c00, c02 = c00, c03 = c00;
+    vint32m2_t c10 = c00, c11 = c00, c12 = c00, c13 = c00;
+    const int8_t *ap = abase, *bp = bbase;
+    vint8m4_t cb = __riscv_vundefined_i8m4();
+    int8_t *pd = NULL;
+    for (int s = 0; s < ks; s++, ap += MBT * tt, bp += NBT * tt) {
+        if (pd || cp->n) {
+            const size_t v5 = __riscv_vsetvl_e8m4(512);
+            if (pd) __riscv_vse8_v_i8m4(pd, cb, v5);
+            pd = NULL;
+            if (cp->n) { cb = __riscv_vle8_v_i8m4(cp->s, v5); pd = cp->d; cp->s += 512; cp->d += 512; cp->n -= 512; }
+        }
+        SLAB_GLOAD(ap, bp);
+    }
+    if (pd) __riscv_vse8_v_i8m4(pd, cb, __riscv_vsetvl_e8m4(512));
+    const int mt = mb * MBT, nt = nb * NBT, tsz = TM * TN;
+    {
+        size_t vl = __riscv_vsetvl_e32m2(tsz);
+        __riscv_vse32_v_i32m2(cbuf + 0 * tsz, c00, vl);
+        __riscv_vse32_v_i32m2(cbuf + 1 * tsz, c01, vl);
+        __riscv_vse32_v_i32m2(cbuf + 2 * tsz, c02, vl);
+        __riscv_vse32_v_i32m2(cbuf + 3 * tsz, c03, vl);
+        __riscv_vse32_v_i32m2(cbuf + 4 * tsz, c10, vl);
+        __riscv_vse32_v_i32m2(cbuf + 5 * tsz, c11, vl);
+        __riscv_vse32_v_i32m2(cbuf + 6 * tsz, c12, vl);
+        __riscv_vse32_v_i32m2(cbuf + 7 * tsz, c13, vl);
+    }
+    block_epilogue(c, cbuf, mt, nt, ybuf);
+}
+
+/* --t2-dma P (k3_kernopt6, opt-in, A100, order 2): P % of each worker's n-blocks are staged into its TCM block by the
+ * SoC AI DMA (spacemit ai_dma driver: request ring mmap'd from /dev/aidma_list, kick = store of the MSI data word to the
+ * mmap'd /dev/dma_msi page, completion = the ring status polled by the worker), from a copy of the packed weights in a
+ * /dev/ai_dma buffer (the driver translates only the first page: sources and destinations must be physically
+ * contiguous), issued at the start of the unit, while the worker core-copies and computes its other n-blocks.
+ * Safety rules (hwchar_aidma.md): <= 7 requests in flight (one per worker 0-6, the others core-copy), lengths multiples of
+ * 512 B, own buffers only, 2 s timeout (abort, buffers kept mapped). Same blocks and K loop: byte-identical. */
+#if !defined(K3_NO_IME) && defined(MODELBLASTER_PLATFORM_LINUX)
+typedef struct {
+    void *src, *dst; int pid; _Bool is_sgdg; size_t size;
+    struct { size_t k_size, m_size, kr_size, mr_size; _Bool pack, transpose; unsigned int pad_value; int ele_size; } ai;
+} aid_param_t;
+typedef struct { aid_param_t p; volatile unsigned int status; } __attribute__((aligned(64))) aid_req_t;
+_Static_assert(sizeof(aid_req_t) == 128, "aid req");
+static aid_req_t *g_aring;
+static volatile uint32_t *g_abell;
+static uint32_t g_ahwirq;
+static int g_aid_state;                    /* 0 untried, 1 ok, -1 unavailable */
+static uint64_t g_dma_req, g_dma_bytes, g_dma_wait_ns, g_dma_fallback;
+static int aid_init(void)
+{
+    if (g_aid_state) return g_aid_state > 0;
+    g_aid_state = -1;
+    int fl = open("/dev/aidma_list", O_RDWR), fm = open("/dev/dma_msi", O_RDWR);
+    if (fl < 0 || fm < 0) return 0;
+    void *r = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fl, 0);
+    if (r == MAP_FAILED) return 0;
+    if (ioctl(fm, 0, &g_ahwirq)) return 0;
+    void *b = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fm, 0);
+    if (b == MAP_FAILED) return 0;
+    g_aring = r; g_abell = b;
+    for (int i = 0; i < 32; i++) if (g_aring[i].status) return 0;
+    g_aid_state = 1;
+    return 1;
+}
+/* the packed weights of w mirrored in a /dev/ai_dma buffer (once; single-threaded caller) */
+static void dma_mirror(gemm_w *w, size_t bytes)
+{
+    if (w->dmatry) return;
+    w->dmatry = 1;
+    if (bytes > ((size_t)4 << 20) || !aid_init()) return;
+    const int fd = open("/dev/ai_dma", O_RDWR);
+    if (fd < 0) return;
+    const size_t mb = (bytes + 4095) & ~(size_t)4095;
+    void *p = mmap(NULL, mb, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return;
+    memcpy(p, w->bp, bytes);
+    w->bpd = p;
+}
+static void dma_submit(int slot, const void *src, void *dst, size_t n)
+{
+    aid_req_t *R = &g_aring[slot];
+    memset((void *)&R->p, 0, sizeof R->p);
+    R->p.src = (void *)src; R->p.dst = dst; R->p.pid = getpid(); R->p.size = n;
+    __sync_synchronize();
+    R->status = 1;
+    __sync_synchronize();
+    *g_abell = g_ahwirq;
+    __sync_synchronize();
+}
+static void dma_wait(int slot)
+{
+    const uint64_t t0 = k3_now_ns();
+    while (g_aring[slot].status != 3)
+        if (k3_now_ns() - t0 > 2000000000ull) {
+            fprintf(stderr, "k3ir: AI DMA timeout (slot %d status %u)\n", slot, g_aring[slot].status);
+            fflush(stderr);
+            sleep(20);
+            _exit(9);
+        }
+    __sync_synchronize();
+    g_aring[slot].status = 0;
+    __atomic_add_fetch(&g_dma_wait_ns, k3_now_ns() - t0, __ATOMIC_RELAXED);
+}
+void k3_t2_dma_summary(void)
+{
+    if (k3_t2_dma) printf("T2DMA requests=%llu MB=%.1f wait_ms=%.3f fallback_units=%llu\n", (unsigned long long)g_dma_req,
+                          g_dma_bytes / 1e6, g_dma_wait_ns / 1e6, (unsigned long long)g_dma_fallback);
+}
+#endif
+
 /* --gemm-order 2 (A100, TCM; k3_kernopt5): one unit per worker = (n-group, m-part). The worker copies its m-part of the
  * packed activations (all K) into its own TCM block once, then sweeps its n-blocks: each n-block's weights go to the
  * same TCM block behind the A part (or stay in memory when they do not fit), reused over the m-part. Both K-loop
@@ -891,6 +1021,43 @@ static void gemm_t2_range(void *vc, int64_t u0, int64_t u1, int wid)
             vcopy8(tp, abase, asz);
             abase = tp;
             if (asz + nbb <= TCM_BLK) bt = tp + asz;
+        }
+#if !defined(K3_NO_IME) && defined(MODELBLASTER_PLATFORM_LINUX)
+        if (k3_t2_dma > 0 && bt && w->bpd && wid < 7 && nb1 - nb0 >= 2 && !t2dbg) {
+            int q = ((nb1 - nb0) * k3_t2_dma + 50) / 100;          /* the last q n-blocks of the unit by DMA */
+            const size_t room = TCM_BLK - asz - nbb;
+            if ((size_t)q * nbb > room) q = (int)(room / nbb);
+            if (q > nb1 - nb0 - 1) q = nb1 - nb0 - 1;
+            if (q >= 1) {
+                int8_t *dr = bt + nbb;
+                const int nd = nb1 - q;
+                dma_submit(wid, w->bpd + (size_t)nd * nbb, dr, (size_t)q * nbb);
+                __atomic_add_fetch(&g_dma_req, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&g_dma_bytes, (uint64_t)q * nbb, __ATOMIC_RELAXED);
+                for (int nb = nb0; nb < nb1; nb++) {
+                    const int8_t *bbase;
+                    if (nb < nd) { vcopy8(bt, w->bp + (size_t)nb * nbb, nbb); bbase = bt; }
+                    else { if (nb == nd) dma_wait(wid); bbase = dr + (size_t)(nb - nd) * nbb; }
+                    for (int mb = mb0; mb < mb1; mb++) gemm_block(c, abase + (size_t)(mb - mb0) * mbb, bbase, mb, nb, 0, cbuf, ybuf, NULL);
+                }
+                continue;
+            }
+        }
+        if (k3_t2_dma > 0) __atomic_add_fetch(&g_dma_fallback, 1, __ATOMIC_RELAXED);
+#endif
+        const int ovl = bt && asz + 2 * nbb <= TCM_BLK && !k3_mtail && use_gload() && !use_kc(c, mb1 - mb0) &&
+                        (k3_t2_ovl > 0 || (k3_t2_ovl < 0 && nb1 - nb0 >= 2)) && !t2dbg;
+        if (ovl) {                             /* two B slots: n-block nb + 1 streams in during nb's K loops */
+            int8_t *slot[2] = {bt, bt + nbb};
+            vcopy8(slot[0], w->bp + (size_t)nb0 * nbb, nbb);
+            for (int nb = nb0; nb < nb1; nb++) {
+                const int i = (nb - nb0) & 1;
+                cpstream cp = {w->bp + (size_t)(nb + 1) * nbb, slot[i ^ 1], nb + 1 < nb1 ? nbb : 0};
+                for (int mb = mb0; mb < mb1; mb++)
+                    gemm_block_cp(c, abase + (size_t)(mb - mb0) * mbb, slot[i], mb, nb, cbuf, ybuf, &cp);
+                if (cp.n) vcopy8(cp.d, cp.s, cp.n);
+            }
+            continue;
         }
         for (int nb = nb0; nb < nb1; nb++) {
             const int8_t *bbase = w->bp + (size_t)nb * nbb;
@@ -1188,6 +1355,131 @@ int k3_gemm_mc_fusable(k3_graph *g, k3_op *op)
     return gemm_mc_taken(&c);
 }
 
+/* ======================================================================== --dconv: direct int8 conv (opt-in numerics)
+ * For an NHWC binary16 im2col (stride 1, no dilation, IC a multiple of TK) -> quantize_rows_s8 (column factors all 1)
+ * -> linear_dq_s8 chain on the A100: no im2col matrix. Each input pixel p is quantised once with its own scale
+ * s_p = absmax_c |x_p,c| / 127 (round to nearest even, clamp +-127; the patch rows' quantiser per input pixel instead of per output
+ * patch), into Q[slab][IH + 2 PH][IW + 2 PW][TK] (zero border); per output block of 8 pixels x 32 channels, each tap's
+ * IME accumulators are scaled by the 8 source pixels' s_p and summed in fp32: y = ws (sum_taps s_p acc_tap) + b, then
+ * the GEMM's binary16 block store (relu as fused). A numerics change (scales per input pixel, fp32 sum over taps): not
+ * byte-identical; off by default, off under --check. */
+int k3_dconv = 0;
+int k3_dconv_wkb = 32;          /* --dconv-wkb: largest n-block of weights (KB) for the direct conv */
+typedef struct {
+    int IC, IH, IW, OH, OW, KH, KW, PH, PW, nsl, Hp, Wp, xt;
+    int8_t *q;                 /* [nsl][Hp][Wp][16] */
+    float *s8;                 /* [Hp][Wp][8]: s_p replicated over a C tile row */
+} dconv_d;
+int k3_dconv_plan(k3_graph *g)
+{
+#ifdef K3_NO_IME
+    (void)g; return 0;
+#else
+    int n = 0;
+    for (int i = 0; i + 2 < g->n_ops; i++) {
+        k3_op *im = &g->ops[i], *qo = &g->ops[i + 1], *op = &g->ops[i + 2];
+        if (im->kind != K_IM2COL || im->impl != 4 || im->prep.npad != i + 1 || qo->kind != K_QUANTIZE_ROWS_S8) continue;
+        if (op->kind != K_LINEAR_DQ_S8 || !op->prep.wpack || op->impl == 0 || op->nout != 1) continue;
+        if (op->in[0] != qo->out[0] || op->in[1] != qo->out[1]) continue;
+        const int64_t *ip = im->ip;
+        if (ip[13] != 1 || ip[7] != 1 || ip[8] != 1 || ip[11] != 1 || ip[12] != 1 || ip[0] % 16 || ip[4] % 8) continue;
+        if (g->t[im->in[0]].dtype != DT_F16 || g->t[op->out[0]].dtype != DT_F16) continue;
+        gemm_w *w = op->prep.wpack;
+        if (w->tm != 8 || w->tk != 16 || w->N % 32 || w->K != ip[0] * ip[5] * ip[6]) continue;
+        /* one n-block's weights must stay in L1 across the unit's pixel groups (board kernopt6: IC 64 3 x 3 18 KB,
+         * 1.96 -> 1.39 ms; IC 128 / 256 (36 / 74 KB) slower than im2col + GEMM: 1.04 -> 1.21, 0.70 -> 1.11 ms) */
+        if ((size_t)ip[5] * ip[6] * (ip[0] / 16) * 512 > (size_t)k3_dconv_wkb * 1024) continue;
+        const k3_tensor *ct = &g->t[qo->in[1]];
+        if (ct->kind != TK_CONST || ct->nelem != w->K) continue;
+        int ones = 1;
+        for (int64_t k = 0; k < ct->nelem; k++) ones &= ((const float *)ct->data)[k] == 1.0f;
+        if (!ones) continue;
+        dconv_d *d = calloc(1, sizeof(dconv_d));
+        d->IC = (int)ip[0]; d->IH = (int)ip[1]; d->IW = (int)ip[2]; d->OH = (int)ip[3]; d->OW = (int)ip[4];
+        d->KH = (int)ip[5]; d->KW = (int)ip[6]; d->PH = (int)ip[9]; d->PW = (int)ip[10]; d->nsl = d->IC / 16;
+        if (d->OH != d->IH + 2 * d->PH - d->KH + 1 || d->OW != d->IW + 2 * d->PW - d->KW + 1) { free(d); continue; }
+        d->Hp = d->IH + 2 * d->PH; d->Wp = d->IW + 2 * d->PW + 8;
+        d->xt = im->in[0];
+        d->q = xalloc((size_t)d->nsl * d->Hp * d->Wp * 16);
+        d->s8 = xalloc(sizeof(float) * (size_t)d->Hp * d->Wp * 8);
+        op->dconv = d;
+        im->impl = 2;                          /* im2col + quantize skipped (the quantize is marked as computed by it) */
+        n++;
+    }
+    return n;
+#endif
+}
+#ifndef K3_NO_IME
+typedef struct { gemm_ctx *c; dconv_d *d; const uint16_t *x; } dcv_ctx;
+void k3_f16_dconv_q(const uint16_t *x, int IW, int IC, int PH, int PW, int Hp, int Wp, int nsl, int8_t *q, float *s8, int64_t r0, int64_t r1);
+static void dconv_q_range(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    (void)wid;
+    dcv_ctx *x = vc;
+    dconv_d *d = x->d;
+    k3_f16_dconv_q(x->x, d->IW, d->IC, d->PH, d->PW, d->Hp, d->Wp, d->nsl, d->q, d->s8, r0, r1);
+}
+static void dconv_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    init_tiles();
+    dcv_ctx *x = vc;
+    gemm_ctx *c = x->c;
+    dconv_d *d = x->d;
+    gemm_w *w = c->w;
+    const int ks = w->Kp / TK, nsl = d->nsl, ng = d->OW / 8;
+    const size_t plane = (size_t)d->Hp * d->Wp * 16;
+    float *yb = scratch(0, sizeof(float) * 4 * 64 + 64);
+    for (int64_t u = u0; u < u1; u++) {
+        const int h = (int)(u / w->nblk), nb = (int)(u % w->nblk);
+        const int8_t *wb = w->bp + (size_t)nb * ks * NBT * 128;
+        const float *wq = w->wsp32 + (size_t)nb * NBT * 64, *bq = w->bip ? w->bip + (size_t)nb * NBT * 64 : NULL;
+        for (int gi = 0; gi < ng; gi++) {
+            const int w0 = gi * 8;
+            size_t v64 = __riscv_vsetvl_e32m2(64);
+            vfloat32m2_t f0 = __riscv_vfmv_v_f_f32m2(0.0f, v64), f1 = f0, f2 = f0, f3 = f0;
+            for (int kh = 0; kh < d->KH; kh++)
+                for (int kw = 0; kw < d->KW; kw++) {
+                    const int t = kh * d->KW + kw;
+                    v64 = __riscv_vsetvl_e32m2(64);
+                    vint32m2_t c0 = __riscv_vmv_v_x_i32m2(0, v64), c1 = c0, c2 = c0, c3 = c0;
+                    const size_t pix = (size_t)(h + kh) * d->Wp + w0 + kw;
+                    const int8_t *a = d->q + pix * 16, *b = wb + (size_t)t * nsl * NBT * 128;
+                    for (int j = 0; j < nsl; j++, a += plane, b += NBT * 128) {
+                        vint8m1_t a0 = __riscv_vle8_v_i8m1(a, __riscv_vsetvl_e8m1(128));
+                        vint8m4_t B4 = __riscv_vle8_v_i8m4(b, __riscv_vsetvl_e8m4(512));
+                        E8M1(128);
+                        VMADOT(c0, a0, __riscv_vget_v_i8m4_i8m1(B4, 0)); VMADOT(c1, a0, __riscv_vget_v_i8m4_i8m1(B4, 1));
+                        VMADOT(c2, a0, __riscv_vget_v_i8m4_i8m1(B4, 2)); VMADOT(c3, a0, __riscv_vget_v_i8m4_i8m1(B4, 3));
+                    }
+                    v64 = __riscv_vsetvl_e32m2(64);
+                    const vfloat32m2_t sp = __riscv_vle32_v_f32m2(d->s8 + pix * 8, v64);
+                    f0 = __riscv_vfmacc_vv_f32m2(f0, sp, __riscv_vfcvt_f_x_v_f32m2(c0, v64), v64);
+                    f1 = __riscv_vfmacc_vv_f32m2(f1, sp, __riscv_vfcvt_f_x_v_f32m2(c1, v64), v64);
+                    f2 = __riscv_vfmacc_vv_f32m2(f2, sp, __riscv_vfcvt_f_x_v_f32m2(c2, v64), v64);
+                    f3 = __riscv_vfmacc_vv_f32m2(f3, sp, __riscv_vfcvt_f_x_v_f32m2(c3, v64), v64);
+                }
+            v64 = __riscv_vsetvl_e32m2(64);
+#define DCY(f, k) do { vfloat32m2_t y_ = __riscv_vfmul_vv_f32m2(f, __riscv_vle32_v_f32m2(wq + (k) * 64, v64), v64);       \
+                       if (bq) y_ = __riscv_vfadd_vv_f32m2(y_, __riscv_vle32_v_f32m2(bq + (k) * 64, v64), v64);          \
+                       __riscv_vse32_v_f32m2(yb + (k) * 64, y_, v64); } while (0)
+            DCY(f0, 0); DCY(f1, 1); DCY(f2, 2); DCY(f3, 3);
+#undef DCY
+            k3_f16_block_store(c->e16, yb, 1, (h * d->OW + w0) / 8, nb * NBT);
+        }
+    }
+}
+static void dconv_run(k3_graph *g, k3_op *op, gemm_ctx *c)
+{
+    dconv_d *d = op->dconv;
+    dcv_ctx x = {c, d, (const uint16_t *)k3_ptr(g, d->xt)};
+    static int dbg = -1;                       /* K3_DCONV_DBG (timing only, wrong results): 1 no quantise pass, 2 no convs */
+    if (dbg < 0) { const char *e = getenv("K3_DCONV_DBG"); dbg = e ? atoi(e) : 0; }
+    if (!(dbg & 1)) k3_parallel(d->IH, 1, dconv_q_range, &x);
+    if (!(dbg & 2)) k3_parallel((int64_t)d->OH * c->w->nblk, 1, dconv_range, &x);
+}
+#endif
+
 static void gemm_run(k3_graph *g, k3_op *op)
 {
     init_tiles();
@@ -1239,6 +1531,9 @@ static void gemm_run(k3_graph *g, k3_op *op)
             c.e16 = &e16;
         }
     }
+#ifndef K3_NO_IME
+    if (op->dconv && c.e16 && TM == 8) { dconv_run(g, op, &c); return; }
+#endif
     if (c.prod && !gemm_mc_taken(&c)) {       /* not the m-chunk path after all: produce every row first */
         gemm_ctx *cp = &c;
         k3_parallel(c.mblk, 1, prod_all_range, cp);
@@ -1265,6 +1560,9 @@ static void gemm_run(k3_graph *g, k3_op *op)
         if (op->lay == 2) { c.ap = (int8_t *)c.x; k3_parallel(c.mblk, 1, pats_range, &c); }
         else { c.ap = shared_scratch(0, (size_t)c.Mp * w->Kp); k3_parallel(c.mblk, 1, pack_a_range, &c); }
         c.mgroups = H; c.mper = nw / H;        /* m-parts, n-groups */
+#ifdef MODELBLASTER_PLATFORM_LINUX
+        if (k3_t2_dma > 0) dma_mirror(w, (size_t)w->nblk * nbb);
+#endif
         k3_parallel(nw, 1, gemm_t2_range, &c);
         return;
     }
