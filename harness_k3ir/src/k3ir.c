@@ -735,6 +735,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
     { extern int k3_t2_parts; k3_t2_parts = atoi(argval(argc, argv, "--t2-parts", "0")); }
     { extern int k3_attn_m1lm, k3_attn_m1rb; k3_attn_m1lm = atoi(argval(argc, argv, "--attn-m1lm", "1")); k3_attn_m1rb = atoi(argval(argc, argv, "--attn-m1rb", "0")); }
+    { extern int k3_attn_m1f; k3_attn_m1f = atoi(argval(argc, argv, "--attn-m1f", "-1")); }
     { extern int k3_f16_epi; k3_f16_epi = atoi(argval(argc, argv, "--f16-epi", "1")); }
 }
 

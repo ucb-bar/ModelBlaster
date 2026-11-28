@@ -26,7 +26,7 @@ int k3_attn_mode = 0;
 int k3_attn_i8_min = 128;     /* --attn 5: int8 path when N >= this, fp32 fused below */
 static int g_dbg = -1;          /* K3_ATTN_DBG bits: 1 no K smoothing, 2 fp32 P V (int8 Q K^T only) */
 static uint64_t g_tprep, g_tprepa, g_tmask, g_tunit, g_tcvt, g_tm1, g_nm1, g_tm1p;
-static uint64_t g_ph[16][6];
+static uint64_t g_ph[16][6], g_ph1[16][6];
 int k3_smvec2 = -1;           /* --smvec2 0/1: per-row softmax max / sums by register slides (-1 auto: A100) */
 int k3_smvec = 0;            /* --smvec 0/1: strided-vector per-row softmax loops (board: A100 CLIPSeg 109.5 -> 112.4 ms, strided ops element-serial; X100 neutral): off */    /* per worker: q, qk, softmax, ppack, pv */
 static long g_ncall;
@@ -371,6 +371,28 @@ static inline vfloat32m4_t vexp_acc(vfloat32m4_t x, size_t vl)     /* as kern_op
     return __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(e), vl);
 }
 
+/* vexp_acc with the dynamic rounding mode (the caller has checked frm == RNE): the same values without the two frm writes
+ * of the static-RNE convert */
+static inline vfloat32m4_t vexp_dyn(vfloat32m4_t x, size_t vl)
+{
+    x = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(x, -87.3f, vl), 88.3f, vl);
+    vfloat32m4_t t = __riscv_vfmul_vf_f32m4(x, 1.44269504088896341f, vl);
+    vint32m4_t n = __riscv_vfcvt_x_f_v_i32m4(t, vl);
+    vfloat32m4_t nf = __riscv_vfcvt_f_x_v_f32m4(n, vl);
+    vfloat32m4_t r = __riscv_vfnmsac_vf_f32m4(x, 0.693359375f, nf, vl);
+    r = __riscv_vfnmsac_vf_f32m4(r, -2.12194440e-4f, nf, vl);
+    vfloat32m4_t p = __riscv_vfmv_v_f_f32m4(1.9875691500e-4f, vl);
+    p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(1.3981999507e-3f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(8.3334519073e-3f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(4.1665795894e-2f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(1.6666665459e-1f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(5.0000001201e-1f, vl), vl);
+    vfloat32m4_t r2 = __riscv_vfmul_vv_f32m4(r, r, vl);
+    p = __riscv_vfmadd_vv_f32m4(p, r2, __riscv_vfadd_vf_f32m4(r, 1.0f, vl), vl);
+    vint32m4_t e = __riscv_vsll_vx_i32m4(__riscv_vadd_vx_i32m4(n, 127, vl), 23, vl);
+    return __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(e), vl);
+}
+
 /* 2^t for t <= 0 (t clamped at -126), degree-4 Taylor on [-1/2, 1/2]: relative error < 5e-5 */
 static inline vfloat32m4_t vexp2_fast(vfloat32m4_t t, size_t vl)
 {
@@ -398,7 +420,7 @@ typedef struct { k3_graph *g; attn_d *a; int h, rb; } actx;   /* rb: rows per fp
 #define AH_O 16
 extern int k3_attn_check;
 int k3_attn_qkf = -1;         /* --attn-qkf 0/1 (-1 auto: A100): fused 16-bit Q K passes, scores stored in place */
-int k3_attn_smf = -1;         /* --attn-smf 0/1 (-1 auto: A100): register-resident softmax rows, P packed in the softmax */
+int k3_attn_smf = -1;         /* --attn-smf 0/1/2 (-1 auto = 2 on the A100): register-resident softmax rows, P packed in the softmax; 2: + m2 reduction tails, dynamic RNE when frm is RNE */
 int k3_attn_xpp = -1;         /* --attn-xpp 0/1 (-1 auto: on): X100 P tiles -> A layout by e32 segment load / strided store */
 int k3_attn_pvst = -1;        /* --attn-pvst 0/1 (-1 auto: on): P V output tiles through the GEMM fp16 / fp32 block store */
 int k3_attn_grp = -1;         /* --attn-grp 0/1 (-1 auto: A100): grouped K / V key-block quantisation */
@@ -417,6 +439,10 @@ static inline vfloat32m4_t ldf(const void *p, int h, size_t vl)
  * column chunks (N = 73 keys: one chunk instead of 64 + 9 on the A100) */
 int k3_attn_m1lm = 0;         /* board kernopt5 sv2: SmolVLA fp32-mode attention 80.0 (m4) vs 77.5 ms (m2) */
 int k3_attn_m1rb = 0;         /* --attn-m1rb: rows per fp32-mode unit (0 auto: 8 when 32-row units leave workers idle) */
+int k3_attn_m1f = -1;         /* --attn-m1f 0/1 (-1 auto: A100): fp32-mode K transposes by strided vector stores, Q rows widened by
+                                 scalar code (no scalar reads of vector-written lines in the Q K GEMM), each softmax row held in
+                                 one register when N <= VLMAX e32 m4 (one load, one store), dynamic RNE when frm is RNE */
+static inline int m1f_on(void) { return k3_attn_m1f > 0 || (k3_attn_m1f < 0 && __riscv_vlenb() == 128); }
 static void sgemm_rows4(const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc, int m0, int m1,
                         int K, int N)
 {
@@ -448,8 +474,49 @@ static void sgemm_rows4(const float *A, int64_t lda, const float *B, int64_t ldb
         n0 += (int)vl;
     }
 }
+/* --attn-m1f: 8 rows per B row load at the smallest LMUL that holds N in one chunk (m1 / m2; A100 cost per instruction
+ * scales with LMUL, not vl: N = 23 at m1 4 cycles per fmacc vs m2 5; N = 64 at m2 in one chunk), 4 rows at m4 (N <= 128);
+ * the same fmacc chain over k per element */
+#define SG8(LM, T) static void sgemm8_##LM(const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc, int nr, int K, int N) \
+{                                                                                                                       \
+    const size_t vl = __riscv_vsetvl_e32##LM(N);                                                                        \
+    int m = 0;                                                                                                          \
+    for (; m + 8 <= nr; m += 8) {                                                                                       \
+        T c0 = __riscv_vfmv_v_f_f32##LM(0.0f, vl), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0;       \
+        const float *a0 = A + (size_t)m * lda, *b = B;                                                                  \
+        for (int k = 0; k < K; k++, b += ldb) {                                                                         \
+            const T bv = __riscv_vle32_v_f32##LM(b, vl);                                                                \
+            c0 = __riscv_vfmacc_vf_f32##LM(c0, a0[k], bv, vl);                                                          \
+            c1 = __riscv_vfmacc_vf_f32##LM(c1, a0[lda + k], bv, vl);                                                    \
+            c2 = __riscv_vfmacc_vf_f32##LM(c2, a0[2 * lda + k], bv, vl);                                                \
+            c3 = __riscv_vfmacc_vf_f32##LM(c3, a0[3 * lda + k], bv, vl);                                                \
+            c4 = __riscv_vfmacc_vf_f32##LM(c4, a0[4 * lda + k], bv, vl);                                                \
+            c5 = __riscv_vfmacc_vf_f32##LM(c5, a0[5 * lda + k], bv, vl);                                                \
+            c6 = __riscv_vfmacc_vf_f32##LM(c6, a0[6 * lda + k], bv, vl);                                                \
+            c7 = __riscv_vfmacc_vf_f32##LM(c7, a0[7 * lda + k], bv, vl);                                                \
+        }                                                                                                               \
+        float *cc = C + (size_t)m * ldc;                                                                                \
+        __riscv_vse32_v_f32##LM(cc, c0, vl); __riscv_vse32_v_f32##LM(cc + ldc, c1, vl);                                 \
+        __riscv_vse32_v_f32##LM(cc + 2 * ldc, c2, vl); __riscv_vse32_v_f32##LM(cc + 3 * ldc, c3, vl);                   \
+        __riscv_vse32_v_f32##LM(cc + 4 * ldc, c4, vl); __riscv_vse32_v_f32##LM(cc + 5 * ldc, c5, vl);                   \
+        __riscv_vse32_v_f32##LM(cc + 6 * ldc, c6, vl); __riscv_vse32_v_f32##LM(cc + 7 * ldc, c7, vl);                   \
+    }                                                                                                                   \
+    for (; m < nr; m++) {                                                                                               \
+        T c0 = __riscv_vfmv_v_f_f32##LM(0.0f, vl);                                                                      \
+        const float *a0 = A + (size_t)m * lda, *b = B;                                                                  \
+        for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32##LM(c0, a0[k], __riscv_vle32_v_f32##LM(b, vl), vl); \
+        __riscv_vse32_v_f32##LM(C + (size_t)m * ldc, c0, vl);                                                           \
+    }                                                                                                                   \
+}
+SG8(m1, vfloat32m1_t)
+SG8(m2, vfloat32m2_t)
 static inline void sgemm_att(const float *A, int64_t lda, const float *B, int64_t ldb, float *C, int64_t ldc, int nr, int K, int N)
 {
+    if (k3_attn_m1f > 0 || (k3_attn_m1f < 0 && __riscv_vlenb() == 128)) {
+        if ((size_t)N <= __riscv_vsetvlmax_e32m1()) { sgemm8_m1(A, lda, B, ldb, C, ldc, nr, K, N); return; }
+        if ((size_t)N <= __riscv_vsetvlmax_e32m2()) { sgemm8_m2(A, lda, B, ldb, C, ldc, nr, K, N); return; }
+        if ((size_t)N <= __riscv_vsetvlmax_e32m4()) { sgemm_rows4(A, lda, B, ldb, C, ldc, 0, nr, K, N); return; }
+    }
     if (k3_attn_m1lm) sgemm_rows4(A, lda, B, ldb, C, ldc, 0, nr, K, N);
     else k3_sgemm_rows(A, lda, B, ldb, C, ldc, 0, nr, K, N, NULL, 0);
 }
@@ -472,6 +539,16 @@ static void f32_tr(void *vc, int64_t b0, int64_t b1, int wid)
     const int hk = !!(c->h & AH_K), hv = !!(c->h & AH_V);
     for (int64_t bt = b0; bt < b1; bt++) {
         float *d = a->kt32 + bt * a->D * a->N;
+        if (m1f_on()) {                            /* row n of K -> column n of d (exact widening; strided stores) */
+            const ptrdiff_t sb = (ptrdiff_t)a->N * 4;
+            for (int n = 0; n < a->N; n++)
+                for (int j = 0; j < a->D;) {
+                    size_t vl = __riscv_vsetvl_e32m4(a->D - j);
+                    __riscv_vsse32_v_f32m4(d + (size_t)j * a->N + n, sb, ldf(hk ? (const void *)((const _Float16 *)k + kbase(a, (int)bt) + (int64_t)n * a->ksn + j)
+                                                                         : (const void *)((const float *)k + kbase(a, (int)bt) + (int64_t)n * a->ksn + j), hk, vl), vl);
+                    j += (int)vl;
+                }
+        } else
         if (hk) {
             const _Float16 *K = (const _Float16 *)k + kbase(a, (int)bt);
             for (int n = 0; n < a->N; n++)
@@ -485,80 +562,156 @@ static void f32_tr(void *vc, int64_t b0, int64_t b1, int wid)
     }
 }
 
+/* fp32-mode unit stages (the same ops per unit in either order) */
+typedef struct {
+    attn_d *a; const void *q, *v, *mk; void *o; int hq, hv, hm, ho, N, RB, nrb, dynrne, m1f; float *mrow, *os;
+} f32c;
+static void f32_wq(f32c *f, int64_t u, float *qs, const float **Qa, int64_t *lda)
+{
+    attn_d *a = f->a;
+    const int bt = (int)(u / f->nrb), i0 = (int)(u % f->nrb) * f->RB, i1 = i0 + f->RB < a->M ? i0 + f->RB : a->M, nr = i1 - i0;
+    if (f->hq) { widen_rows((const _Float16 *)f->q + qbase(a, bt) + (int64_t)i0 * a->qsm, a->qsm, nr, a->D, qs); *Qa = qs; *lda = a->D; }
+    else { *Qa = (const float *)f->q + qbase(a, bt) + (int64_t)i0 * a->qsm; *lda = a->qsm; }
+}
+static void f32_qks(f32c *f, int64_t u, const float *Qa, int64_t lda, float *S, int wid)
+{
+    attn_d *a = f->a;
+    const int N = f->N, bt = (int)(u / f->nrb), i0 = (int)(u % f->nrb) * f->RB, i1 = i0 + f->RB < a->M ? i0 + f->RB : a->M;
+    const int nr = i1 - i0;
+    uint64_t p0 = k3_now_ns(), p1;
+#define PH1(k) do { p1 = k3_now_ns(); g_ph1[wid & 15][k] += p1 - p0; p0 = p1; } while (0)
+    sgemm_att(Qa, lda, a->kt32 + (size_t)bt * a->D * N, N, S, N, nr, a->D, N);
+    PH1(1);
+    float *mrow = f->mrow;
+    for (int r = 0; r < nr; r++) {
+        float *y = S + (size_t)r * N;
+        const float *mr = NULL;
+        size_t vlm0 = __riscv_vsetvlmax_e32m4();
+        if (f->m1f && f->mk && f->hm && a->msn == 1 && (size_t)N <= vlm0) {
+            /* binary16 mask row widened in the register (exact; scalar binary16 converts are slow on the A100) */
+            const _Float16 *m16 = (const _Float16 *)f->mk + a->mrow[(int64_t)bt * a->M + i0 + r];
+            const size_t vl = __riscv_vsetvl_e32m4(N);
+            vfloat32m4_t t = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y, vl), a->scale, vl);
+            t = __riscv_vfadd_vv_f32m4(t, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(m16, vl), vl), vl);
+            vfloat32m4_t vm = __riscv_vfmax_vv_f32m4_tu(__riscv_vfmv_v_f_f32m4(-INFINITY, vlm0), __riscv_vfmv_v_f_f32m4(-INFINITY, vlm0), t, vl);
+            const float mx = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vm, __riscv_vfmv_s_f_f32m1(-INFINITY, 1), vlm0));
+            vfloat32m4_t e = f->dynrne ? vexp_dyn(__riscv_vfsub_vf_f32m4(t, mx, vl), vl) : vexp_acc(__riscv_vfsub_vf_f32m4(t, mx, vl), vl);
+            vfloat32m4_t vs = __riscv_vfadd_vv_f32m4_tu(__riscv_vfmv_v_f_f32m4(0.0f, vlm0), __riscv_vfmv_v_f_f32m4(0.0f, vlm0), e, vl);
+            const float inv = 1.0f / __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vs, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm0));
+            __riscv_vse32_v_f32m4(y, __riscv_vfmul_vf_f32m4(e, inv, vl), vl);
+            continue;
+        }
+        if (f->mk) {
+            const int64_t mo = a->mrow[(int64_t)bt * a->M + i0 + r];
+            if (f->hm) {                              /* the row's mask values widened (exact) */
+                const _Float16 *m16 = (const _Float16 *)f->mk + mo;
+                if (a->msn) for (int k = 0; k < N; k++) mrow[k] = (float)m16[k * a->msn];
+                else mrow[0] = (float)m16[0];
+                mr = mrow;
+            } else mr = (const float *)f->mk + mo;
+        }
+        const int msn = f->hm && a->msn ? 1 : (int)a->msn;
+        size_t vlm = __riscv_vsetvlmax_e32m4();
+        if (f->m1f && (size_t)N <= vlm) {             /* the row in one register: the same ops, reductions and bytes */
+            const size_t vl = __riscv_vsetvl_e32m4(N);
+            vfloat32m4_t t = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y, vl), a->scale, vl);
+            if (mr) t = __riscv_vfadd_vv_f32m4(t, msn ? __riscv_vle32_v_f32m4(mr, vl) : __riscv_vfmv_v_f_f32m4(mr[0], vl), vl);
+            vfloat32m4_t vm = __riscv_vfmax_vv_f32m4_tu(__riscv_vfmv_v_f_f32m4(-INFINITY, vlm), __riscv_vfmv_v_f_f32m4(-INFINITY, vlm), t, vl);
+            const float mx = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vm, __riscv_vfmv_s_f_f32m1(-INFINITY, 1), vlm));
+            vfloat32m4_t e = f->dynrne ? vexp_dyn(__riscv_vfsub_vf_f32m4(t, mx, vl), vl) : vexp_acc(__riscv_vfsub_vf_f32m4(t, mx, vl), vl);
+            vfloat32m4_t vs = __riscv_vfadd_vv_f32m4_tu(__riscv_vfmv_v_f_f32m4(0.0f, vlm), __riscv_vfmv_v_f_f32m4(0.0f, vlm), e, vl);
+            const float inv = 1.0f / __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vs, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+            __riscv_vse32_v_f32m4(y, __riscv_vfmul_vf_f32m4(e, inv, vl), vl);
+            continue;
+        }
+        vfloat32m4_t vm = __riscv_vfmv_v_f_f32m4(-INFINITY, vlm);
+        for (int k = 0; k < N;) {
+            size_t vl = __riscv_vsetvl_e32m4(N - k);
+            vfloat32m4_t t = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), a->scale, vl);
+            if (mr) t = __riscv_vfadd_vv_f32m4(t, msn ? __riscv_vle32_v_f32m4(mr + k, vl) : __riscv_vfmv_v_f_f32m4(mr[0], vl), vl);
+            __riscv_vse32_v_f32m4(y + k, t, vl);
+            vm = __riscv_vfmax_vv_f32m4_tu(vm, vm, t, vl);
+            k += (int)vl;
+        }
+        const float mx = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vm, __riscv_vfmv_s_f_f32m1(-INFINITY, 1), vlm));
+        vfloat32m4_t vs = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
+        for (int k = 0; k < N;) {
+            size_t vl = __riscv_vsetvl_e32m4(N - k);
+            vfloat32m4_t e = vexp_acc(__riscv_vfsub_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), mx, vl), vl);
+            __riscv_vse32_v_f32m4(y + k, e, vl);
+            vs = __riscv_vfadd_vv_f32m4_tu(vs, vs, e, vl);
+            k += (int)vl;
+        }
+        const float inv = 1.0f / __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vs, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+        for (int k = 0; k < N;) {
+            size_t vl = __riscv_vsetvl_e32m4(N - k);
+            __riscv_vse32_v_f32m4(y + k, __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), inv, vl), vl);
+            k += (int)vl;
+        }
+    }
+    PH1(2);
+}
+static void f32_pv(f32c *f, int64_t u, const float *S, int wid)
+{
+    attn_d *a = f->a;
+    const int N = f->N, bt = (int)(u / f->nrb), i0 = (int)(u % f->nrb) * f->RB, i1 = i0 + f->RB < a->M ? i0 + f->RB : a->M;
+    const int nr = i1 - i0;
+    uint64_t p0 = k3_now_ns(), p1;
+    const float *Vb = f->hv ? a->vt32 + (size_t)bt * N * a->DV : (const float *)f->v + vbase(a, bt);
+    const int64_t ldv = f->hv ? a->DV : a->vsn;
+    if (f->ho) {                                      /* fp32 rows, then the conversion pass's narrowing */
+        float *os = f->os;
+        sgemm_att(S, N, Vb, ldv, os, a->DV, nr, N, a->DV);
+        _Float16 *O = (_Float16 *)f->o + obase(a, bt) + (int64_t)i0 * a->osm;
+        for (int r = 0; r < nr; r++)
+            for (int k = 0; k < a->DV;) {
+                size_t vl = __riscv_vsetvl_e32m4(a->DV - k);
+                __riscv_vse16_v_f16m2(O + r * a->osm + k, __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(os + (size_t)r * a->DV + k, vl), vl), vl);
+                k += (int)vl;
+            }
+    } else sgemm_att(S, N, Vb, ldv, (float *)f->o + obase(a, bt) + (int64_t)i0 * a->osm, a->osm, nr, N, a->DV);
+    PH1(4);
+#undef PH1
+}
 static void f32_unit(void *vc, int64_t u0, int64_t u1, int wid)
 {
-    (void)wid;
     actx *c = vc;
     attn_d *a = c->a;
     k3_graph *g = c->g;
-    const int hq = !!(c->h & AH_Q), hv = !!(c->h & AH_V), hm = !!(c->h & AH_M), ho = !!(c->h & AH_O);
-    const void *q = k3_ptr(g, a->qt), *v = k3_ptr(g, a->vt), *mk = a->mt >= 0 ? k3_ptr(g, a->mt) : NULL;
-    void *o = k3_ptr(g, a->ot);
-    const int N = a->N, RB = c->rb, nrb = (a->M + RB - 1) / RB;
-    float *S = scratch(0, sizeof(float) * (size_t)RB * N);
-    float *qs = hq ? scratch(1, sizeof(float) * (size_t)RB * a->D) : NULL;
-    float *os = ho ? scratch(2, sizeof(float) * (size_t)RB * a->DV) : NULL;
-    float *mrow = hm ? scratch(3, sizeof(float) * ((size_t)N + 64)) : NULL;
-    for (int64_t u = u0; u < u1; u++) {
-        const int bt = (int)(u / nrb), i0 = (int)(u % nrb) * RB, i1 = i0 + RB < a->M ? i0 + RB : a->M;
-        const int nr = i1 - i0;
-        const float *Qa;
-        int64_t lda;
-        if (hq) { widen_rows((const _Float16 *)q + qbase(a, bt) + (int64_t)i0 * a->qsm, a->qsm, nr, a->D, qs); Qa = qs; lda = a->D; }
-        else { Qa = (const float *)q + qbase(a, bt) + (int64_t)i0 * a->qsm; lda = a->qsm; }
-        sgemm_att(Qa, lda, a->kt32 + (size_t)bt * a->D * N, N, S, N, nr, a->D, N);
-        for (int r = 0; r < nr; r++) {
-            float *y = S + (size_t)r * N;
-            const float *mr = NULL;
-            if (mk) {
-                const int64_t mo = a->mrow[(int64_t)bt * a->M + i0 + r];
-                if (hm) {                              /* the row's mask values widened (exact) */
-                    const _Float16 *m16 = (const _Float16 *)mk + mo;
-                    if (a->msn) for (int k = 0; k < N; k++) mrow[k] = (float)m16[k * a->msn];
-                    else mrow[0] = (float)m16[0];
-                    mr = mrow;
-                } else mr = (const float *)mk + mo;
-            }
-            const int msn = hm && a->msn ? 1 : (int)a->msn;
-            size_t vlm = __riscv_vsetvlmax_e32m4();
-            vfloat32m4_t vm = __riscv_vfmv_v_f_f32m4(-INFINITY, vlm);
-            for (int k = 0; k < N;) {
-                size_t vl = __riscv_vsetvl_e32m4(N - k);
-                vfloat32m4_t t = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), a->scale, vl);
-                if (mr) t = __riscv_vfadd_vv_f32m4(t, msn ? __riscv_vle32_v_f32m4(mr + k, vl) : __riscv_vfmv_v_f_f32m4(mr[0], vl), vl);
-                __riscv_vse32_v_f32m4(y + k, t, vl);
-                vm = __riscv_vfmax_vv_f32m4_tu(vm, vm, t, vl);
-                k += (int)vl;
-            }
-            const float mx = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vm, __riscv_vfmv_s_f_f32m1(-INFINITY, 1), vlm));
-            vfloat32m4_t vs = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
-            for (int k = 0; k < N;) {
-                size_t vl = __riscv_vsetvl_e32m4(N - k);
-                vfloat32m4_t e = vexp_acc(__riscv_vfsub_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), mx, vl), vl);
-                __riscv_vse32_v_f32m4(y + k, e, vl);
-                vs = __riscv_vfadd_vv_f32m4_tu(vs, vs, e, vl);
-                k += (int)vl;
-            }
-            const float inv = 1.0f / __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vs, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
-            for (int k = 0; k < N;) {
-                size_t vl = __riscv_vsetvl_e32m4(N - k);
-                __riscv_vse32_v_f32m4(y + k, __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(y + k, vl), inv, vl), vl);
-                k += (int)vl;
-            }
+    f32c f = {a, k3_ptr(g, a->qt), k3_ptr(g, a->vt), a->mt >= 0 ? k3_ptr(g, a->mt) : NULL, k3_ptr(g, a->ot),
+              !!(c->h & AH_Q), !!(c->h & AH_V), !!(c->h & AH_M), !!(c->h & AH_O), a->N, c->rb, 0, 0, m1f_on(), NULL, NULL};
+    f.nrb = (a->M + f.RB - 1) / f.RB;
+    const int N = f.N, RB = f.RB, pipe = f.m1f && u1 - u0 > 1;
+    float *S = scratch(0, sizeof(float) * (size_t)RB * N * (pipe ? 2 : 1));
+    float *qs = f.hq ? scratch(1, sizeof(float) * (size_t)RB * a->D * (pipe ? 2 : 1)) : NULL;
+    f.os = f.ho ? scratch(2, sizeof(float) * (size_t)RB * a->DV) : NULL;
+    f.mrow = f.hm ? scratch(3, sizeof(float) * ((size_t)N + 64)) : NULL;
+    if (f.m1f) { long fr; __asm__ volatile("frrm %0" : "=r"(fr)); f.dynrne = fr == 0; }
+    const float *Qa[2];
+    int64_t lda[2];
+    if (!pipe) {
+        for (int64_t u = u0; u < u1; u++) {
+            uint64_t p0 = k3_now_ns();
+            f32_wq(&f, u, qs, &Qa[0], &lda[0]);
+            g_ph1[wid & 15][0] += k3_now_ns() - p0;
+            f32_qks(&f, u, Qa[0], lda[0], S, wid);
+            f32_pv(&f, u, S, wid);
         }
-        const float *Vb = hv ? a->vt32 + (size_t)bt * N * a->DV : (const float *)v + vbase(a, bt);
-        const int64_t ldv = hv ? a->DV : a->vsn;
-        if (ho) {                                      /* fp32 rows, then the conversion pass's narrowing */
-            sgemm_att(S, N, Vb, ldv, os, a->DV, nr, N, a->DV);
-            _Float16 *O = (_Float16 *)o + obase(a, bt) + (int64_t)i0 * a->osm;
-            for (int r = 0; r < nr; r++)
-                for (int k = 0; k < a->DV;) {
-                    size_t vl = __riscv_vsetvl_e32m4(a->DV - k);
-                    __riscv_vse16_v_f16m2(O + r * a->osm + k, __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(os + (size_t)r * a->DV + k, vl), vl), vl);
-                    k += (int)vl;
-                }
-        } else sgemm_att(S, N, Vb, ldv, (float *)o + obase(a, bt) + (int64_t)i0 * a->osm, a->osm, nr, N, a->DV);
+        return;
     }
+    /* --attn-m1f (A100): units pipelined so that no stage reads lines written by vector stores just before by scalar loads
+     * (the GEMMs read A by scalar loads: Q rows widened one unit ahead, P rows used one unit later) */
+    const size_t sS = (size_t)RB * N, sQ = (size_t)RB * a->D;
+    f32_wq(&f, u0, qs, &Qa[0], &lda[0]);
+    for (int64_t u = u0; u < u1; u++) {
+        const int b = (int)((u - u0) & 1);
+        f32_qks(&f, u, Qa[b], lda[b], S + b * sS, wid);
+        uint64_t p0 = k3_now_ns();
+        if (u + 1 < u1) f32_wq(&f, u + 1, qs ? qs + (b ^ 1) * sQ : NULL, &Qa[b ^ 1], &lda[b ^ 1]);
+        g_ph1[wid & 15][0] += k3_now_ns() - p0;
+        if (u > u0) f32_pv(&f, u - 1, S + (b ^ 1) * sS, wid);
+    }
+    f32_pv(&f, u1 - 1, S + ((u1 - 1 - u0) & 1) * sS, wid);
 }
 
 /* ======================================================================== int8 fused */
@@ -1053,7 +1206,7 @@ static inline __attribute__((always_inline)) vfloat32m4_t vexp2_d(vfloat32m4_t t
 static inline __attribute__((always_inline)) void smf_tile(float *st, const float *skp, const float *mpi, const int mk,
                                                            const int N, const int NKT, const float *sqp, const float pq,
                                                            const int p16, int8_t *ap2i, int8_t *ap2loi, float *ppat_i,
-                                                           const int dyn)
+                                                           const int dyn, const int t2)
 {
     const size_t vl = __riscv_vsetvl_e32m4(2 * S_T);
     const vfloat32m4_t vsq = __riscv_vle32_v_f32m4(sqp, vl);
@@ -1075,6 +1228,23 @@ static inline __attribute__((always_inline)) void smf_tile(float *st, const floa
     }
     const vuint32m4_t id = __riscv_vand_vx_u32m4(__riscv_vid_v_u32m4(vl), S_TN - 1, vl);
     vfloat32m4_t w = __riscv_vfmax_vv_f32m4(vmx0, vmx1, vl);
+    vfloat32m4_t vrm;
+    if (t2) {
+        /* --attn-smf 2: the row maxima on the 64 lanes of one m2 group (A100 cost per instruction scales with LMUL, not
+         * vl: slides m4 33 cycles, m2 17; board segb / lmulbench), then the two halves of vrm = the same m2 value; fmax
+         * is exact, so the same values */
+        const size_t v2 = __riscv_vsetvl_e32m2(S_T);
+        const vuint32m2_t id2 = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(v2), S_TN - 1, v2);
+        vfloat32m2_t w2 = __riscv_vfmax_vv_f32m2(__riscv_vget_v_f32m4_f32m2(w, 0), __riscv_vget_v_f32m4_f32m2(w, 1), v2);
+        w2 = __riscv_vfmax_vv_f32m2(w2, __riscv_vslidedown_vx_f32m2(w2, 4, v2), v2);
+        w2 = __riscv_vfmax_vv_f32m2(w2, __riscv_vslidedown_vx_f32m2(w2, 2, v2), v2);
+        w2 = __riscv_vfmax_vv_f32m2(w2, __riscv_vslidedown_vx_f32m2(w2, 1, v2), v2);
+        w2 = __riscv_vfmax_vf_f32m2(w2, -126.0f, v2);
+        w2 = __riscv_vmerge_vvm_f32m2(w2, __riscv_vslideup_vx_f32m2(w2, w2, 1, v2), __riscv_vmsgeu_vx_u32m2_b16(id2, 1, v2), v2);
+        w2 = __riscv_vmerge_vvm_f32m2(w2, __riscv_vslideup_vx_f32m2(w2, w2, 2, v2), __riscv_vmsgeu_vx_u32m2_b16(id2, 2, v2), v2);
+        w2 = __riscv_vmerge_vvm_f32m2(w2, __riscv_vslideup_vx_f32m2(w2, w2, 4, v2), __riscv_vmsgeu_vx_u32m2_b16(id2, 4, v2), v2);
+        vrm = __riscv_vset_v_f32m2_f32m4(__riscv_vset_v_f32m2_f32m4(__riscv_vundefined_f32m4(), 0, w2), 1, w2);
+    } else {
     w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, S_T, vl), vl);
     w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, 4, vl), vl);
     w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, 2, vl), vl);
@@ -1083,7 +1253,8 @@ static inline __attribute__((always_inline)) void smf_tile(float *st, const floa
     w = __riscv_vmerge_vvm_f32m4(w, __riscv_vslideup_vx_f32m4(w, w, 1, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 1, vl), vl);
     w = __riscv_vmerge_vvm_f32m4(w, __riscv_vslideup_vx_f32m4(w, w, 2, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 2, vl), vl);
     w = __riscv_vmerge_vvm_f32m4(w, __riscv_vslideup_vx_f32m4(w, w, 4, vl), __riscv_vmsgeu_vx_u32m4_b8(id, 4, vl), vl);
-    const vfloat32m4_t vrm = __riscv_vslideup_vx_f32m4(w, w, S_T, vl);
+    vrm = __riscv_vslideup_vx_f32m4(w, w, S_T, vl);
+    }
     vfloat32m4_t vs0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), vs1 = vs0;
     for (int e = 0; e < ne; e += 4 * S_T) {
         vfloat32m4_t x0 = vexp2_d(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(st + e, vl), vrm, vl), vl, dyn);
@@ -1103,6 +1274,26 @@ static inline __attribute__((always_inline)) void smf_tile(float *st, const floa
         }
     }
     const vfloat32m4_t v = __riscv_vfadd_vv_f32m4(vs0, vs1, vl);
+    if (t2) {
+        /* --attn-smf 2: row sums on one m2 group: lane r TN of [lanes 0..63] + slides 1..7, then [lanes 64..127] + slides
+         * 0..7 = the m4 loop's offsets (j / TN) T + j % TN in the same order (0 + v first, as the m4 loop); the reciprocal
+         * and the row pattern on m2 too (vfrdiv m4 193 cycles) */
+        const size_t v2 = __riscv_vsetvl_e32m2(S_T);
+        const vuint32m2_t id2 = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(v2), S_TN - 1, v2);
+        const vfloat32m2_t h0 = __riscv_vget_v_f32m4_f32m2(v, 0), h1 = __riscv_vget_v_f32m4_f32m2(v, 1);
+        vfloat32m2_t a2 = __riscv_vfadd_vv_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, v2), h0, v2);
+        for (int j = 1; j < S_TN; j++) a2 = __riscv_vfadd_vv_f32m2(a2, __riscv_vslidedown_vx_f32m2(h0, j, v2), v2);
+        a2 = __riscv_vfadd_vv_f32m2(a2, h1, v2);
+        for (int j = 1; j < S_TN; j++) a2 = __riscv_vfadd_vv_f32m2(a2, __riscv_vslidedown_vx_f32m2(h1, j, v2), v2);
+        const vbool16_t pos2 = __riscv_vmfgt_vf_f32m2_b16(a2, 0.0f, v2);
+        vfloat32m2_t r2 = __riscv_vfrdiv_vf_f32m2(__riscv_vfmul_vf_f32m2(a2, pq, v2), 1.0f, v2);
+        r2 = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, v2), r2, pos2, v2);
+        r2 = __riscv_vmerge_vvm_f32m2(r2, __riscv_vslideup_vx_f32m2(r2, r2, 1, v2), __riscv_vmsgeu_vx_u32m2_b16(id2, 1, v2), v2);
+        r2 = __riscv_vmerge_vvm_f32m2(r2, __riscv_vslideup_vx_f32m2(r2, r2, 2, v2), __riscv_vmsgeu_vx_u32m2_b16(id2, 2, v2), v2);
+        r2 = __riscv_vmerge_vvm_f32m2(r2, __riscv_vslideup_vx_f32m2(r2, r2, 4, v2), __riscv_vmsgeu_vx_u32m2_b16(id2, 4, v2), v2);
+        __riscv_vse32_v_f32m2(ppat_i, r2, v2);
+        return;
+    }
     vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
     for (int j = 0; j < 2 * S_TN; j++)
         acc = __riscv_vfadd_vv_f32m4(acc, __riscv_vslidedown_vx_f32m4(v, (j / S_TN) * S_T + j % S_TN, vl), vl);
@@ -1130,6 +1321,9 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
     void *o = k3_ptr(g, a->ot);
     const int hq = !!(c->h & AH_Q), ho = !!(c->h & AH_O);
     const int smf = (k3_attn_smf > 0 || (k3_attn_smf < 0 && TM == 8)) && vp && TM == 8 && TN == 8 && TK == 16 && !(NKT & 3);
+    const int t2 = smf && (k3_attn_smf == 2 || k3_attn_smf < 0);
+    int frm_rne = 0;
+    if (t2) { long fr; __asm__ volatile("frrm %0" : "=r"(fr)); frm_rne = fr == 0; }
     const int qkf = k3_attn_qkf != 0;            /* grouped loads in QK_SLABS on both clusters */
     const int grpq = (k3_attn_grp > 0 || (k3_attn_grp < 0 && TM == 8)) && __riscv_vlenb() == 128 && a->D == 64 && a->Dp == 64;
     int8_t *ap = scratch(1, 4 * (size_t)RB * a->Dp + 64), *qrows = ap + (size_t)RB * a->Dp;
@@ -1228,14 +1422,25 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
         const float pq = p16 ? 65535.0f : 255.0f;
         if (smf) {
             /* --attn-smf (A100 auto): smf_tile per m-tile, then the P V row-scale pattern */
-            const int dyn = k3_frm_bits() & 2, mk = mpb != NULL;
+            /* --attn-smf 2 (A100 auto): m2 reduction tails, and the dynamic rounding mode when frm is RNE on entry
+             * (read once per unit call; the static-RNE converts cost two frm writes each, ~25-40 cycles of vector
+             * pipeline drain per pair, board p2b: 0.6 of 3.4 cycles per element) */
+            const int dyn = (k3_frm_bits() & 2) || (t2 && frm_rne), mk = mpb != NULL;
             for (int i = 0; i < MBT; i++) {
                 float *sqp = pat;
+                if (t2) {                  /* constant geometry (T, TN are thread-locals: two divisions per lane) */
+                    const float *sqi = sq + i * S_TN;
+                    for (int e = 0; e < 2 * S_T; e += S_TN) {
+                        const float x = sqi[(e & (S_T - 1)) >> 3];
+                        for (int c = 0; c < S_TN; c++) sqp[e + c] = x;
+                    }
+                } else
                 for (int e = 0; e < 2 * T; e++) sqp[e] = sq[i * TM + (e % T) / TN];
                 const float *mpi = mpb ? mpb + (size_t)i * NKT * T : a->mp;
                 float *st = (float *)(sacc + (size_t)i * NKT * T);
-                if (dyn) smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, 1);
-                else smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, 0);
+                if (t2) smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, dyn, 1);
+                else if (dyn) smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, 1, 0);
+                else smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, 0, 0);
             }
             memcpy(pat, ppat, sizeof(float) * 2 * T);
         } else
@@ -1537,6 +1742,8 @@ static void attn_run32(k3_graph *g, k3_op *op, int hf)
     const int64_t nu1 = (int64_t)a->NB * ((a->M + c.rb - 1) / c.rb);
     PAR(a->NB, f32_tr);
     t1 = k3_now_ns();
+    if (g_dbg & 8) printf("ATTN_M1 NB=%d M=%d N=%d D=%d DV=%d rb=%d units=%ld hq=%d hk=%d hv=%d hm=%d ho=%d msn=%ld tr_us=%.1f\n", (int)a->NB, a->M, a->N, a->D, a->DV, c.rb, (long)nu1,
+                          !!(hf & AH_Q), !!(hf & AH_K), !!(hf & AH_V), !!(hf & AH_M), !!(hf & AH_O), (long)a->msn, (t1 - t0) / 1e3);
     g_tm1p += t1 - t0;
     PAR(nu1, f32_unit);
     g_tprep += t1 - t0; g_tunit += k3_now_ns() - t1;
@@ -1598,6 +1805,9 @@ void k3_attn_summary(void)
         double t[5] = {0};
         for (int w = 0; w < 16; w++) for (int k = 0; k < 5; k++) t[k] += g_ph[w][k] / 1e6;
         printf("ATTN_PHASES (cpu-ms summed over workers) q=%.2f qk=%.2f softmax=%.2f ppack=%.2f pv=%.2f\n", t[0], t[1], t[2], t[3], t[4]);
+        double t1[5] = {0};
+        for (int w = 0; w < 16; w++) for (int k = 0; k < 5; k++) t1[k] += g_ph1[w][k] / 1e6;
+        if (t1[1] > 0) printf("ATTN_M1PH (cpu-ms summed over workers) widenq=%.2f qk=%.2f softmax=%.2f pv_o=%.2f\n", t1[0], t1[1], t1[2], t1[4]);
     }
     if (g_nverify)
         printf("ATTN_CHECK groups_run=%ld worst_maxabs_over_maxref=%.3e worst_rel_l2=%.3e\n", g_nverify, g_worst_rel,
