@@ -486,6 +486,7 @@ static inline void vcopy8(int8_t *d, const int8_t *s, size_t n)
         i += vl;
     }
 }
+int k3_t2_parts = 0;          /* --t2-parts H: m-parts per n-group of --gemm-order 2 (0 auto: smallest H whose A part fits next to a B block) */
 int k3_gemm_order = -1;      /* -1 auto, 0 n-block order, 1 m-chunk order (gemm_mc_range) */
 int k3_mc_kb = 48;           /* --mc-kb: packed activation chunk per worker */
 int k3_skip_epilogue;
@@ -852,6 +853,49 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
         }
     }
 }
+
+/* --gemm-order 2 (A100, TCM; k3_kernopt5): one unit per worker = (n-group, m-part). The worker copies its m-part of the
+ * packed activations (all K) into its own TCM block once, then sweeps its n-blocks: each n-block's weights go to the
+ * same TCM block behind the A part (or stay in memory when they do not fit), reused over the m-part. Both K-loop
+ * operands then come from TCM (hwchar: 335 MAC/ns per core, no cluster sharing) and the weights are read from DRAM
+ * once per n-group instead of once per m-chunk (the m-chunk order reads a K = 768, N = 3072 layer's 2.4 MB of weights
+ * 8 times: ~28 GB/s, the DRAM ceiling). Same blocks, same K loop, same epilogue: byte-identical. */
+static void gemm_t2_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    init_tiles();
+    (void)wid;
+    gemm_ctx *c = vc;
+    gemm_w *w = c->w;
+    const int tt = TM * TK, ks = c->ks, H = c->mgroups, G = c->mper;
+    const size_t mbb = (size_t)ks * MBT * tt, nbb = (size_t)ks * NBT * tt;
+    float *ybuf = scratch(0, sizeof(float) * (MBT * NBT + 1) * TM * TN);
+    int32_t *cbuf = scratch(3, sizeof(int32_t) * MBT * NBT * TM * TN);
+    static int t2dbg = -1;                     /* K3_T2_DBG (timing only, wrong results): 1 weights copied once per unit */
+    if (t2dbg < 0) { const char *e = getenv("K3_T2_DBG"); t2dbg = e ? atoi(e) : 0; }
+    for (int64_t u = u0; u < u1; u++) {
+        const int h = (int)(u % H), gi = (int)(u / H);
+        const int mpp = (c->mblk + H - 1) / H, mb0 = h * mpp, mb1 = mb0 + mpp < c->mblk ? mb0 + mpp : c->mblk;
+        const int npg = (w->nblk + G - 1) / G, nb0 = gi * npg, nb1 = nb0 + npg < w->nblk ? nb0 + npg : w->nblk;
+        if (mb0 >= mb1 || nb0 >= nb1) continue;
+        const size_t asz = (size_t)(mb1 - mb0) * mbb;
+        int8_t *tp = tcm_get();
+        const int8_t *abase = c->ap + (size_t)mb0 * mbb;
+        int8_t *bt = NULL;
+        if (tp && asz <= TCM_BLK) {
+            vcopy8(tp, abase, asz);
+            abase = tp;
+            if (asz + nbb <= TCM_BLK) bt = tp + asz;
+        }
+        for (int nb = nb0; nb < nb1; nb++) {
+            const int8_t *bbase = w->bp + (size_t)nb * nbb;
+            if (bt) { if (!(t2dbg & 1) || nb == nb0) vcopy8(bt, bbase, nbb); bbase = bt; }
+            if (use_kc(c, mb1 - mb0)) { gemm_blocks_kc(c, abase, mbb, bbase, mb0, mb1, nb, cbuf, ybuf); continue; }
+            for (int mb = mb0; mb < mb1; mb++) {
+                gemm_block(c, abase + (size_t)(mb - mb0) * mbb, bbase, mb, nb, 0, cbuf, ybuf, NULL);
+            }
+        }
+    }
+}
 #endif
 
 
@@ -1205,7 +1249,20 @@ static void gemm_run(k3_graph *g, k3_op *op)
     /* auto: m-chunk order when there are m-blocks for every worker; on the X100 only while one n-block of
      * weights stays in L1 (<= 48 KB; board bench: 1.3-1.9x for N <= 128, slower at K = 4608 / 26000) */
     const size_t nbb = (size_t)c.ks * NBT * TN * TK;
-    if (k3_gemm_order == 1 || (k3_gemm_order < 0 && c.mblk >= 4 * nw && w->nblk > 1 && (TM == 8 || nbb <= 48 * 1024))) {
+    int t2H = k3_t2_parts;                     /* parts H per n-group: A part + one B n-block in a 384 KB TCM block */
+    if (t2H <= 0) { t2H = 1; while (t2H < nw && ((size_t)((c.mblk + t2H - 1) / t2H) * mbb + nbb > TCM_BLK || nw % t2H)) t2H++; }
+    /* auto (board kernopt5 g2): weight-heavy layers, >= 2 n-blocks per worker A part + B block in one TCM block (CLIPSeg 8 A100
+     * 85.3 -> 78.4 ms, SmolVLA 143.3 -> 137.8; the large-M, N <= 128 ViPlanner convs are slower: 3.15 -> 4.07 ms) */
+    const int t2auto = k3_gemm_order < 0 && w->nblk >= 2 * nw && (size_t)((c.mblk + t2H - 1) / t2H) * mbb + nbb <= TCM_BLK;
+    if ((k3_gemm_order == 2 || t2auto) && !c.prod && TM == 8 && k3_tcm && k3_pool_is_static() && nw > 1) {
+        const int H = t2H;
+        if (op->lay == 2) { c.ap = (int8_t *)c.x; k3_parallel(c.mblk, 1, pats_range, &c); }
+        else { c.ap = shared_scratch(0, (size_t)c.Mp * w->Kp); k3_parallel(c.mblk, 1, pack_a_range, &c); }
+        c.mgroups = H; c.mper = nw / H;        /* m-parts, n-groups */
+        k3_parallel(nw, 1, gemm_t2_range, &c);
+        return;
+    }
+    if (k3_gemm_order != 2 && (k3_gemm_order == 1 || (k3_gemm_order < 0 && c.mblk >= 4 * nw && w->nblk > 1 && (TM == 8 || nbb <= 48 * 1024)))) {
         int cmax = (int)((size_t)k3_mc_kb * 1024 / mbb);
         if (cmax < 1) cmax = 1;
         int units = (c.mblk + cmax - 1) / cmax;          /* a multiple of the pool size (static split) */
