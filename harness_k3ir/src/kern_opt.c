@@ -799,7 +799,7 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
 #endif
 #include "mb_hwdesc.h"
 #include "mb_blis.h"
-int k3_blis = 0;              /* --blis 0/1 (-1 auto) */
+int k3_blis = -1;             /* --blis 0/1, -1 auto: the hardware row's selection rule (mb_blis_select) */
 int k3_blis_dbg = 0;          /* --blis-dbg: one line per GEMM call with the derived blocks (first 64 calls) */
 double k3_blis_f[3] = {MB_BLIS_F1, MB_BLIS_F2, MB_BLIS_FC};   /* --blis-f F1,F2,FC */
 int k3_blis_grid[1] = {0};    /* --blis-pj N: cores per A~ group (0: derived) */
@@ -819,7 +819,11 @@ static const mb_hwdesc *hwd_get(int *dom)
         if (cpu >= 0 && !getenv("MB_HWDESC_NOSYSFS") && mb_hwdesc_probe(cpu, &g_hwd, &g_hwd_dom) && !r)
             for (int i = 0; i < MB_HW_N; i++)       /* name the row whose caches match (e.g. the K1 X60) */
                 if (mb_hw_table[i].vlen_bits == (int)g_vlenb * 8 && mb_hw_table[i].l1d == g_hwd.l1d &&
-                    mb_hw_table[i].l2 == g_hwd.l2) g_hwd.name = mb_hw_table[i].name;
+                    mb_hw_table[i].l2 == g_hwd.l2) {
+                    g_hwd.name = mb_hw_table[i].name;
+                    g_hwd.split_k = mb_hw_table[i].split_k;
+                    g_hwd.fsel = mb_hw_table[i].fsel;
+                }
 #endif
         g_hwd_ok = 1;
     }
@@ -1060,7 +1064,11 @@ static void gemm_run(k3_graph *g, k3_op *op)
             c.e16 = &e16;
         }
     }
-    if (k3_blis > 0 && bl_run(&c)) return;
+    if (k3_blis != 0) {
+        int dom;
+        const mb_hwdesc *h = hwd_get(&dom);
+        if ((k3_blis > 0 || mb_blis_select(h, w->Kp)) && bl_run(&c)) return;
+    }
 #ifndef K3_NO_IME
     const int nw = k3_pool_size();
     const size_t mbb = (size_t)c.ks * MBT * TM * TK;

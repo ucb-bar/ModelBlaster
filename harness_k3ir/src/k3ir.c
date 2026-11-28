@@ -669,7 +669,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
     { extern int k3_blis, k3_blis_dbg; extern double k3_blis_f[3];
-      k3_blis = atoi(argval(argc, argv, "--blis", "0")); k3_blis_dbg = argflag(argc, argv, "--blis-dbg");
+      k3_blis = atoi(argval(argc, argv, "--blis", "-1")); k3_blis_dbg = argflag(argc, argv, "--blis-dbg");
       const char *bf = argval(argc, argv, "--blis-f", NULL);
       if (bf) sscanf(bf, "%lf,%lf,%lf", &k3_blis_f[0], &k3_blis_f[1], &k3_blis_f[2]);
       extern int k3_blis_grid[1]; k3_blis_grid[0] = atoi(argval(argc, argv, "--blis-pj", "0"));

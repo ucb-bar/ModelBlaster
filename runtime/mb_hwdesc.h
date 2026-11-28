@@ -61,7 +61,7 @@ enum { MB_HW_K3_X100, MB_HW_K3_A100, MB_HW_K1_X60, MB_HW_SATURN, MB_HW_GEMMINI, 
 static const mb_hwdesc mb_hw_table[MB_HW_N] = {
     /* name        vlen  l1d       l2              share l3 tcm spad acc mr  nr  kr  a b c */
     {"k3_x100",    256,  64 << 10, 4 << 20,        4,    0, 0,  0,   0,  8,  16, 8,  1, 1, 4, "table (k3 sysfs 2026-11-27)", 1, 0.25},
-    {"k3_a100",    1024, 64 << 10, 1 << 20,        4,    0, 0,  0,   0,  16, 32, 16, 1, 1, 4, "table (k3 sysfs 2026-11-27)", 1, 0.25},
+    {"k3_a100",    1024, 64 << 10, 1 << 20,        4,    0, 0,  0,   0,  16, 32, 16, 1, 1, 4, "table (k3 sysfs 2026-11-27)", 1, 4.0},
     {"k1_x60",     256,  32 << 10, 512 << 10,      4,    0, 0,  0,   0,  8,  16, 8,  1, 1, 4, "table (k1 sysfs, spacemit_k1.json)", 0, 0.0},
     /* Saturn: chipyard REFV256D128DualRocketGemmini*Config (deployed FireSim image): WithRocketVectorUnit(256, 128)
      * = VLEN 256 / DLEN 128; WithNHugeCores L1D 64 sets x 8 ways x 64 B = 32 KiB; WithInclusiveCache default 512 KiB,
