@@ -700,6 +700,12 @@ static void setup_flags(int argc, char **argv)
       k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
+    { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "0"));
+      k3_x34_nmin = atoi(argval(argc, argv, "--x34-nmin", "0"));
+      k3_x34_kc = atoi(argval(argc, argv, "--x34-kc", "0"));
+      k3_x34_g = atoi(argval(argc, argv, "--x34-g", "0")); }
+    { extern int k3_xg, k3_xg_kb; k3_xg = atoi(argval(argc, argv, "--xg", "0"));
+      k3_xg_kb = atoi(argval(argc, argv, "--xg-kb", "40")); }
     { extern int k3_blis, k3_blis_dbg; extern double k3_blis_f[3];
       k3_blis = atoi(argval(argc, argv, "--blis", "-1")); k3_blis_dbg = argflag(argc, argv, "--blis-dbg");
       const char *bf = argval(argc, argv, "--blis-f", NULL);
