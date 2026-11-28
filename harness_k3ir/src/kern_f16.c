@@ -893,6 +893,7 @@ static void hqrows_range(void *vc, int64_t m0, int64_t m1, int wid)
         const float s = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float inv = 1.0f / s;
         rs[m] = s;
+        int8_t *orow = k3_lay_row(op, out, K, m);
         for (int k = 0; k < K;) {
             size_t vl = __riscv_vsetvl_e32m4(K - k);
             vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
@@ -900,9 +901,10 @@ static void hqrows_range(void *vc, int64_t m0, int64_t m1, int wid)
             vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
             q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
             vint16m2_t q16 = __riscv_vnsra_wx_i16m2(q, 0, vl);
-            __riscv_vse8_v_i8m1(out + (size_t)m * K + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
+            __riscv_vse8_v_i8m1(orow + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
             k += (int)vl;
         }
+        k3_lay_done(op, out, K, m, P(0));
     }
 }
 
@@ -975,7 +977,7 @@ static void i2cq_range1(void *vc, int64_t R0, int64_t R1, int wid)
         const float s = amax > 0.0f ? amax / 127.0f : 1.0f;
         const float inv = 1.0f / s;
         rs[r] = s;
-        int8_t *o = out + r * KK;
+        int8_t *o = k3_lay_row(q, out, KK, r);
         for (int64_t k = 0; k < KK;) {
             size_t vl = __riscv_vsetvl_e32m4(KK - k);
             vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(prod + k, vl), inv, vl);
@@ -986,6 +988,7 @@ static void i2cq_range1(void *vc, int64_t R0, int64_t R1, int wid)
             __riscv_vse8_v_i8m1(o + k, __riscv_vnclip_wx_i8m1(q16, 0, __RISCV_VXRM_RNU, vl), vl);
             k += (int64_t)vl;
         }
+        k3_lay_done(q, out, KK, r, P(3) * P(4));
     }
 }
 
@@ -1090,7 +1093,8 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
     { static int once; if (!once) { const char *e = getenv("K3_I2CQ_GRP"); k3_i2cq_grp = e ? atoi(e) : 0; once = 1; } }
     i2cq_ctx c = {g, op, &g->ops[op->prep.npad]};
     extern int k3_rowop_w;
-    par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, k3_i2cq_grp && P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
+    if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_range1, &c);
+    else par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, k3_i2cq_grp && P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
 }
 
 /* the quantize op `op` (index i) reads only the output of an fp16 NHWC im2col at i - 1: fuse */
@@ -1602,7 +1606,7 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     }
     case K_QUANTIZE_ROWS_S8:
         if (op->prep.kpad == I2CQ_MARK) break;          /* computed by the fused im2col (k3_f16_i2cq_run) */
-        { extern int k3_rowop_w; par(P(0), P(0) * P(1) * k3_rowop_w, hqrows_range, &c); }
+        { extern int k3_rowop_w; k3_lay_par(op, P(0), P(0) * P(1) * k3_rowop_w, hqrows_range, &c); }
         break;
     case K_LINEAR_DQ_S8: case K_LINEAR3_DQ_S8: case K_LINEAR_DQ_ADD_S8: dq_run(g, op); break;
     case K_MAXPOOL2D:
