@@ -174,6 +174,7 @@ void htp_prepare(htp_graph *G)
     }
     const size_t coff = off;
     off = (off + (size_t)g->cbytes + 4095) & ~(size_t)4095;
+    if (getenv("HTP_PAD_MB")) off += (size_t)atoi(getenv("HTP_PAD_MB")) << 20;    /* debug: large-arena effects */
     size_t *poff = calloc(g->n_ops, sizeof(size_t));
     for (int i = 0; i < g->n_ops; i++) {
         size_t n = ((g_cpu_kinds >> g->ops[i].kind) & 1) || i >= oplimit ? 0 : htp_kern_size(G, i);

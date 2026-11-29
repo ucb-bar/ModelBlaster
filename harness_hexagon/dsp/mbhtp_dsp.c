@@ -133,6 +133,12 @@ int mbh_dma_2d(void *dst, const void *src, uint32_t row, uint32_t nrows, uint32_
 {
     if (!row || !nrows) return -1;
     if (nrows == 1) dst_stride = src_stride = row;   /* strides below the row size hang the UDMA (board, 2026-11-29) */
+    else if (src_stride < row || dst_stride < row) {   /* broadcast / overlapping rows: one descriptor per row */
+        int l = -1;
+        for (uint32_t r = 0; r < nrows; r++)
+            l = mbh_dma_2d((uint8_t *)dst + (size_t)r * dst_stride, (const uint8_t *)src + (size_t)r * src_stride, row, 1, row, row);
+        return l;
+    }
     if (!g_tail) {
         memset(&g_dummy, 0, sizeof g_dummy);
         g_dummy.done = 1;

@@ -64,6 +64,12 @@ static int ew_code(k3_graph *g, k3_op *op, int *nin)
     case K_SILU_MUL: *nin = 2; return 11;
     case K_TANH: return 12;
     case K_CAST: return isf(g, op->in[0]) && isf(g, op->out[0]) ? 13 : -1;
+    case K_EWISE1:
+        switch (op->ip[0]) {
+        case 6: return 12; case 7: return 7; case 8: return 6; case 12: return 8; case 13: return 9; case 14: return 10;
+        case 30: return 13;
+        }
+        return -1;
     }
     return -1;
 }
@@ -149,7 +155,7 @@ static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
     if (ew_code(g, op, &nin) >= 0) {
         for (int j = 0; j < nin; j++) if (!isf(g, op->in[j])) return 0;
         if (!isf(g, op->out[0])) return 0;
-        return dense_cols(op->kind == K_CAST ? op->ip[0] : op->ip[0]) > 0;
+        return dense_cols(op->kind == K_EWISE1 ? op->ip[1] : op->ip[0]) > 0;
     }
     if (op->kind == K_EWISE2) {
         const int64_t *d = op->ip + 1, *sa = op->ip + 7, *sb = op->ip + 13;
@@ -178,10 +184,30 @@ static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
     }
     if (op->kind == K_MAXPOOL2D)
         return op->ip[14] == 1 && op->ip[0] == 1 && is16(g, op->in[0]) && is16(g, op->out[0]) && op->ip[1] % 64 == 0;
+    if (op->kind == K_CONV2D) {          /* N IC IH IW OC OH OW KH KW SH SW PH PW DH DW */
+        const int64_t *q = op->ip;
+        if (q[0] != 1 || q[7] != q[9] || q[8] != q[10] || q[11] || q[12] || q[13] != 1 || q[14] != 1) return 0;
+        if (!is16(g, op->in[0]) || !is16(g, op->out[0]) || q[5] * q[9] > q[2] || q[6] * q[10] > q[3]) return 0;
+        const size_t K = (size_t)q[1] * q[7] * q[8], M = (size_t)q[5] * q[6], OC = (size_t)q[4];
+        if (K > 4096 || M > 4096) return 0;
+        const size_t nl = (size_t)q[5] * q[1] * q[7];
+        *bytes = OC * K * 2 + 256 + OC * 4 + 256 + M * K * 2 + 256 + 4 + nl * 24 + 4096;
+        return 1;
+    }
+    if (op->kind == K_ROPE_HALF)
+        return op->ip[2] == 32 && is16(g, op->in[0]) && is16(g, op->in[1]) && is16(g, op->in[2]) && is16(g, op->out[0]) &&
+               op->ip[0] * op->ip[1] * 64 * 2 * 2 < (6 << 20);
     if (op->kind == K_SOFTMAX) return isf(g, op->in[0]) && isf(g, op->out[0]) && op->ip[1] <= 16384;
     if (op->kind == K_IM2COL && op->ip[13] == 0) {
         if (!is16(g, op->in[0]) || op->ip[8] > 2 || op->ip[10] > 64) return 0;
         return 1;
+    }
+    if (op->kind == K_STRIDED_COPY && op->ip[12] != 1) {   /* element-strided inner dim: a batched transpose? */
+        const int64_t *d = op->ip + 1, *st = op->ip + 7;
+        if (d[0] * d[1] * d[2] == 1 && st[4] == 1 && st[5] >= d[4] && k3_esz(g->t[op->in[0]].dtype) == 2 &&
+            op->ip[0] == 0 && (d[3] == 1 || st[3] >= 0))
+            return 1;
+        return 0;
     }
     if (op->kind == K_STRIDED_COPY || op->kind == K_CATN || op->kind == K_IM2COL) {
         if (op->kind == K_CATN && op->ip[0] > 8) return 0;
@@ -226,7 +252,7 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     if (is16(g, op->out[0])) t->flags |= MBH_F_OUT16;
     const int opc = ew_code(g, op, &nin);
     if (opc >= 0) {
-        const int64_t n = op->ip[0];
+        const int64_t n = op->kind == K_EWISE1 ? op->ip[1] : op->ip[0];
         const int C = dense_cols(n);
         t->kind = MBH_EW;
         t->ip[0] = opc; t->ip[1] = (int)(n / C); t->ip[2] = C; t->ip[3] = C; t->ip[4] = C; t->ip[6] = C; t->ip[7] = nin;
@@ -301,6 +327,49 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         oi->bytes = (double)htp_tbytes(G, op->in[0]) + htp_tbytes(G, op->out[0]);
         return;
     }
+    if (op->kind == K_CONV2D) {
+        const int64_t *q = op->ip;
+        const int IC = (int)q[1], IH = (int)q[2], IW = (int)q[3], OC = (int)q[4], OH = (int)q[5], OW = (int)q[6], KH = (int)q[7],
+                  KW = (int)q[8], SH = (int)q[9], SW = (int)q[10];
+        const int K = IC * KH * KW, M = OH * OW;
+        size_t o = 0;
+        _Float16 *W = (_Float16 *)dst;                       /* weight [OC][IC][KH][KW] = [OC][K] */
+        for (size_t i = 0; i < (size_t)OC * K; i++) W[i] = (_Float16)wget(op, 0, (int64_t)i);
+        o = ((size_t)OC * K * 2 + 255) & ~(size_t)255;
+        const size_t boff = o;
+        float *b = (float *)(dst + o);
+        if (op->wp[1]) for (int c = 0; c < OC; c++) b[c] = wget(op, 1, c);
+        o = (o + (size_t)OC * 4 + 255) & ~(size_t)255;
+        const size_t aoff = o;
+        o = (o + (size_t)M * K * 2 + 255) & ~(size_t)255;
+        const size_t loff = o;
+        uint32_t *L = (uint32_t *)(dst + o);
+        uint32_t n = 0;
+        const uint32_t xi = htp_off(G, op->in[0]), ai = doff + (uint32_t)aoff;
+        for (int oh = 0; oh < OH; oh++)
+            for (int ic = 0; ic < IC; ic++)
+                for (int kh = 0; kh < KH; kh++) {
+                    uint32_t *e = L + 1 + 6 * n++;
+                    e[0] = xi + (uint32_t)(((size_t)ic * IH + (size_t)oh * SH + kh) * IW) * 2;       /* x[ic][oh*SH+kh][0] */
+                    e[1] = ai + (uint32_t)(((size_t)oh * OW * K) + ((size_t)ic * KH + kh) * KW) * 2; /* A[oh*OW][(ic,kh,0)] */
+                    e[2] = (uint32_t)KW * 2; e[3] = (uint32_t)OW; e[4] = (uint32_t)SW * 2; e[5] = (uint32_t)K * 2;
+                }
+        L[0] = n;
+        t->kind = MBH_CONV;
+        t->ip[0] = OC; t->ip[1] = K; t->ip[2] = M; t->ip[3] = 0; t->ip[4] = (int)boff; t->ip[5] = (int)aoff;
+        t->ip[6] = (int)loff; t->ip[7] = op->wp[1] != NULL;
+        t->cs = doff;
+        oi->impl = "udma_im2col+hvx_gemm16";
+        oi->macs = (double)OC * K * M;
+        return;
+    }
+    if (op->kind == K_ROPE_HALF) {
+        t->kind = MBH_ROPE;
+        t->ip[0] = (int)op->ip[0]; t->ip[1] = (int)op->ip[1]; t->ip[2] = (int)op->ip[2];
+        oi->impl = "hvx_rope";
+        oi->bytes = (double)htp_tbytes(G, op->in[0]) * 2;
+        return;
+    }
     if (op->kind == K_SOFTMAX) {
         t->kind = MBH_SOFTMAX;
         t->ip[1] = (int)op->ip[0]; t->ip[2] = (int)op->ip[1]; t->ip[3] = (int)op->ip[1]; t->ip[6] = (int)op->ip[1]; t->ip[7] = 1;
@@ -313,6 +382,14 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         for (int i = 0; i < 13; i++) t->ip[i] = (int32_t)op->ip[i];
         oi->impl = "hvx_im2col";
         oi->bytes = (double)htp_tbytes(G, op->out[0]) * 1.2;
+        return;
+    }
+    if (op->kind == K_STRIDED_COPY && op->ip[12] != 1) {
+        const int64_t *d = op->ip + 1, *st = op->ip + 7;
+        t->kind = MBH_TRANS;
+        t->ip[0] = (int)d[3]; t->ip[1] = (int)d[4]; t->ip[2] = (int)d[5]; t->ip[3] = (int)st[3]; t->ip[4] = (int)st[5];
+        oi->impl = "hvx_transpose";
+        oi->bytes = (double)htp_tbytes(G, op->out[0]) * 2;
         return;
     }
     if (op->kind == K_STRIDED_COPY || op->kind == K_CATN || op->kind == K_IM2COL) {
