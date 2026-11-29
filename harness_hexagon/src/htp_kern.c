@@ -157,6 +157,9 @@ static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
         if (!(opc == 0 || opc == 1 || opc == 2 || opc == 4 || opc == 5)) return 0;
         if (d[0] * d[1] * d[2] * d[3] != 1 || sa[5] != 1 || sb[5] != 1) return 0;
         if (!isf(g, op->in[0]) || !isf(g, op->in[1]) || !isf(g, op->out[0])) return 0;
+        if (d[4] > 1 && sa[4] == 0 && !(sb[4] != 0 && (opc == 0 || opc == 2 || opc == 4 || opc == 5) && op->fp[0] == 1.0)) return 0;
+        if (d[4] > 1 && sa[4] < d[5] && sa[4] != 0) return 0;      /* overlapping rows */
+        if (d[4] > 1 && sb[4] < d[5] && sb[4] != 0) return 0;
         return d[5] <= 65536;
     }
     if (op->kind == K_LAYER_NORM || op->kind == K_RMS_NORM) {
@@ -242,7 +245,13 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         t->ip[0] = code; t->ip[1] = (int)d[4]; t->ip[2] = (int)d[5]; t->ip[3] = (int)sa[4]; t->ip[4] = (int)sb[4];
         t->ip[6] = (int)d[5]; t->ip[7] = 2;
         t->fp[0] = alpha;
-        if (d[4] == 1) { t->ip[3] = (int)d[5]; t->ip[4] = sb[4] ? (int)d[5] : 0; }
+        if (d[4] == 1) { t->ip[3] = (int)d[5]; t->ip[4] = (int)d[5]; }
+        if (d[4] > 1 && sa[4] == 0) {          /* a broadcast row: swap operands (commutative opcodes only) */
+            uint32_t tmp = t->in0; t->in0 = t->in1; t->in1 = tmp;
+            const uint32_t fa = t->flags & MBH_F_IN16, fb = t->flags & (1u << 11);
+            t->flags = (t->flags & ~(MBH_F_IN16 | (1u << 11))) | (fa ? (1u << 11) : 0) | (fb ? MBH_F_IN16 : 0);
+            t->ip[3] = (int)sb[4]; t->ip[4] = 0;
+        }
         oi->impl = "hvx_ew2";
         oi->bytes = (double)d[4] * d[5] * 6;
         return;

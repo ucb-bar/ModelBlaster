@@ -158,6 +158,14 @@ static void q_task(void *vc, int w, int nw)
     }
 }
 
+/* quantize rows already staged in VTCM (fused into the int8 linear: no DDR round trip of the int8 rows) */
+void mbh_quant_rows(const uint8_t *x, int xs, const float *ci, int8_t *q, int qs, float *rs, int K, int rows, int in16)
+{
+    q_ctx c = {x, ci, q, rs, K, (K + 63) & ~63, xs, qs, rows, in16};
+    atomic_store(&c.next, 0);
+    mbh_parallel(q_task, &c, mbh_nworkers());
+}
+
 int mbh_quant(const mbh_op *op, uint8_t *base)
 {
     const int M = op->M, K = op->K, in16 = (op->flags & MBH_F_IN16) != 0, esz = in16 ? 2 : 4;

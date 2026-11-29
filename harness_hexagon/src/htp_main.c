@@ -126,6 +126,7 @@ static void run_check(htp_graph *G)
     for (int i = 0; i < g->n_ops; i++) {
         k3_op *op = &g->ops[i];
         if (!G->oi[i].npu) { htp_enqueue_ops(G, i, i + 1); htp_finish(); continue; }
+        if (G->oi[i].npu == 2) { k3_ref_run(g, op); continue; }     /* fused quantize: reference values for the walk */
         void *snap[K3_NIN + K3_NOUT], *dsp[K3_NOUT];
         int ids[K3_NIN + K3_NOUT], n = 0;
         for (int j = 0; j < op->nin + op->nout; j++) {
@@ -260,11 +261,13 @@ static int cmd_run(int argc, char **argv)
     double *wall = calloc(iters, sizeof(double));
     const int pw = pwr_enabled();
     if (pw) { pwr_idle(); pwr_start(); }
+    const double period = atof(argval(argc, argv, "--period-ms", "0"));   /* > 0: one job per period (idle gaps) */
     for (int i = 0; i < iters; i++) {
         set_inputs(G, in);
         double t0 = htp_now_ms();
         run_graph(G);
         wall[i] = htp_now_ms() - t0;
+        if (period > 0) { double r = period - (htp_now_ms() - t0); if (r > 0) usleep((useconds_t)(r * 1000)); }
     }
     if (pw) {
         const double w = pwr_stop(), med = median(wall, iters);
@@ -280,6 +283,7 @@ static int cmd_run(int argc, char **argv)
     }
     double mn = wall[0], mx = wall[0];
     for (int i = 0; i < iters; i++) { mn = wall[i] < mn ? wall[i] : mn; mx = wall[i] > mx ? wall[i] : mx; }
+    if (atof(argval(argc, argv, "--period-ms", "0")) > 0) printf("RESULT_PERIODIC period_ms=%s\n", argval(argc, argv, "--period-ms", "0"));
     printf("RESULT wall_ms_median=%.3f p99=%.3f min=%.3f max=%.3f iters=%d cpu_ops=%d\n", median(wall, iters),
            pct(wall, iters, 0.99), mn, mx, iters, G->nfallback);
     const char *outp = argval(argc, argv, "--out", NULL);
@@ -374,6 +378,8 @@ static int cmd_ddpm(int argc, char **argv)
     int nts = 0, nta = 0;
     const int pon = htp_prof;
     htp_prof = 0;
+    const int pw = pwr_enabled();
+    if (pw) { pwr_idle(); pwr_start(); }
     for (int w = -1; w < nw; w++) {                    /* w = -1: warm-up on window 0 */
         const float *r = (const float *)(win + (size_t)(w < 0 ? 0 : w) * rec);
         for (int it = 0; it < (w < 0 ? 3 : iters); it++) {
@@ -404,6 +410,7 @@ static int cmd_ddpm(int argc, char **argv)
     }
     if (pon) print_prof(G, steps);
     htp_prof = 0;
+    if (pw) { double wv = pwr_stop(); printf("RESULT_POWER idle_W=%.2f run_W=%.2f above_idle_W=%.2f energy_mJ_above_idle_per_action=%.2f\n", g_idle_w, wv, wv - g_idle_w, (wv - g_idle_w) * median(ta, nta)); }
     printf("RESULT ddpm windows=%d steps=%d iters=%d step_ms=%.3f step_p99=%.3f action_ms=%.3f action_p99=%.3f cpu_ops=%d\n", nw,
            steps, iters, median(ts, nts), pct(ts, nts, 0.99), median(ta, nta), pct(ta, nta, 0.99), G->nfallback);
     const char *outp = argval(argc, argv, "--out", NULL);
@@ -443,6 +450,8 @@ static int cmd_chunk(int argc, char **argv)
     int nt = 0, nts = 0;
     const int pon = htp_prof;
     const float dt = -1.0f / steps;
+    const int pw = pwr_enabled();
+    if (pw) { pwr_idle(); pwr_start(); }
     for (int o = 0; o < nobs; o++) {
         const uint8_t *r = obs + (size_t)o * rec;
         for (int it = -warm; it < iters; it++) {
@@ -475,6 +484,7 @@ static int cmd_chunk(int argc, char **argv)
         }
         memcpy(acts + (size_t)o * nx, x, noise);
     }
+    if (pw) { double wv = pwr_stop(); printf("RESULT_POWER idle_W=%.2f run_W=%.2f above_idle_W=%.2f energy_mJ_above_idle_per_chunk=%.2f\n", g_idle_w, wv, wv - g_idle_w, (wv - g_idle_w) * median(tc, nt)); }
     printf("RESULT chunk nobs=%d iters=%d vision_ms=%.3f prefix_ms=%.3f step_ms=%.3f chunk_ms=%.3f chunk_p99=%.3f cpu_ops=%d\n",
            nobs, iters, median(tv, nt), median(tp, nt), median(ts, nts), median(tc, nt), pct(tc, nt, 0.99),
            V->nfallback + Pg->nfallback + S->nfallback);
@@ -695,6 +705,13 @@ static int cmd_probe(int argc, char **argv)
         printf("PROBE 12 rc=%d cycles each (1.4976 GHz): VTCM byte load %.1f, HVX store->scalar load %.1f, heap load %.1f, double dq %.1f, VTCM byte store %.1f\n",
                e, s12[1] * 78.0 / 1024, s12[2] * 78.0 / 256, s12[3] * 78.0 / 1024, s12[4] * 78.0 / 256, s12[5] * 78.0 / 1024);
     }
+    {
+        int64_t s13[6];
+        uint8_t junk[128];
+        e = htp_probe(13, a, 4, junk, 128, s13, 6);
+        printf("PROBE 13 rc=%d cycles per instruction (1 thread, 8 chains, 1.4976 GHz): vmpyacc sf_hf %.2f, vmpy sf %.2f, vadd sf %.2f, vadd w %.2f, vrmpy %.2f\n",
+               e, s13[1] * 78.0 / 32768, s13[2] * 78.0 / 32768, s13[3] * 78.0 / 32768, s13[4] * 78.0 / 32768, s13[5] * 78.0 / 32768);
+    }
     /* 7: DMA round trip */
     for (int i = 0; i < N; i++) ai[i] = (int32_t)rnd();
     memset(o, 0, 4 * N);
@@ -729,7 +746,7 @@ int main(int argc, char **argv)
     }
     htp_prof = argflag(argc, argv, "--prof") || (getenv("HTP_PROF") && atoi(getenv("HTP_PROF")));
     htp_verbose = getenv("HTP_VERBOSE") && atoi(getenv("HTP_VERBOSE"));
-    htp_init(atoi(argval(argc, argv, "--power", "1")));
+    htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0));
     if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);
     if (!strcmp(argv[1], "lintest")) return cmd_lintest(argc, argv);
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);

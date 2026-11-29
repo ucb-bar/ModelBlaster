@@ -155,6 +155,46 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         stt[0] = acc + (int)fy;
         return 0;
     }
+    case 13: {                   /* HVX op throughput, one thread, 8 independent chains x iters: st[1] vmpyacc sf_hf,
+                                    st[2] vmpy sf, st[3] vadd sf, st[4] vadd w, st[5] vrmpy (int8) -- qtimer ticks */
+        if (ns < 6) return AEE_EBADPARM;
+        const int it = 4096;
+        HVX_Vector x = Q6_V_vsplat_R(0x3c003c00), y = Q6_V_vsplat_R(0x3c013c01);
+        HVX_VectorPair a[8];
+        HVX_Vector v[8];
+        for (int i = 0; i < 8; i++) { a[i] = Q6_W_vcombine_VV(x, y); v[i] = Q6_V_vsplat_R(0x3f800000 + i); }
+        uint64_t t0 = mbh_qt();
+        for (int k = 0; k < it; k++) {
+            for (int i = 0; i < 8; i++) a[i] = Q6_Wsf_vmpyacc_WsfVhfVhf(a[i], x, y);
+            __asm__ volatile("" : "+v"(x));
+        }
+        uint64_t t1 = mbh_qt();
+        for (int k = 0; k < it; k++) {
+            for (int i = 0; i < 8; i++) v[i] = Q6_Vsf_vmpy_VsfVsf(v[i], y);
+            __asm__ volatile("" : "+v"(y));
+        }
+        uint64_t t2 = mbh_qt();
+        for (int k = 0; k < it; k++) {
+            for (int i = 0; i < 8; i++) v[i] = Q6_Vsf_vadd_VsfVsf(v[i], y);
+            __asm__ volatile("" : "+v"(y));
+        }
+        uint64_t t3 = mbh_qt();
+        for (int k = 0; k < it; k++) {
+            for (int i = 0; i < 8; i++) v[i] = Q6_Vw_vadd_VwVw(v[i], y);
+            __asm__ volatile("" : "+v"(y));
+        }
+        uint64_t t4 = mbh_qt();
+        for (int k = 0; k < it; k++) {
+            for (int i = 0; i < 8; i++) v[i] = Q6_Vw_vrmpyacc_VwVbVb(v[i], x, y);
+            __asm__ volatile("" : "+v"(y));
+        }
+        uint64_t t5 = mbh_qt();
+        HVX_Vector sum = Q6_V_lo_W(a[0]);
+        for (int i = 0; i < 8; i++) sum = Q6_V_vor_VV(sum, Q6_V_vor_VV(v[i], Q6_V_hi_W(a[i])));
+        *(HVX_UVector *)dst = sum;
+        stt[1] = (int64_t)(t1 - t0); stt[2] = (int64_t)(t2 - t1); stt[3] = (int64_t)(t3 - t2); stt[4] = (int64_t)(t4 - t3); stt[5] = (int64_t)(t5 - t4);
+        return 0;
+    }
     case 9: {                    /* linear debug counters (read and reset) */
         extern uint64_t g_lstat[8];
         if (m < 64) return AEE_EBADPARM;
