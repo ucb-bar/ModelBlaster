@@ -297,12 +297,17 @@ static int cmd_run(int argc, char **argv)
         set_inputs(G, in);
         run_graph(G);
         htp_probe(9, ls, 0, ls, 192, st1, 1);
+        uint64_t fs[8];
+        htp_probe(17, fs, 0, fs, 64, st1, 1);
         if (getenv("HTP_LSTAT_OP")) {          /* one op alone (its inputs from the run above) */
             const int o = atoi(getenv("HTP_LSTAT_OP"));
             htp_enqueue_ops(G, o, o + 1);
             htp_finish();
         } else run_graph(G);
         htp_probe(9, ls, 0, ls, 192, st1, 1);
+        htp_probe(17, fs, 0, fs, 64, st1, 1);
+        printf("LSTAT5 f16 us: stage+pack %.1f hmx %.1f epi_join %.1f wwait %.1f calls %llu phase %.1f x5 %.1f x6 %.1f\n", fs[0] / 19.2,
+               fs[1] / 19.2, fs[2] / 19.2, fs[3] / 19.2, (unsigned long long)fs[4], fs[5] / 19.2, fs[6] / 19.2, fs[7] / 19.2);
         printf("LSTAT4 quant_div_us(thread sum) %.1f | sdpa stage+pack %.1f hmx12+max %.1f softmax %.1f pass3+out %.1f\n", ls[13] / 19.2,
                ls[16] / 19.2, ls[17] / 19.2, ls[18] / 19.2, ls[19] / 19.2);
         if (ls[15]) printf("LSTAT3 rows %llu again_1thr_us %.1f again_all_us %.1f\n", (unsigned long long)ls[15], ls[13] / 19.2, ls[14] / 19.2);
@@ -621,6 +626,18 @@ static int cmd_vprobe(void)
 static inline int tix(int r, int c) { return (r / 2) * 64 + c * 2 + (r & 1); }
 static uint16_t f2h(float f) { _Float16 h = (_Float16)f; uint16_t u; memcpy(&u, &h, 2); return u; }
 static float h2f(uint16_t u) { _Float16 h; memcpy(&h, &u, 2); return (float)h; }
+static int cmd_fprobe(void)            /* HVX fp op throughput (probe 18) */
+{
+    uint8_t d[256];
+    int64_t st[11];
+    htp_probe(18, d, 0, d, 256, st, 11);
+    const double ops = 8.0 * 4096, f = 1497.6 / 19.2;          /* core cycles per qtimer tick at the burst clock */
+    const char *nm[6] = {"vmpy_sf", "vmpy_qf32", "vadd_qf32", "vmpy_hf", "vmpy_qf16", "vadd_hf"};
+    for (int i = 0; i < 6; i++) printf("FPROBE %s cycles_per_op %.2f\n", nm[i], st[1 + i] * f / ops);
+    const char *nm2[4] = {"hexp_neg(64 lanes)", "hsigmoid(64)", "vexp_fast(32, sf)", "hgelu(64)"};
+    for (int i = 0; i < 4; i++) printf("FPROBE %s cycles_per_vector %.1f\n", nm2[i], st[7 + i] * f / (8.0 * 512));
+    return 0;
+}
 static int cmd_hprobe(void)
 {
     srand(7);
@@ -921,7 +938,7 @@ static int cmd_probe(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2")))) {
+    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2") || !strcmp(argv[1], "fprobe")))) {
         fprintf(stderr, "usage: htp run|feed|ddpm|chunk PLAN WBLOB CBLOB ... | htp probe (see htp_main.c)\n");
         return 2;
     }
@@ -931,6 +948,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);
     if (!strcmp(argv[1], "vprobe")) return cmd_vprobe();
     if (!strcmp(argv[1], "hprobe")) return cmd_hprobe();
+    if (!strcmp(argv[1], "fprobe")) return cmd_fprobe();
     if (!strcmp(argv[1], "dprobe")) return cmd_dprobe();
     if (!strcmp(argv[1], "hprobe2")) return cmd_hprobe2();
     if (!strcmp(argv[1], "lintest")) return cmd_lintest(argc, argv);

@@ -56,7 +56,7 @@ static int lin16_ok(k3_graph *g, k3_op *op)
     if (!f16hmx() || op->kind != K_LINEAR || op->nin != 1 || op->nout != 1) return 0;
     if (dt(g, op->in[0]) != DT_F16 || dt(g, op->out[0]) != DT_F16 || !op->wp[0]) return 0;
     if (!((op->ip[K3_IP_WF16] >> 0) & 1) || (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1))) return 0;
-    if (P(1) > 4096 || P(0) < 1) return 0;
+    if (P(1) > 16384 || P(0) < 1) return 0;
     return 1;
 }
 static size_t lin16_size(k3_op *op)
@@ -99,6 +99,8 @@ static void lin16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             memcpy(&B[(size_t)ct * 128 + 2 * c + 1], &b, 2);
         }
     t->bank = doff + (uint32_t)o;
+    t->ip[18] = getenv("HTP_EPI_SF") ? 1 : 0;
+    t->ip[19] = getenv("HTP_EPI_SERIAL") ? 1 : 0;      /* fp32 instead of binary16 transcendental epilogues (debug) */
     G->oi[idx].impl = "hmx16_lin";
     G->oi[idx].macs = (double)M * N * K;
     G->oi[idx].bytes = (double)M * K * 2 + (double)N * K * 2 + (double)M * N * 2;
@@ -530,6 +532,9 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         t->kind = MBH_SDPA;
         t->ip[23] = getenv("HTP_SDPA_HMX") && atoi(getenv("HTP_SDPA_HMX")) ? 0 : 1;   /* opt-in HMX fp16 sdpa (bounded, 8.2e-4 vs 7.5e-4) */
         t->ip[22] = getenv("HTP_SDPA_NOKC") ? 1 : 0;      /* key centring off (debug) */
+        if (f16hmx()) {                                   /* fp16 HMX variant: pipelined sdpa, binary16 exp */
+            t->ip[23] = 0; t->ip[12] = getenv("HTP_SDPA_NOPIPE") ? 0 : 1; t->ip[13] = getenv("HTP_SDPA_SFEXP") ? 1 : 0;
+        }
         t->ip[0] = (int)op->ip[0]; t->ip[1] = (int)op->ip[1]; t->ip[2] = (int)op->ip[2];
         t->cs = doff;
         oi->impl = t->ip[23] ? "hvx_sdpa" : "hmx16_sdpa";
