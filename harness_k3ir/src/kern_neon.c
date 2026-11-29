@@ -98,6 +98,7 @@ typedef struct {
     int64_t N, Np, K, Kp, N0, N1, N2;
     int8_t *ap;              /* packed activations (this op's scratch) */
     int64_t apcap;
+    float *wsf;              /* w_scale fp32, Np (--epi-f32) */
     float *rs32;             /* row scales widened (binary16 row_scale tensors) */
     int64_t rscap;
     int ci_ones;             /* fused quantize: column scales are a const tensor of ones */
@@ -132,6 +133,8 @@ static int gemm_prepare(k3_graph *g, k3_op *op)
     G->wsd = amalloc((size_t)G->Np * 8);
     G->bias = amalloc((size_t)G->Np * 4);
     G->has_bias = b != NULL;
+    G->wsf = amalloc((size_t)G->Np * 4);
+    for (int64_t n = 0; n < G->Np; n++) G->wsf[n] = n < G->N ? ws[n] : 0.0f;
     for (int64_t n = 0; n < G->Np; n++) {
         G->wsd[n] = n < G->N ? (double)ws[n] : 0.0;
         G->bias[n] = n < G->N && b ? b[n] : 0.0f;
@@ -538,7 +541,14 @@ static void fqpack_range(void *vc, int64_t p0, int64_t p1, int wid)
                 } else {
                     for (int64_t ic = 0; ic < IC; ic++)
                         for (int64_t kh = 0; kh < KH; kh++) {
-                            const int64_t ih = oh * SH - PH + kh * DH;
+                            const int64_t ih = oh * SH - PH + kh * DH, iw0 = ow * SW - PW;
+                            if (DW == 1 && ih >= 0 && ih < IH && iw0 >= 0 && iw0 + KW <= IW) {   /* one span per (ic, kh) */
+                                const uint8_t *q = x + ((ic * IH + ih) * IW + iw0) * xs;
+                                if (xs == 2) for (int64_t kw = 0; kw < KW; kw++) ((uint16_t *)d)[kw] = ((const uint16_t *)q)[kw];
+                                else memcpy(d, q, KW * xs);
+                                d += KW * xs;
+                                continue;
+                            }
                             for (int64_t kw = 0; kw < KW; kw++, d += xs) {
                                 const int64_t iw = ow * SW - PW + kw * DW;
                                 if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) memcpy(d, x + ((ic * IH + ih) * IW + iw) * xs, xs);
@@ -576,6 +586,7 @@ static inline void seg_store(gemm_run_t *c, int64_t m, int64_t n, float32x4_t y,
     }
 }
 
+extern int k3_neon_epi32;
 static void epilogue(gemm_run_t *c, const int32_t *t, int64_t m0, int64_t n0)
 {
     const gemm_t *G = c->G;
@@ -583,13 +594,19 @@ static void epilogue(gemm_run_t *c, const int32_t *t, int64_t m0, int64_t n0)
     for (int64_t r = 0; r < mr; r++) {
         const int64_t m = m0 + r;
         const double rsd = (double)c->rs[m];
+        const float rsf = c->rs[m];
         for (int64_t j = 0; j < nr; j += 4) {
             const int64_t n = n0 + j;
             const int32x4_t acc = vld1q_s32(t + r * NR + j);
-            const float64x2_t s0 = vmulq_n_f64(vld1q_f64(G->wsd + n), rsd), s1 = vmulq_n_f64(vld1q_f64(G->wsd + n + 2), rsd);
-            const float64x2_t p0 = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(acc))), s0);
-            const float64x2_t p1 = vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(acc)), s1);
-            float32x4_t y = vcvt_high_f32_f64(vcvt_f32_f64(p0), p1);
+            float32x4_t y;
+            if (k3_neon_epi32)                    /* opt-in numerics: fp32 dequantisation (one product rounding apart) */
+                y = vmulq_f32(vcvtq_f32_s32(acc), vmulq_n_f32(vld1q_f32(G->wsf + n), rsf));
+            else {
+                const float64x2_t s0 = vmulq_n_f64(vld1q_f64(G->wsd + n), rsd), s1 = vmulq_n_f64(vld1q_f64(G->wsd + n + 2), rsd);
+                const float64x2_t p0 = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(acc))), s0);
+                const float64x2_t p1 = vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(acc)), s1);
+                y = vcvt_high_f32_f64(vcvt_f32_f64(p0), p1);
+            }
             if (G->has_bias) y = vaddq_f32(y, vld1q_f32(G->bias + n));
             const int nv = nr - j < 4 ? (int)(nr - j) : 4;
             if (c->add) {
@@ -606,6 +623,7 @@ static void epilogue(gemm_run_t *c, const int32_t *t, int64_t m0, int64_t n0)
     }
 }
 
+int k3_neon_epi32 = 0;              /* --epi-f32 1: fp32 epilogue (numerics change, not --check exact) */
 int k3_neon_kc = 2048;               /* --neon-kc: K chunk (bytes of a row) when Kp > 2 * kc; 0 off */
 static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
