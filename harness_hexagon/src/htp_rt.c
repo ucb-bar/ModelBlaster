@@ -1,0 +1,289 @@
+/* htp runtime: FastRPC session, rpcmem arenas, plan loader, dspqueue dispatch, CPU fallback. See htp.h. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "htp.h"
+#include "remote.h"
+#include "rpcmem.h"
+#include "dspqueue.h"
+#include "mbhtp.h"
+
+int htp_prof, htp_verbose, htp_power_mode;
+static remote_handle64 H;
+static dspqueue_t Q;
+static int g_nslot;
+static int g_inflight;                  /* messages without a response */
+static uint32_t g_seq;
+static htp_graph *g_last;               /* graph of the in-flight messages */
+
+const char *k3_kind_names[K_NKINDS] = {
+    "view", "strided_copy", "catn", "ewise1", "ewise2", "mul_scalar", "add", "softmax", "layer_norm",
+    "rms_norm", "rope_half", "silu_mul", "gelu_exact", "linear", "bmm_strided", "conv2d", "index_select",
+    "quantize_rows_s8", "linear_dq_s8", "linear3_dq_s8", "linear_dq_add_s8", "gelu", "ewise_scalar",
+    "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
+    "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
+    "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce"};
+
+double htp_now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
+}
+
+#define DIE(...) do { fprintf(stderr, "htp: " __VA_ARGS__); fprintf(stderr, "\n"); exit(4); } while (0)
+
+int htp_init(int power_mode)
+{
+    htp_power_mode = power_mode;
+    struct remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
+    remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um);
+    rpcmem_init();
+    char uri[256];
+    snprintf(uri, sizeof uri, "%s&_dom=cdsp", mbhtp_URI);
+    double t0 = htp_now_ms();
+    int e = mbhtp_open(uri, &H);
+    if (e) DIE("mbhtp_open failed 0x%x", e);
+    int64 info[5] = {0};
+    const int nw = getenv("HTP_WORKERS") ? atoi(getenv("HTP_WORKERS")) : 4;
+    e = mbhtp_init(H, power_mode, nw, info, 5);
+    if (e) DIE("mbhtp_init failed 0x%x", e);
+    e = dspqueue_create(CDSP_DOMAIN_ID, 0, 16384, 16384, NULL, NULL, NULL, &Q);
+    uint64_t qid = 0;
+    if (!e) e = dspqueue_export(Q, &qid);
+    if (!e) e = mbhtp_dq_start(H, qid);
+    if (e) DIE("dspqueue setup failed 0x%x", e);
+    printf("HTP_DEVICE v75 power_mode=%d core_clk_MHz=%.1f dcvs=%lld vote_fail=0x%llx vtcm=%lld hvx_threads=%lld open_ms=%.1f\n",
+           power_mode, info[0] / 1e6, (long long)info[1], (long long)info[2], (long long)info[3], (long long)info[4],
+           htp_now_ms() - t0);
+    return 0;
+}
+
+void htp_shutdown(void)
+{
+    htp_finish();
+    if (Q) { mbhtp_dq_stop(H); dspqueue_close(Q); Q = NULL; }
+    if (H) { mbhtp_close(H); H = 0; }
+}
+
+int htp_probe(int which, const void *src, int n, void *dst, int m, int64_t *st, int ns)
+{
+    return mbhtp_test(H, which, src, n, dst, m, (int64 *)st, ns);
+}
+
+size_t htp_tbytes(htp_graph *G, int id) { return (size_t)G->g.t[id].nelem * k3_esz(G->g.t[id].dtype); }
+uint32_t htp_off(htp_graph *G, int tid) { return (uint32_t)((uint8_t *)G->g.t[tid].data - G->arena); }
+
+static void *read_file(const char *path, int64_t *size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) DIE("cannot open %s: %s", path, strerror(errno));
+    fseek(f, 0, SEEK_END);
+    int64_t n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *p = aligned_alloc(64, (size_t)((n + 63) & ~63ll) + 64);
+    if (n && fread(p, 1, (size_t)n, f) != (size_t)n) DIE("short read %s", path);
+    fclose(f);
+    if (size) *size = n;
+    return p;
+}
+
+htp_graph *htp_load(const char *plan, const char *wb, const char *cb, const char *tag)
+{
+    htp_graph *G = calloc(1, sizeof *G);
+    k3_graph *g = &G->g;
+    snprintf(G->tag, sizeof G->tag, "%s", tag);
+    int64_t nbytes;
+    int64_t *w = read_file(plan, &nbytes);
+    if (w[0] != 0x4D424B3349520001ll) DIE("%s is not a plan", plan);
+    g->n_tensors = (int)w[1];
+    g->n_ops = (int)w[2];
+    g->n_in = (int)w[3];
+    g->n_out = (int)w[4];
+    int64_t wbytes = w[5], cbytes = w[6];
+    int64_t *p = w + 7;
+    G->wh = read_file(wb, &g->wbytes);
+    g->cblob = read_file(cb, &g->cbytes);
+    if (g->wbytes != wbytes || g->cbytes != cbytes) DIE("blob sizes do not match the plan");
+    g->wblob = G->wh;
+    g->t = calloc(g->n_tensors, sizeof(k3_tensor));
+    for (int i = 0; i < g->n_tensors; i++, p += 5) {
+        k3_tensor *t = &g->t[i];
+        t->dtype = (int)p[0];
+        t->kind = (int)p[1];
+        t->nelem = p[2];
+        t->a = p[3];
+        t->b = p[4];
+    }
+    g->inputs = malloc(sizeof(int) * g->n_in);
+    g->outputs = malloc(sizeof(int) * g->n_out);
+    for (int i = 0; i < g->n_in; i++) g->inputs[i] = (int)*p++;
+    for (int i = 0; i < g->n_out; i++) g->outputs[i] = (int)*p++;
+    g->ops = calloc(g->n_ops, sizeof(k3_op));
+    for (int i = 0; i < g->n_ops; i++, p += K3_OPW) {
+        k3_op *op = &g->ops[i];
+        const int64_t *q = p;
+        op->kind = (int)q[0];
+        op->nin = (int)q[1];
+        op->nout = (int)q[2];
+        q += 3;
+        for (int j = 0; j < K3_NIN; j++) op->in[j] = (int)q[j];
+        q += K3_NIN;
+        for (int j = 0; j < K3_NOUT; j++) op->out[j] = (int)q[j];
+        q += K3_NOUT;
+        for (int j = 0; j < K3_NW; j++) {
+            op->w[j] = q[j];
+            op->wp[j] = q[j] >= 0 ? g->wblob + q[j] : NULL;
+        }
+        q += K3_NW;
+        memcpy(op->ip, q, sizeof(op->ip));
+        q += K3_NIP;
+        memcpy(op->fp, q, sizeof(op->fp));
+        op->f16 = k3_op_is_f16(g, op);
+    }
+    free(w);
+    G->oi = calloc(g->n_ops, sizeof(htp_opinfo));
+    G->prof_ms = calloc(g->n_ops, sizeof(double));
+    return G;
+}
+
+static uint64_t g_cpu_kinds;            /* HTP_CPU_KINDS=hex: kinds forced onto the CPU reference */
+
+void htp_prepare(htp_graph *G)
+{
+    k3_graph *g = &G->g;
+    if (getenv("HTP_CPU_KINDS")) g_cpu_kinds = strtoull(getenv("HTP_CPU_KINDS"), NULL, 16);
+    const int oplimit = getenv("HTP_OPS") ? atoi(getenv("HTP_OPS")) : 1 << 30;    /* debug: NPU only for ops < N */
+    double t0 = htp_now_ms();
+    /* layout: op table | timestamps | tensors | consts | packed op data */
+    size_t off = 0;
+    G->tab_off = 0;
+    off = (sizeof(mbh_op) * (size_t)g->n_ops + 4095) & ~(size_t)4095;
+    G->ts_off = (uint32_t)off;
+    off += ((size_t)16 * g->n_ops + 4095) & ~(size_t)4095;
+    size_t *toff = calloc(g->n_tensors, sizeof(size_t));
+    for (int i = 0; i < g->n_tensors; i++) {
+        k3_tensor *t = &g->t[i];
+        if (t->kind != TK_BUF) continue;
+        toff[i] = off;
+        off = (off + (size_t)t->nelem * k3_esz(t->dtype) + 255) & ~(size_t)127;
+    }
+    const size_t coff = off;
+    off = (off + (size_t)g->cbytes + 4095) & ~(size_t)4095;
+    size_t *poff = calloc(g->n_ops, sizeof(size_t));
+    for (int i = 0; i < g->n_ops; i++) {
+        size_t n = ((g_cpu_kinds >> g->ops[i].kind) & 1) || i >= oplimit ? 0 : htp_kern_size(G, i);
+        poff[i] = n ? off : 0;
+        off = (off + n + 4095) & ~(size_t)4095;
+    }
+    G->asize = (off + 65535) & ~(size_t)65535;
+    G->arena = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)G->asize);
+    if (!G->arena) DIE("rpcmem_alloc(%zu) failed", G->asize);
+    G->afd = rpcmem_to_fd(G->arena);
+    memset(G->arena, 0, G->asize);
+    for (int i = 0; i < g->n_tensors; i++) {
+        k3_tensor *t = &g->t[i];
+        if (t->kind == TK_BUF) t->data = G->arena + toff[i];
+        else if (t->kind == TK_CONST) t->data = G->arena + coff + t->a;
+    }
+    for (int i = 0; i < g->n_tensors; i++) {
+        k3_tensor *t = &g->t[i];
+        if (t->kind == TK_ALIAS) t->data = (uint8_t *)g->t[t->a].data + t->b * k3_esz(g->t[t->a].dtype);
+    }
+    memcpy(G->arena + coff, g->cblob, (size_t)g->cbytes);
+    free(g->cblob);
+    g->cblob = G->arena + coff;
+    G->tab = (mbh_op *)(G->arena + G->tab_off);
+    G->ts = (uint64_t *)(G->arena + G->ts_off);
+    int nnpu = 0, ncpu = 0;
+    char miss[2048] = "";
+    for (int i = 0; i < g->n_ops; i++) {
+        int r = poff[i] ? htp_kern_prepare(G, i, G->arena + poff[i], (uint32_t)poff[i]) : 0;
+        if (!r) memset(&G->tab[i], 0, sizeof(mbh_op));
+        G->oi[i].npu = r;
+        if (r) nnpu++;
+        else {
+            ncpu++;
+            const char *kn = k3_kind_names[g->ops[i].kind];
+            if (!strstr(miss, kn) && strlen(miss) < 1900) { strcat(miss, kn); strcat(miss, ","); }
+        }
+    }
+    free(toff);
+    free(poff);
+    G->slot = g_nslot++;
+    int e = fastrpc_mmap(CDSP_DOMAIN_ID, G->afd, G->arena, 0, G->asize, FASTRPC_MAP_FD);
+    if (e) DIE("fastrpc_mmap failed 0x%x (size %zu)", e, G->asize);
+    int64 va = 0;
+    e = mbhtp_map(H, G->slot, G->afd, (unsigned)G->asize, &va, 1);
+    if (e) DIE("mbhtp_map failed 0x%x", e);
+    G->nfallback = ncpu;
+    printf("HTP_PREPARE %s ops=%d npu=%d cpu=%d%s%s arena_MB=%.1f prep_ms=%.0f\n", G->tag, g->n_ops, nnpu, ncpu,
+           ncpu ? " cpu_kinds=" : "", miss, G->asize / 1048576.0, htp_now_ms() - t0);
+}
+
+void htp_set_input(htp_graph *G, int i, const void *src)
+{
+    int id = G->g.inputs[i];
+    memcpy(G->g.t[id].data, src, htp_tbytes(G, id));
+}
+void htp_get_output(htp_graph *G, int i, void *dst)
+{
+    int id = G->g.outputs[i];
+    memcpy(dst, G->g.t[id].data, htp_tbytes(G, id));
+}
+
+static void wait_one(void)
+{
+    mbh_rsp r;
+    uint32_t flags, len, nb;
+    struct dspqueue_buffer b[1];
+    int e;
+    do e = dspqueue_read_noblock(Q, &flags, 1, &nb, b, sizeof r, &len, (uint8_t *)&r);
+    while (e == AEE_EWOULDBLOCK);
+    if (e) DIE("dspqueue_read failed 0x%x", e);
+    if (r.status) DIE("DSP range failed status %d (seq %u)", (int)r.status, r.seq);
+    if (g_last) g_last->hard += r.hard;
+    g_inflight--;
+}
+
+void htp_finish(void)
+{
+    while (g_inflight > 0) wait_one();
+}
+
+static void send_range(htp_graph *G, int i0, int i1)
+{
+    mbh_msg m = {1, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, 0};
+    if (g_last != G) htp_finish();
+    g_last = G;
+    int e = dspqueue_write(Q, 0, 0, NULL, sizeof m, (const uint8_t *)&m, 1000000);
+    if (e) DIE("dspqueue_write failed 0x%x", e);
+    g_inflight++;
+}
+
+void htp_enqueue_ops(htp_graph *G, int i0, int i1)
+{
+    k3_graph *g = &G->g;
+    for (int i = i0; i < i1;) {
+        if (G->oi[i].npu) {
+            int j = i;
+            while (j < i1 && G->oi[j].npu) j++;
+            send_range(G, i, j);
+            if (htp_prof) {
+                htp_finish();
+                for (int k = i; k < j; k++) G->prof_ms[k] += (double)(G->ts[2 * k + 1] - G->ts[2 * k]) / 19200.0;
+            }
+            i = j;
+        } else {
+            htp_finish();
+            double t0 = htp_prof ? htp_now_ms() : 0;
+            if (g->ops[i].kind != K_VIEW) k3_ref_run(g, &g->ops[i]);
+            if (htp_prof) G->prof_ms[i] += htp_now_ms() - t0;
+            i++;
+        }
+    }
+}
