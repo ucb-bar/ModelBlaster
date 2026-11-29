@@ -13,12 +13,15 @@
 #include "mbhtp.h"
 
 int htp_prof, htp_verbose, htp_power_mode;
+double htp_last_range_us;              /* DSP time of the last completed range (qtimer) */
+uint64_t htp_last_stamps[5];           /* last range: host send, -, DSP start, DSP end, host receive (19.2 MHz counter) */
 static remote_handle64 H;
 static dspqueue_t Q;
 static int g_nslot;
 static int g_inflight;                  /* messages without a response */
 static uint32_t g_seq;
 static htp_graph *g_last;               /* graph of the in-flight messages */
+static volatile uint8_t *g_mbx;         /* opt-in shared-memory mailbox (HTP_MBOX, fp16 HMX variant), NULL: dspqueue only */
 
 const char *k3_kind_names[K_NKINDS] = {
     "view", "strided_copy", "catn", "ewise1", "ewise2", "mul_scalar", "add", "softmax", "layer_norm",
@@ -57,6 +60,26 @@ int htp_init(int power_mode)
     if (!e) e = dspqueue_export(Q, &qid);
     if (!e) e = mbhtp_dq_start(H, qid);
     if (e) DIE("dspqueue setup failed 0x%x", e);
+    if (getenv("HTP_WPF_CHUNK") || getenv("HTP_WPF_CAP")) {      /* prefetch descriptor chunk / bytes in flight */
+        uint32_t c[2] = {getenv("HTP_WPF_CHUNK") ? (uint32_t)atoi(getenv("HTP_WPF_CHUNK")) : 0,
+                         getenv("HTP_WPF_CAP") ? (uint32_t)atoi(getenv("HTP_WPF_CAP")) : 0};
+        int64_t s1[1];
+        mbhtp_test(H, 21, (const unsigned char *)c, 8, (unsigned char *)c, 8, (int64 *)s1, 1);
+    }
+    if (power_mode & 0x2000) {           /* mailbox: one rpcmem page in slot MBH_MB_SLOT (opt-in) */
+        void *mb = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 65536);
+        int64 va = 0;
+        if (mb) {
+            memset(mb, 0, 65536);
+            const int fd = rpcmem_to_fd(mb);
+            if (!fastrpc_mmap(CDSP_DOMAIN_ID, fd, mb, 0, 65536, FASTRPC_MAP_FD) && !mbhtp_map(H, MBH_MB_SLOT, fd, 65536, &va, 1)) {
+                int on = 1;
+                int64_t s1[1];
+                if (!mbhtp_test(H, 24, (const unsigned char *)&on, 4, (unsigned char *)&on, 4, (int64 *)s1, 1)) g_mbx = mb;
+            }
+        }
+        if (!g_mbx) fprintf(stderr, "htp: mailbox setup failed, dspqueue only\n");
+    }
     printf("HTP_DEVICE v75 power_mode=%d core_clk_MHz=%.1f dcvs=%lld vote_fail=0x%llx vtcm=%lld hvx_threads=%lld open_ms=%.1f\n",
            power_mode, info[0] / 1e6, (long long)info[1], (long long)info[2], (long long)info[3], (long long)info[4],
            htp_now_ms() - t0);
@@ -373,6 +396,15 @@ void htp_prepare(htp_graph *G)
             }
             t->flags = MBH_F_IN16 | MBH_F_OUT16;
             G->oi[c].impl = mask >= 0 ? "hmx16_attn+mask" : "hmx16_attn";
+            /* tiny shapes (D = 32, heads adjacent, Sq, Sk <= 32): HVX fp32 kernel following the reference's rounding
+             * points (dsp/mbhtp_attn_tiny.c); HTP_ATT_TINY=0 keeps the HMX kernel */
+            if (!(getenv("HTP_ATT_TINY") && !atoi(getenv("HTP_ATT_TINY"))) && D == 32 && !(H & 1) && Sq <= 32 && Sk <= 32 &&
+                t->ip[4] == 32 && t->ip[6] == 32 && t->ip[8] == 32 && t->ip[10] == 32 && (mask < 0 || mrows <= 32)) {
+                t->ip[12] = 3;
+                t->fp[3] = scale;
+                if (mask >= 0) { t->ip[19] = 1; t->ip[17] = (int)htp_off(G, mask); t->ip[18] = (int)mrows; }
+                G->oi[c].impl = mask >= 0 ? "hvx_attn_tiny+mask" : "hvx_attn_tiny";
+            }
             G->oi[c].macs = 2.0 * H * Sq * Sk * D;
             G->tab[a].kind = MBH_NONE; G->oi[a].npu = 2; G->oi[a].impl = "fused";
             for (int x = 0; x < nch - 1; x++) { G->tab[chain[x]].kind = MBH_NONE; G->oi[chain[x]].npu = 2; G->oi[chain[x]].impl = "fused"; }
@@ -519,6 +551,64 @@ void htp_prepare(htp_graph *G)
             G->oi[f].impl = "hmx16_lin+swiglu";
             nep++;
         }
+    /* layer norm into the fp16 HMX linear's epilogue (opt-in kind): a linear with a fused residual add whose output
+     * T (M <= 64 rows of N <= 512, N % 64 == 0: one epilogue panel holds whole rows) is the input of a layer_norm
+     * over the same rows also writes the norm's output (out1); the norm op is skipped. Same arithmetic as the HVX norm
+     * (dsp/mbhtp_f16.c ln_row). HTP_LNFUSE=0 disables. */
+    int nln = 0;
+    if (!getenv("HTP_NOFUSE") && !(getenv("HTP_LNFUSE") && !atoi(getenv("HTP_LNFUSE"))))
+        for (int i = 0; i < g->n_ops; i++) {
+            mbh_op *t = &G->tab[i];
+            if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || !(t->flags & MBH_F_ADD) || t->ip[16] || (t->flags & MBH_F_LN) ||
+                t->M > 64 || t->N > 512 || (t->N & 63))
+                continue;
+            int T = -1;
+            for (int j = i + 1; j < g->n_ops && T < 0; j++)
+                if (G->oi[j].npu == 2 && g->ops[j].nout == 1 && htp_off(G, g->ops[j].out[0]) == t->out0) T = g->ops[j].out[0];
+            if (T < 0) continue;
+            int L = -1;
+            for (int j = i + 1; j < g->n_ops; j++) {
+                const mbh_op *n = &G->tab[j];
+                if (g->ops[j].kind != K_LAYER_NORM || G->oi[j].npu != 1 || n->kind != MBH_LNORM || g->ops[j].in[0] != T) continue;
+                if ((n->flags & (MBH_F_IN16 | MBH_F_OUT16)) != (MBH_F_IN16 | MBH_F_OUT16) || n->ip[9] || n->ip[1] != t->M ||
+                    n->ip[2] != t->N || n->ip[3] != t->N || n->ip[6] != t->N)
+                    continue;
+                L = j;
+                break;
+            }
+            if (L < 0) continue;
+            const mbh_op *n = &G->tab[L];
+            t->flags |= MBH_F_LN;
+            t->out1 = n->out0;
+            t->ip[20] = (int32_t)n->cs;
+            t->ip[21] = (n->flags & MBH_F_BIAS) ? (n->ip[8] & 3) : 3;
+            t->fp[4] = n->fp[1];
+            G->tab[L].kind = MBH_NONE; G->oi[L].npu = 2; G->oi[L].impl = "fused";
+            G->oi[i].impl = "hmx16_lin+add+ln";
+            nln++;
+        }
+    if (nln && getenv("HTP_VERBOSE")) printf("HTP_LNFUSE %s fused=%d\n", G->tag, nln);
+    /* opt-in cross-op weight prefetch (fp16 HMX variant, dsp/mbhtp_pf.c): decode-like graphs only (every fp16 HMX
+     * linear has M <= 64 rows, no fp16 HMX conv), so the kernels fit in VTCM minus the ring; linears whose packed
+     * weights fit half the ring are marked MBH_F_WPF. HTP_WPF=0 disables, HTP_WPF_KB sets the ring (default 4 MB). */
+    int nwpf = 0;
+    G->wpf_kb = 0;
+    if (getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")) && !(getenv("HTP_WPF") && !atoi(getenv("HTP_WPF")))) {
+        const uint32_t kb = getenv("HTP_WPF_KB") ? (uint32_t)atoi(getenv("HTP_WPF_KB")) & ~3u : 4096;
+        int ok = kb >= 512;
+        for (int i = 0; i < g->n_ops && ok; i++)
+            if (G->oi[i].npu == 1 && ((G->tab[i].kind == MBH_LIN16 && G->tab[i].M > 64) || G->tab[i].kind == MBH_CONV16)) ok = 0;
+        for (int i = 0; i < g->n_ops && ok; i++) {
+            mbh_op *t = &G->tab[i];
+            if (G->oi[i].npu != 1 || t->kind != MBH_LIN16) continue;
+            const uint32_t sz = (((uint32_t)t->nt * 256 + 4095) & ~4095u) + (uint32_t)t->nt * t->kt * 2048u;
+            if (sz > (kb << 10) / 2) continue;
+            t->flags |= MBH_F_WPF;
+            nwpf++;
+        }
+        if (nwpf) G->wpf_kb = kb;
+    }
+    if (nwpf && getenv("HTP_VERBOSE")) printf("HTP_WPF %s linears=%d ring_kb=%u\n", G->tag, nwpf, G->wpf_kb);
     int nci1 = 0, nqf = 0;
     for (int j = 0; j < g->n_ops; j++) {
         mbh_op *t = &G->tab[j];
@@ -552,8 +642,30 @@ void htp_get_output(htp_graph *G, int i, void *dst)
     memcpy(dst, G->g.t[id].data, htp_tbytes(G, id));
 }
 
+static void wait_mbx(void)
+{
+    const volatile mbh_rsp *r = (const volatile mbh_rsp *)(g_mbx + MBH_MB_RSP);
+    const double t0 = htp_now_ms(), lim = getenv("HTP_TIMEOUT_MS") ? atof(getenv("HTP_TIMEOUT_MS")) : 20000.0;
+    long spins = 0;
+    while (r->seq != g_seq) {
+        if ((++spins & 1023) == 0 && htp_now_ms() - t0 > lim) {
+            if (g_last)
+                for (int k = 0; k < g_last->g.n_ops; k++)
+                    if (g_last->ts[2 * k] && !g_last->ts[2 * k + 1])
+                        fprintf(stderr, "htp: op %d (%s) started and did not finish\n", k, k3_kind_names[g_last->g.ops[k].kind]);
+            DIE("DSP range timed out after %.0f ms (graph %s, mailbox seq %u)", lim, g_last ? g_last->tag : "?", g_seq);
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (r->status) DIE("DSP range failed status %d (seq %u)", (int)r->status, r->seq);
+    if (g_last) g_last->hard += r->hard;
+    htp_last_range_us = (double)(r->t1 - r->t0) / 19.2;
+    { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[2] = r->t0; htp_last_stamps[3] = r->t1; htp_last_stamps[4] = c; }
+    g_inflight--;
+}
 static void wait_one(void)
 {
+    if (g_mbx) { wait_mbx(); return; }
     mbh_rsp r;
     uint32_t flags, len, nb;
     struct dspqueue_buffer b[1];
@@ -574,6 +686,8 @@ static void wait_one(void)
     if (e) DIE("dspqueue_read failed 0x%x", e);
     if (r.status) DIE("DSP range failed status %d (seq %u)", (int)r.status, r.seq);
     if (g_last) g_last->hard += r.hard;
+    htp_last_range_us = (double)(r.t1 - r.t0) / 19.2;
+    { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[2] = r.t0; htp_last_stamps[3] = r.t1; htp_last_stamps[4] = c; }
     g_inflight--;
 }
 
@@ -584,11 +698,19 @@ void htp_finish(void)
 
 static void send_range(htp_graph *G, int i0, int i1)
 {
-    mbh_msg m = {1, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, 0};
-    if (g_last != G) htp_finish();
+    if (g_last != G || (g_mbx && g_inflight)) htp_finish();      /* the mailbox holds one message */
+    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb};
     g_last = G;
+    if (g_mbx) {
+        volatile mbh_msg *x = (volatile mbh_msg *)g_mbx;
+        x->cmd = m.cmd; x->slot = m.slot; x->tab_off = m.tab_off; x->ts_off = m.ts_off; x->i0 = m.i0; x->i1 = m.i1; x->pad = m.pad;
+        __atomic_store_n(&((mbh_msg *)g_mbx)->seq, m.seq, __ATOMIC_RELEASE);
+        __asm__ volatile("dmb sy" ::: "memory");
+    }
+    { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[0] = c; }
     int e = dspqueue_write(Q, 0, 0, NULL, sizeof m, (const uint8_t *)&m, 1000000);
     if (e) DIE("dspqueue_write failed 0x%x", e);
+    { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[1] = c; }
     g_inflight++;
 }
 
