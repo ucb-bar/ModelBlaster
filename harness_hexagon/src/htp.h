@@ -4,7 +4,8 @@
  * model.
  *
  * Interface for a runtime (XPU-RT NPU kernel kind, the same shape as the aocl GPU kind):
- *   htp_init(power_mode)                unsigned PD, libmbhtp_skel.so, HAP power vote (0: DCVS default, 1: burst),
+ *   htp_init(power_mode)                unsigned PD, libmbhtp_skel.so, HAP power vote (0: DCVS default, 1: burst;
+ *                                       bit 8: share VTCM / HMX per range, bit 9: workers spin while a range runs),
  *                                       VTCM + HMX acquired, dspqueue created and exported, HVX workers started
  *   htp_load(plan, wblob, cblob, tag)   plan read; tensors laid out
  *   htp_prepare(g)                      per op: NPU kernel or CPU fallback; one rpcmem arena per graph (tensors,

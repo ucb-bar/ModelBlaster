@@ -328,7 +328,7 @@ static void *g_exec_stack;
 static int g_exec_up;
 uint64_t g_acq_ticks;
 
-int g_nospin;                                /* init mode bit 9: workers sleep between tasks (no spinning) */
+int g_nospin = 1;                            /* workers sleep between tasks unless init mode bit 9 (spin) is set */
 static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1)
 {
     if (m->slot >= MBH_NSLOT || !g_slot_va[m->slot]) return AEE_EBADPARM;
@@ -490,7 +490,7 @@ int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoL
     (void)h;
     mbh_ctx *c = g_mbh;
     g_share = (mode >> 8) & 1;
-    g_nospin = (mode >> 9) & 1;
+    g_nospin = !((mode >> 9) & 1);
     int bad = power_set(c, mode & 0xff);
     int e = vtcm_acquire();
     if (e) return e;

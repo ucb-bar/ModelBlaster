@@ -644,6 +644,14 @@ static int cmd_vprobe(void)
 static inline int tix(int r, int c) { return (r / 2) * 64 + c * 2 + (r & 1); }
 static uint16_t f2h(float f) { _Float16 h = (_Float16)f; uint16_t u; memcpy(&u, &h, 2); return u; }
 static float h2f(uint16_t u) { _Float16 h; memcpy(&h, &u, 2); return (float)h; }
+/* workers spin on the task generation while a range runs: opt-in (power tradeoff, question for Dima), on with
+ * HTP_SPIN=1 or with the fp16 HMX variant (HTP_F16HMX=1); HTP_NOSPIN=1 forces it off */
+static int htp_spin_wanted(void)
+{
+    if (getenv("HTP_NOSPIN") && atoi(getenv("HTP_NOSPIN"))) return 0;
+    if (getenv("HTP_SPIN")) return atoi(getenv("HTP_SPIN")) != 0;
+    return getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX"));
+}
 static int cmd_fprobe(void)            /* HVX fp op throughput (probe 18) */
 {
     uint8_t d[256];
@@ -963,7 +971,7 @@ int main(int argc, char **argv)
     htp_prof = argflag(argc, argv, "--prof") || (getenv("HTP_PROF") && atoi(getenv("HTP_PROF")));
     htp_verbose = getenv("HTP_VERBOSE") && atoi(getenv("HTP_VERBOSE"));
     htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0) |
-             (getenv("HTP_NOSPIN") ? 0x200 : 0));
+             (htp_spin_wanted() ? 0x200 : 0));
     if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);
     if (!strcmp(argv[1], "vprobe")) return cmd_vprobe();
     if (!strcmp(argv[1], "hprobe")) return cmd_hprobe();
