@@ -170,6 +170,7 @@ static int pass_sdpaio(htp_graph *G)
         t->ip[10] = (int)D;
         fuse_away(G, r);
         G->oi[s].impl = "hmx16_sdpa+io";
+        if (!noenv("HTP_NOP1HI")) t->ip[17] |= 1;            /* pass-1 maxima from the hi key limb (bounded class) */
         n++;
     }
     return n;
@@ -471,6 +472,70 @@ static int pass_linp(htp_graph *G)
     return n;
 }
 
+/* ---- lnf: layer_norm whose input is the output of a pipelined lsadd linear with N = all its columns => computed in that
+ * linear's epilogue from the binary16 output rows, norm_task's arithmetic (byte-identical) */
+static int pass_lnf(htp_graph *G)
+{
+    k3_graph *g = &G->g;
+    int n = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        mbh_op *t = &G->tab[i];
+        if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || t->ip[16] != EPI_LSADD || !(t->ip[21] & 1) || t->N != t->nt * 32 ||
+            (t->ip[22] & 0x100))
+            continue;
+        for (int j = i + 1; j < g->n_ops; j++) {
+            k3_op *L = &g->ops[j];
+            mbh_op *u = &G->tab[j];
+            if (L->kind != K_LAYER_NORM || G->oi[j].npu != 1 || u->kind != MBH_LNORM || u->ip[9] || htp_off(G, L->in[0]) != t->out0) continue;
+            if (u->ip[1] != t->M || u->ip[2] != t->N || !(u->flags & MBH_F_OUT16) || !(u->flags & MBH_F_IN16) || !(u->flags & MBH_F_BIAS)) continue;
+            t->ip[22] = 0x100 | (u->ip[8] & 3);
+            t->out1 = u->out0;
+            t->in1 = u->cs;
+            t->fp[3] = u->fp[1];
+            fuse_away(G, j);
+            n++;
+            break;
+        }
+    }
+    return n;
+}
+
+/* ---- convres: around a kh-offset conv, a relu feeding its input (applied in the X^T pack) and an add of its output
+ * with an earlier tensor (residual, applied in the unpack): the same binary16 roundings as the unfused ops */
+static int pass_convres(htp_graph *G)
+{
+    k3_graph *g = &G->g;
+    int n = 0;
+    for (int c = 0; c < g->n_ops; c++) {
+        mbh_op *t = &G->tab[c];
+        k3_op *C = &g->ops[c];
+        if (G->oi[c].npu != 1 || t->kind != MBH_CONV16 || !t->ip[20]) continue;
+        const int r = producer(g, C->in[0]);
+        if (r >= 0 && g->ops[r].kind == K_RELU && G->oi[r].npu == 1 && G->tab[r].kind == MBH_EW && G->tab[r].ip[0] == 6 &&
+            (G->tab[r].flags & (MBH_F_IN16 | MBH_F_OUT16)) == (MBH_F_IN16 | MBH_F_OUT16) && sole_reader(G, g->ops[r].out[0]) == c &&
+            htp_off(G, C->in[0]) == G->tab[r].out0 && g->t[g->ops[r].in[0]].dtype == DT_F16) {
+            t->in0 = htp_off(G, g->ops[r].in[0]);
+            t->ip[23] |= 1;
+            fuse_away(G, r);
+            n++;
+        }
+        if (t->ip[16] || (t->flags & MBH_F_ADD)) continue;
+        const int a = sole_reader(G, C->out[0]);
+        if (a < 0 || g->ops[a].kind != K_ADD || G->tab[a].kind != MBH_EW) continue;
+        k3_op *Ad = &g->ops[a];
+        if (Ad->ip[0] != (int64_t)C->ip[4] * C->ip[5] * C->ip[6] || g->t[Ad->out[0]].dtype != DT_F16) continue;
+        const int X = in_is(g, Ad->in[0], C->out[0]) ? Ad->in[1] : in_is(g, Ad->in[1], C->out[0]) ? Ad->in[0] : -1;
+        if (X < 0 || g->t[X].dtype != DT_F16 || producer(g, X) >= c) continue;
+        t->flags |= MBH_F_ADD | MBH_F_ADD16;
+        t->in2 = htp_off(G, X);
+        t->out0 = G->tab[a].out0;
+        fuse_away(G, a);
+        G->oi[c].impl = "hmx16_convk+add";
+        n++;
+    }
+    return n;
+}
+
 int htp_fuse16(htp_graph *G)
 {
     if (!getenv("HTP_F16HMX") || !atoi(getenv("HTP_F16HMX")) || getenv("HTP_NOFUSE")) return 0;
@@ -487,6 +552,8 @@ int htp_fuse16(htp_graph *G)
     if (!getenv("HTP_NOMMW")) nmm = pass_mmw(G);
     int nlp = 0;
     if (!getenv("HTP_NOLINP")) nlp = pass_linp(G);
+    if (!getenv("HTP_NOCONVRES")) printf("HTP_FUSE16 %s convres=%d\n", G->tag, pass_convres(G));
+    if (!getenv("HTP_NOLNF")) printf("HTP_FUSE16 %s lnf=%d\n", G->tag, pass_lnf(G));
     printf("HTP_FUSE16 %s linp=%d\n", G->tag, nlp);
     printf("HTP_FUSE16 %s rszh=%d sdpaio=%d lsadd=%d pwc=%d patch=%d convt16=%d convk=%d mmw=%d\n", G->tag, nr, ns, nl, np, npt, nct, nck, nmm);
     return nr + ns + nl + np + npt + nct + nck + nmm;

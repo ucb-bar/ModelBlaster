@@ -341,6 +341,8 @@ static int cmd_run(int argc, char **argv)
                fs[1] / 19.2, fs[2] / 19.2, fs[3] / 19.2, (unsigned long long)fs[4], fs[5] / 19.2, fs[6] / 19.2, fs[7] / 19.2);
         printf("LSTAT4 quant_div_us(thread sum) %.1f | sdpa stage+pack %.1f hmx12+max %.1f softmax %.1f pass3+out %.1f\n", ls[13] / 19.2,
                ls[16] / 19.2, ls[17] / 19.2, ls[18] / 19.2, ls[19] / 19.2);
+        printf("LSTAT6 attn prep (worker sums) transposes %.1f kmean+kc %.1f kmean+kc+packs %.1f | qkv dma %.1f\n", ls[20] / 19.2, ls[21] / 19.2,
+               ls[22] / 19.2, ls[23] / 19.2);
         if (ls[15]) printf("LSTAT3 rows %llu again_1thr_us %.1f again_all_us %.1f\n", (unsigned long long)ls[15], ls[13] / 19.2, ls[14] / 19.2);
         printf("LSTAT2 us: i2c_stage %.1f i2c_rows %.1f quant %.1f ablock(incl i2c) %.1f out_drain %.1f\n", ls[8] / 19.2, ls[9] / 19.2,
                ls[10] / 19.2, ls[11] / 19.2, ls[12] / 19.2);

@@ -850,12 +850,15 @@ static void ab_prep_task(void *vc, int w, int nw)
         float *kmean = (float *)(B + L->km);
         uint8_t *Ka = B + L->Ka, *Qw = B + L->Qw, *Va = B + L->Va;
         const int Dp = a->Dp, kd = a->kd, kc = a->kc;
+        uint64_t q0 = mbh_qt();
         tr_ctx t1 = {Qs, Qt, a->Sqp, Dp, a->tb};
         atomic_store(&t1.next, 0);
         tr_task(&t1, w, 1);
         tr_ctx t2 = {Vs, Vt, a->Skp, Dp, a->tb};
         atomic_store(&t2.next, 0);
         tr_task(&t2, w, 1);
+        uint64_t q1 = mbh_qt();
+        g_lstat[20] += q1 - q0;
         if (kc != kd) {
             for (int sg = 0; sg < Dp / 64; sg++) {
                 HVX_Vector se = Q6_V_vzero(), so = Q6_V_vzero();
@@ -871,6 +874,7 @@ static void ab_prep_task(void *vc, int w, int nw)
             kc_ctx kx = {Ks, Kc, kmean, a->Sk, Dp};
             atomic_store(&kx.next, 0);
             kc_task(&kx, w, 1);
+            g_lstat[21] += mbh_qt() - q1;
             pk_ctx p1 = {Kc, Ka, a->Skp, 2 * Dp, 0, kc, 0};
             atomic_store(&p1.next, 0);
             pk_task(&p1, w, 1);
@@ -894,6 +898,7 @@ static void ab_prep_task(void *vc, int w, int nw)
         pk_ctx p3 = {Vt, Va, Dp, a->Skp, 0, a->nkt, 0};
         atomic_store(&p3.next, 0);
         pk_task(&p3, w, 1);
+        g_lstat[22] += mbh_qt() - q1;
     }
 }
 static void ab_unpack_task(void *vc, int w, int nw)
@@ -997,6 +1002,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
             mbh_dma_2d(hb + L.Vs, v + b * vhs, (uint32_t)D * 2, (uint32_t)Sk, (uint32_t)Dp * 2, vrs * 2);
         }
         mbh_dma_drain();
+        g_lstat[23] += mbh_qt() - t0;
         A.G = g;
         atomic_store(&A.next, 0);
         mbh_parallel(ab_prep_task, &A, nw);
@@ -1013,11 +1019,12 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
         atomic_store(&S4.next, 0);
         mbh_launch(sm4_task, &S4, nw);
         hmx_bias(B1);
+        const int kc1 = (op->ip[17] & 1) ? kd : kc;         /* ip[17] bit 0 (htp-dav2): pass 1 (maxima only) on the hi key limb */
         for (int h = 0; h < g; h++) {
             uint8_t *hb = A.hb[h];
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
-                    hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
+                    hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
                 __asm__ volatile("syncht\n" ::: "memory");
                 atomic_store(&ac[h].ready1, cq + 1);
             }
