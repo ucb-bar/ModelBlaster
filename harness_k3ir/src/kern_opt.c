@@ -482,7 +482,7 @@ static __thread int8_t *tcm_p;
 static __thread int tcm_cpu = -1, tcm_bad;
 static int8_t *tcm_get(void)
 {
-#ifdef K3_NO_IME
+#if defined(K3_NO_IME) || defined(K3_SPIKE)
     return NULL;
 #else
     if (!k3_tcm || tcm_bad) return NULL;
