@@ -40,9 +40,40 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from modelblaster.pipeline.generate_xpurt_main import (  # noqa: E402
-    _model_input_members,
-)
+import glob  # noqa: E402
+import re  # noqa: E402
+
+
+def _model_input_members(gen_dir, net, mid):
+    """State-struct input member names of `net` (inlined from the RoSE walker
+    generator, which this pin's generate_xpurt_main lacks). Single-input
+    models -> ["input"]; multi-input -> input0, input1, ..."""
+    cands = []
+    if gen_dir:
+        cands.append(os.path.join(gen_dir, "model.h"))
+        cands.append(os.path.join(gen_dir, f"{net}_model.h"))
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cands += sorted(glob.glob(os.path.join(
+        repo, "examples", "*", "*", "generated", "*", "model.h")))
+    needle = f"model_{mid}_state_t"
+    for hdr in cands:
+        try:
+            text = open(hdr).read()
+        except OSError:
+            continue
+        if needle not in text:
+            continue
+        seen = []
+        for m in re.findall(r"\*\s*(input\d*)\s*;", text):
+            if m not in seen:
+                seen.append(m)
+        if not seen:
+            continue
+        if seen == ["input"]:
+            return seen
+        return sorted((m for m in seen if m != "input"),
+                      key=lambda m: int(m[len("input"):] or 0))
+    return ["input"]
 
 
 def _one(name: str, stage_dir: str) -> tuple[str, list[str]]:
