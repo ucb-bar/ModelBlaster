@@ -454,6 +454,38 @@ void htp_prepare(htp_graph *G)
             G->oi[i].impl = "hmx16_lin+qgelu";
             nep++;
         }
+    /* mish epilogue (opt-in fp16 HMX linear): y = x * tanh(softplus(x)) as softplus -> tanh -> mul(x, .) */
+    if (!getenv("HTP_NOFUSE") && !getenv("HTP_NOEPI"))
+        for (int i = 0; i < g->n_ops; i++) {
+            mbh_op *t = &G->tab[i];
+            if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || t->ip[16] || (t->flags & MBH_F_ADD)) continue;
+            const int T = g->ops[i].out[0];
+            int rd[3], nr = 0, ok = 1;
+            for (int o = 0; o < g->n_out; o++) ok &= g->outputs[o] != T;
+            for (int q = 0; q < g->n_ops && ok; q++)
+                for (int x = 0; x < g->ops[q].nin; x++)
+                    if (g->ops[q].in[x] == T) { if (nr < 3) rd[nr] = q; nr++; }
+            if (!ok || nr != 2) continue;
+            int j1 = rd[0], j3 = rd[1];
+            if (g->ops[j1].kind != K_SOFTPLUS) { int x = j1; j1 = j3; j3 = x; }
+            if (g->ops[j1].kind != K_SOFTPLUS || g->ops[j3].kind != K_MUL || G->oi[j1].npu != 1 || G->oi[j3].npu != 1) continue;
+            const int T1 = g->ops[j1].out[0];
+            int j2 = -1, n1 = 0;
+            for (int q = 0; q < g->n_ops; q++) for (int x = 0; x < g->ops[q].nin; x++) if (g->ops[q].in[x] == T1) { n1++; j2 = q; }
+            if (n1 != 1 || g->ops[j2].kind != K_TANH || G->oi[j2].npu != 1) continue;
+            const int T2 = g->ops[j2].out[0];
+            int n2 = 0;
+            for (int q = 0; q < g->n_ops; q++) for (int x = 0; x < g->ops[q].nin; x++) if (g->ops[q].in[x] == T2) n2++;
+            if (n2 != 1 || !((g->ops[j3].in[0] == T && g->ops[j3].in[1] == T2) || (g->ops[j3].in[1] == T && g->ops[j3].in[0] == T2))) continue;
+            for (int o = 0; o < g->n_out; o++) ok &= g->outputs[o] != T1 && g->outputs[o] != T2;
+            if (!ok || !(G->tab[j3].flags & MBH_F_OUT16)) continue;
+            t->ip[16] = 23;                                   /* EPI_MISH */
+            t->out0 = G->tab[j3].out0;
+            const int js[3] = {j1, j2, j3};
+            for (int q = 0; q < 3; q++) { G->tab[js[q]].kind = MBH_NONE; G->oi[js[q]].npu = 2; G->oi[js[q]].impl = "fused"; }
+            G->oi[i].impl = "hmx16_lin+mish";
+            nep++;
+        }
     /* swiglu epilogue (opt-in fp16 HMX linear): silu_mul(gate, up) of two linears is fused into the later one, the
      * earlier one's output read as the addend operand */
     if (!getenv("HTP_NOFUSE") && !getenv("HTP_NOEPI"))

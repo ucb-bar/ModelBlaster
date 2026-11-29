@@ -77,6 +77,7 @@ static void ew_task(void *vc, int w, int nw)
     case EW_CAST: ew_rows(x, EW_CAST, 0); break;
     case EW_ADD_ALPHA: ew_rows(x, EW_ADD_ALPHA, 1); break;
     case EW_SUB_ALPHA: ew_rows(x, EW_SUB_ALPHA, 1); break;
+    case EW_SOFTPLUS: ew_rows(x, EW_SOFTPLUS, 0); break;
     }
 }
 
