@@ -130,6 +130,9 @@ class Plan:
         open(out + ".names.json", "w").write(json.dumps(meta))
 
 
+PHASE = [int(v) for v in os.environ.get("Q8_PHASE_LAYERS", "1").split(",") if v]   # stride-1 3x3 layers on the phase layout
+
+
 def build(qm, out, meta):
     P = Plan()
     depth = P.tensor("depth", nf32=360 * 640)
@@ -142,14 +145,19 @@ def build(qm, out, meta):
         ip = [SUB_IN, C, 360, 640, 3, Cs]
         P.op(f"{e}.in", K_Q8, [xin], [X], ip, fp=[np.float32(1.0 / qm.sc[f"{e}.in"])])
         # ---- stem 7x7 s2 p3 -> padded (pad 1) [180][320][64]
+        # K layout "stem32" (ip[22] = 1): per kernel row kh one 32-wide k-tile holding (kw, c) = 7 x Cs values, the rest
+        # zero weights (the DSP builds one activation vector per input row and 4-pixel group, REPORT 16f)
         cv = qm.convs[f"{e}.stem"]
         Wq = cv.Wq.reshape(64, 7, 7, C)
         if Cs != C:
             Wq = np.concatenate([Wq, np.zeros((64, 7, 7, Cs - C), np.int64)], 3)
-        tiles, nt, kt = pack_tiles(Wq.reshape(64, -1))
+        W32 = np.zeros((64, 7, 32), np.int64)
+        W32[:, :, :7 * Cs] = Wq.reshape(64, 7, 7 * Cs)
+        tiles, nt, kt = pack_tiles(W32.reshape(64, -1))
         S = P.tensor(f"{e}.stem", nbytes=182 * 322 * 64)
         ip = [0] * NIP
         ip[:18] = [SUB_CONV, CV_U8, 360, 640, Cs, 3, 7, 7, 2, 3, 180, 320, 64, 64, 0, 1, kt * 32, kt]
+        ip[22] = 1
         w0 = P.packed(ip, tiles, banks(cv.sh, cv.ib, nt, False))
         P.op(f"{e}.stem", K_Q8, [X], [S], ip, w=[w0])
         # ---- maxpool 3x3 s2 p1 -> padded (pad 1) [90][160][64]
@@ -167,6 +175,7 @@ def build(qm, out, meta):
                 H = P.tensor(hn, nbytes=(OH + 2) * (OW + 2) * N)
                 ip = [0] * NIP
                 ip[:18] = [SUB_CONV, CV_U8, IH, IW, Cx, 1, 3, 3, stride, 1, OH, OW, N, N, 0, 1, kt * 32, kt]
+                ip[23] = 1 if (stride == 1 and li in PHASE) else 0
                 w0 = P.packed(ip, tiles, banks(cv.sh, cv.ib, nt, False))
                 P.op(hn, K_Q8, [x], [H], ip, w=[w0])
                 # residual: downsample (int16 NHWC [OH][OW][N]) or identity
@@ -192,6 +201,7 @@ def build(qm, out, meta):
                 ip = [0] * NIP
                 ip[:22] = [SUB_CONV, mode, OH, OW, N, 1, 3, 3, 1, 1, OH, OW, N, opitch, ocoff, 1, kt * 32, kt,
                            spitch, spad, R, q]
+                ip[23] = 1 if li in PHASE else 0
                 w0 = P.packed(ip, tiles, banks(cv.sh, cv.ib, nt, True))
                 P.op(yn, K_Q8, [H, skip], [Y], ip, w=[w0])
                 x, IH, IW, Cx = Y, OH, OW, N

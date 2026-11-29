@@ -74,46 +74,99 @@ def main():
 
 
 def contrib(m, sc, z, idx):
-    """fake-quant float simulation: every activation quantized to its static scale and every weight to int8 per channel
-    (power-of-two-constrained for the encoder convs, as the plan), then one tensor at a time back in fp32"""
+    """fake-quant float model of the plan (int8 weights as dequantized by the plan, every activation rounded to its
+    static grid), then one layer at a time back in fp32 (its float weights, its output not rounded)"""
     import torch.nn.functional as F
-    names = Q.U8 + Q.U16
     qm = Q.Q8Model(m, sc)
-    # weights: replace module weights by their dequantized int8 versions (encoder: the plan's constrained scales)
-    import copy
-    mq = copy.deepcopy(m)
-    for e in Q.ENC:
-        enc = Q.enc_mod(mq, e)
-        def deq(cv, s_x):
-            sw = (cv.s_y / s_x) * np.exp2(-cv.sh.astype(np.float64))
-            return cv.Wq * sw[:, None]
-        c = qm.convs[f"{e}.stem"]
-        W = deq(c, c.s_x)[:, :c.K1].reshape(c.N, c.KH, c.KW, c.C).transpose(0, 3, 1, 2)
-        enc.conv1.weight.data = torch.from_numpy(W.astype(np.float32))
-    def run(qset):
-        def q(n, t):
-            if n not in qset:
-                return t
-            L = 255 if n in Q.U8 else 65535
-            s = sc[n]
-            return torch.clamp(torch.floor(t / s + 0.5), 0, L) * s
+    T = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.float64))
+
+    def wdeq(cv, s_in):
+        unit = cv.s_y if cv.mode == "u8" else cv.s_y / 2 ** Q.KV
+        sw = (unit / s_in) * np.exp2(-cv.sh.astype(np.float64))
+        return (cv.Wq * sw[:, None]).reshape(cv.N, cv.KH, cv.KW, cv.C).transpose(0, 3, 1, 2)
+
+    def fq(x, s, L):
+        return torch.clamp(torch.floor(x / s + 0.5), 0, L) * s
+
+    d = m.decoder
+    @torch.no_grad()
+    def run(fl):
         kps = []
         for i in idx:
-            d, s_, g = fr(z, i)
-            kp, _ = Q.fwd_float(m, torch.from_numpy(d), torch.from_numpy(s_), torch.from_numpy(g), q=q)
-            kps.append(kp[0].numpy())
+            feats = []
+            for e, xin in (("d", z["depth"][i:i + 1]), ("s", z["sem"][i:i + 1])):
+                enc = Q.enc_mod(m, e)
+                x = T(xin)
+                x = x if "in" in fl else fq(x, sc[f"{e}.in"], 255)
+                cv = qm.convs[f"{e}.stem"]
+                W = T(enc.conv1.weight.detach().numpy()) if f"{e}.stem" in fl else T(wdeq(cv, sc[f"{e}.in"]))
+                x = F.relu(F.conv2d(x, W, stride=2, padding=3))
+                x = x if f"{e}.stem" in fl else fq(x, sc[f"{e}.stem"], 255)
+                x = F.max_pool2d(x, 3, 2, 1)
+                for li, _, st in Q.LAYERS:
+                    for bi, blk in enumerate(getattr(enc, f"layer{li}")):
+                        hn, yn = f"{e}.l{li}.{bi}.h", f"{e}.l{li}.{bi}.y"
+                        stride = st if bi == 0 else 1
+                        sx = sc[f"{e}.stem"] if (li == 1 and bi == 0) else sc[f"{e}.l{li}.{bi - 1}.y" if bi else f"{e}.l{li - 1}.1.y"]
+                        W1 = T(blk.conv1.weight.detach().numpy()) if hn in fl else T(wdeq(qm.convs[hn], sx))
+                        h = F.relu(F.conv2d(x, W1, stride=stride, padding=1))
+                        h = h if hn in fl else fq(h, sc[hn], 255)
+                        W2 = T(blk.conv2.weight.detach().numpy()) if yn in fl else T(wdeq(qm.convs[yn], sc[hn]))
+                        v = F.conv2d(h, W2, padding=1)
+                        sk = qm.skips[yn]
+                        if isinstance(sk, Q.Q8Conv):
+                            Wd = T(blk.downsample[0].weight.detach().numpy()) if yn in fl else T(wdeq(sk, sx))
+                            r = F.conv2d(x, Wd, stride=stride)
+                        else:
+                            r = x
+                        x = F.relu(v + r)
+                        x = x if yn in fl else fq(x, sc[yn], 255)
+                feats.append(x)
+            cat = torch.cat(feats, 1)
+            g = d.fg(torch.from_numpy(z["goal"][i:i + 1])).double()
+            cat = torch.cat((cat, g[:, :, None, None].expand(-1, -1, 12, 20)), 1)
+            W1 = d.conv1.weight.detach().double()
+            if "dc1" not in fl:
+                cs = np.concatenate([np.full(512, sc["d.l4.1.y"]), np.full(512, sc["s.l4.1.y"])])
+                Wq = qm.c1_Wq.reshape(512, 5, 5, 1024).transpose(0, 3, 1, 2) * qm.c1_sA.astype(np.float64)[:, None, None, None]
+                W1 = torch.cat([T(Wq / cs[None, :, None, None]), W1[:, 1024:]], 1)
+            y = F.relu(F.conv2d(cat, W1, d.conv1.bias.detach().double(), padding=1))
+            y = y if "dc1" in fl else fq(y, sc["dc1"], 65535)
+            W2 = d.conv2.weight.detach().double()
+            if "dc2" not in fl:
+                W2 = T(qm.c2_Wq.reshape(256, 3, 3, 512).transpose(0, 3, 1, 2) * (qm.c2_sA.astype(np.float64) / sc["dc1"])[:, None, None, None])
+            y = F.relu(F.conv2d(y, W2, d.conv2.bias.detach().double()))
+            y = y if "dc2" in fl else fq(y, sc["dc2"], 65535)
+            y = y.permute(0, 2, 3, 1).reshape(1, -1)                        # NHWC flatten (fc1 columns permuted)
+            def lin(nm, x, sin, sout, relu=True):
+                p = qm.fc[nm]
+                lmod = getattr(d, nm)
+                if nm in fl:
+                    Wf = lmod.weight.detach().double()
+                    if nm == "fc1":
+                        Wf = Wf.reshape(1024, 256, 8, 16).permute(0, 2, 3, 1).reshape(1024, -1)
+                else:
+                    Wf = T(p["Wq"] * (p["sA"].astype(np.float64) / sc[sin])[:, None])
+                o = F.linear(x, Wf, lmod.bias.detach().double())
+                if relu:
+                    o = F.relu(o)
+                    o = o if (nm in fl or sout is None) else fq(o, sc[sout], 65535)
+                return o
+            f = lin("fc1", y, "dc2", "f")
+            x2 = lin("fc2", f, "f", "x2")
+            kp = lin("fc3", x2, "x2", None, relu=False)
+            kps.append(kp.numpy().reshape(5, 3))
         kp = np.stack(kps)
         e = np.linalg.norm(kp - z["ref_kp"][idx], axis=-1)
-        return 100 * e.mean(), 100 * e.max()
-    allq = set(names)
-    base = run(allq)
-    print(json.dumps({"activations_only_all_quantized_wp_mean_max_cm": base}))
-    for n in names:
-        r = run(allq - {n})
-        print(json.dumps({"fp32_tensor": n, "wp_mean_cm": r[0], "wp_max_cm": r[1], "delta_mean_cm": r[0] - base[0]}))
-    for n in names:
-        r = run({n})
-        print(json.dumps({"only_quantized": n, "wp_mean_cm": r[0], "wp_max_cm": r[1]}))
+        return 100 * e.mean(), 100 * e.max(1).max()
+    layers = ["in"] + [f"{e}.stem" for e in Q.ENC] + [f"{e}.l{li}.{bi}.{t}" for e in Q.ENC for li, _, _ in Q.LAYERS
+                                                       for bi in (0, 1) for t in ("h", "y")] + ["dc1", "dc2", "fc1", "fc2", "fc3"]
+    base = run(set())
+    print(json.dumps({"fakequant_all": True, "wp_mean_cm": base[0], "wp_max_cm": base[1]}))
+    print(json.dumps({"fp32_all": True, "wp_mean_cm": run(set(layers))[0]}))
+    for L in layers:
+        r = run({L})
+        print(json.dumps({"fp32_layer": L, "wp_mean_cm": r[0], "wp_max_cm": r[1], "delta_mean_cm": r[0] - base[0]}))
 
 
 if __name__ == "__main__":

@@ -155,7 +155,7 @@ static void ref_conv(htp_graph *G, const k3_op *op)
     const uint8_t *X = G->g.t[op->in[0]].data;
     const int mode = IP(1), IH = IP(2), IW = IP(3), C = IP(4), pin = IP(5), KH = IP(6), KW = IP(7), S = IP(8), P = IP(9);
     const int OH = IP(10), OW = IP(11), N = IP(12), opitch = IP(13), ocoff = IP(14), opad = IP(15), kt = IP(17);
-    const int spitch = IP(18), spad = IP(19), R = IP(20), q = IP(21);
+    const int spitch = IP(18), spad = IP(19), R = IP(20), q = IP(21), st32 = IP(22);
     (void)IH;
     const int IWp = IW + 2 * pin, OWp = OW + 2 * opad;
     const int8_t *Wt = op->wp[0];
@@ -170,7 +170,7 @@ static void ref_conv(htp_graph *G, const k3_op *op)
             for (int kh = 0; kh < KH; kh++)
                 for (int kw = 0; kw < KW; kw++) {
                     const uint8_t *px = X + ((size_t)(oy * S - P + kh + pin) * IWp + (ox * S - P + kw + pin)) * C;
-                    const int k0 = (kh * KW + kw) * C;
+                    const int k0 = st32 ? kh * 32 + kw * C : (kh * KW + kw) * C;     /* stem32: one k-tile per kh */
                     for (int c = 0; c < C; c++) {
                         const int a = px[c];
                         if (!a) continue;
@@ -318,4 +318,16 @@ void htp_q8_ref(htp_graph *G, int idx)
     case Q8_FC: ref_fc(G, op); break;
     default: fprintf(stderr, "htp: q8 subkind %d unknown\n", IP(0)); exit(4);
     }
+}
+
+/* HTP_Q8STAT=1 with --prof: q8 kernel stage counters (probe 30, read and reset), per run */
+void htp_q8_stat_print(int iters)
+{
+    uint64_t st[16] = {0};
+    int64_t s1[1];
+    htp_probe(30, st, 0, st, 128, s1, 1);
+    const char *nm[7] = {"dma_in_wait", "pack", "hmx", "assemble_epi", "dma_out_wait", "weights_wait", "conv_calls"};
+    printf("Q8STAT per run (ms):");
+    for (int i = 0; i < 6; i++) printf(" %s %.3f", nm[i], st[i] / 19200.0 / iters);
+    printf(" %s %.1f\n", nm[6], (double)st[6] / iters);
 }

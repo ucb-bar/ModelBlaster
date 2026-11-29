@@ -12,4 +12,5 @@ int htp_q8_probe(int argc, char **argv);
 size_t htp_q8_size(htp_graph *G, int idx);
 int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff);
 void htp_q8_ref(htp_graph *G, int idx);
+void htp_q8_stat_print(int iters);
 #endif
