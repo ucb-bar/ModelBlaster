@@ -1,0 +1,169 @@
+/* Probes of the arithmetic the exact kernels rely on (run on the executor thread, HVX locked). The host compares
+ * the results with its own IEEE arithmetic (htp_main.c "probe"). */
+#include <stdlib.h>
+#include "AEEStdErr.h"
+#include "mbhtp_dsp.h"
+
+static inline HVX_Vector ld(const void *p) { return *(const HVX_UVector *)p; }
+static inline void st(void *p, HVX_Vector v) { *(HVX_UVector *)p = v; }
+
+int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *stt, int ns)
+{
+    uint64_t t0 = mbh_qt();
+    switch (which) {
+    case 0: break;
+    case 1: {                    /* HVX sf mul / add / sub: src = a[N] b[N]; dst = mul[N] add[N] sub[N] */
+        int N = n / 8;
+        if (N % 32 || m < 12 * N) return AEE_EBADPARM;
+        const float *a = (const float *)src, *b = a + N;
+        float *o = (float *)dst;
+        for (int i = 0; i < N; i += 32) {
+            HVX_Vector x = ld(a + i), y = ld(b + i);
+            st(o + i, Q6_Vsf_vmpy_VsfVsf(x, y));
+            st(o + N + i, Q6_Vsf_vadd_VsfVsf(x, y));
+            st(o + 2 * N + i, Q6_Vsf_vsub_VsfVsf(x, y));
+        }
+        break;
+    }
+    case 2: {                    /* hf = vcvt(u.sf, v.sf): src = 64 floats per step (u = first 32, v = next 32) */
+        int N = n / 4;
+        if (N % 64 || m < 2 * N) return AEE_EBADPARM;
+        const float *a = (const float *)src;
+        for (int i = 0; i < N; i += 64) st(dst + 2 * i, Q6_Vhf_vcvt_VsfVsf(ld(a + i), ld(a + i + 32)));
+        break;
+    }
+    case 3: {                    /* W.sf = vcvt(hf): src 64 halves per step -> 64 floats (lo then hi) */
+        int N = n / 2;
+        if (N % 64 || m < 4 * N) return AEE_EBADPARM;
+        for (int i = 0; i < N; i += 64) {
+            HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(ld(src + 2 * i));
+            st(dst + 4 * i, Q6_V_lo_W(w));
+            st(dst + 4 * i + 128, Q6_V_hi_W(w));
+        }
+        break;
+    }
+    case 4: {                    /* sf = conv(w) on src[0:N], w = conv(sf) on src[N:2N] */
+        int N = n / 8;
+        if (N % 32 || m < 8 * N) return AEE_EBADPARM;
+        for (int i = 0; i < N; i += 32) {
+            st(dst + 4 * i, Q6_Vsf_equals_Vw(ld(src + 4 * i)));
+            st(dst + 4 * (N + i), Q6_Vw_equals_Vsf(ld(src + 4 * (N + i))));
+        }
+        break;
+    }
+    case 5: {                    /* vshuff probe: v0 = src[0:128], v1 = src[128:256]; dst = shuff(v1,v0,-1) | shuff(v1,v0,-2) */
+        if (n < 256 || m < 512) return AEE_EBADPARM;
+        HVX_Vector v0 = ld(src), v1 = ld(src + 128);
+        HVX_VectorPair a = Q6_W_vshuff_VVR(v1, v0, -1), b = Q6_W_vshuff_VVR(v1, v0, -2);
+        st(dst, Q6_V_lo_W(a)); st(dst + 128, Q6_V_hi_W(a));
+        st(dst + 256, Q6_V_lo_W(b)); st(dst + 384, Q6_V_hi_W(b));
+        break;
+    }
+    case 6: {                    /* scalar reference arithmetic: src records {int acc; float rs, ws, b} ->
+                                    {float y = (float)((double)acc * ((double)rs * ws)); float y + b; float rs / ws;
+                                     uint16 (f16)(y + b); uint16 pad} */
+        int R = n / 16;
+        if (m < 16 * R) return AEE_EBADPARM;
+        for (int i = 0; i < R; i++) {
+            int32_t acc; float rs, ws, b;
+            memcpy(&acc, src + 16 * i, 4); memcpy(&rs, src + 16 * i + 4, 4);
+            memcpy(&ws, src + 16 * i + 8, 4); memcpy(&b, src + 16 * i + 12, 4);
+            const double s = (double)rs * (double)ws;
+            float y = (float)((double)acc * s);
+            float z = y + b, q = rs / ws;
+            _Float16 hz = (_Float16)z;
+            uint16_t u; memcpy(&u, &hz, 2);
+            memcpy(dst + 16 * i, &y, 4); memcpy(dst + 16 * i + 4, &z, 4); memcpy(dst + 16 * i + 8, &q, 4);
+            memcpy(dst + 16 * i + 12, &u, 2); memset(dst + 16 * i + 14, 0, 2);
+        }
+        break;
+    }
+    case 7: {                    /* VTCM + DMA round trip: src -> VTCM (UDMA) -> dst (UDMA), verifies the ring */
+        if (n > (int)g_vtcm_size || m < n) return AEE_EBADPARM;
+        mbh_inval(dst, n);
+        mbh_dma_wait(mbh_dma_1d(g_vtcm, src, n));
+        mbh_dma_wait(mbh_dma_1d(dst, g_vtcm, n));
+        break;
+    }
+    case 8: {                    /* vpack probe: 4 vectors of int32 (src) -> dst = vpack(v1,v0) h:sat | vpack(v3,v2) |
+                                    vpack(h1,h0) b:sat (h0, h1 = the two halfword results) | vdeal_h(v0) | vdeal_b(v0) */
+        if (n < 512 || m < 640) return AEE_EBADPARM;
+        HVX_Vector v0 = ld(src), v1 = ld(src + 128), v2 = ld(src + 256), v3 = ld(src + 384);
+        HVX_Vector h0 = Q6_Vh_vpack_VwVw_sat(v1, v0), h1 = Q6_Vh_vpack_VwVw_sat(v3, v2);
+        st(dst, h0); st(dst + 128, h1); st(dst + 256, Q6_Vb_vpack_VhVh_sat(h1, h0));
+        st(dst + 384, Q6_Vh_vdeal_Vh(v0)); st(dst + 512, Q6_Vb_vdeal_Vb(v0));
+        break;
+    }
+    case 10: {                   /* mbh_dq_exact / mbh_f2h / mbh_h2f vs the double / _Float16 expressions:
+                                    src records {int acc; float rs, ws; uint32 h}; st[1..3] = mismatch counts */
+        int R = n / 16, b1 = 0, b2 = 0, b3 = 0;
+        uint64_t te = 0, td = 0;
+        for (int i = 0; i < R; i++) {
+            int32_t acc; float rs, ws; uint32_t hh;
+            memcpy(&acc, src + 16 * i, 4); memcpy(&rs, src + 16 * i + 4, 4);
+            memcpy(&ws, src + 16 * i + 8, 4); memcpy(&hh, src + 16 * i + 12, 4);
+            uint64_t a0 = mbh_qt();
+            float y1 = mbh_dq_exact(acc, rs, ws);
+            uint64_t a1 = mbh_qt();
+            float y2 = (float)((double)acc * ((double)rs * (double)ws));
+            uint64_t a2 = mbh_qt();
+            te += a1 - a0; td += a2 - a1;
+            uint32_t u1, u2; memcpy(&u1, &y1, 4); memcpy(&u2, &y2, 4);
+            b1 += u1 != u2;
+            _Float16 h2 = (_Float16)y2; uint16_t hb2; memcpy(&hb2, &h2, 2);
+            b2 += mbh_f2h(y2) != hb2;
+            uint16_t hv = (uint16_t)hh; _Float16 hx; memcpy(&hx, &hv, 2);
+            float g1 = mbh_h2f(hv), g2 = (float)hx; uint32_t v1, v2; memcpy(&v1, &g1, 4); memcpy(&v2, &g2, 4);
+            b3 += v1 != v2 && !(g1 != g1 && g2 != g2);
+        }
+        if (ns > 5) { stt[1] = b1; stt[2] = b2; stt[3] = b3; stt[4] = (int64_t)te; stt[5] = (int64_t)td; }
+        break;
+    }
+    case 11: {                   /* set g_ldbg = src[0] */
+        extern int g_ldbg;
+        if (n < 4) return AEE_EBADPARM;
+        memcpy(&g_ldbg, src, 4);
+        break;
+    }
+    case 12: {                   /* scalar access costs: st[1] VTCM byte loads (1024, stride 97), st[2] HVX store -> scalar load
+                                    of the same line (256 pairs, stack), st[3] DDR-heap scalar loads, st[4] double dq (256),
+                                    st[5] VTCM scalar stores (1024) */
+        if (ns < 6) return AEE_EBADPARM;
+        volatile uint8_t *vt = g_vtcm;
+        uint32_t acc = 0;
+        uint64_t a0 = mbh_qt();
+        for (int i = 0; i < 1024; i++) acc += vt[(i * 97) & 0xfffff];
+        uint64_t a1 = mbh_qt();
+        HVX_Vector buf[4] __attribute__((aligned(128)));
+        HVX_Vector v = Q6_V_vsplat_R(7);
+        for (int i = 0; i < 256; i++) {
+            v = Q6_Vw_vadd_VwVw(v, Q6_V_vsplat_R(i));
+            buf[i & 3] = v;
+            acc += ((volatile uint32_t *)buf)[(i & 3) * 32 + (i & 31)];
+        }
+        uint64_t a2 = mbh_qt();
+        static uint8_t heap[1 << 20];
+        for (int i = 0; i < 1024; i++) acc += ((volatile uint8_t *)heap)[(i * 97 * 13) & 0xfffff];
+        uint64_t a3 = mbh_qt();
+        float fy = 0;
+        for (int i = 0; i < 256; i++) fy += (float)((double)(i * 12345) * ((double)1.1f * (double)(0.3f + i)));
+        uint64_t a4 = mbh_qt();
+        for (int i = 0; i < 1024; i++) vt[(i * 97) & 0xfffff] = (uint8_t)i;
+        uint64_t a5 = mbh_qt();
+        stt[1] = (int64_t)(a1 - a0); stt[2] = (int64_t)(a2 - a1); stt[3] = (int64_t)(a3 - a2); stt[4] = (int64_t)(a4 - a3);
+        stt[5] = (int64_t)(a5 - a4);
+        stt[0] = acc + (int)fy;
+        return 0;
+    }
+    case 9: {                    /* linear debug counters (read and reset) */
+        extern uint64_t g_lstat[8];
+        if (m < 64) return AEE_EBADPARM;
+        memcpy(dst, g_lstat, 64);
+        memset(g_lstat, 0, 64);
+        break;
+    }
+    default: return AEE_EBADPARM;
+    }
+    if (ns > 0) stt[0] = (int64_t)(mbh_qt() - t0);
+    return 0;
+}
