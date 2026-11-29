@@ -1254,6 +1254,43 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 
 	atomic_inc(&mb_groups_ready);
 
+	/* vsros_sweep start barrier (PREDECLARE F1, the K1 v2 ROS 2 semantics):
+	 * every hart group finishes its session/node/timer bring-up first, then
+	 * all groups start together. At the barrier each group resets its rcl
+	 * timer(s), so instance 1 of a periodic network is due one period after
+	 * the common start, and releases instance 0 of every network on this
+	 * hart INLINE, in spec order. Without it the groups started up to
+	 * ~290 ms apart (serialised session bring-up) and that skew landed in
+	 * metric A. */
+	while (atomic_get(&mb_groups_ready) < mb_n_groups) {
+		k_usleep(100);   /* yield: the broker may share this hart */
+	}
+#if MB_TIMER_PER_NET
+	for (int i = 0; i < g->n_nets; i++) {
+		(void)rcl_timer_reset(&mb_timers[g->net[i]]);
+	}
+	for (int i = 0; i < g->n_nets; i++) {
+		struct net_ctx *c = &mb_ctx[g->net[i]];
+		if (c->iter < c->target_iters) {
+			c->inst = c->iter;
+			c->run_graph();
+			c->done_msg.data = (int32_t)(c->wall_cycles / 1000);
+			net_publish_done(c);
+			c->iter++;
+		}
+	}
+#else
+	(void)rcl_timer_reset(&mb_timers[g->session_idx]);
+	{
+		int64_t t_start_us = (int64_t)k_uptime_ticks() *
+				     (1000000 / CONFIG_SYS_CLOCK_TICKS_PER_SEC);
+		for (int i = 0; i < g->n_nets; i++) {
+			mb_next_due_us[g->net[i]] = t_start_us;
+		}
+	}
+	mb_group_release(g);
+#endif
+
 	/* Spin until every network on this hart has met its own instance
 	 * target, or the shared deadline fires. The yield is the smallest
 	 * period on this hart / 4, floored at one 100 us tick -- the same rule
