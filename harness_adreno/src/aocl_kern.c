@@ -775,7 +775,7 @@ static int prep_quant(aocl_graph *G, k3_op *op, aocl_op *o)
     if (!isfloat(G, op->in[0]) || G->g.t[op->in[1]].dtype != DT_F32) return 0;
     char d[256];
     int lw = row_lws(K);
-    snprintf(d, sizeof d, "-DT0=%s -DLWS=%d -cl-fp32-correctly-rounded-divide-sqrt", tin(G, op, 0), lw);
+    snprintf(d, sizeof d, "-DT0=%s -DLWS=%d", tin(G, op, 0), lw);
     cl_kernel k = aocl_kernel("quant", "quant", d);
     aocl_arg_ptr(k, 0, G->g.t[op->in[0]].data);
     aocl_arg_ptr(k, 1, G->g.t[op->in[1]].data);
@@ -821,6 +821,14 @@ static int prep_lins8(aocl_graph *G, k3_op *op, aocl_op *o)
     snprintf(d, sizeof d, "-DT2=%s -DU0=%s -DU1=%s -DU2=%s -DNOUT3=%d -DADD=%d -DHAS_BIAS=%d", add ? tin(G, op, 2) : "float",
              tout(G, op, 0), three ? tout(G, op, 1) : "float", three && op->nout > 2 ? tout(G, op, 2) : "float", three, add,
              op->w[1] >= 0);
+    static int inl = -1;
+    if (inl < 0) inl = getenv("AOCL_S8_INLINE_EPI") ? atoi(getenv("AOCL_S8_INLINE_EPI")) : 0;
+    int *accbuf = NULL;
+    if (!inl) {
+        accbuf = aocl_svm((size_t)M * Np * 4 + 64);
+        o->own[1] = accbuf;
+        strncat(d, " -DACCOUT=1", sizeof d - strlen(d) - 1);
+    }
     cl_kernel k = aocl_kernel("lins8", "lins8", d);
     int a = 0;
     aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
@@ -839,12 +847,32 @@ static int prep_lins8(aocl_graph *G, k3_op *op, aocl_op *o)
     aocl_arg_i(k, a++, Np);
     aocl_arg_i(k, a++, N0);
     aocl_arg_i(k, a++, N1);
+    if (accbuf) aocl_arg_ptr(k, a++, accbuf);
     size_t g[2] = {(size_t)(N + 7) / 8, (size_t)(M + 3) / 4};
     size_t l[2] = {16, 4};
     if (g[0] < 16) { l[0] = g[0]; l[1] = 64 / l[0]; }
     if (l[1] > g[1]) l[1] = g[1];
     if (!l[1]) l[1] = 1;
     aocl_add(o, k, 2, g, l);
+    if (accbuf) {
+        cl_kernel e = aocl_kernel("lins8", "dqepi", d);
+        int b = 0;
+        aocl_arg_ptr(e, b++, accbuf);
+        aocl_arg_ptr(e, b++, G->g.t[op->in[1]].data);
+        aocl_arg_ptr(e, b++, bias);
+        aocl_arg_ptr(e, b++, op->wp[2]);
+        aocl_arg_ptr(e, b++, add ? G->g.t[op->in[2]].data : bias);
+        aocl_arg_ptr(e, b++, G->g.t[op->out[0]].data);
+        aocl_arg_ptr(e, b++, three ? G->g.t[op->out[1]].data : G->g.t[op->out[0]].data);
+        aocl_arg_ptr(e, b++, three && op->nout > 2 ? G->g.t[op->out[2]].data : G->g.t[op->out[0]].data);
+        aocl_arg_i(e, b++, M);
+        aocl_arg_i(e, b++, N);
+        aocl_arg_i(e, b++, Np);
+        aocl_arg_i(e, b++, N0);
+        aocl_arg_i(e, b++, N1);
+        size_t ge[2] = {(size_t)N, (size_t)M}, le[2] = {64, 1};
+        aocl_add(o, e, 2, ge, le);
+    }
     o->impl = "lins8";
     o->flops = 2.0 * M * N * K;
     o->bytes = (double)tb(G, op->in[0]) + (double)N * K + (double)M * N * 2;

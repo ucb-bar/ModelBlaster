@@ -541,6 +541,17 @@ __kernel void sdpa(__global const T0 *q, __global const T1 *k, __global const T2
 // quantize_rows_s8 (kern_ref.c, bit-exact): one work-group per row; built with FP_CONTRACT off and correctly rounded
 // division (-cl-fp32-correctly-rounded-divide-sqrt)
 #pragma OPENCL FP_CONTRACT OFF
+/* correctly rounded a / b without -cl-fp32-correctly-rounded-divide-sqrt (not accepted by this compiler, -43): the
+ * candidate and its two neighbours, exact residuals by fma, the smallest |residual| wins (ties: even mantissa) */
+float cr_div(float a, float b)
+{
+    float q = a / b, best = q, rb = fabs(fma(-q, b, a));
+    float c1 = nextafter(q, INFINITY), c2 = nextafter(q, -INFINITY);
+    float r1 = fabs(fma(-c1, b, a)), r2 = fabs(fma(-c2, b, a));
+    if (r1 < rb || (r1 == rb && !(as_uint(c1) & 1))) { best = c1; rb = r1; }
+    if (r2 < rb || (r2 == rb && !(as_uint(c2) & 1))) { best = c2; rb = r2; }
+    return best;
+}
 __kernel void quant(__global const T0 *x, __global const float *ci, __global char *o, __global float *rs, int K)
 {
     __local float s[LWS];
@@ -549,8 +560,8 @@ __kernel void quant(__global const T0 *x, __global const float *ci, __global cha
     float amax = 0.0f;
     for (int k = l; k < K; k += LWS) amax = fmax(amax, fabs(LDF(r, k) * ci[k]));
     amax = wg_max(amax, s);
-    const float sc = amax > 0.0f ? amax / 127.0f : 1.0f;
-    const float inv = 1.0f / sc;
+    const float sc = amax > 0.0f ? cr_div(amax, 127.0f) : 1.0f;
+    const float inv = cr_div(1.0f, sc);
     if (l == 0) rs[m] = sc;
     __global char *oo = o + (long)m * K;
     for (int k = l; k < K; k += LWS) {
@@ -597,7 +608,11 @@ float dq(int acc, float rs, float ws)
 __constant sampler_t smpq = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 __kernel void lins8(__global const char *A, __global const float *rsc, __read_only image2d_t Bimg, __global const char *Wt,
                     __global const float *bias, __global const float *wsc, __global const T2 *addend,
-                    __global U0 *y0, __global U1 *y1, __global U2 *y2, int M, int K, int N, int Np, int N0, int N1)
+                    __global U0 *y0, __global U1 *y1, __global U2 *y2, int M, int K, int N, int Np, int N0, int N1
+#if ACCOUT
+                    , __global int *accbuf
+#endif
+                    )
 {
     int n0 = (int)get_global_id(0) * 8, m0 = (int)get_global_id(1) * 4;
     if (n0 >= N || m0 >= M) return;
@@ -650,7 +665,24 @@ __kernel void lins8(__global const char *A, __global const float *rsc, __read_on
 #endif
 #define EPI(R, j) if (n0 + j < N) { int n = n0 + j; float v = dq(acc##R##j - 128 * rsum##R, r, wsc[n]); BADD(v, n) AADD(v, m0 + R, n) OSTORE(m0 + R, n, v) }
 #define EPIROW(R) if (m0 + R < M) { float r = rsc[m0 + R]; EPI(R, 0) EPI(R, 1) EPI(R, 2) EPI(R, 3) EPI(R, 4) EPI(R, 5) EPI(R, 6) EPI(R, 7) }
+#if ACCOUT
+    /* split epilogue: the exact int32 sums go to a scratch [M][Np]; dqepi applies the dequantisation (an inline
+     * epilogue made the whole kernel 2-8x slower in the models: register pressure of dq + three outputs) */
+#define AROW(R) if (m0 + R < M) vstore8((int8)(acc##R##0, acc##R##1, acc##R##2, acc##R##3, acc##R##4, acc##R##5, acc##R##6, acc##R##7) \
+        - (int8)(128 * rsum##R), 0, accbuf + (long)(m0 + R) * Np + n0);
+    AROW(0) AROW(1) AROW(2) AROW(3)
+#else
     EPIROW(0) EPIROW(1) EPIROW(2) EPIROW(3)
+#endif
+}
+/* the dequantisation epilogue of lins8 (ACCOUT), one output element per work-item */
+__kernel void dqepi(__global const int *accbuf, __global const float *rsc, __global const float *bias, __global const float *wsc,
+                    __global const T2 *addend, __global U0 *y0, __global U1 *y1, __global U2 *y2, int M, int N, int Np, int N0, int N1)
+{
+    int n = (int)get_global_id(0), m = (int)get_global_id(1);
+    if (n >= N || m >= M) return;
+    float v = dq(accbuf[(long)m * Np + n], rsc[m], wsc[n]);
+    BADD(v, n) AADD(v, m, n) OSTORE(m, n, v)
 }
 //@@ gemm8
 // C[M,N] = A[M,K] (lda) * W + bias: W packed as an RGBA-float image holding 8 halves per texel, texel (n/8, k) =
