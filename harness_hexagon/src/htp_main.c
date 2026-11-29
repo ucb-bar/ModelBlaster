@@ -156,34 +156,47 @@ static void run_check(htp_graph *G)
         k3_op *op = &g->ops[i];
         if (!G->oi[i].npu) { htp_enqueue_ops(G, i, i + 1); htp_finish(); continue; }
         if (G->oi[i].npu == 2) { k3_ref_run(g, op); continue; }     /* fused quantize: reference values for the walk */
-        void *snap[K3_NIN + K3_NOUT], *dsp[K3_NOUT];
-        int ids[K3_NIN + K3_NOUT], n = 0;
-        for (int j = 0; j < op->nin + op->nout; j++) {
-            ids[n] = j < op->nin ? op->in[j] : op->out[j - op->nin];
-            snap[n] = malloc(htp_tbytes(G, ids[n]) + 1);
-            memcpy(snap[n], g->t[ids[n]].data, htp_tbytes(G, ids[n]));
-            n++;
+        /* an op whose output was redirected to a later fused op's output (epilogue / model-level fusion): the group
+         * i .. jl is compared on that tensor, with the reference run over the whole group */
+        int jl = i, tgt = op->out[0];
+        if (G->tab[i].out0 && G->tab[i].out0 != htp_off(G, op->out[0]))
+            for (int j = i + 1; j < g->n_ops && jl == i; j++)
+                if (G->oi[j].npu == 2 && G->tab[i].out0 == htp_off(G, g->ops[j].out[0])) { jl = j; tgt = g->ops[j].out[0]; }
+        void *snap[4 * (K3_NIN + K3_NOUT)], *dsp[K3_NOUT];
+        int ids[4 * (K3_NIN + K3_NOUT)], n = 0;
+        for (int q = i; q <= jl; q++) {
+            if (q != i && G->oi[q].npu != 2) continue;
+            for (int j = 0; j < g->ops[q].nin + g->ops[q].nout && n < 4 * (K3_NIN + K3_NOUT); j++) {
+                ids[n] = j < g->ops[q].nin ? g->ops[q].in[j] : g->ops[q].out[j - g->ops[q].nin];
+                snap[n] = malloc(htp_tbytes(G, ids[n]) + 1);
+                memcpy(snap[n], g->t[ids[n]].data, htp_tbytes(G, ids[n]));
+                n++;
+            }
         }
+        const int nout = jl == i ? op->nout : 1;
+        int oid[K3_NOUT];
+        for (int j = 0; j < nout; j++) oid[j] = jl == i ? op->out[j] : tgt;
         G->hard = 0;
         htp_enqueue_ops(G, i, i + 1);
         htp_finish();
-        for (int j = 0; j < op->nout; j++) {
-            dsp[j] = malloc(htp_tbytes(G, op->out[j]) + 1);
-            memcpy(dsp[j], g->t[op->out[j]].data, htp_tbytes(G, op->out[j]));
+        for (int j = 0; j < nout; j++) {
+            dsp[j] = malloc(htp_tbytes(G, oid[j]) + 1);
+            memcpy(dsp[j], g->t[oid[j]].data, htp_tbytes(G, oid[j]));
         }
         for (int j = 0; j < n; j++) memcpy(g->t[ids[j]].data, snap[j], htp_tbytes(G, ids[j]));
-        k3_ref_run(g, op);
+        for (int q = i; q <= jl; q++)
+            if (q == i || G->oi[q].npu == 2) k3_ref_run(g, &g->ops[q]);
         long bad = 0, nb = 0, ndiff = 0;
         int first = -1;
         double maxd = 0, maxr = 0;
-        for (int j = 0; j < op->nout; j++) {
-            const uint8_t *a = dsp[j], *b = g->t[op->out[j]].data;
-            size_t sz = htp_tbytes(G, op->out[j]);
+        for (int j = 0; j < nout; j++) {
+            const uint8_t *a = dsp[j], *b = g->t[oid[j]].data;
+            size_t sz = htp_tbytes(G, oid[j]);
             for (size_t q = 0; q < sz; q++)
                 if (a[q] != b[q]) { if (first < 0) first = (int)q; bad++; }
-            const int dtp = g->t[op->out[j]].dtype;
+            const int dtp = g->t[oid[j]].dtype;
             if (dtp == DT_F16 || dtp == DT_F32) {
-                const size_t ne = (size_t)g->t[op->out[j]].nelem;
+                const size_t ne = (size_t)g->t[oid[j]].nelem;
                 for (size_t q = 0; q < ne; q++) {
                     double x = dtp == DT_F16 ? (double)((const _Float16 *)a)[q] : (double)((const float *)a)[q];
                     double y = dtp == DT_F16 ? (double)((const _Float16 *)b)[q] : (double)((const float *)b)[q];
@@ -197,10 +210,12 @@ static void run_check(htp_graph *G)
         for (int j = 0; j < n; j++) free(snap[j]);
         const int s8 = op->kind == K_QUANTIZE_ROWS_S8 || op->kind == K_LINEAR_DQ_S8 || op->kind == K_LINEAR3_DQ_S8 ||
                        op->kind == K_LINEAR_DQ_ADD_S8;
-        printf("CHECK op %d %s %s M=%lld K=%lld N=%lld bytes=%ld mismatches=%ld elem_diff=%ld max_abs=%.3g max_rel=%.3g hard_lanes=%llu%s\n", i,
+        printf("CHECK op %d %s %s M=%lld K=%lld N=%lld bytes=%ld mismatches=%ld elem_diff=%ld max_abs=%.3g max_rel=%.3g hard_lanes=%llu%s", i,
                k3_kind_names[op->kind], G->oi[i].impl ? G->oi[i].impl : "?", (long long)op->ip[0], (long long)op->ip[1],
                (long long)op->ip[2], nb, bad, ndiff, maxd, maxr > 0 ? maxd / maxr : 0, (unsigned long long)G->hard,
                bad && s8 ? " FAIL" : "");
+        if (jl != i) printf(" group_to=%d", jl);
+        printf("\n");
         if (bad && first >= 0 && s8) printf("CHECK_FIRST op %d byte %d\n", i, first);
         if (s8) tot_bad += bad;
         tot_n += nb;
@@ -333,6 +348,8 @@ static int cmd_run(int argc, char **argv)
                fs[1] / 19.2, fs[2] / 19.2, fs[3] / 19.2, (unsigned long long)fs[4], fs[5] / 19.2, fs[6] / 19.2, fs[7] / 19.2);
         printf("LSTAT4 quant_div_us(thread sum) %.1f | sdpa stage+pack %.1f hmx12+max %.1f softmax %.1f pass3+out %.1f\n", ls[13] / 19.2,
                ls[16] / 19.2, ls[17] / 19.2, ls[18] / 19.2, ls[19] / 19.2);
+        printf("LSTAT6 attn prep (worker sums) transposes %.1f kmean+kc %.1f kmean+kc+packs %.1f | qkv dma %.1f\n", ls[20] / 19.2, ls[21] / 19.2,
+               ls[22] / 19.2, ls[23] / 19.2);
         if (ls[15]) printf("LSTAT3 rows %llu again_1thr_us %.1f again_all_us %.1f\n", (unsigned long long)ls[15], ls[13] / 19.2, ls[14] / 19.2);
         printf("LSTAT2 us: i2c_stage %.1f i2c_rows %.1f quant %.1f ablock(incl i2c) %.1f out_drain %.1f\n", ls[8] / 19.2, ls[9] / 19.2,
                ls[10] / 19.2, ls[11] / 19.2, ls[12] / 19.2);
@@ -722,6 +739,17 @@ static int cmd_lprobe(void)            /* fixed costs (probe 22), microseconds p
     printf(" (us per call)\n");
     return 0;
 }
+static int cmd_dmaprobe(void)          /* UDMA 2D throughput vs row size (probe 19, htp-dav2) */
+{
+    uint8_t d[8];
+    int64_t st[30] = {0};
+    const int rows[10] = {64, 128, 216, 256, 512, 756, 1024, 2048, 4096, 16384};
+    int e = htp_probe(19, d, 0, d, 8, st, 30);
+    for (int i = 0; i < 10; i++)
+        printf("DMAPROBE rc=%d row_bytes %d in_GBps %.2f out_GBps %.2f (bytes %lld)\n", e, rows[i], st[3 * i + 2] / (st[3 * i] / 19.2e6) / 1e9,
+               st[3 * i + 2] / (st[3 * i + 1] / 19.2e6) / 1e9, (long long)st[3 * i + 2]);
+    return 0;
+}
 static int cmd_fprobe(void)            /* HVX fp op throughput (probe 18) */
 {
     uint8_t d[256];
@@ -1034,7 +1062,7 @@ static int cmd_probe(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2") || !strcmp(argv[1], "fprobe") || !strcmp(argv[1], "lprobe")))) {
+    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2") || !strcmp(argv[1], "fprobe") || !strcmp(argv[1], "lprobe") || !strcmp(argv[1], "dmaprobe")))) {
         fprintf(stderr, "usage: htp run|feed|ddpm|chunk PLAN WBLOB CBLOB ... | htp probe (see htp_main.c)\n");
         return 2;
     }
@@ -1048,6 +1076,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "hprobe")) return cmd_hprobe();
     if (!strcmp(argv[1], "fprobe")) return cmd_fprobe();
     if (!strcmp(argv[1], "lprobe")) return cmd_lprobe();
+    if (!strcmp(argv[1], "dmaprobe")) return cmd_dmaprobe();
     if (!strcmp(argv[1], "dprobe")) return cmd_dprobe();
     if (!strcmp(argv[1], "hprobe2")) return cmd_hprobe2();
     if (!strcmp(argv[1], "lintest")) return cmd_lintest(argc, argv);

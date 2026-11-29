@@ -551,6 +551,7 @@ void htp_prepare(htp_graph *G)
             G->oi[f].impl = "hmx16_lin+swiglu";
             nep++;
         }
+    nep += htp_fuse16(G);                               /* fp16 HMX variant: model-level passes (src/htp_fuse16.c) */
     /* layer norm into the fp16 HMX linear's epilogue (opt-in kind): a linear with a fused residual add whose output
      * T (M <= 64 rows of N <= 512, N % 64 == 0: one epilogue panel holds whole rows) is the input of a layer_norm
      * over the same rows also writes the norm's output (out1); the norm op is skipped. Same arithmetic as the HVX norm
@@ -615,7 +616,7 @@ void htp_prepare(htp_graph *G)
             if (G->oi[i].npu == 1 && ((G->tab[i].kind == MBH_LIN16 && G->tab[i].M > 64) || G->tab[i].kind == MBH_CONV16)) ok = 0;
         for (int i = 0; i < g->n_ops && ok; i++) {
             mbh_op *t = &G->tab[i];
-            if (G->oi[i].npu != 1 || t->kind != MBH_LIN16) continue;
+            if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || (t->ip[22] & 0x100)) continue;   /* lnf: pipelined kernel */
             const uint32_t sz = (((uint32_t)t->nt * 256 + 4095) & ~4095u) + (uint32_t)t->nt * t->kt * 2048u;
             if (sz > (kb << 10) / 2) continue;
             t->flags |= MBH_F_WPF;
@@ -625,6 +626,12 @@ void htp_prepare(htp_graph *G)
                               (getenv("HTP_FWD") && !atoi(getenv("HTP_FWD")) ? 0x40000000u : 0);
     }
     if (nwpf && getenv("HTP_VERBOSE")) printf("HTP_WPF %s linears=%d ring_kb=%u\n", G->tag, nwpf, G->wpf_kb);
+    /* the prefetch ring (decode-like graphs) and htp-dav2's row-pipelined linear (linp) are alternatives: in a prefetch
+     * range every fp16 HMX linear runs the streaming kernel with the ring, handoff and forwarding (htp-student, 16e),
+     * except a linear carrying htp-dav2's fused layer norm (lnf, ip[22] bit 8), which only the pipelined kernel has */
+    if (nwpf)
+        for (int i = 0; i < g->n_ops; i++)
+            if (G->oi[i].npu == 1 && G->tab[i].kind == MBH_LIN16 && !(G->tab[i].ip[22] & 0x100)) G->tab[i].ip[22] &= ~1;
     int nci1 = 0, nqf = 0;
     for (int j = 0; j < g->n_ops; j++) {
         mbh_op *t = &G->tab[j];

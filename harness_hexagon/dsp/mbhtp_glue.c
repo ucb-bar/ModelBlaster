@@ -106,6 +106,73 @@ static inline HVX_Vector vtail(HVX_Vector v, int n, HVX_Vector fill)
     return Q6_V_vmux_QVV(Q6_Q_vsetq_R(n * 4), v, fill);
 }
 
+/* layer norm of four rows at once: each row's arithmetic is exactly the single-row path's (same vector chains, same
+ * hsum tree, same scalar operations), interleaved for latency: byte-identical to norm_task's per-row results */
+static inline __attribute__((always_inline)) void norm4_rows(const row_ctx *x, int r0)
+{
+    const int C = x->C, ea = x->a16 ? 2 : 4, eo = x->o16 ? 2 : 4;
+    const HVX_Vector zero = Q6_V_vzero();
+    const uint8_t *pa[4];
+    uint8_t *po[4];
+    for (int j = 0; j < 4; j++) { pa[j] = x->xa + (size_t)(r0 + j) * x->Cp * ea; po[j] = x->xo + (size_t)(r0 + j) * x->Cp * eo; }
+    HVX_Vector s0 = zero, s1 = zero, s2 = zero, s3 = zero, t0 = zero, t1 = zero, t2 = zero, t3 = zero;
+    for (int k = 0; k < C; k += 64) {
+        HVX_Vector a0, a1, b0, b1, c0, c1, d0, d1;
+        ld64(pa[0] + (size_t)k * ea, x->a16, &a0, &a1);
+        ld64(pa[1] + (size_t)k * ea, x->a16, &b0, &b1);
+        ld64(pa[2] + (size_t)k * ea, x->a16, &c0, &c1);
+        ld64(pa[3] + (size_t)k * ea, x->a16, &d0, &d1);
+        s0 = Q6_Vsf_vadd_VsfVsf(s0, vtail(a0, C - k, zero)); t0 = Q6_Vsf_vadd_VsfVsf(t0, vtail(a1, C - k - 32, zero));
+        s1 = Q6_Vsf_vadd_VsfVsf(s1, vtail(b0, C - k, zero)); t1 = Q6_Vsf_vadd_VsfVsf(t1, vtail(b1, C - k - 32, zero));
+        s2 = Q6_Vsf_vadd_VsfVsf(s2, vtail(c0, C - k, zero)); t2 = Q6_Vsf_vadd_VsfVsf(t2, vtail(c1, C - k - 32, zero));
+        s3 = Q6_Vsf_vadd_VsfVsf(s3, vtail(d0, C - k, zero)); t3 = Q6_Vsf_vadd_VsfVsf(t3, vtail(d1, C - k - 32, zero));
+    }
+    float mean[4], rstd[4];
+    mean[0] = hsum(Q6_Vsf_vadd_VsfVsf(s0, t0)) / (float)C;
+    mean[1] = hsum(Q6_Vsf_vadd_VsfVsf(s1, t1)) / (float)C;
+    mean[2] = hsum(Q6_Vsf_vadd_VsfVsf(s2, t2)) / (float)C;
+    mean[3] = hsum(Q6_Vsf_vadd_VsfVsf(s3, t3)) / (float)C;
+    const HVX_Vector m0 = fsplat(mean[0]), m1 = fsplat(mean[1]), m2 = fsplat(mean[2]), m3 = fsplat(mean[3]);
+    s0 = s1 = s2 = s3 = t0 = t1 = t2 = t3 = zero;
+    for (int k = 0; k < C; k += 64) {
+        HVX_Vector a0, a1, b0, b1, c0, c1, d0, d1;
+        ld64(pa[0] + (size_t)k * ea, x->a16, &a0, &a1);
+        ld64(pa[1] + (size_t)k * ea, x->a16, &b0, &b1);
+        ld64(pa[2] + (size_t)k * ea, x->a16, &c0, &c1);
+        ld64(pa[3] + (size_t)k * ea, x->a16, &d0, &d1);
+        a0 = vtail(Q6_Vsf_vsub_VsfVsf(a0, m0), C - k, zero); a1 = vtail(Q6_Vsf_vsub_VsfVsf(a1, m0), C - k - 32, zero);
+        b0 = vtail(Q6_Vsf_vsub_VsfVsf(b0, m1), C - k, zero); b1 = vtail(Q6_Vsf_vsub_VsfVsf(b1, m1), C - k - 32, zero);
+        c0 = vtail(Q6_Vsf_vsub_VsfVsf(c0, m2), C - k, zero); c1 = vtail(Q6_Vsf_vsub_VsfVsf(c1, m2), C - k - 32, zero);
+        d0 = vtail(Q6_Vsf_vsub_VsfVsf(d0, m3), C - k, zero); d1 = vtail(Q6_Vsf_vsub_VsfVsf(d1, m3), C - k - 32, zero);
+        s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_Vsf_vmpy_VsfVsf(a0, a0)); t0 = Q6_Vsf_vadd_VsfVsf(t0, Q6_Vsf_vmpy_VsfVsf(a1, a1));
+        s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_Vsf_vmpy_VsfVsf(b0, b0)); t1 = Q6_Vsf_vadd_VsfVsf(t1, Q6_Vsf_vmpy_VsfVsf(b1, b1));
+        s2 = Q6_Vsf_vadd_VsfVsf(s2, Q6_Vsf_vmpy_VsfVsf(c0, c0)); t2 = Q6_Vsf_vadd_VsfVsf(t2, Q6_Vsf_vmpy_VsfVsf(c1, c1));
+        s3 = Q6_Vsf_vadd_VsfVsf(s3, Q6_Vsf_vmpy_VsfVsf(d0, d0)); t3 = Q6_Vsf_vadd_VsfVsf(t3, Q6_Vsf_vmpy_VsfVsf(d1, d1));
+    }
+    rstd[0] = 1.0f / sqrtf(hsum(Q6_Vsf_vadd_VsfVsf(s0, t0)) / (float)C + x->eps);
+    rstd[1] = 1.0f / sqrtf(hsum(Q6_Vsf_vadd_VsfVsf(s1, t1)) / (float)C + x->eps);
+    rstd[2] = 1.0f / sqrtf(hsum(Q6_Vsf_vadd_VsfVsf(s2, t2)) / (float)C + x->eps);
+    rstd[3] = 1.0f / sqrtf(hsum(Q6_Vsf_vadd_VsfVsf(s3, t3)) / (float)C + x->eps);
+    for (int j = 0; j < 4; j++) {
+        const HVX_Vector mv = fsplat(mean[j]), rv = fsplat(rstd[j]);
+        for (int k = 0; k < C; k += 64) {
+            HVX_Vector a0, a1;
+            ld64(pa[j] + (size_t)k * ea, x->a16, &a0, &a1);
+            a0 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(a0, mv), rv);
+            a1 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(a1, mv), rv);
+            if (x->gam) {
+                a0 = Q6_Vsf_vmpy_VsfVsf(a0, vld(x->gam + k));
+                a1 = Q6_Vsf_vmpy_VsfVsf(a1, vld(x->gam + k + 32));
+            }
+            if (x->bet) {
+                a0 = Q6_Vsf_vadd_VsfVsf(a0, vld(x->bet + k));
+                a1 = Q6_Vsf_vadd_VsfVsf(a1, vld(x->bet + k + 32));
+            }
+            st64(po[j] + (size_t)k * eo, x->o16, a0, a1);
+        }
+    }
+}
+
 static void norm_task(void *vc, int w, int nw)        /* layer norm (ip[9] = 0) or RMS norm (ip[9] = 1) */
 {
     (void)w; (void)nw;
@@ -166,6 +233,28 @@ static void norm_task(void *vc, int w, int nw)        /* layer norm (ip[9] = 0) 
             }
             st64(po + (size_t)k * eo, x->o16, a0, a1);
         }
+    }
+}
+
+/* MBH_LNORM with ip[10] = 4 (set by the host for the fp16 HMX variant): groups of four rows (norm4_rows), the
+ * remaining rows by norm_task's per-row path (same arithmetic) */
+static void norm_task(void *vc, int w, int nw);
+static void norm4_task(void *vc, int w, int nw)
+{
+    row_ctx *x = vc;
+    const int ng = x->rows / 4;
+    for (;;) {
+        const int gi = atomic_fetch_add(&x->next, 1);
+        if (gi >= ng) break;
+        norm4_rows(x, 4 * gi);
+    }
+    if (w == 0) {                                          /* tail rows (< 4) on the calling thread */
+        row_ctx t = *x;
+        t.xa = x->xa + (size_t)ng * 4 * x->Cp * (x->a16 ? 2 : 4);
+        t.xo = x->xo + (size_t)ng * 4 * x->Cp * (x->o16 ? 2 : 4);
+        t.rows = x->rows - ng * 4;
+        atomic_store(&t.next, 0);
+        if (t.rows > 0) norm_task(&t, 0, 1);
     }
 }
 
@@ -324,7 +413,7 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
 {
     switch (op->kind) {
     case MBH_EW: return row_op(op, base, ew_task);
-    case MBH_LNORM: return row_op(op, base, norm_task);
+    case MBH_LNORM: return row_op(op, base, op->ip[10] == 4 && !op->ip[9] ? norm4_task : norm_task);
     case MBH_SOFTMAX: return row_op(op, base, softmax_task);
     case MBH_COPY2D: return dma_list(op, base);
     case MBH_BMM: return bmm_op(op, base);
@@ -336,6 +425,7 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
     case MBH_ROPE: return rope_op(op, base);
     case MBH_CONV: return conv_op(op, base);
     }
+    if (op->kind >= 32 && op->kind < 48) return mbh_f16x(op, base);     /* dsp/mbhtp_f16x.c */
     return AEE_EUNSUPPORTED;
 }
 
@@ -868,8 +958,10 @@ static void ct_task(void *vc, int w, int nw)
 }
 /* ip: N, IC, IH, IW, OC, OH, OW, KH, KW, SH, SW, PH, PW, DH, DW, G; cs = Wt [OC*KH*KW][IC] binary16 | bias fp32 [OC] |
  * scratch C [OC*KH*KW][IH*IW + 64] binary16 | output staging [OC][OH][OW] binary16 (DDR, cached writes) */
+int mbh_convt16(const mbh_op *op, uint8_t *base);
 static int convt_op(const mbh_op *op, uint8_t *base)
 {
+    if (op->ip[20]) return mbh_convt16(op, base);       /* fp16 HMX variant: GEMM on HMX (dsp/mbhtp_f16x.c) */
     const int IC = op->ip[1], IH = op->ip[2], IW = op->ip[3], OC = op->ip[4], KH = op->ip[7], KW = op->ip[8];
     const int N = OC * KH * KW, M = IH * IW;
     const uint16_t *Wt = (const uint16_t *)(base + op->cs);

@@ -127,7 +127,12 @@ static size_t conv16_size(k3_op *op)
 {
     const int64_t *q = op->ip;
     const size_t K = (size_t)(q[1] * q[7] * q[8] + 1), kt = (K + 63) / 64 * 2, oct = (size_t)(q[4] + 31) / 32;
-    return oct * kt * 2048 + 4096;
+    size_t b = oct * kt * 2048 + 4096;
+    if (q[7] > 1 && !getenv("HTP_NOCONVK")) {             /* per-kh weight tiles of the kh-offset variant (htp_fuse16.c) */
+        const size_t ktx = (size_t)(q[1] * q[8] + 1 + 31) / 32;
+        b = ((b + 4095) & ~(size_t)4095) + (size_t)q[7] * oct * ktx * 2048 + 4096;
+    }
+    return b;
 }
 static void conv16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
 {
@@ -419,6 +424,7 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             t->ip[8] = (op->wp[0] ? 0 : 1) | (op->wp[1] ? 0 : 2);
         }
         t->ip[9] = op->kind == K_RMS_NORM;
+        if (f16hmx() && !getenv("HTP_NONORM4")) t->ip[10] = 4;     /* four rows interleaved (byte-identical) */
         t->cs = doff;
         oi->impl = "hvx_norm";
         oi->bytes = (double)M * K * 4;
@@ -592,6 +598,14 @@ uint32_t htp_kern_linear_perm(htp_graph *G, int idx, const float *ci, int IC, in
     return co;
 }
 
+/* bytes of a glue op's own packed data (the start of any extra region reserved after it, rounded to 4096) */
+size_t htp_kern_glue_bytes(htp_graph *G, int idx)
+{
+    size_t b = 0;
+    if (!glue_ok(G, &G->g.ops[idx], &b)) return 0;
+    return (b + 4095) & ~(size_t)4095;
+}
+
 size_t htp_kern_size(htp_graph *G, int idx)
 {
     k3_graph *g = &G->g;
@@ -608,6 +622,20 @@ size_t htp_kern_size(htp_graph *G, int idx)
     if (glue_ok(G, op, &b)) {
         if (op->kind == K_BMM_STRIDED && f16hmx())             /* mask tiles of a fused attention (htp_rt.c) */
             b += (size_t)((P(2) + 63) & ~63) * ((P(3) + 63) & ~63) * 2 + 4096;
+        if (op->kind == K_MATMUL && f16hmx())                  /* 2-tap table of a fused resize (src/htp_fuse16.c) */
+            b += (size_t)P(2) * 16 + 256;
+        if (op->kind == K_MATMUL && f16hmx() && G->g.t[op->in[1]].kind == TK_CONST && !getenv("HTP_NOMMW")) {
+            const size_t kt = ((size_t)P(1) + 63) / 64 * 2, nt = ((size_t)P(2) + 63) / 64 * 2;  /* LIN16 tiles (htp_fuse16.c) */
+            b = ((b + 4095) & ~(size_t)4095) + nt * kt * 2048 + nt * 256 + 4096;
+        }
+        if (op->kind == K_CONV_T2D && f16hmx() && !getenv("HTP_NOCONVT16")) {   /* conv16 weight tiles (htp_fuse16.c) */
+            const size_t K = (size_t)P(1) + 1, kt = (K + 63) / 64 * 2, oct = ((size_t)P(4) * P(7) * P(8) + 31) / 32;
+            b = ((b + 4095) & ~(size_t)4095) + oct * kt * 2048 + 4096;
+        }
+        if (op->kind == K_CONV2D && f16hmx() && !getenv("HTP_NOPATCH")) {   /* HMX weight tiles of a patch embedding (htp_fuse16.c) */
+            const size_t K = (size_t)P(1) * P(7) * P(8), kt = (K + 63) / 64 * 2, nt = ((size_t)P(4) + 63) / 64 * 2;
+            b = ((b + 4095) & ~(size_t)4095) + nt * kt * 2048 + nt * 256 + 4096;
+        }
         return b;
     }
     return 0;

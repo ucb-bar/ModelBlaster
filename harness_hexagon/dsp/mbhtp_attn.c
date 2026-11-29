@@ -835,7 +835,25 @@ typedef struct {
     int G, Sq, Sk, Sqp, Skp, Dp, kd, kc, nkt, nqt, ndt;
     HVX_Vector *tb;
     atomic_int next;
+    int wt;                                /* htp-dav2 (ip[17] bit 1, Dp = 64): Q^T / V^T tiles by direct word transposes */
 } ab_ctx;
+/* 32 rows of 64 binary16 (one vector each, row stride rs halves) -> the 32 x 32 transpose of their 32-bit words (five
+ * perfect-shuffle rounds, as vtrans64): result vector p = d-pair p of the 32 rows = row pair p%16 of the HMX tile p/16
+ * with the rows as columns. Writes the 32 result vectors to dst + (p / 16) * ts + (p % 16) * 128. Pure data movement:
+ * the same tiles as transpose + pack. */
+static inline void wt32_tiles(const uint16_t *src, int rs, HVX_Vector *a, HVX_Vector *b, uint8_t *dst, size_t ts)
+{
+    for (int i = 0; i < 32; i++) a[i] = vld(src + (size_t)i * rs);
+    for (int round = 0; round < 5; round++) {
+        HVX_Vector *s = (round & 1) ? b : a, *d = (round & 1) ? a : b;
+        for (int i = 0; i < 16; i++) {
+            HVX_VectorPair q = Q6_W_vshuff_VVR(s[i + 16], s[i], -4);
+            d[2 * i] = Q6_V_lo_W(q);
+            d[2 * i + 1] = Q6_V_hi_W(q);
+        }
+    }
+    for (int p = 0; p < 32; p++) vst(dst + (size_t)(p >> 4) * ts + (p & 15) * 128, b[p]);
+}
 static void ab_prep_task(void *vc, int w, int nw)
 {
     (void)nw;
@@ -850,12 +868,21 @@ static void ab_prep_task(void *vc, int w, int nw)
         float *kmean = (float *)(B + L->km);
         uint8_t *Ka = B + L->Ka, *Qw = B + L->Qw, *Va = B + L->Va;
         const int Dp = a->Dp, kd = a->kd, kc = a->kc;
+        uint64_t q0 = mbh_qt();
+        if (a->wt) {                                       /* Q^T -> Qw [cq][kc] (first kd tiles), V^T -> Va [dt][nkt] */
+            HVX_Vector *ta = a->tb + (size_t)w * 128, *tbb = ta + 64;
+            for (int cq = 0; cq < a->nqt; cq++) wt32_tiles(Qs + (size_t)cq * 32 * Dp, Dp, ta, tbb, Qw + (size_t)cq * kc * T16, T16);
+            for (int kt = 0; kt < a->nkt; kt++) wt32_tiles(Vs + (size_t)kt * 32 * Dp, Dp, ta, tbb, Va + (size_t)kt * T16, (size_t)a->nkt * T16);
+        } else {
         tr_ctx t1 = {Qs, Qt, a->Sqp, Dp, a->tb};
         atomic_store(&t1.next, 0);
         tr_task(&t1, w, 1);
         tr_ctx t2 = {Vs, Vt, a->Skp, Dp, a->tb};
         atomic_store(&t2.next, 0);
         tr_task(&t2, w, 1);
+        }
+        uint64_t q1 = mbh_qt();
+        g_lstat[20] += q1 - q0;
         if (kc != kd) {
             for (int sg = 0; sg < Dp / 64; sg++) {
                 HVX_Vector se = Q6_V_vzero(), so = Q6_V_vzero();
@@ -871,12 +898,15 @@ static void ab_prep_task(void *vc, int w, int nw)
             kc_ctx kx = {Ks, Kc, kmean, a->Sk, Dp};
             atomic_store(&kx.next, 0);
             kc_task(&kx, w, 1);
+            g_lstat[21] += mbh_qt() - q1;
             pk_ctx p1 = {Kc, Ka, a->Skp, 2 * Dp, 0, kc, 0};
             atomic_store(&p1.next, 0);
             pk_task(&p1, w, 1);
+            if (!a->wt) {
             pk_ctx p2 = {Qt, Qw, Dp, a->Sqp, 1, kc, 0};
             atomic_store(&p2.next, 0);
             pk_task(&p2, w, 1);
+            }
             for (int cq = 0; cq < a->nqt; cq++)
                 for (int t = 0; t < kd; t++) {
                     const HVX_Vector *s0 = (const HVX_Vector *)(Qw + ((size_t)cq * kc + t) * T16);
@@ -887,13 +917,18 @@ static void ab_prep_task(void *vc, int w, int nw)
             pk_ctx p1 = {Ks, Ka, a->Skp, Dp, 0, kd, 0};
             atomic_store(&p1.next, 0);
             pk_task(&p1, w, 1);
+            if (!a->wt) {
             pk_ctx p2 = {Qt, Qw, Dp, a->Sqp, 1, kd, 0};
             atomic_store(&p2.next, 0);
             pk_task(&p2, w, 1);
+            }
         }
+        if (!a->wt) {
         pk_ctx p3 = {Vt, Va, Dp, a->Skp, 0, a->nkt, 0};
         atomic_store(&p3.next, 0);
         pk_task(&p3, w, 1);
+        }
+        g_lstat[22] += mbh_qt() - q1;
     }
 }
 static void ab_unpack_task(void *vc, int w, int nw)
@@ -901,6 +936,30 @@ static void ab_unpack_task(void *vc, int w, int nw)
     (void)nw;
     ab_ctx *a = vc;
     const ab_lay *L = a->L;
+    if (a->wt) {                                         /* per (head, query tile): the 32 x 32 word transpose of the two
+                                                          * O^T tiles' row pairs = 32 rows of Os (same bytes as unpack + transpose) */
+        HVX_Vector *x = a->tb + (size_t)w * 128, *y = x + 64;
+        const int nj = a->G * a->nqt;
+        for (;;) {
+            const int jb = atomic_fetch_add(&a->next, 1);
+            if (jb >= nj) break;
+            const int h = jb / a->nqt, cq = jb - h * a->nqt;
+            uint8_t *B = a->hb[h];
+            const uint8_t *O = B + L->Oa;
+            for (int p = 0; p < 32; p++) x[p] = vld(O + ((size_t)(p >> 4) * a->nqt + cq) * T16 + (p & 15) * 128);
+            for (int round = 0; round < 5; round++) {
+                HVX_Vector *s = (round & 1) ? y : x, *d = (round & 1) ? x : y;
+                for (int i = 0; i < 16; i++) {
+                    HVX_VectorPair q = Q6_W_vshuff_VVR(s[i + 16], s[i], -4);
+                    d[2 * i] = Q6_V_lo_W(q);
+                    d[2 * i + 1] = Q6_V_hi_W(q);
+                }
+            }
+            uint16_t *Os = (uint16_t *)(B + L->Os) + (size_t)cq * 32 * a->Dp;
+            for (int i = 0; i < 32; i++) vst(Os + (size_t)i * a->Dp, y[i]);
+        }
+        return;
+    }
     for (;;) {
         const int h = atomic_fetch_add(&a->next, 1);
         if (h >= a->G) break;
@@ -974,6 +1033,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
     sm4_ctx S4;
     A.L = &L; A.ac = ac; A.Sq = Sq; A.Sk = Sk; A.Sqp = Sqp; A.Skp = Skp; A.Dp = Dp; A.kd = kd; A.kc = kc; A.nkt = nkt; A.nqt = nqt;
     A.ndt = ndt; A.tb = tb;
+    A.wt = (op->ip[17] & 2) && Dp == 64;
     for (int h = 0; h < G; h++) {
         uint8_t *hb = V + off + (size_t)h * L.size;
         A.hb[h] = hb;
@@ -997,6 +1057,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
             mbh_dma_2d(hb + L.Vs, v + b * vhs, (uint32_t)D * 2, (uint32_t)Sk, (uint32_t)Dp * 2, vrs * 2);
         }
         mbh_dma_drain();
+        g_lstat[23] += mbh_qt() - t0;
         A.G = g;
         atomic_store(&A.next, 0);
         mbh_parallel(ab_prep_task, &A, nw);
@@ -1013,11 +1074,12 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
         atomic_store(&S4.next, 0);
         mbh_launch(sm4_task, &S4, nw);
         hmx_bias(B1);
+        const int kc1 = (op->ip[17] & 1) ? kd : kc;         /* ip[17] bit 0 (htp-dav2): pass 1 (maxima only) on the hi key limb */
         for (int h = 0; h < g; h++) {
             uint8_t *hb = A.hb[h];
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
-                    hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
+                    hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
                 __asm__ volatile("syncht\n" ::: "memory");
                 atomic_store(&ac[h].ready1, cq + 1);
             }

@@ -5,6 +5,7 @@
 #include "mbhtp_dsp.h"
 #include "mbhtp_vmath.h"
 
+int mbh_f16x_dmaprobe(int64_t *st, int ns);
 static inline HVX_Vector ld(const void *p) { return *(const HVX_UVector *)p; }
 static inline void st(void *p, HVX_Vector v) { *(HVX_UVector *)p = v; }
 
@@ -431,6 +432,8 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         if (n >= 8) { extern uint32_t g_pf_cap; memcpy(&c, src + 4, 4); if (c) g_pf_cap = c; }
         break;
     }
+    case 19:                     /* UDMA 2D throughput vs row size (dsp/mbhtp_f16x.c) */
+        return mbh_f16x_dmaprobe(stt, ns);
     case 17: {                   /* fp16 HMX kind counters (read and reset) */
         extern uint64_t g_f16stat[8];
         if (m < 64) return AEE_EBADPARM;
