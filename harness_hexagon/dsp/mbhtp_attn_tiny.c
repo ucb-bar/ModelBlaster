@@ -72,7 +72,7 @@ static void tt_task(void *vc, int w, int nw)
     const HVX_Vector ninf = Q6_V_vsplat_R(0xff800000), zero = Q6_V_vzero(), cv = fsplat(t->c);
     const HVX_VectorPred kval = Q6_Q_vsetq_R(t->Sk * 4);           /* fp32 lanes j < Sk */
     uint32_t qw[2][16][32] __attribute__((aligned(128)));          /* [head][query pair][d] words (q_i, q_i+1) */
-    uint32_t pw[2][32] __attribute__((aligned(128)));              /* P pair words of the current query pair */
+    uint32_t pw[4][32] __attribute__((aligned(128)));              /* P pair words of the current query pairs x heads */
     for (;;) {
         const int col = atomic_fetch_add(&t->next, 1);
         if (col >= t->ncol) break;
@@ -98,38 +98,52 @@ static void tt_task(void *vc, int w, int nw)
             *(HVX_Vector *)qw[0][p] = Q6_V_lo_W(s);
             *(HVX_Vector *)qw[1][p] = Q6_V_hi_W(s);
         }
-        for (int p = 0; p < npq; p++) {
-            HVX_VectorPair o[2];
-            for (int h = 0; h < 2; h++) {
-                const uint32_t *qp = qw[h][p];
-                const HVX_Vector *kt = kt2 + 32 * h;
-                HVX_VectorPair a0 = Q6_W_vcombine_VV(zero, zero);
-                for (int d = 0; d < 32; d++) a0 = Q6_Wsf_vmpyacc_WsfVhfVhf(a0, Q6_V_vsplat_R((int32_t)qp[d]), kt[d]);
-                HVX_Vector s0 = Q6_V_lo_W(a0), s1 = Q6_V_hi_W(a0);           /* queries 2p, 2p + 1 over keys */
-                tt_rn16(&s0, &s1);                                           /* bmm output */
-                s0 = Q6_Vsf_vmpy_VsfVsf(s0, cv); s1 = Q6_Vsf_vmpy_VsfVsf(s1, cv);
-                tt_rn16(&s0, &s1);                                           /* mul_scalar output */
-                if (t->mtab) {
-                    s0 = Q6_Vsf_vadd_VsfVsf(s0, vld(t->mtab + (size_t)((2 * p) % t->mrows) * 32));
-                    s1 = Q6_Vsf_vadd_VsfVsf(s1, vld(t->mtab + (size_t)((2 * p + 1) % t->mrows) * 32));
-                    tt_rn16(&s0, &s1);                                       /* ewise2 output */
-                }
-                s0 = Q6_V_vmux_QVV(kval, s0, ninf); s1 = Q6_V_vmux_QVV(kval, s1, ninf);
-                const HVX_Vector m0 = tt_hmax(s0), m1 = tt_hmax(s1);
-                HVX_Vector e0 = Q6_V_vmux_QVV(kval, vexp(Q6_Vsf_vsub_VsfVsf(s0, m0)), zero);
-                HVX_Vector e1 = Q6_V_vmux_QVV(kval, vexp(Q6_Vsf_vsub_VsfVsf(s1, m1)), zero);
-                e0 = Q6_Vsf_vmpy_VsfVsf(e0, vrecip(tt_hsum(e0)));
-                e1 = Q6_Vsf_vmpy_VsfVsf(e1, vrecip(tt_hsum(e1)));
-                *(HVX_Vector *)pw[h] = Q6_Vhf_vcvt_VsfVsf(e0, e1);          /* P rounded; words (P_2p[j], P_2p+1[j]) */
-                HVX_VectorPair y = Q6_W_vcombine_VV(zero, zero);
-                const uint32_t *pp = pw[h];
-                for (int j = 0; j < t->Sk; j++) y = Q6_Wsf_vmpyacc_WsfVhfVhf(y, Q6_V_vsplat_R((int32_t)pp[j]), v2[2 * j + h]);
-                o[h] = y;
+        /* two query pairs x two heads per step: four independent accumulator chains (vmpyacc latency), each chain
+         * still summed in d / j order */
+        for (int p0 = 0; p0 < npq; p0 += 2) {
+            const int np = npq - p0 < 2 ? npq - p0 : 2;
+            HVX_VectorPair a[2][2], y[2][2];
+            for (int u = 0; u < 2; u++) for (int h = 0; h < 2; h++) a[u][h] = Q6_W_vcombine_VV(zero, zero);
+            const uint32_t *q00 = qw[0][p0], *q01 = qw[1][p0], *q10 = qw[0][p0 + (np > 1)], *q11 = qw[1][p0 + (np > 1)];
+            for (int d = 0; d < 32; d++) {
+                a[0][0] = Q6_Wsf_vmpyacc_WsfVhfVhf(a[0][0], Q6_V_vsplat_R((int32_t)q00[d]), kt2[d]);
+                a[0][1] = Q6_Wsf_vmpyacc_WsfVhfVhf(a[0][1], Q6_V_vsplat_R((int32_t)q01[d]), kt2[32 + d]);
+                a[1][0] = Q6_Wsf_vmpyacc_WsfVhfVhf(a[1][0], Q6_V_vsplat_R((int32_t)q10[d]), kt2[d]);
+                a[1][1] = Q6_Wsf_vmpyacc_WsfVhfVhf(a[1][1], Q6_V_vsplat_R((int32_t)q11[d]), kt2[32 + d]);
             }
-            /* rows 2p, 2p + 1: halves 0..31 head A, 32..63 head B */
-            vst(t->Ys + (size_t)(2 * p) * t->rb + co, Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(o[0]), Q6_V_lo_W(o[1]))));
-            if (2 * p + 1 < t->Sq)
-                vst(t->Ys + (size_t)(2 * p + 1) * t->rb + co, Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(Q6_V_hi_W(o[0]), Q6_V_hi_W(o[1]))));
+            for (int u = 0; u < 2; u++)
+                for (int h = 0; h < 2; h++) {
+                    const int p = p0 + (u < np ? u : 0);
+                    HVX_Vector s0 = Q6_V_lo_W(a[u][h]), s1 = Q6_V_hi_W(a[u][h]);   /* queries 2p, 2p + 1 over keys */
+                    tt_rn16(&s0, &s1);                                           /* bmm output */
+                    s0 = Q6_Vsf_vmpy_VsfVsf(s0, cv); s1 = Q6_Vsf_vmpy_VsfVsf(s1, cv);
+                    tt_rn16(&s0, &s1);                                           /* mul_scalar output */
+                    if (t->mtab) {
+                        s0 = Q6_Vsf_vadd_VsfVsf(s0, vld(t->mtab + (size_t)((2 * p) % t->mrows) * 32));
+                        s1 = Q6_Vsf_vadd_VsfVsf(s1, vld(t->mtab + (size_t)((2 * p + 1) % t->mrows) * 32));
+                        tt_rn16(&s0, &s1);                                       /* ewise2 output */
+                    }
+                    s0 = Q6_V_vmux_QVV(kval, s0, ninf); s1 = Q6_V_vmux_QVV(kval, s1, ninf);
+                    const HVX_Vector m0 = tt_hmax(s0), m1 = tt_hmax(s1);
+                    HVX_Vector e0 = Q6_V_vmux_QVV(kval, vexp(Q6_Vsf_vsub_VsfVsf(s0, m0)), zero);
+                    HVX_Vector e1 = Q6_V_vmux_QVV(kval, vexp(Q6_Vsf_vsub_VsfVsf(s1, m1)), zero);
+                    e0 = Q6_Vsf_vmpy_VsfVsf(e0, vrecip(tt_hsum(e0)));
+                    e1 = Q6_Vsf_vmpy_VsfVsf(e1, vrecip(tt_hsum(e1)));
+                    *(HVX_Vector *)pw[2 * u + h] = Q6_Vhf_vcvt_VsfVsf(e0, e1);  /* P rounded; words (P_2p[j], P_2p+1[j]) */
+                    y[u][h] = Q6_W_vcombine_VV(zero, zero);
+                }
+            for (int j = 0; j < t->Sk; j++) {
+                y[0][0] = Q6_Wsf_vmpyacc_WsfVhfVhf(y[0][0], Q6_V_vsplat_R((int32_t)pw[0][j]), v2[2 * j]);
+                y[0][1] = Q6_Wsf_vmpyacc_WsfVhfVhf(y[0][1], Q6_V_vsplat_R((int32_t)pw[1][j]), v2[2 * j + 1]);
+                y[1][0] = Q6_Wsf_vmpyacc_WsfVhfVhf(y[1][0], Q6_V_vsplat_R((int32_t)pw[2][j]), v2[2 * j]);
+                y[1][1] = Q6_Wsf_vmpyacc_WsfVhfVhf(y[1][1], Q6_V_vsplat_R((int32_t)pw[3][j]), v2[2 * j + 1]);
+            }
+            for (int u = 0; u < np; u++) {               /* rows 2p, 2p + 1: halves 0..31 head A, 32..63 head B */
+                const int p = p0 + u;
+                vst(t->Ys + (size_t)(2 * p) * t->rb + co, Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(y[u][0]), Q6_V_lo_W(y[u][1]))));
+                if (2 * p + 1 < t->Sq)
+                    vst(t->Ys + (size_t)(2 * p + 1) * t->rb + co, Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(Q6_V_hi_W(y[u][0]), Q6_V_hi_W(y[u][1]))));
+            }
         }
     }
 }
