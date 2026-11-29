@@ -196,6 +196,7 @@ typedef struct {
     size_t xin_b[8], xout_b[8];
 } mm_model;
 static mm_model g_models[MM_MAXM];
+static int g_htp_share;             /* A9: an htp model shares the NPU lane with a QNN HTP context of the same process */
 static int g_nmodels;
 
 static size_t tb(k3_graph *g, int id) { return (size_t)g->t[id].nelem * k3_esz(g->t[id].dtype); }
@@ -600,7 +601,9 @@ static void load_model(const char *line)
         if (ty[0] == 'h') {
 #ifdef XK_HTP
             static int hinit;
-            if (!hinit) { htp_init(atoi(getenv("XK_HTP_POWER") ? getenv("XK_HTP_POWER") : "1")); hinit = 1; }
+            /* lane sharing with QNN contexts (REPORT 14.1 / 16: --share = init bit 8, VTCM + HMX acquired per range) when the
+             * models file also loads a QNN HTP context (g_htp_share) */
+            if (!hinit) { htp_init(atoi(getenv("XK_HTP_POWER") ? getenv("XK_HTP_POWER") : "1") | (g_htp_share ? 0x100 : 0)); hinit = 1; }
             htp_graph *G = htp_load(pp[0], pp[1], pp[2], m->name);
             htp_prepare(G);
             m->xg = G; m->type = MT_HRUN; m->qkind = KIND_HTP; nops = G->g.n_ops;
@@ -1271,6 +1274,9 @@ int k3mm_main(int argc, char **argv)
         FILE *f = fopen(mf, "r");
         if (!f) die("cannot open", mf);
         char line[4096];
+        while (fgets(line, sizeof line, f))
+            if (!strncmp(line, "model ", 6) && strstr(line, " qrun htp ")) g_htp_share = 1;
+        rewind(f);
         while (fgets(line, sizeof line, f)) {
             if (strncmp(line, "model ", 6)) continue;
             if (g_nmodels == MM_MAXM) die("too many models", mf);
