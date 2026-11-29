@@ -3,6 +3,7 @@
 # prefix (read-only use of /root/dima_k3_ros2/ros/root) and link libk3ir.a (cross-built k3ir objects). niced, core 7.
 set -eo pipefail
 cd /root/dima_k3_vsros_synth/ros
+[ -e ros2_synth_c1 ] || cp -p ros2_synth ros2_synth_c1   # the binary of the c1 runs (md5 b271f715...)
 X=/root/dima_k3_ros2/ros/root; H=$X/opt/ros/humble
 INC="-I$X/usr/include"; for d in $H/include/*/; do [ -d $d$(basename $d) ] && INC="$INC -I$d"; done
 timeout 270 nice -n 19 taskset -c 7 g++ -O2 -std=c++17 -fno-pie -c ros2_synth.cpp -o ros2_synth.o $INC

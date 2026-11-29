@@ -16,6 +16,8 @@
 // at a later firing). The aperiodic network (--period-ms 0) runs once from T0, without a timer.
 //
 // usage: ros2_synth --node NAME --period-ms P --n-inst N --deadline-ms D --t0-ns T0 --trace FILE [--mw-cpus 0-7]
+// (no --mw-cpus and no k3ir --cpus: the A5 default ROS 2 arm, no affinity, k3ir default one unplaced worker;
+//  OBSERVED lines read the thread count and Cpus_allowed_list of every thread back from /proc)
 //                   -- <k3ir args: run|ddpm|chunk ... --cpus C --backend B ... --period-ms X [--out DUMP]>
 // Trace: node,inst,release_ns,start_ns,end_ns (CLOCK_MONOTONIC).
 #include <atomic>
@@ -29,6 +31,9 @@
 #include <vector>
 #include <errno.h>
 #include <sched.h>
+#include <dirent.h>
+#include <map>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include "rclcpp/rclcpp.hpp"
@@ -53,6 +58,26 @@ static std::vector<int> parse_cpus(const std::string &s) {
   return v;
 }
 
+static std::string proc_field(const std::string &path, const char *key) {
+  FILE *f = fopen(path.c_str(), "r"); char line[512]; std::string v = "?";
+  if (!f) return v;
+  size_t kl = strlen(key);
+  while (fgets(line, sizeof line, f)) if (!strncmp(line, key, kl)) { v = line + kl; while (!v.empty() && (v.back() == '\n' || v.back() == ' ' || v.back() == '\t')) v.pop_back();
+    size_t i = v.find_first_not_of(" \t"); v = i == std::string::npos ? "" : v.substr(i); break; }
+  fclose(f); return v;
+}
+static std::string g_obs_pre, g_obs_post;
+static std::string observe() {   // executor thread's allowed CPUs + every thread of the process (count, allowed CPUs)
+  const long tid = (long)syscall(SYS_gettid);
+  std::string r = "threads=" + proc_field("/proc/self/status", "Threads:") + " exec_tid=" + std::to_string(tid) +
+                  " exec_cpus_allowed=" + proc_field("/proc/self/task/" + std::to_string(tid) + "/status", "Cpus_allowed_list:") +
+                  " proc_cpus_allowed=" + proc_field("/proc/self/status", "Cpus_allowed_list:") + " task_masks=";
+  DIR *d = opendir("/proc/self/task"); std::map<std::string, int> m;
+  if (d) { struct dirent *e; while ((e = readdir(d))) { if (e->d_name[0] == '.') continue;
+      m[proc_field(std::string("/proc/self/task/") + e->d_name + "/status", "Cpus_allowed_list:")]++; } closedir(d); }
+  for (auto &kv : m) r += kv.first + "x" + std::to_string(kv.second) + ";";
+  return r;
+}
 static std::string g_name, g_trace;
 static double g_P = 0, g_D = 0;
 static int g_N = 1;
@@ -65,6 +90,7 @@ static int64_t g_ready_slack = 0;
 
 static int hook(void (*fn)(void *), void *ctx, const char *) {
   g_rel.assign(g_N, 0); g_st.assign(g_N, 0); g_en.assign(g_N, 0); g_cpu.assign(g_N, -1);
+  g_obs_pre = observe();
   g_ready_slack = g_T0 - mono_ns();
   if (g_ready_slack > 0) {
     struct timespec ts = {(time_t)(g_T0 / 1000000000LL), (long)(g_T0 % 1000000000LL)};
@@ -77,7 +103,7 @@ static int hook(void (*fn)(void *), void *ctx, const char *) {
     fn(ctx);
     g_en[k] = mono_ns();
   };
-  if (g_P <= 0) { run(0); return 0; }
+  if (g_P <= 0) { run(0); g_obs_post = observe(); return 0; }
   std::atomic<int> next{1};
   rclcpp::TimerBase::SharedPtr timer;
   timer = g_node->create_wall_timer(std::chrono::nanoseconds(P), [&]() {
@@ -89,11 +115,12 @@ static int hook(void (*fn)(void *), void *ctx, const char *) {
   });
   run(0);
   if (g_N > 1) g_exec->spin();
+  g_obs_post = observe();
   return 0;
 }
 
 int main(int argc, char **argv) {
-  std::string mw = "0-7";
+  std::string mw;   // empty (default): no affinity set by the process (A5 default ROS 2)
   int k3a = -1;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -108,7 +135,7 @@ int main(int argc, char **argv) {
   if (k3a < 0 || g_name.empty() || !g_T0 || g_N < 1) { fprintf(stderr, "usage: see source\n"); return 2; }
   setvbuf(stdout, nullptr, _IOLBF, 0);
   // middleware threads (created by rclcpp below) inherit this thread's affinity; SCHED_OTHER throughout
-  { cpu_set_t cs; CPU_ZERO(&cs); for (int c : parse_cpus(mw)) CPU_SET(c, &cs); sched_setaffinity(0, sizeof cs, &cs); }
+  if (!mw.empty()) { cpu_set_t cs; CPU_ZERO(&cs); for (int c : parse_cpus(mw)) CPU_SET(c, &cs); sched_setaffinity(0, sizeof cs, &cs); }
   int rargc = 1; char *rargv[] = {argv[0], nullptr};
   rclcpp::init(rargc, rargv);
   rclcpp::NodeOptions opts; opts.start_parameter_services(false); opts.start_parameter_event_publisher(false);
@@ -125,6 +152,8 @@ int main(int argc, char **argv) {
   for (int k = 0; k < (int)g_en.size(); k++) if (g_en[k]) { ran++; if (g_P > 0 && g_en[k] - g_rel[k] > (int64_t)(g_D * 1e6)) miss++; }
   printf("RESULT ros2 node=%s rc=%d n_inst=%d ran=%d misses=%d ready_slack_ms=%.1f rmw=%s\n", g_name.c_str(), rc, g_N, ran,
          miss, g_ready_slack / 1e6, getenv("RMW_IMPLEMENTATION") ? getenv("RMW_IMPLEMENTATION") : "(default)");
+  printf("OBSERVED node=%s at_ready: %s\n", g_name.c_str(), g_obs_pre.c_str());
+  printf("OBSERVED node=%s at_end: %s\n", g_name.c_str(), g_obs_post.c_str());
   if (!g_trace.empty()) {
     FILE *f = fopen(g_trace.c_str(), "w");
     if (f) {
