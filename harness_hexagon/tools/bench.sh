@@ -1,7 +1,7 @@
 #!/bin/bash
 # board (under scripts/vq_lock.sh): bench.sh MODE MODELS... ; MODE lat (latency + power, burst vote), latnv (no vote),
 # acc (accuracy outputs to out/), per (one job per 250 ms), prof (per-op DSP profile)
-cd /home/arduino/vq/hexagon/mbhtp; source ./models.sh; mkdir -p out
+cd "$(dirname "$0")"; source ./models.sh; mkdir -p out
 M=/home/arduino/vq/aocl/models; R=./run.sh; mode=$1; shift
 for m in "$@"; do
   echo "== $m $mode"
