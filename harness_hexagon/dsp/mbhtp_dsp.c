@@ -322,6 +322,8 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
         case MBH_NONE: break;
         case MBH_LINEAR: rc = mbh_linear(op, base, &h); break;
         case MBH_QUANT: rc = mbh_quant(op, base); break;
+        case MBH_LIN16: rc = mbh_lin16(op, base); break;
+        case MBH_CONV16: rc = mbh_conv16(op, base); break;
         default: rc = mbh_glue(op, base); break;
         }
         *hard += h;
