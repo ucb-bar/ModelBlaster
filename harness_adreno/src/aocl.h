@@ -37,6 +37,7 @@ typedef struct {
     double flops, bytes;                /* roofline numbers of the op (2 x MACs; minimum DRAM traffic) */
     void *own[4];                       /* SVM allocations owned by the op (packed weights) */
     cl_mem img[2];                      /* images owned by the op */
+    double kns[AOCL_MAXK];              /* per-kernel event ns under aocl_prof */
 } aocl_op;
 
 typedef struct aocl_graph {

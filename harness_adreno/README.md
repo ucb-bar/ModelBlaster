@@ -1,0 +1,65 @@
+# harness_adreno: ModelBlaster IR runtime on the Adreno GPU (OpenCL)
+
+`aocl` executes the plans that `harness_k3ir/pack_ir.py` writes (the same `plan` / `wblob` / `cblob` files the K3
+runtime runs) on a Qualcomm Adreno GPU through the vendor OpenCL driver (QCS8275 / Adreno 623, kgsl + Qualcomm
+OpenCL 3.0, compiler E031). Same IR, same packed plans, same inputs and the same numerics gates as the K3, so the
+two are directly comparable.
+
+## Structure (mirrors harness_k3ir)
+
+| piece | file | K3 counterpart |
+|---|---|---|
+| plan loader, tensors | `src/aocl_rt.c` (`aocl_load`): every `TK_BUF` tensor is its own coarse-grained SVM allocation, aliases are pointer arithmetic, weights / consts uploaded once | `k3ir.c load_graph` |
+| kernel table | `src/aocl_kern.c` (`aocl_kern_prepare`): one prepare function per op kind; picks the kernel variant (program defines from the op's tensor dtypes), packs weights, **sets every kernel argument once**, records the NDRanges. Returning 0 leaves the op to the CPU | `k3_opt_prepare` / `k3_f16_prepare` |
+| dispatch | `aocl_enqueue_ops(g, i0, i1)`: only `clEnqueueNDRangeKernel` on the recorded kernels (in-order queue, no events unless profiling); optional whole-graph replay through `cl_qcom_recordable_queues` (`AOCL_REC=1`) | `k3x_run_ops` |
+| CPU fallback / numerics model | `harness_k3ir/src/kern_ref.c` (`k3_ref_run`) on mapped SVM | same file |
+| kernels | `src/kernels.cl`, one program per `//@@` section, built per (section, defines) and cached as device binaries in `~/.cache/aocl` | `kern_opt.c`, `kern_f16.c` |
+| CLI | `src/aocl_main.c`: `run`, `feed`, `ddpm`, `chunk` with k3ir's inputs and RESULT lines | `k3ir.c cmd_*` |
+| runtime interface | `src/xk_aocl.h` (+ `build/libaocl.a`) | `xk_qnn.h` in the ventuno-xpurt branch |
+
+Numerics: fp16 storage, fp32 math, one round-to-nearest-even per stored binary16 value (ModelBlaster's `_f16`
+contract = kern_ref.c); the int8 kinds are bit-exact integer GEMMs with the reference's dequantisation.
+
+## Build and run (on the board)
+
+```
+make                                   # build/aocl, build/libaocl.a
+OCL_ICD_VENDORS=/etc/OpenCL/vendors/adrenocl.icd \
+  build/aocl run  P.plan P.wblob P.cblob --in in.bin --iters 20 [--out out.bin] [--prof]
+  build/aocl feed P.plan P.wblob P.cblob --feed step.feed --dump out.dump      # isolation gate input
+  build/aocl ddpm ... ; build/aocl chunk ...                                   # as k3ir
+```
+`tools/sync.sh` copies the sources to the VENTUNO Q and builds there (under `vq_lock.sh`); `tools/r.sh MODEL BUILD
+TAG KIND` runs one measurement (`lat`, `acc`, `prof`, `feed`). Environment: `AOCL_PROF=1`, `AOCL_REC=1`,
+`AOCL_CPU_KINDS=hex` (force kinds onto the CPU), `AOCL_CONV=i` (im2col-image conv), `AOCL_NOGEMM8`, `AOCL_NOCONVH`,
+`AOCL_NOBMM2`, `AOCL_SDPA_NAIVE`, `AOCL_CL_OPTS`, `AOCL_CACHE`, `AOCL_VERBOSE`.
+
+## Kernels
+
+| op kinds | kernel | notes |
+|---|---|---|
+| linear, matmul (constant B) | `gemm8` | W packed into an RGBA-float image holding 8 halves per texel (texel (n/8, k)); A read 8 k at a time; 4 x 8 outputs per work-item, fp32 accumulators, work-group 8 x 16. K > 16384 folds the image. |
+| linear with M <= 4 | `gemv` | split-K over a work-group, bandwidth-bound |
+| conv2d (N = 1, IC >= 3) | `nchw2nhwc` + `convh` | implicit GEMM over a zero-bordered NHWC copy (no bounds checks), weights in the gemm8 image layout; `AOCL_CONV=i`: im2col written as an image + gemm8 with roles swapped (output NCHW directly) |
+| bmm_strided (k-contiguous A) | `bmm2` | NT (q k^T: 4 x 4 dot products) / NN (p v: 4 x 8) |
+| sdpa | `bmm2` + scaled `softmax` + `bmm2` | fp32 scores / probabilities in a scratch buffer (the naive one-kernel version: `AOCL_SDPA_NAIVE=1`) |
+| quantize_rows_s8 | `quant` | bit-exact: FP_CONTRACT off, correctly rounded division |
+| linear_dq_s8 / linear3_dq_s8 / linear_dq_add_s8 | `lins8` | `qcom_dot8_acc` (s8 x u8): weights stored as w + 128, corrected by 128 x rowsum(a); dequantisation emulates the reference's double product with error-free fp32 products |
+| softmax, layer_norm, rms_norm | row kernels | one work-group per row, local-memory reductions |
+| elementwise, casts, copies, rope, im2col, maxpool, conv_transpose2d | simple kernels | |
+| anything else | CPU reference | `AOCL_PREPARE ... cpu_kinds=` lists them |
+
+Lessons from tuning (tools/gbench.c + tools/gk.cl, all on the A623): see the exhaustion log in the VENTUNO
+REPORT.md section 12; the main ones: buffer loads, not ALUs, bound every GEMM variant (the same kernel without loads
+reaches 334 GFLOP/s of the 375 peak); 8-halves texels (16-byte image reads) beat 4-halves texels and buffers; any
+private array in a kernel (even an epilogue's `float t[8]`) spills and costs up to 1.7x; 8-row tiles, local-memory
+A tiles and A as an image were slower.
+
+## Runtime interface (XPU-RT)
+
+`xk_aocl.h`: `xk_aocl_open`, `xk_aocl_load(plan, wblob, cblob, tag)` (load + prepare), IO by index
+(`xk_aocl_set_input` / `xk_aocl_get_output`, sizes from `xk_aocl_io_bytes`), `xk_aocl_exec(g)` (whole graph) and
+`xk_aocl_exec_ops(g, i0, i1)` (op range: the walker's `U_OP` unit, so tables preempt at op boundaries), all
+blocking like `xk_qnn_exec`. The walker runs them on its GPU proxy hart (hart 18, kind G). `libaocl.a` leaves out
+`kern_ref.c` and makes `k3_kind_names` weak, so it links into `k3ir_vq` next to the walker's own copies
+(`-lOpenCL`). One OpenCL context / in-order queue per process: one proxy thread issues all GPU units.

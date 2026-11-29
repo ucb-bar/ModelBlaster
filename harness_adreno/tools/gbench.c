@@ -110,9 +110,19 @@ int main(int argc, char **argv)
         CK(e);
         mA = ia;
     }
+    void *sA = NULL, *sC = NULL;
+    if (getenv("GB_SVM")) {                 /* A and C as coarse-grained SVM (what aocl uses for tensors) */
+        sA = clSVMAlloc(c, CL_MEM_READ_WRITE, (size_t)M * K * 2 + 256, 128);
+        sC = clSVMAlloc(c, CL_MEM_READ_WRITE, (size_t)M * Np * 2 + 256, 128);
+        CK(clEnqueueSVMMemcpy(q, CL_TRUE, sA, A, (size_t)M * K * 2, 0, NULL, NULL));
+        CK(clSetKernelArgSVMPointer(k, ai++, sA));
+        CK(clSetKernelArg(k, ai++, sizeof mB, &mB));
+        CK(clSetKernelArgSVMPointer(k, ai++, sC));
+    } else {
     CK(clSetKernelArg(k, ai++, sizeof mA, &mA));
     CK(clSetKernelArg(k, ai++, sizeof mB, &mB));
     CK(clSetKernelArg(k, ai++, sizeof mC, &mC));
+    }
     CK(clSetKernelArg(k, ai++, sizeof mb, &mb));
     CK(clSetKernelArg(k, ai++, 4, &M));
     CK(clSetKernelArg(k, ai++, 4, &K));
@@ -135,7 +145,8 @@ int main(int argc, char **argv)
         clReleaseEvent(ev);
     }
     qsort(t, 20, sizeof(double), cmpd);
-    CK(clEnqueueReadBuffer(q, mC, CL_TRUE, 0, (size_t)M * Np * 2, C, 0, NULL, NULL));
+    if (sC) CK(clEnqueueSVMMemcpy(q, CL_TRUE, C, sC, (size_t)M * Np * 2, 0, NULL, NULL));
+    else CK(clEnqueueReadBuffer(q, mC, CL_TRUE, 0, (size_t)M * Np * 2, C, 0, NULL, NULL));
     double maxe = 0, maxr = 0;
     int bad = 0;
     for (int m = 0; m < M; m += (M > 64 ? 7 : 1))

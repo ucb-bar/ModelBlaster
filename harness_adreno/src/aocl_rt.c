@@ -487,6 +487,7 @@ void aocl_enqueue_ops(aocl_graph *G, int i0, int i1)
                 clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof s, &s, NULL);
                 clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof t, &t, NULL);
                 G->prof_ns[i] += (double)(t - s);
+                o->kns[k] += (double)(t - s);
                 clReleaseEvent(ev);
             }
         }

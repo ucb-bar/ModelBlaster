@@ -249,19 +249,33 @@ __kernel void cast(__global const T0 *x, __global U0 *y, int n)
 
 //@@ softmax
 // one work-group per row (kern_ref.c K_SOFTMAX)
-__kernel void softmax(__global const T0 *x, __global U0 *y, int K)
+#ifndef SCALED
+#define SCALED 0
+#endif
+/* SCALED: softmax(scale * x) (sdpa's scores); x and y may alias (each row is read before it is written: the
+ * barriers in wg_sum separate the passes) */
+__kernel void softmax(__global const T0 *x, __global U0 *y, int K
+#if SCALED
+                      , float scale
+#endif
+                      )
 {
     __local float s[LWS];
     int m = (int)get_group_id(0), l = (int)get_local_id(0);
     __global const T0 *r = x + (long)m * K;
     __global U0 *o = y + (long)m * K;
     float mx = -INFINITY;
-    for (int k = l; k < K; k += LWS) mx = fmax(mx, LDF(r, k));
+#if SCALED
+#define SV(k) (LDF(r, k) * scale)
+#else
+#define SV(k) LDF(r, k)
+#endif
+    for (int k = l; k < K; k += LWS) mx = fmax(mx, SV(k));
     mx = wg_max(mx, s);
     float sum = 0.0f;
-    for (int k = l; k < K; k += LWS) sum += exp(LDF(r, k) - mx);
+    for (int k = l; k < K; k += LWS) sum += exp(SV(k) - mx);
     sum = wg_sum(sum, s);
-    for (int k = l; k < K; k += LWS) o[k] = (U0)(exp(LDF(r, k) - mx) / sum);
+    for (int k = l; k < K; k += LWS) o[k] = (U0)(exp(SV(k) - mx) / sum);
 }
 
 //@@ lnorm
@@ -580,7 +594,8 @@ float dq(int acc, float rs, float ws)
     acc##R##4 = qcom_dot8_acc(AW, bw.s4, acc##R##4); acc##R##5 = qcom_dot8_acc(AW, bw.s5, acc##R##5); \
     acc##R##6 = qcom_dot8_acc(AW, bw.s6, acc##R##6); acc##R##7 = qcom_dot8_acc(AW, bw.s7, acc##R##7); \
     rsum##R = qcom_dot8_acc(AW, 0x01010101u, rsum##R); }
-__kernel void lins8(__global const char *A, __global const float *rsc, __global const uint *Bq, __global const char *Wt,
+__constant sampler_t smpq = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
+__kernel void lins8(__global const char *A, __global const float *rsc, __read_only image2d_t Bimg, __global const char *Wt,
                     __global const float *bias, __global const float *wsc, __global const T2 *addend,
                     __global U0 *y0, __global U1 *y1, __global U2 *y2, int M, int K, int N, int Np, int N0, int N1)
 {
@@ -595,51 +610,47 @@ __kernel void lins8(__global const char *A, __global const float *rsc, __global 
     __global const char *a1 = A + (long)min(m0 + 1, M - 1) * K;
     __global const char *a2 = A + (long)min(m0 + 2, M - 1) * K;
     __global const char *a3 = A + (long)min(m0 + 3, M - 1) * K;
-    int K4 = K >> 2;
-    for (int kw = 0; kw < K4; kw++) {
-        uint8 bw = vload8(0, Bq + (long)kw * Np + n0);
+    int K4 = K >> 2, K16 = K >> 4, nq = n0 >> 2;
+    /* 16 k per step: one 16-byte load per A row, two RGBA-uint32 texels (8 columns) of Bimg per 4 k
+     * (tools: 901_int8_gemm_dot8 variants, 74 -> 155 GOP/s on CLIPSeg fc1) */
+    for (int kq = 0; kq < K16; kq++) {
+        uint4 q0 = as_uint4(vload16(kq, a0)), q1 = as_uint4(vload16(kq, a1)), q2 = as_uint4(vload16(kq, a2)), q3 = as_uint4(vload16(kq, a3));
+        uint8 bw;
+#define QSTEP(c) bw = (uint8)(read_imageui(Bimg, smpq, (int2)(nq, kq * 4 + c)), read_imageui(Bimg, smpq, (int2)(nq + 1, kq * 4 + c))); \
+        DOTROW(0, q0.s##c) DOTROW(1, q1.s##c) DOTROW(2, q2.s##c) DOTROW(3, q3.s##c)
+        QSTEP(0) QSTEP(1) QSTEP(2) QSTEP(3)
+    }
+    for (int kw = K16 * 4; kw < K4; kw++) {
+        uint8 bw = (uint8)(read_imageui(Bimg, smpq, (int2)(nq, kw)), read_imageui(Bimg, smpq, (int2)(nq + 1, kw)));
         uint w0 = as_uint(vload4(kw, a0)), w1 = as_uint(vload4(kw, a1)), w2 = as_uint(vload4(kw, a2)), w3 = as_uint(vload4(kw, a3));
         DOTROW(0, w0) DOTROW(1, w1) DOTROW(2, w2) DOTROW(3, w3)
     }
-    int acc[4][8] = {{acc00 - 128 * rsum0, acc01 - 128 * rsum0, acc02 - 128 * rsum0, acc03 - 128 * rsum0,
-                      acc04 - 128 * rsum0, acc05 - 128 * rsum0, acc06 - 128 * rsum0, acc07 - 128 * rsum0},
-                     {acc10 - 128 * rsum1, acc11 - 128 * rsum1, acc12 - 128 * rsum1, acc13 - 128 * rsum1,
-                      acc14 - 128 * rsum1, acc15 - 128 * rsum1, acc16 - 128 * rsum1, acc17 - 128 * rsum1},
-                     {acc20 - 128 * rsum2, acc21 - 128 * rsum2, acc22 - 128 * rsum2, acc23 - 128 * rsum2,
-                      acc24 - 128 * rsum2, acc25 - 128 * rsum2, acc26 - 128 * rsum2, acc27 - 128 * rsum2},
-                     {acc30 - 128 * rsum3, acc31 - 128 * rsum3, acc32 - 128 * rsum3, acc33 - 128 * rsum3,
-                      acc34 - 128 * rsum3, acc35 - 128 * rsum3, acc36 - 128 * rsum3, acc37 - 128 * rsum3}};
-    for (int k = K4 * 4; k < K; k++) {                          /* K % 4 tail: plain int8 products */
-        int av[4] = {a0[k], a1[k], a2[k], a3[k]};
-        for (int j = 0; j < 8; j++) {
-            int n = min(n0 + j, N - 1);
-            int wv = Wt[(long)n * K + k];
-            for (int i = 0; i < 4; i++) acc[i][j] += av[i] * wv;
-        }
+    /* K % 4 tail: plain int8 products (named accumulators: a private int acc[4][8] array spills) */
+    for (int k = K4 * 4; k < K; k++) {
+        int x0 = a0[k], x1 = a1[k], x2 = a2[k], x3 = a3[k];
+#define TAILJ(j) { int wv = Wt[(long)min(n0 + j, N - 1) * K + k]; acc0##j += x0 * wv; acc1##j += x1 * wv; acc2##j += x2 * wv; acc3##j += x3 * wv; }
+        TAILJ(0) TAILJ(1) TAILJ(2) TAILJ(3) TAILJ(4) TAILJ(5) TAILJ(6) TAILJ(7)
     }
-    for (int i = 0; i < 4; i++) {
-        int m = m0 + i;
-        if (m >= M) break;
-        float r = rsc[m];
-        for (int j = 0; j < 8; j++) {
-            int n = n0 + j;
-            if (n >= N) break;
-            float v = dq(acc[i][j], r, wsc[n]);
 #if HAS_BIAS
-            v = v + bias[n];
+#define BADD(v, n) v = v + bias[n];
+#else
+#define BADD(v, n)
 #endif
 #if ADD
-            v = LDF(addend, (long)m * N + n) + v;
+#define AADD(v, m, n) v = LDF(addend, (long)(m) * N + (n)) + v;
+#else
+#define AADD(v, m, n)
 #endif
 #if NOUT3
-            if (n < N0) y0[(long)m * N0 + n] = (U0)v;
-            else if (n < N0 + N1) y1[(long)m * N1 + (n - N0)] = (U1)v;
-            else y2[(long)m * (N - N0 - N1) + (n - N0 - N1)] = (U2)v;
+#define OSTORE(m, n, v) if ((n) < N0) y0[(long)(m) * N0 + (n)] = (U0)(v); \
+        else if ((n) < N0 + N1) y1[(long)(m) * N1 + ((n) - N0)] = (U1)(v); \
+        else y2[(long)(m) * (N - N0 - N1) + ((n) - N0 - N1)] = (U2)(v);
 #else
-            y0[(long)m * N + n] = (U0)v;
+#define OSTORE(m, n, v) y0[(long)(m) * N + (n)] = (U0)(v);
 #endif
-        }
-    }
+#define EPI(R, j) if (n0 + j < N) { int n = n0 + j; float v = dq(acc##R##j - 128 * rsum##R, r, wsc[n]); BADD(v, n) AADD(v, m0 + R, n) OSTORE(m0 + R, n, v) }
+#define EPIROW(R) if (m0 + R < M) { float r = rsc[m0 + R]; EPI(R, 0) EPI(R, 1) EPI(R, 2) EPI(R, 3) EPI(R, 4) EPI(R, 5) EPI(R, 6) EPI(R, 7) }
+    EPIROW(0) EPIROW(1) EPIROW(2) EPIROW(3)
 }
 //@@ gemm8
 // C[M,N] = A[M,K] (lda) * W + bias: W packed as an RGBA-float image holding 8 halves per texel, texel (n/8, k) =
@@ -658,10 +669,17 @@ __constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK
 #endif
 #define MKS(q) f = RB8(k + q); c0 = mad((float8)(x0.s##q), f, c0); c1 = mad((float8)(x1.s##q), f, c1); \
     c2 = mad((float8)(x2.s##q), f, c2); c3 = mad((float8)(x3.s##q), f, c3);
-#define ST8(R, Cr) if (m0 + R < M) { float8 v = Cr + bv; if (RELU) v = fmax(v, 0.0f); \
+#if ROWBIAS
+#define BV(R) ((float8)(bias[m0 + R]))
+#else
+#define BV(R) bv
+#endif
+#define ST8(R, Cr) if (m0 + R < M) { float8 v = Cr + BV(R); if (RELU) v = fmax(v, 0.0f); \
     __global U0 *yo = C + (long)(m0 + R) * ldc + n0; \
     if (n0 + 8 <= N) vstore8(CVT8(U0)(v), 0, yo); \
-    else { float t[8]; vstore8(v, 0, t); for (int j = 0; j < N - n0; j++) yo[j] = (U0)t[j]; } }
+    else { TL(0) TL(1) TL(2) TL(3) TL(4) TL(5) TL(6) } }
+/* tail columns without a private array (a private float t[8] here cost 1.7x on the whole kernel: register spill) */
+#define TL(j) if (n0 + j < N) yo[j] = (U0)v.s##j;
 __kernel void gemm8(__global const T0 *A, __read_only image2d_t B, __global U0 *C, __global const float *bias,
                     int M, int K, int N, int lda, int ldc)
 {
@@ -677,7 +695,11 @@ __kernel void gemm8(__global const T0 *A, __read_only image2d_t B, __global U0 *
         float8 x2 = convert_float8(vload8(0, a2 + k)), x3 = convert_float8(vload8(0, a3 + k));
         MKS(0) MKS(1) MKS(2) MKS(3) MKS(4) MKS(5) MKS(6) MKS(7)
     }
+#if ROWBIAS
+    float8 bv = 0;
+#else
     float8 bv = vload8(0, bias + n0);
+#endif
     ST8(0, c0) ST8(1, c1) ST8(2, c2) ST8(3, c3)
 }
 
@@ -755,16 +777,13 @@ __kernel void convh(__global const half *x, __read_only image2d_t B, __global co
     int nx = (int)get_global_id(0), p0 = (int)get_global_id(1) * 4, n0 = nx * 8;
     const int P = OH * OW, IWp = IW + 2 * PW;
     if (n0 >= OC || p0 >= P) return;
-    int base[4];
-    for (int i = 0; i < 4; i++) {
-        int p = min(p0 + i, P - 1), oh = p / OW, ow = p - oh * OW;
-        base[i] = (oh * SH * IWp + ow * SW) * IC;                /* padded coordinates: no bounds checks */
-    }
+#define BASE(i) int base##i; { int p = min(p0 + i, P - 1), oh = p / OW, ow = p - oh * OW; base##i = (oh * SH * IWp + ow * SW) * IC; }
+    BASE(0) BASE(1) BASE(2) BASE(3)                           /* padded coordinates: no bounds checks */
     float8 c0 = (float8)(0.0f), c1 = c0, c2 = c0, c3 = c0, f;
     for (int kh = 0; kh < KH; kh++)
         for (int kw = 0; kw < KW; kw++) {
             int to = (kh * DH * IWp + kw * DW) * IC;
-            __global const half *xp0 = x + base[0] + to, *xp1 = x + base[1] + to, *xp2 = x + base[2] + to, *xp3 = x + base[3] + to;
+            __global const half *xp0 = x + base0 + to, *xp1 = x + base1 + to, *xp2 = x + base2 + to, *xp3 = x + base3 + to;
             int kt = (kh * KW + kw) * IC;
             for (int ic = 0; ic < IC; ic += 8) {
                 float8 x0 = convert_float8(vload8(0, xp0 + ic)), x1 = convert_float8(vload8(0, xp1 + ic));
@@ -776,13 +795,11 @@ __kernel void convh(__global const half *x, __read_only image2d_t B, __global co
     float8 bv = vload8(0, bias + n0);
     c0 += bv; c1 += bv; c2 += bv; c3 += bv;
     if (RELU) { c0 = fmax(c0, 0.0f); c1 = fmax(c1, 0.0f); c2 = fmax(c2, 0.0f); c3 = fmax(c3, 0.0f); }
-    float o[4][8];
-    vstore8(c0, 0, o[0]); vstore8(c1, 0, o[1]); vstore8(c2, 0, o[2]); vstore8(c3, 0, o[3]);
-    for (int j = 0; j < 8 && n0 + j < OC; j++) {
-        __global U0 *yo = y + (long)(n0 + j) * P + p0;
-        if (p0 + 4 <= P) vstore4(CVT4(U0)((float4)(o[0][j], o[1][j], o[2][j], o[3][j])), 0, yo);
-        else for (int i = 0; i < P - p0; i++) yo[i] = (U0)o[i][j];
-    }
+#define OCJ(j) if (n0 + j < OC) { __global U0 *yo = y + (long)(n0 + j) * P + p0; \
+        float4 ov = (float4)(c0.s##j, c1.s##j, c2.s##j, c3.s##j); \
+        if (p0 + 4 <= P) vstore4(CVT4(U0)(ov), 0, yo); \
+        else { yo[0] = (U0)ov.s0; if (p0 + 1 < P) yo[1] = (U0)ov.s1; if (p0 + 2 < P) yo[2] = (U0)ov.s2; } }
+    OCJ(0) OCJ(1) OCJ(2) OCJ(3) OCJ(4) OCJ(5) OCJ(6) OCJ(7)
 }
 //@@ bmm2
 // bmm_strided with k-contiguous A (ask == 1). NT (B k-contiguous, bsk == 1: q k^T): one work-item = 4 x 4 outputs,
@@ -819,7 +836,8 @@ __kernel void bmm2(__global const T0 *a, __global const T1 *b, __global U0 *c, i
     }
 #define STN(i) if (m0 + i < M) { __global U0 *cr = cb + (m0 + i) * csm + n0 * csn; \
         if (csn == 1 && n0 + 4 <= N) vstore4(CVT4(U0)(r##i), 0, cr); \
-        else { float t[4]; vstore4(r##i, 0, t); for (int j = 0; j < 4 && n0 + j < N; j++) cr[j * csn] = (U0)t[j]; } }
+        else { cr[0] = (U0)r##i.s0; if (n0 + 1 < N) cr[csn] = (U0)r##i.s1; if (n0 + 2 < N) cr[2 * csn] = (U0)r##i.s2; \
+               if (n0 + 3 < N) cr[3 * csn] = (U0)r##i.s3; } }
     STN(0) STN(1) STN(2) STN(3)
 #else
     int n0 = (int)get_global_id(0) * 8, m0 = (int)get_global_id(1) * 4;
@@ -842,9 +860,59 @@ __kernel void bmm2(__global const T0 *a, __global const T1 *b, __global U0 *c, i
         c2 = mad((float8)(LDF(ar2, k)), w, c2); c3 = mad((float8)(LDF(ar3, k)), w, c3);
     }
     const int sh = n0 - nn;                                  /* columns [n0, N) are c[sh..] of this slice */
-#define STM(i) if (m0 + i < M) { __global U0 *cr = cb + (m0 + i) * csm; float t[8]; vstore8(c##i, 0, t); \
+#define SJ(i, j) if (j >= sh) cr[(nn + j) * csn] = (U0)c##i.s##j;
+#define STM(i) if (m0 + i < M) { __global U0 *cr = cb + (m0 + i) * csm; \
         if (!sh && csn == 1) vstore8(CVT8(U0)(c##i), 0, cr + n0); \
-        else for (int j = sh; j < 8; j++) cr[(nn + j) * csn] = (U0)t[j]; }
+        else { SJ(i, 0) SJ(i, 1) SJ(i, 2) SJ(i, 3) SJ(i, 4) SJ(i, 5) SJ(i, 6) SJ(i, 7) } }
     STM(0) STM(1) STM(2) STM(3)
 #endif
+}
+//@@ im2img
+// conv2d input -> im2col image for gemm8 with the roles swapped (C[OC][P] = W[OC][K] x X[K][P]): texel (p/8, k) holds the
+// 8 pixels p..p+7 of row k = (ic * KH + kh) * KW + kw (the weights' own order); rows k >= K and pixels >= P are zero.
+// With KFOLD: k -> texel (p/8 + (k >> 14) * NXW, k & 16383) (images are at most 16384 high).
+__kernel void im2img(__global const T0 *x, __write_only image2d_t img, int IC, int IH, int IW, int OW, int KH, int KW,
+                     int SH, int SW, int PH, int PW, int DH, int DW, int P, int K, int Kp)
+{
+    int pb = (int)get_global_id(0), k = (int)get_global_id(1);
+    if (k >= Kp || pb * 8 >= P + 7) return;
+    int kw = k % KW, t = k / KW, kh = t % KH, ic = t / KH;
+#define PX(j) { int p = pb * 8 + j; float r = 0.0f; \
+        if (k < K && p < P) { int oh = p / OW, ow = p - oh * OW, ih = oh * SH - PH + kh * DH, iw = ow * SW - PW + kw * DW; \
+            if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) r = (float)x[((long)ic * IH + ih) * IW + iw]; } v##j = r; }
+    float v0, v1, v2, v3, v4, v5, v6, v7;
+    PX(0) PX(1) PX(2) PX(3) PX(4) PX(5) PX(6) PX(7)
+    half8 h = convert_half8((float8)(v0, v1, v2, v3, v4, v5, v6, v7));
+#ifdef NXW
+    write_imagef(img, (int2)(pb + (k >> 14) * NXW, k & 16383), as_float4(h));
+#else
+    write_imagef(img, (int2)(pb, k), as_float4(h));
+#endif
+}
+//@@ convts
+// conv_transpose2d with stride == kernel, no padding / dilation, groups 1 (DPT / CLIPSeg upsampling heads): every
+// output pixel has exactly one tap, y[oc][oh][ow] = b[oc] + sum_ic x[ic][oh / S][ow / S] w[ic][oc][oh % S][ow % S];
+// one work-item = one pixel x 4 output channels
+__kernel void convts(__global const T0 *x, __global const WT *w, __global const float *b, __global U0 *y,
+                     int IC, int IH, int IW, int OC, int OH, int OW, int KH, int KW)
+{
+    int ow = (int)get_global_id(0), oh = (int)get_global_id(1), oc0 = (int)get_global_id(2) * 4;
+    if (ow >= OW || oh >= OH || oc0 >= OC) return;
+    int ih = oh / KH, kh = oh - ih * KH, iw = ow / KW, kw = ow - iw * KW;
+    const int HW = IH * IW, KK = KH * KW;
+    __global const T0 *xp = x + ih * IW + iw;
+    __global const WT *wp = w + (long)oc0 * KK + kh * KW + kw;
+    const int o1 = min(oc0 + 1, OC - 1) - oc0, o2 = min(oc0 + 2, OC - 1) - oc0, o3 = min(oc0 + 3, OC - 1) - oc0;
+    float a0 = b[oc0], a1 = b[oc0 + o1], a2 = b[oc0 + o2], a3 = b[oc0 + o3];
+    for (int ic = 0; ic < IC; ic++) {
+        float xv = LDF(xp, (long)ic * HW);
+        __global const WT *wi = wp + (long)ic * OC * KK;
+        a0 = mad(xv, LDF(wi, 0), a0); a1 = mad(xv, LDF(wi, o1 * KK), a1);
+        a2 = mad(xv, LDF(wi, o2 * KK), a2); a3 = mad(xv, LDF(wi, o3 * KK), a3);
+    }
+    const long P = (long)OH * OW, pix = (long)oh * OW + ow;
+    y[oc0 * P + pix] = (U0)a0;
+    if (oc0 + 1 < OC) y[(oc0 + 1) * P + pix] = (U0)a1;
+    if (oc0 + 2 < OC) y[(oc0 + 2) * P + pix] = (U0)a2;
+    if (oc0 + 3 < OC) y[(oc0 + 3) * P + pix] = (U0)a3;
 }
