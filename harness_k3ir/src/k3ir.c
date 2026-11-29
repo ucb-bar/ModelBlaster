@@ -161,7 +161,7 @@ __thread void *k3_cur_team;
 int k3_pool_size(void) { return k3_cur_team ? k3mm_team_size(k3_cur_team) : tp->nw; }
 /* every unit of a k3_parallel(n == pool size, grain 1) call runs on its own worker, concurrently (static split or a
  * multi-model team): kernels may then synchronise inside the call (the BLIS GEMM's team barriers) */
-int k3_pool_is_static(void) { return k3_cur_team ? 1 : tp->mode == 1 || tp->nw == 1; }
+int k3_pool_is_static(void) { extern int k3mm_team_static(void); return k3_cur_team ? k3mm_team_static() : tp->mode == 1 || tp->nw == 1; }
 
 void k3_parallel(int64_t n, int64_t grain, k3_range_fn fn, void *ctx)
 {

@@ -653,6 +653,7 @@ typedef struct mm_team {
     int64_t n, grain;
     k3_range_fn fn;
     void *ctx;
+    _Alignas(64) _Atomic int64_t next;      /* --team-dyn: next unclaimed unit of the current fork */
     _Alignas(64) _Atomic uint32_t ndone;    /* helpers done with the current fork (futex word of the master) */
     _Atomic int msleep;
     /* session hand-over: every helper leaves session s before the master opens session s + 1 (otherwise a helper
@@ -663,6 +664,20 @@ typedef struct mm_team {
 } mm_team;
 
 int k3mm_team_size(void *t) { return ((mm_team *)t)->nw; }
+/* --team-dyn 1 (default on --platform vq): forks are split dynamically (chunks of max(grain, n / (4 nw)) units
+ * claimed from a shared counter) instead of the static contiguous split: the VENTUNO's A78s run at 2.11 / 2.36 GHz
+ * and the NEON kernels are written for dynamic dispatch (neon-a78 INTERFACE.md). */
+static int g_team_dyn;
+int k3mm_team_static(void) { return !g_team_dyn; }
+static void team_dyn_run(mm_team *T, int wid)
+{
+    const int64_t n = T->n, ch = T->grain > n / (4 * T->nw) ? T->grain : (n / (4 * T->nw) > 0 ? n / (4 * T->nw) : 1);
+    for (;;) {
+        const int64_t i0 = atomic_fetch_add_explicit(&T->next, ch, memory_order_relaxed);
+        if (i0 >= n) break;
+        T->fn(T->ctx, i0, i0 + ch < n ? i0 + ch : n, wid);
+    }
+}
 
 typedef struct {
     uint64_t spins_ok, futex_waits, wakes, safety_to, lost_suspect, forks, fork_sleeps, breaths;
@@ -684,10 +699,12 @@ void k3mm_team_parallel(void *t_, int64_t n, int64_t grain, k3_range_fn fn, void
     T->fn = fn;
     T->ctx = ctx;
     atomic_store_explicit(&T->ndone, 0, memory_order_relaxed);
+    atomic_store_explicit(&T->next, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&T->gen, 1, memory_order_seq_cst);
     if (atomic_load_explicit(&T->nsleep_gen, memory_order_seq_cst) > 0) { fx_wake(&T->gen); tc->wakes++; }
     tc->forks++;
-    {
+    if (g_team_dyn) team_dyn_run(T, 0);
+    else {
         const int64_t u1 = n / T->nw;
         if (u1 > 0) fn(ctx, 0, u1, 0);
     }
@@ -739,8 +756,11 @@ static int team_serve(mm_team *T, int wid, uint32_t tok)
         seen = g;
         if (atomic_load_explicit(&T->close, memory_order_acquire) == tok) { team_leave(T); return 0; }
         const int64_t n = T->n, nw = T->nw;
-        const int64_t u0 = n * wid / nw, u1 = n * (wid + 1) / nw;
-        if (u1 > u0) T->fn(T->ctx, u0, u1, wid);
+        if (g_team_dyn) team_dyn_run(T, wid);
+        else {
+            const int64_t u0 = n * wid / nw, u1 = n * (wid + 1) / nw;
+            if (u1 > u0) T->fn(T->ctx, u0, u1, wid);
+        }
         const uint32_t v = atomic_fetch_add_explicit(&T->ndone, 1, memory_order_seq_cst) + 1;
         if (v == (uint32_t)(nw - 1) && atomic_load_explicit(&T->msleep, memory_order_seq_cst)) fx_wake(&T->ndone);
         rt_breath();
@@ -1139,6 +1159,7 @@ int k3mm_main(int argc, char **argv)
     g_qperf = k3x_argval(argc, argv, "--qnn-perf", "burst");
     g_qpoll = atoi(k3x_argval(argc, argv, "--qnn-poll-us", "9999"));
 #endif
+    g_team_dyn = atoi(k3x_argval(argc, argv, "--team-dyn", g_vq ? "1" : "0"));
     g_fifo = atoi(k3x_argval(argc, argv, "--fifo", "0"));
     g_shed = atoi(k3x_argval(argc, argv, "--shed", "0"));
     g_ddpm_hoist = atoi(k3x_argval(argc, argv, "--ddpm-hoist", "1"));
