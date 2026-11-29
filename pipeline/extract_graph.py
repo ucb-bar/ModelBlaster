@@ -3570,16 +3570,22 @@ def extract_int8(
                         f"int8 extract: chunk at {node.name}: expected "
                         f"both getitem(_, 0) and getitem(_, 1) consumers."
                     )
+                # chunk2_c1 copies the int8 codes unchanged, so each half
+                # holds data at the INPUT's scale. The getitem nodes were
+                # calibrated on their own (narrower) ranges; using those would
+                # make every consumer read the half at the wrong scale (YOLOv8
+                # C2f: up to 2.7x too small, int8 COCO mAP 0.14 vs fp32 17.0).
+                # Alias both halves to the input scale, as view / flatten do.
                 for gi in (gi0, gi1):
                     tensors_meta[gi.name] = {
                         "shape": [N_, c_each, H_, W_],
                         "dtype": "i8",
                         "quant": {
-                            "scale": scales.get(gi.name, scales[in_name]),
+                            "scale": scales[in_name],
                             "zero_point": 0,
                         },
                     }
-                    scales[gi.name] = scales.get(gi.name, scales[in_name])
+                    scales[gi.name] = scales[in_name]
                     _skip_nodes.add(gi)
                 ops.append({
                     "name": node.name, "op": "chunk2_c1",
