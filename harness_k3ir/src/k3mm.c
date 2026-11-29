@@ -211,6 +211,7 @@ typedef struct {
 } mm_model;
 static mm_model g_models[MM_MAXM];
 static int g_htp_share;             /* A9: an htp model shares the NPU lane with a QNN HTP context of the same process */
+static int g_fifo;                  /* --fifo (set in k3mm_main; declared here for the htp fallback thread) */
 static int g_nmodels;
 
 static size_t tb(k3_graph *g, int id) { return (size_t)g->t[id].nelem * k3_esz(g->t[id].dtype); }
@@ -385,10 +386,67 @@ static void run_qnn(mm_model *m, int gi)
     (void)m; (void)gi;
 #endif
 }
+#ifdef XK_HTP
+/* A12 (vsros): the htp plan's CPU-fallback ops may run on a fallback thread pinned to --htp-fb-cpu F instead of inline
+ * on the lane's proxy thread. The proxy hands one op range over and waits (the ops are sequential with the NPU ranges
+ * around them, so this moves where they run, not how much runs in parallel). F = -1 (default): inline. */
+static int g_fb_cpu = -1;
+static _Atomic uint32_t g_fb_req, g_fb_done;
+static htp_graph *g_fb_g;
+static int g_fb_i0, g_fb_i1;
+static void *fb_thread(void *arg)
+{
+    (void)arg;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(g_fb_cpu, &cs);
+    if (pthread_setaffinity_np(pthread_self(), sizeof cs, &cs)) { fprintf(stderr, "k3mm: fallback thread: cannot pin to %d\n", g_fb_cpu); _exit(4); }
+    if (g_fifo > 0) { struct sched_param sp = {.sched_priority = g_fifo}; pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp); }
+    uint32_t seen = 0;
+    for (;;) {
+        uint32_t r;
+        const int64_t t0 = mm_now();
+        while ((r = atomic_load_explicit(&g_fb_req, memory_order_acquire)) == seen) {
+            if (mm_now() - t0 < 50000) { cpu_relax(); continue; }
+            fx_wait(&g_fb_req, seen, 2000000);
+        }
+        seen = r;
+        for (int i = g_fb_i0; i < g_fb_i1; i++)
+            if (g_fb_g->g.ops[i].kind != K_VIEW) k3_ref_run(&g_fb_g->g, &g_fb_g->g.ops[i]);
+        atomic_store_explicit(&g_fb_done, r, memory_order_release);
+        fx_wake(&g_fb_done);
+    }
+    return NULL;
+}
+static void fb_run(htp_graph *G, int i0, int i1)
+{
+    g_fb_g = G; g_fb_i0 = i0; g_fb_i1 = i1;
+    const uint32_t r = atomic_load_explicit(&g_fb_req, memory_order_relaxed) + 1;
+    atomic_store_explicit(&g_fb_req, r, memory_order_release);
+    fx_wake(&g_fb_req);
+    const int64_t t0 = mm_now();
+    while (atomic_load_explicit(&g_fb_done, memory_order_acquire) != r) {
+        if (mm_now() - t0 < 50000) { cpu_relax(); continue; }
+        fx_wait(&g_fb_done, atomic_load(&g_fb_done), 2000000);
+    }
+}
+#endif
 static void run_xops(mm_model *m, int i0, int i1)
 {
 #ifdef XK_HTP
-    if (m->type == MT_HRUN) { htp_enqueue_ops((htp_graph *)m->xg, i0, i1); htp_finish(); }
+    if (m->type == MT_HRUN) {
+        htp_graph *G = (htp_graph *)m->xg;
+        if (g_fb_cpu < 0) { htp_enqueue_ops(G, i0, i1); htp_finish(); }
+        else
+            for (int i = i0; i < i1;) {
+                int j = i + 1;
+                const int npu = !!G->oi[i].npu;      /* NPU ranges as htp_enqueue_ops forms them (npu 1 or 2) */
+                while (j < i1 && !!G->oi[j].npu == npu) j++;
+                if (npu) { htp_enqueue_ops(G, i, j); htp_finish(); }
+                else fb_run(G, i, j);
+                i = j;
+            }
+    }
 #endif
 #ifdef XK_AOCL
     if (m->type == MT_GRUN) xk_aocl_exec_ops((xk_aocl_graph *)m->xg, i0, i1);
@@ -1098,7 +1156,7 @@ typedef struct {
     int ok;
 } mm_hart;
 static mm_hart g_h[MM_MAXW];
-static int g_used[MM_MAXW], g_fifo, g_shed, g_lane_boost = 1;
+static int g_used[MM_MAXW], g_shed, g_lane_boost = 1;
 static pthread_barrier_t g_bar;
 static _Atomic uint32_t g_fin;            /* walkers finished with the current table (futex word of main) */
 static _Atomic uint32_t g_t0_word;
@@ -1326,6 +1384,10 @@ int k3mm_main(int argc, char **argv)
     g_team_dyn = atoi(k3x_argval(argc, argv, "--team-dyn", g_vq ? "1" : "0"));
     g_fifo = atoi(k3x_argval(argc, argv, "--fifo", "0"));
     g_shed = atoi(k3x_argval(argc, argv, "--shed", "0"));
+#ifdef XK_HTP
+    g_fb_cpu = atoi(k3x_argval(argc, argv, "--htp-fb-cpu", "-1"));
+    if (g_fb_cpu >= 0) { pthread_t ft; pthread_create(&ft, NULL, fb_thread, NULL); pthread_detach(ft); }
+#endif
     g_ddpm_hoist = atoi(k3x_argval(argc, argv, "--ddpm-hoist", "1"));
     g_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--spin-us", "20")) * 1e3);
     g_team_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--team-spin-us", "200")) * 1e3);
