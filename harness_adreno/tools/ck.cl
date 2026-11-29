@@ -376,3 +376,26 @@ __kernel void l_bufh8f(SIG)
     half8 r = s0 + s1 + s2 + s3;
     out[g] = (float)(r.s0 + r.s1 + r.s2 + r.s3 + r.s4 + r.s5 + r.s6 + r.s7);
 }
+
+// half stores: 8 floats -> 8 binary16 per work-item and iteration, convert_half8 + vstore8 (ST 0) vs vstore_half8
+// (ST 1, round-to-nearest-even incl. subnormals) vs vstore_half8_rte (ST 2); OPS = output bytes (16 per n)
+#ifndef STM
+#define STM 0
+#endif
+__kernel void l_st(SIG)
+{
+    int g = GID;
+    __global half *o = (__global half *)out;
+    float8 v = vload8(g & 0xffff, in) * 1e-3f;
+    for (int i = 0; i < n; i++) {
+        long idx = ((long)i * get_global_size(0) * get_global_size(1) + g) & 0x3fffff;
+#if STM == 0
+        vstore8(convert_half8(v), idx, o);
+#elif STM == 1
+        vstore_half8(v, idx, o);
+#else
+        vstore_half8_rte(v, idx, o);
+#endif
+        v *= 0.999f;
+    }
+}

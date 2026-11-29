@@ -8,8 +8,18 @@
 #define CAT(a, b) CAT_(a, b)
 #define V4(T) CAT(T, 4)
 #define V8(T) CAT(T, 8)
-#define CVT4(T) CAT(convert_, V4(T))
-#define CVT8(T) CAT(convert_, V8(T))
+#define CVT4(T) CAT(CVS4_, T)
+#define CVT8(T) CAT(CVS8_, T)
+#define CVS4_half rnh4
+#define CVS8_half rnh8
+#define CVS4_float convert_float4
+#define CVS8_float convert_float8
+#define CVS4_char convert_char4
+#define CVS8_char convert_char8
+#define CVS4_int convert_int4
+#define CVS8_int convert_int8
+#define CVS4_uchar convert_uchar4
+#define CVS8_uchar convert_uchar8
 #ifndef T0
 #define T0 half
 #endif
@@ -41,6 +51,42 @@
 #define LWS 128
 #endif
 #define LDF(p, i) ((float)((p)[i]))
+/* Exact binary16 stores (pass 2). The A623's float -> half conversions (casts, convert_half*, convert_half*_rte) flush
+ * results below 2^-14 (binary16 subnormals): 1.6 % of the int8 dequantisation outputs differed from the reference by
+ * that (tools/dqtest.c); vstore_half* is exact but software-emulated (3.5x slower stores). rnh*: convert_half* for
+ * |v| >= 2^-14, the subnormal mantissa by rint(|v| * 2^24) otherwise (exact RNE, ~6 ALU ops per element).
+ * CVU0..2(x) / CVT4 / CVT8 use it whenever the output type is half (detected with CAT(U0, _IS_HALF)). */
+#define half_IS_HALF 1
+half rnh(float v)
+{
+    float a = fabs(v);
+    ushort hb = as_ushort(convert_half(v)), sb = (ushort)((as_uint(v) >> 16) & 0x8000u) | (ushort)rint(a * 16777216.0f);
+    ushort r = a < 6.103515625e-05f ? sb : hb;
+    return as_half(r);
+}
+half4 rnh4(float4 v)
+{
+    float4 a = fabs(v);
+    ushort4 hb = as_ushort4(convert_half4(v));
+    ushort4 sb = convert_ushort4((as_uint4(v) >> 16) & 0x8000u) | convert_ushort4(rint(a * 16777216.0f));
+    return as_half4(select(hb, sb, convert_short4(a < 6.103515625e-05f)));
+}
+half8 rnh8(float8 v) { return (half8)(rnh4(v.lo), rnh4(v.hi)); }
+#if CAT(U0, _IS_HALF)
+#define CVU0(x) rnh((float)(x))
+#else
+#define CVU0(x) ((U0)(x))
+#endif
+#if CAT(U1, _IS_HALF)
+#define CVU1(x) rnh((float)(x))
+#else
+#define CVU1(x) ((U1)(x))
+#endif
+#if CAT(U2, _IS_HALF)
+#define CVU2(x) rnh((float)(x))
+#else
+#define CVU2(x) ((U2)(x))
+#endif
 
 float wg_sum(float v, __local float *s)
 {
@@ -149,7 +195,7 @@ __kernel void ew1(__global const T0 *x, __global U0 *y, int n, float p0, float p
         v = (float4)(f1(v.s0, p0, p1), f1(v.s1, p0, p1), f1(v.s2, p0, p1), f1(v.s3, p0, p1));
         vstore4(CVT4(U0)(v), 0, y + i);
     } else
-        for (; i < n; i++) y[i] = (U0)f1(LDF(x, i), p0, p1);
+        for (; i < n; i++) y[i] = CVU0(f1(LDF(x, i), p0, p1));
 }
 
 //@@ ew2
@@ -174,7 +220,7 @@ __kernel void ew2(__global const T0 *a, __global const T1 *b, __global U0 *y, in
         float4 r = (float4)(f2(u.s0, v.s0, 1), f2(u.s1, v.s1, 1), f2(u.s2, v.s2, 1), f2(u.s3, v.s3, 1));
         vstore4(CVT4(U0)(r), 0, y + i);
     } else
-        for (; i < n; i++) y[i] = (U0)f2(LDF(a, i), LDF(b, i), 1);
+        for (; i < n; i++) y[i] = CVU0(f2(LDF(a, i), LDF(b, i), 1));
 }
 
 //@@ ew2s
@@ -213,7 +259,7 @@ __kernel void ew2s(__global const T0 *a, __global const T1 *b, __global U0 *y, i
     int i0 = t;
     int pa = i0 * sa0 + i1 * sa1 + i2 * sa2 + i3 * sa3 + i4 * sa4 + i5 * sa5;
     int pb = i0 * sb0 + i1 * sb1 + i2 * sb2 + i3 * sb3 + i4 * sb4 + i5 * sb5;
-    y[o * d5 + i5] = (U0)f2(LDF(a, pa), LDF(b, pb), al);
+    y[o * d5 + i5] = CVU0(f2(LDF(a, pa), LDF(b, pb), al));
 }
 
 //@@ scopy
@@ -244,7 +290,7 @@ __kernel void cast(__global const T0 *x, __global U0 *y, int n)
 {
     int i = (int)get_global_id(0) * 4;
     if (i + 4 <= n) vstore4(CVT4(U0)(convert_float4(vload4(0, x + i))), 0, y + i);
-    else for (; i < n; i++) y[i] = (U0)LDF(x, i);
+    else for (; i < n; i++) y[i] = CVU0(LDF(x, i));
 }
 
 //@@ softmax
@@ -275,7 +321,7 @@ __kernel void softmax(__global const T0 *x, __global U0 *y, int K
     float sum = 0.0f;
     for (int k = l; k < K; k += LWS) sum += exp(SV(k) - mx);
     sum = wg_sum(sum, s);
-    for (int k = l; k < K; k += LWS) o[k] = (U0)(exp(SV(k) - mx) / sum);
+    for (int k = l; k < K; k += LWS) o[k] = CVU0((exp(SV(k) - mx) / sum));
 }
 
 //@@ lnorm
@@ -291,7 +337,7 @@ __kernel void lnorm(__global const T0 *x, __global const WT *ga, __global const 
     for (int k = l; k < K; k += LWS) { float v = LDF(r, k); q += v * v; }
     q = wg_sum(q, s);
     float d = sqrt(q / (float)K + eps);
-    for (int k = l; k < K; k += LWS) o[k] = (U0)(LDF(r, k) / d);
+    for (int k = l; k < K; k += LWS) o[k] = CVU0((LDF(r, k) / d));
 #else
     float a = 0.0f;
     for (int k = l; k < K; k += LWS) a += LDF(r, k);
@@ -307,7 +353,7 @@ __kernel void lnorm(__global const T0 *x, __global const WT *ga, __global const 
 #if HAS_B
         t = t + LDF(be, k);
 #endif
-        o[k] = (U0)t;
+        o[k] = CVU0(t);
     }
 #endif
 }
@@ -320,8 +366,8 @@ __kernel void rope(__global const T0 *x, __global const T1 *ct, __global const T
     long b = ((long)r * H + h) * 2 * half_;
     float c = LDF(ct, r * half_ + j), s = LDF(st, r * half_ + j);
     float x0 = LDF(x, b + j), x1 = LDF(x, b + half_ + j);
-    y[b + j] = (U0)(x0 * c - x1 * s);
-    y[b + half_ + j] = (U0)(x1 * c + x0 * s);
+    y[b + j] = CVU0((x0 * c - x1 * s));
+    y[b + half_ + j] = CVU0((x1 * c + x0 * s));
 }
 
 //@@ gemm
@@ -336,7 +382,7 @@ __kernel void rope(__global const T0 *x, __global const T1 *ct, __global const T
 #define STR(R, Cr) if (m0 + R < M) { float8 v = Cr + bv; if (RELU) v = fmax(v, 0.0f); \
     __global U0 *yo = Cm + (long)(m0 + R) * ldc + n0; \
     if (n0 + 8 <= N) vstore8(CVT8(U0)(v), 0, yo); \
-    else { float t[8]; vstore8(v, 0, t); for (int j = 0; j < N - n0; j++) yo[j] = (U0)t[j]; } }
+    else { float t[8]; vstore8(v, 0, t); for (int j = 0; j < N - n0; j++) yo[j] = CVU0(t[j]); } }
 __kernel void gemm(__global const T0 *A, __global const WT *B, __global U0 *Cm, __global const float *bias,
                    int M, int K, int N, int lda, int ldb, int ldc)
 {
@@ -389,12 +435,12 @@ __kernel void bmm(__global const T0 *a, __global const T1 *b, __global U0 *c, in
     __global U0 *cb = c + co + x * cs0 + yy * cs1;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++)
-            if (m0 + i < M && n0 + j < N) cb[(m0 + i) * csm + (n0 + j) * csn] = (U0)acc[i][j];
+            if (m0 + i < M && n0 + j < N) cb[(m0 + i) * csm + (n0 + j) * csn] = CVU0(acc[i][j]);
 }
 __kernel void fill0(__global U0 *c, int n)
 {
     int i = (int)get_global_id(0);
-    if (i < n) c[i] = (U0)0;
+    if (i < n) c[i] = CVU0(0);
 }
 
 //@@ conv
@@ -409,7 +455,7 @@ __kernel void fill0(__global U0 *c, int n)
     a0 = mad((float8)(X0), wf, a0); a1 = mad((float8)(X1), wf, a1); a2 = mad((float8)(X2), wf, a2); a3 = mad((float8)(X3), wf, a3); }
 #define STC(J) if (oc0 + J < OC) { float4 o = (float4)(a0.s##J, a1.s##J, a2.s##J, a3.s##J); if (RELU) o = fmax(o, 0.0f); \
     __global U0 *yo = yb + J * pl; \
-    if (nv >= 4) vstore4(CVT4(U0)(o), 0, yo); else { yo[0] = (U0)o.s0; if (nv > 1) yo[1] = (U0)o.s1; if (nv > 2) yo[2] = (U0)o.s2; } }
+    if (nv >= 4) vstore4(CVT4(U0)(o), 0, yo); else { yo[0] = CVU0(o.s0); if (nv > 1) yo[1] = CVU0(o.s1); if (nv > 2) yo[2] = CVU0(o.s2); } }
 __kernel void conv(__global const T0 *x, __global const WT *wt, __global const float *b, __global U0 *y,
                    int IC, int IH, int IW, int OC, int OH, int OW, int KH, int KW,
                    int SH, int SW, int PH, int PW, int DH, int DW, int OCp)
@@ -467,7 +513,7 @@ __kernel void convt(__global const T0 *x, __global const WT *w, __global const f
             }
         }
     }
-    y[((n * OC + oc) * OH + oh) * OW + ow] = (U0)acc;
+    y[((n * OC + oc) * OH + oh) * OW + ow] = CVU0(acc);
 }
 
 //@@ maxpool
@@ -487,8 +533,8 @@ __kernel void maxpool(__global const T0 *x, __global U0 *y, int NC, int IH, int 
             m = fmax(m, v);
         }
     }
-    if (nhwc) y[(oh * OW + ow) * NC + c] = (U0)m;
-    else y[(c * OH + oh) * OW + ow] = (U0)m;
+    if (nhwc) y[(oh * OW + ow) * NC + c] = CVU0(m);
+    else y[(c * OH + oh) * OW + ow] = CVU0(m);
 }
 
 //@@ im2col
@@ -505,7 +551,7 @@ __kernel void im2col(__global const T0 *x, __global U0 *y, int IC, int IH, int I
     int ih = oh * SH - PH + kh * DH, iw = ow * SW - PW + kw * DW;
     float v = 0.0f;
     if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) v = nhwc ? LDF(x, (ih * IW + iw) * IC + ic) : LDF(x, (ic * IH + ih) * IW + iw);
-    y[(long)r * KK + kk] = (U0)v;
+    y[(long)r * KK + kk] = CVU0(v);
 }
 
 //@@ sdpa
@@ -533,7 +579,7 @@ __kernel void sdpa(__global const T0 *q, __global const T1 *k, __global const T2
     for (int d = l; d < D; d += LWS) {
         float a = 0.0f;
         for (int j = 0; j < S; j++) a = mad(sc[j], LDF(vb, j * D + d), a);
-        y[((long)b * S + i) * D + d] = (U0)(a / sum);
+        y[((long)b * S + i) * D + d] = CVU0((a / sum));
     }
 }
 
@@ -657,11 +703,11 @@ __kernel void lins8(__global const char *A, __global const float *rsc, __read_on
 #define AADD(v, m, n)
 #endif
 #if NOUT3
-#define OSTORE(m, n, v) if ((n) < N0) y0[(long)(m) * N0 + (n)] = (U0)(v); \
-        else if ((n) < N0 + N1) y1[(long)(m) * N1 + ((n) - N0)] = (U1)(v); \
-        else y2[(long)(m) * (N - N0 - N1) + ((n) - N0 - N1)] = (U2)(v);
+#define OSTORE(m, n, v) if ((n) < N0) y0[(long)(m) * N0 + (n)] = CVU0((v)); \
+        else if ((n) < N0 + N1) y1[(long)(m) * N1 + ((n) - N0)] = CVU1((v)); \
+        else y2[(long)(m) * (N - N0 - N1) + ((n) - N0 - N1)] = CVU2((v));
 #else
-#define OSTORE(m, n, v) y0[(long)(m) * N + (n)] = (U0)(v);
+#define OSTORE(m, n, v) y0[(long)(m) * N + (n)] = CVU0((v));
 #endif
 #define EPI(R, j) if (n0 + j < N) { int n = n0 + j; float v = dq(acc##R##j - 128 * rsum##R, r, wsc[n]); BADD(v, n) AADD(v, m0 + R, n) OSTORE(m0 + R, n, v) }
 #define EPIROW(R) if (m0 + R < M) { float r = rsc[m0 + R]; EPI(R, 0) EPI(R, 1) EPI(R, 2) EPI(R, 3) EPI(R, 4) EPI(R, 5) EPI(R, 6) EPI(R, 7) }
@@ -711,7 +757,7 @@ __constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK
     if (n0 + 8 <= N) vstore8(CVT8(U0)(v), 0, yo); \
     else { TL(0) TL(1) TL(2) TL(3) TL(4) TL(5) TL(6) } }
 /* tail columns without a private array (a private float t[8] here cost 1.7x on the whole kernel: register spill) */
-#define TL(j) if (n0 + j < N) yo[j] = (U0)v.s##j;
+#define TL(j) if (n0 + j < N) yo[j] = CVU0(v.s##j);
 __kernel void gemm8(__global const T0 *A, __read_only image2d_t B, __global U0 *C, __global const float *bias,
                     int M, int K, int N, int lda, int ldc)
 {
@@ -733,6 +779,43 @@ __kernel void gemm8(__global const T0 *A, __read_only image2d_t B, __global U0 *
     float8 bv = vload8(0, bias + n0);
 #endif
     ST8(0, c0) ST8(1, c1) ST8(2, c2) ST8(3, c3)
+}
+
+/* split-K for few-row GEMMs (pass 2): with M <= 64 the plain launch has 128-512 fibres, too few to cover the load
+ * latency (gemm8 at K = 256: 0.24 ms for M = 16, 32 and 64 alike). Slice z of KS k values writes fp32 partials
+ * P[z][M][Np]; skred adds the slices in z order (fp32), adds the bias and rounds once. */
+__kernel void gemm8sk(__global const T0 *A, __read_only image2d_t B, __global float *Pp, int M, int K, int N, int lda,
+                      int Np, int KS)
+{
+    int nx = (int)get_global_id(0), m0 = (int)get_global_id(1) * 4, n0 = nx * 8, z = (int)get_global_id(2);
+    if (n0 >= N || m0 >= M) return;
+    int kb = z * KS, ke = min(K, kb + KS);
+    float8 c0 = (float8)(0.0f), c1 = c0, c2 = c0, c3 = c0, f;
+    __global const T0 *a0 = A + (long)m0 * lda;
+    __global const T0 *a1 = A + (long)min(m0 + 1, M - 1) * lda;
+    __global const T0 *a2 = A + (long)min(m0 + 2, M - 1) * lda;
+    __global const T0 *a3 = A + (long)min(m0 + 3, M - 1) * lda;
+    for (int k = kb; k < ke; k += 8) {
+        float8 x0 = convert_float8(vload8(0, a0 + k)), x1 = convert_float8(vload8(0, a1 + k));
+        float8 x2 = convert_float8(vload8(0, a2 + k)), x3 = convert_float8(vload8(0, a3 + k));
+        MKS(0) MKS(1) MKS(2) MKS(3) MKS(4) MKS(5) MKS(6) MKS(7)
+    }
+    __global float *pz = Pp + ((long)z * M + m0) * Np + n0;
+    vstore8(c0, 0, pz);
+    if (m0 + 1 < M) vstore8(c1, 0, pz + Np);
+    if (m0 + 2 < M) vstore8(c2, 0, pz + 2 * Np);
+    if (m0 + 3 < M) vstore8(c3, 0, pz + 3 * Np);
+}
+__kernel void skred(__global const float *Pp, __global U0 *C, __global const float *bias, int M, int N, int Np, int S, int ldc)
+{
+    int nx = (int)get_global_id(0), m0 = (int)get_global_id(1), n0 = nx * 8;
+    if (n0 >= N || m0 >= M) return;
+    float8 v = vload8(0, Pp + (long)m0 * Np + n0);
+    for (int z = 1; z < S; z++) v += vload8(0, Pp + ((long)z * M + m0) * Np + n0);
+    v += vload8(0, bias + n0);
+    __global U0 *yo = C + (long)m0 * ldc + n0;
+    if (n0 + 8 <= N) vstore8(CVT8(U0)(v), 0, yo);
+    else { TL(0) TL(1) TL(2) TL(3) TL(4) TL(5) TL(6) }
 }
 
 //@@ gemv
@@ -763,7 +846,7 @@ __kernel void gemv(__global const T0 *A, __global const half *Bp, __global U0 *C
 #endif
             float t[8];
             vstore8(v, 0, t);
-            for (int j = 0; j < 8 && n0 + j < N; j++) C[(long)m * ldc + n0 + j] = (U0)t[j];
+            for (int j = 0; j < 8 && n0 + j < N; j++) C[(long)m * ldc + n0 + j] = CVU0(t[j]);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -830,7 +913,7 @@ __kernel void convh(__global const half *x, __read_only image2d_t B, __global co
 #define OCJ(j) if (n0 + j < OC) { __global U0 *yo = y + (long)(n0 + j) * P + p0; \
         float4 ov = (float4)(c0.s##j, c1.s##j, c2.s##j, c3.s##j); \
         if (p0 + 4 <= P) vstore4(CVT4(U0)(ov), 0, yo); \
-        else { yo[0] = (U0)ov.s0; if (p0 + 1 < P) yo[1] = (U0)ov.s1; if (p0 + 2 < P) yo[2] = (U0)ov.s2; } }
+        else { yo[0] = CVU0(ov.s0); if (p0 + 1 < P) yo[1] = CVU0(ov.s1); if (p0 + 2 < P) yo[2] = CVU0(ov.s2); } }
     OCJ(0) OCJ(1) OCJ(2) OCJ(3) OCJ(4) OCJ(5) OCJ(6) OCJ(7)
 }
 //@@ bmm2
@@ -868,8 +951,8 @@ __kernel void bmm2(__global const T0 *a, __global const T1 *b, __global U0 *c, i
     }
 #define STN(i) if (m0 + i < M) { __global U0 *cr = cb + (m0 + i) * csm + n0 * csn; \
         if (csn == 1 && n0 + 4 <= N) vstore4(CVT4(U0)(r##i), 0, cr); \
-        else { cr[0] = (U0)r##i.s0; if (n0 + 1 < N) cr[csn] = (U0)r##i.s1; if (n0 + 2 < N) cr[2 * csn] = (U0)r##i.s2; \
-               if (n0 + 3 < N) cr[3 * csn] = (U0)r##i.s3; } }
+        else { cr[0] = CVU0(r##i.s0); if (n0 + 1 < N) cr[csn] = CVU0(r##i.s1); if (n0 + 2 < N) cr[2 * csn] = CVU0(r##i.s2); \
+               if (n0 + 3 < N) cr[3 * csn] = CVU0(r##i.s3); } }
     STN(0) STN(1) STN(2) STN(3)
 #else
     int n0 = (int)get_global_id(0) * 8, m0 = (int)get_global_id(1) * 4;
@@ -892,7 +975,7 @@ __kernel void bmm2(__global const T0 *a, __global const T1 *b, __global U0 *c, i
         c2 = mad((float8)(LDF(ar2, k)), w, c2); c3 = mad((float8)(LDF(ar3, k)), w, c3);
     }
     const int sh = n0 - nn;                                  /* columns [n0, N) are c[sh..] of this slice */
-#define SJ(i, j) if (j >= sh) cr[(nn + j) * csn] = (U0)c##i.s##j;
+#define SJ(i, j) if (j >= sh) cr[(nn + j) * csn] = CVU0(c##i.s##j);
 #define STM(i) if (m0 + i < M) { __global U0 *cr = cb + (m0 + i) * csm; \
         if (!sh && csn == 1) vstore8(CVT8(U0)(c##i), 0, cr + n0); \
         else { SJ(i, 0) SJ(i, 1) SJ(i, 2) SJ(i, 3) SJ(i, 4) SJ(i, 5) SJ(i, 6) SJ(i, 7) } }
@@ -970,8 +1053,68 @@ __kernel void convg(__global const half *A, __read_only image2d_t B, __global co
 #define OCJ(j) if (n0 + j < N) { __global U0 *yo = y + (long)(n0 + j) * M + m0; \
         float4 ov = (float4)(c0.s##j, c1.s##j, c2.s##j, c3.s##j); \
         if (m0 + 4 <= M) vstore4(CVT4(U0)(ov), 0, yo); \
-        else { yo[0] = (U0)ov.s0; if (m0 + 1 < M) yo[1] = (U0)ov.s1; if (m0 + 2 < M) yo[2] = (U0)ov.s2; } }
+        else { yo[0] = CVU0(ov.s0); if (m0 + 1 < M) yo[1] = CVU0(ov.s1); if (m0 + 2 < M) yo[2] = CVU0(ov.s2); } }
     OCJ(0) OCJ(1) OCJ(2) OCJ(3) OCJ(4) OCJ(5) OCJ(6) OCJ(7)
+}
+//@@ bmmi
+// batched matmul through the texture path (pass 2): bpack copies the B operand of every batch into an RGBA-float
+// image of 8 halves per texel, texel (n/8, z * Kp + k) (rows k >= K and columns n >= N zero), then bg8 runs the gemm8
+// loop per batch (fp32 products and sums of the fp16 / fp32 operands, as bmm2). B must be binary16 (T1 = half).
+__constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
+__kernel void bpack(__global const T1 *b, __write_only image2d_t img, int B1, int K, int N, int Kp,
+                    int bo, int bs0, int bs1, int bsk, int bsn)
+{
+    int nb = (int)get_global_id(0), k = (int)get_global_id(1), z = (int)get_global_id(2), x = z / B1, yy = z - x * B1;
+    if (k >= Kp || nb * 8 >= N + 7) return;
+    __global const T1 *bb = b + bo + x * bs0 + yy * bs1 + (long)k * bsk;
+    half8 h = (half8)(0.0h);
+    if (k < K) {
+        int n0 = nb * 8;
+        if (bsn == 1 && n0 + 8 <= N) h = vload8(0, (__global const half *)(bb + n0));
+        else {
+            half t0 = n0 < N ? bb[n0 * bsn] : 0.0h, t1 = n0 + 1 < N ? bb[(n0 + 1) * bsn] : 0.0h;
+            half t2 = n0 + 2 < N ? bb[(n0 + 2) * bsn] : 0.0h, t3 = n0 + 3 < N ? bb[(n0 + 3) * bsn] : 0.0h;
+            half t4 = n0 + 4 < N ? bb[(n0 + 4) * bsn] : 0.0h, t5 = n0 + 5 < N ? bb[(n0 + 5) * bsn] : 0.0h;
+            half t6 = n0 + 6 < N ? bb[(n0 + 6) * bsn] : 0.0h, t7 = n0 + 7 < N ? bb[(n0 + 7) * bsn] : 0.0h;
+            h = (half8)(t0, t1, t2, t3, t4, t5, t6, t7);
+        }
+    }
+    write_imagef(img, (int2)(nb, z * Kp + k), as_float4(h));
+}
+#define RB8(y) convert_float8(as_half8(read_imagef(B, smp, (int2)(nx, (y)))))
+#define MKS(q) f = RB8(kr + q); c0 = mad((float8)(x0.s##q), f, c0); c1 = mad((float8)(x1.s##q), f, c1); \
+    c2 = mad((float8)(x2.s##q), f, c2); c3 = mad((float8)(x3.s##q), f, c3);
+#define LT(i, j) (k + j < K ? (float)ar##i[k + j] : 0.0f)
+#define LTAIL(i) float8 x##i = (float8)(LT(i, 0), LT(i, 1), LT(i, 2), LT(i, 3), LT(i, 4), LT(i, 5), LT(i, 6), LT(i, 7));
+__kernel void bg8(__global const T0 *a, __read_only image2d_t B, __global U0 *c, int B1, int M, int K, int N, int Kp,
+                  int ao, int as0, int as1, int asm_, int co, int cs0, int cs1, int csm, int csn)
+{
+    int nx = (int)get_global_id(0), m0 = (int)get_global_id(1) * 4, n0 = nx * 8;
+    int z = (int)get_global_id(2), x = z / B1, yy = z - x * B1;
+    if (n0 >= N || m0 >= M) return;
+    __global const T0 *ab = a + ao + x * as0 + yy * as1;
+    __global const T0 *ar0 = ab + (long)m0 * asm_, *ar1 = ab + (long)min(m0 + 1, M - 1) * asm_;
+    __global const T0 *ar2 = ab + (long)min(m0 + 2, M - 1) * asm_, *ar3 = ab + (long)min(m0 + 3, M - 1) * asm_;
+    float8 c0 = (float8)(0.0f), c1 = c0, c2 = c0, c3 = c0, f;
+    const int K8 = K & ~7, zb = z * Kp;
+    int k = 0;
+    for (; k < K8; k += 8) {
+        int kr = zb + k;
+        float8 x0 = convert_float8(vload8(0, ar0 + k)), x1 = convert_float8(vload8(0, ar1 + k));
+        float8 x2 = convert_float8(vload8(0, ar2 + k)), x3 = convert_float8(vload8(0, ar3 + k));
+        MKS(0) MKS(1) MKS(2) MKS(3) MKS(4) MKS(5) MKS(6) MKS(7)
+    }
+    if (k < K) {
+        int kr = zb + k;
+        LTAIL(0) LTAIL(1) LTAIL(2) LTAIL(3)
+        MKS(0) MKS(1) MKS(2) MKS(3) MKS(4) MKS(5) MKS(6) MKS(7)
+    }
+    __global U0 *cb = c + co + x * cs0 + yy * cs1;
+#define SJ(R, j) if (n0 + j < N) cr[(n0 + j) * csn] = CVU0(c##R.s##j);
+#define STR(R) if (m0 + R < M) { __global U0 *cr = cb + (long)(m0 + R) * csm; \
+        if (csn == 1 && n0 + 8 <= N) vstore8(CVT8(U0)(c##R), 0, cr + n0); \
+        else { SJ(R, 0) SJ(R, 1) SJ(R, 2) SJ(R, 3) SJ(R, 4) SJ(R, 5) SJ(R, 6) SJ(R, 7) } }
+    STR(0) STR(1) STR(2) STR(3)
 }
 //@@ convts
 // conv_transpose2d with stride == kernel, no padding / dilation, groups 1 (DPT / CLIPSeg upsampling heads): every
@@ -995,8 +1138,8 @@ __kernel void convts(__global const T0 *x, __global const WT *w, __global const 
         a2 = mad(xv, LDF(wi, o2 * KK), a2); a3 = mad(xv, LDF(wi, o3 * KK), a3);
     }
     const long P = (long)OH * OW, pix = (long)oh * OW + ow;
-    y[oc0 * P + pix] = (U0)a0;
-    if (oc0 + 1 < OC) y[(oc0 + 1) * P + pix] = (U0)a1;
-    if (oc0 + 2 < OC) y[(oc0 + 2) * P + pix] = (U0)a2;
-    if (oc0 + 3 < OC) y[(oc0 + 3) * P + pix] = (U0)a3;
+    y[oc0 * P + pix] = CVU0(a0);
+    if (oc0 + 1 < OC) y[(oc0 + 1) * P + pix] = CVU0(a1);
+    if (oc0 + 2 < OC) y[(oc0 + 2) * P + pix] = CVU0(a2);
+    if (oc0 + 3 < OC) y[(oc0 + 3) * P + pix] = CVU0(a3);
 }

@@ -66,3 +66,18 @@ __kernel void dq_cvt8(SIGN)          /* vector conversion (what gemm8 / convh st
     half8 h = convert_half8((float8)(v));
     yf[i] = v; yh[i] = h.s0;
 }
+// exact float -> binary16 (RNE incl. subnormals): convert_half for |v| >= 2^-14, the subnormal mantissa by rint
+half rnh(float v)
+{
+    float a = fabs(v);
+    ushort hb = as_ushort(convert_half(v));
+    ushort sb = (ushort)((as_uint(v) >> 16) & 0x8000u) | (ushort)rint(a * 16777216.0f);
+    ushort r = a < 6.103515625e-05f ? sb : hb;
+    return as_half(r);
+}
+__kernel void dq_fix(SIGN)
+{
+    int i = get_global_id(0);
+    float v = dq(acc[i], rs[i], ws[i]) + bias[i];
+    yf[i] = v; yh[i] = rnh(v);
+}

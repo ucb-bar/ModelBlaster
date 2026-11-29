@@ -102,6 +102,23 @@ static uint16_t *pack_h(const uint16_t *src, int N, int K, int Np, int Kp, long 
         for (int n = 0; n < N; n++) t[(size_t)k * Np + n] = src[n * sn + k * sk];
     return t;
 }
+/* work-group shape of the 4 x 8 GEMM-tile kernels: 8 x 16 by default; for few row groups (small M) the x extent
+ * grows so that a work-group still fills whole waves of 64 (8 x 4 = 32 fibres left half of every wave idle: gemm8
+ * at M = 16 ran at 51 vs 118 GFLOP/s with 16 x 4) */
+static void wg8x16(size_t *g, size_t *l)
+{
+    size_t l1 = 16, l0;
+    if (g[0] < 8) {                                   /* narrow N: as before, 128 / g0 row groups */
+        l[0] = g[0];
+        l[1] = 128 / g[0] < g[1] ? 128 / g[0] : g[1];
+        return;
+    }
+    while (l1 > 1 && l1 > g[1]) l1 >>= 1;
+    l0 = 128 / l1;
+    while (l0 > 8 && l0 / 2 >= g[0] && l0 * l1 > 64) l0 >>= 1;
+    l[0] = l0;
+    l[1] = l1;
+}
 static int g_nogemm8 = -1;
 /* the gemm8 / gemv kernels for C = A W^T + bias with W given as half (n, k) -> src[n * sn + k * sk] */
 static int gemm8_launch(aocl_graph *G, aocl_op *o, const void *A, const char *ta, const uint16_t *W, long sn, long sk,
@@ -148,6 +165,50 @@ static int gemm8_launch(aocl_graph *G, aocl_op *o, const void *A, const char *ta
     free(t);
     snprintf(d, sizeof d, "-DT0=%s -DU0=%s", ta, tc);
     if (Kp > 16384) snprintf(d + strlen(d), sizeof d - strlen(d), " -DNXW=%d", Np / 8);
+    {   /* pass 2: split-K when the plain launch has too few fibres to hide latency. Opt-in (AOCL_SPLITK=1): it cut the
+         * student's GEMM time but the extra reduce dispatches cost more wall time (8.86 vs 8.31 ms per step) */
+        static int nosk = -1;
+        if (nosk < 0) nosk = !(getenv("AOCL_SPLITK") && atoi(getenv("AOCL_SPLITK")));
+        const long base = (long)(Np / 8) * ((M + 3) / 4);
+        int S = base >= 512 ? 1 : (int)(1024 / base);   /* < 8 waves of 64: latency-starved */
+        if (S > 8) S = 8;
+        while (S > 1 && Kp / S < 64) S--;
+        if (!nosk && S > 1) {
+            const int KS = (int)rup((Kp + S - 1) / S, 8);
+            S = (Kp + KS - 1) / KS;
+            float *pp = aocl_svm((size_t)S * M * Np * 4 + 64);
+            for (int s = 0; s < 4; s++) if (!o->own[s]) { o->own[s] = pp; break; }
+            cl_kernel k = aocl_kernel("gemm8", "gemm8sk", d);
+            int a = 0;
+            aocl_arg_ptr(k, a++, A);
+            aocl_arg_mem(k, a++, img);
+            aocl_arg_ptr(k, a++, pp);
+            aocl_arg_i(k, a++, M);
+            aocl_arg_i(k, a++, K);
+            aocl_arg_i(k, a++, N);
+            aocl_arg_i(k, a++, lda);
+            aocl_arg_i(k, a++, Np);
+            aocl_arg_i(k, a++, KS);
+            size_t g[3] = {(size_t)Np / 8, (size_t)(M + 3) / 4, (size_t)S}, l[3] = {8, 16, 1};
+            wg8x16(g, l);
+            aocl_add(o, k, 3, g, l);
+            cl_kernel kr = aocl_kernel("gemm8", "skred", d);
+            a = 0;
+            aocl_arg_ptr(kr, a++, pp);
+            aocl_arg_ptr(kr, a++, C);
+            aocl_arg_ptr(kr, a++, bias);
+            aocl_arg_i(kr, a++, M);
+            aocl_arg_i(kr, a++, N);
+            aocl_arg_i(kr, a++, Np);
+            aocl_arg_i(kr, a++, S);
+            aocl_arg_i(kr, a++, ldc);
+            size_t gr[2] = {(size_t)Np / 8, (size_t)M};
+            aocl_add(o, kr, 2, gr, NULL);
+            o->impl = "gemm8sk";
+            o->flops += 2.0 * M * N * K;
+            return 1;
+        }
+    }
     cl_kernel k = aocl_kernel("gemm8", "gemm8", d);
     int a = 0;
     aocl_arg_ptr(k, a++, A);
@@ -161,8 +222,7 @@ static int gemm8_launch(aocl_graph *G, aocl_op *o, const void *A, const char *ta
     aocl_arg_i(k, a++, ldc);
     size_t g[2] = {(size_t)Np / 8, (size_t)(M + 3) / 4};
     size_t l[2] = {8, 16};
-    if (g[0] < 8) { l[0] = g[0]; l[1] = 128 / l[0]; }
-    if (l[1] > g[1]) l[1] = g[1];
+    wg8x16(g, l);
     aocl_add(o, k, 2, g, l);
     o->impl = "gemm8";
     o->flops += 2.0 * M * N * K;
@@ -398,10 +458,61 @@ static int prep_linear(aocl_graph *G, k3_op *op, aocl_op *o)
 }
 
 
+/* pass 2: batched matmul through the texture path: bpack (B of every batch -> an RGBA-float image of 8 halves per
+ * texel) + bg8 (the gemm8 loop per batch). bmm2 reads both operands from buffers (8-16 loads per 128-256 FMA, buffer
+ * loads cost ~3x a texel) and its NN form needs 544 B of registers (2 waves of 64): 38-57 GFLOP/s. Needs a binary16 B,
+ * k-contiguous A and B0 * B1 * Kp <= 16384. AOCL_NOBMMI=1 keeps bmm2. */
+static int bmmi_add(aocl_op *o, const void *A, const char *ta, const void *B, const char *tb_, void *C, const char *tc,
+                    const int64_t *p)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("AOCL_NOBMMI") ? atoi(getenv("AOCL_NOBMMI")) : 0;
+    const int64_t B0 = p[0], B1 = p[1], M = p[2], K = p[3], N = p[4], Kp = rup(K, 8), Np = rup(N, 8);
+    /* small products stay on bmm2: two dispatches (pack + GEMM) cost more than they save (student attention, M = 16) */
+    if (off || strcmp(tb_, "half") || p[9] != 1 || B0 * B1 * Kp > 16384 || Np / 8 > 16384 || M < 4 ||
+        2.0 * B0 * B1 * M * N * K < 2e7) return 0;
+    int slot = !o->img[0] ? 0 : !o->img[1] ? 1 : -1;
+    if (slot < 0) return 0;
+    cl_image_format fm = {CL_RGBA, CL_FLOAT};
+    cl_image_desc ds;
+    memset(&ds, 0, sizeof ds);
+    ds.image_type = CL_MEM_OBJECT_IMAGE2D;
+    ds.image_width = (size_t)Np / 8;
+    ds.image_height = (size_t)(B0 * B1 * Kp);
+    cl_int e;
+    cl_mem img = clCreateImage(aocl_ctx, CL_MEM_READ_WRITE, &fm, &ds, NULL, &e);
+    if (e != CL_SUCCESS) return 0;
+    o->img[slot] = img;
+    char d[300];
+    snprintf(d, sizeof d, "-DT0=%s -DT1=%s -DU0=%s", ta, tb_, tc);
+    cl_kernel kp = aocl_kernel("bmmi", "bpack", d);
+    int a = 0;
+    aocl_arg_ptr(kp, a++, B);
+    aocl_arg_mem(kp, a++, img);
+    int vp[9] = {(int)B1, (int)K, (int)N, (int)Kp, (int)p[10], (int)p[11], (int)p[12], (int)p[13], (int)p[14]};
+    for (int i = 0; i < 9; i++) aocl_arg_i(kp, a++, vp[i]);
+    size_t gp[3] = {(size_t)Np / 8, (size_t)Kp, (size_t)(B0 * B1)};
+    aocl_add(o, kp, 3, gp, NULL);
+    cl_kernel k = aocl_kernel("bmmi", "bg8", d);
+    a = 0;
+    aocl_arg_ptr(k, a++, A);
+    aocl_arg_mem(k, a++, img);
+    aocl_arg_ptr(k, a++, C);
+    int vk[14] = {(int)B1, (int)M, (int)K, (int)N, (int)Kp, (int)p[5], (int)p[6], (int)p[7], (int)p[8],
+                  (int)p[15], (int)p[16], (int)p[17], (int)p[18], (int)p[19]};
+    for (int i = 0; i < 14; i++) aocl_arg_i(k, a++, vk[i]);
+    size_t g[3] = {(size_t)Np / 8, (size_t)(M + 3) / 4, (size_t)(B0 * B1)}, l[3] = {8, 16, 1};
+    wg8x16(g, l);
+    aocl_add(o, k, 3, g, l);
+    o->flops += 2.0 * B0 * B1 * M * N * K;
+    return 1;
+}
+
 /* one bmm2 kernel on arbitrary tensors (p = the bmm_strided parameter block, p[9] == 1) */
 static void bmm2_add(aocl_op *o, const void *A, const char *ta, const void *B, const char *tb_, void *C, const char *tc,
                      const int64_t *p, int nt)
 {
+    if (bmmi_add(o, A, ta, B, tb_, C, tc, p)) return;
     char d[300];
     snprintf(d, sizeof d, "-DT0=%s -DT1=%s -DU0=%s -DNT=%d", ta, tb_, tc, nt);
     cl_kernel k = aocl_kernel("bmm2", "bmm2", d);
@@ -435,6 +546,12 @@ static int prep_bmm(aocl_graph *G, k3_op *op, aocl_op *o, const int64_t *p)
     }
     static int nobmm2 = -1;
     if (nobmm2 < 0) nobmm2 = getenv("AOCL_NOBMM2") ? atoi(getenv("AOCL_NOBMM2")) : 0;
+    if (bmmi_add(o, G->g.t[op->in[0]].data, tin(G, op, 0), G->g.t[op->in[1]].data, tin(G, op, 1), G->g.t[op->out[0]].data,
+                 tout(G, op, 0), p)) {
+        o->impl = "bmmi";
+        o->bytes = (double)(tb(G, op->in[0]) + tb(G, op->in[1]) + tb(G, op->out[0]));
+        return 1;
+    }
     if (!nobmm2 && p[9] == 1 && ((p[13] == 1 && K % 8 == 0) || (p[14] == 1 && N >= 8))) {
         char d2[300];
         const int nt = p[13] == 1 && K % 8 == 0;
@@ -572,8 +689,7 @@ static int prep_conv(aocl_graph *G, k3_op *op, aocl_op *o)
         aocl_arg_i(k, a++, Kp);
         aocl_arg_i(k, a++, Pn);
         size_t g[2] = {(size_t)P8, (size_t)(OC + 3) / 4}, l[2] = {8, 16};
-        if (g[0] < 8) { l[0] = g[0]; l[1] = 128 / l[0]; }
-        if (l[1] > g[1]) l[1] = g[1];
+        wg8x16(g, l);
         aocl_add(o, k, 2, g, l);
         o->impl = "convi";
         return 1;
@@ -638,8 +754,7 @@ static int prep_conv(aocl_graph *G, k3_op *op, aocl_op *o)
             aocl_arg_i(k, a++, KKp);
             aocl_arg_i(k, a++, OC);
             size_t g[2] = {(size_t)OCp / 8, (Pn + 3) / 4}, l[2] = {8, 16};
-            if (g[0] < 8) { l[0] = g[0]; l[1] = 128 / l[0]; }
-            if (l[1] > g[1]) l[1] = g[1];
+            wg8x16(g, l);
             aocl_add(o, k, 2, g, l);
             o->impl = "convg";
             return 1;
@@ -653,8 +768,7 @@ static int prep_conv(aocl_graph *G, k3_op *op, aocl_op *o)
         int v[14] = {ICp, IH, IW, OC, OH, OW, KH, KW, (int)P(9), (int)P(10), (int)P(11), (int)P(12), (int)P(13), (int)P(14)};
         for (int i = 0; i < 14; i++) aocl_arg_i(k, a++, v[i]);
         size_t g[2] = {(size_t)OCp / 8, (size_t)(OH * OW + 3) / 4}, l[2] = {8, 16};
-        if (g[0] < 8) { l[0] = g[0]; l[1] = 128 / l[0]; }
-        if (l[1] > g[1]) l[1] = g[1];
+        wg8x16(g, l);
         aocl_add(o, k, 2, g, l);
         o->impl = "convh";
         return 1;
