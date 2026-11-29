@@ -671,6 +671,8 @@ static void setup_flags(int argc, char **argv)
       k3_neon_gemm_cfg = atoi(argval(argc, argv, "--neon-gemm", "0")); k3_neon_f16math = atoi(argval(argc, argv, "--f16-math", "0"));
       k3_neon_lut = atoi(argval(argc, argv, "--neon-lut", "1")); k3_neon_mc = atoi(argval(argc, argv, "--neon-mc", "0"));
       k3_neon_nc = atoi(argval(argc, argv, "--neon-nc", "0"));
+      extern int k3_neon_kc; k3_neon_kc = atoi(argval(argc, argv, "--neon-kc", "2048"));
+      extern int k3_neon_kern; k3_neon_kern = atoi(argval(argc, argv, "--neon-kern", "-1"));
       extern int k3_neon_fuse_mode; k3_neon_fuse_mode = atoi(argval(argc, argv, "--neon-fuse", "1")); }
 #endif
     k3_opt_mask = (int)strtol(argval(argc, argv, "--opt-mask", "-1"), NULL, 0);

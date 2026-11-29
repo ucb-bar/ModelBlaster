@@ -36,7 +36,7 @@ typedef struct { k3_graph *g; k3_op *op; void *x; } opctx;
 static void *amalloc(size_t n)
 {
     void *p = NULL;
-    if (posix_memalign(&p, 64, n + 64)) { fprintf(stderr, "k3ir neon: out of memory (%zu)\n", n); exit(5); }
+    if (posix_memalign(&p, 64, n + 128)) { fprintf(stderr, "k3ir neon: out of memory (%zu)\n", n); exit(5); }
     return p;
 }
 
@@ -167,6 +167,226 @@ static void kern_8x12(const int8_t *a, const int8_t *b, int64_t nk4, int32_t *c)
     vst1q_s32(c + 60, c50); vst1q_s32(c + 64, c51); vst1q_s32(c + 68, c52);
     vst1q_s32(c + 72, c60); vst1q_s32(c + 76, c61); vst1q_s32(c + 80, c62);
     vst1q_s32(c + 84, c70); vst1q_s32(c + 88, c71); vst1q_s32(c + 92, c72);
+}
+
+
+/* Cortex-A55 variant of kern_8x12: the in-order A55 issues a 128-bit load in two load slots that block the SIMD pipe;
+ * here every q operand is built from a 64-bit "ldr d" + a GPR "ldr x" + "ins v.d[1]" (dual-issued with SDOT), loads of
+ * the next k4's operands are interleaved with the current SDOT groups (B column-major groups, A and B2 double-buffered,
+ * unrolled by two). Reads up to 80 bytes past the panels (buffers carry 128 bytes of slack). */
+static void kern_8x12_a55(const int8_t *a, const int8_t *b, int64_t nk4, int32_t *c)
+{
+    if (nk4 <= 0) { memset(c, 0, MR * NR * 4); return; }
+    /* the prologue loads k4 0; every half consumes one k4 and loads the next */
+    __asm__ volatile(
+        "movi v8.4s, #0\n\t"
+        "mov v9.16b, v8.16b\n\t"
+        "mov v10.16b, v8.16b\n\t"
+        "mov v11.16b, v8.16b\n\t"
+        "mov v12.16b, v8.16b\n\t"
+        "mov v13.16b, v8.16b\n\t"
+        "mov v14.16b, v8.16b\n\t"
+        "mov v15.16b, v8.16b\n\t"
+        "mov v16.16b, v8.16b\n\t"
+        "mov v17.16b, v8.16b\n\t"
+        "mov v18.16b, v8.16b\n\t"
+        "mov v19.16b, v8.16b\n\t"
+        "mov v20.16b, v8.16b\n\t"
+        "mov v21.16b, v8.16b\n\t"
+        "mov v22.16b, v8.16b\n\t"
+        "mov v23.16b, v8.16b\n\t"
+        "mov v24.16b, v8.16b\n\t"
+        "mov v25.16b, v8.16b\n\t"
+        "mov v26.16b, v8.16b\n\t"
+        "mov v27.16b, v8.16b\n\t"
+        "mov v28.16b, v8.16b\n\t"
+        "mov v29.16b, v8.16b\n\t"
+        "mov v30.16b, v8.16b\n\t"
+        "mov v31.16b, v8.16b\n\t"
+        "ldr q0, [%[a]]\n\t"
+        "ldr q1, [%[a], #16]\n\t"
+        "ldr q2, [%[b]]\n\t"
+        "ldr q3, [%[b], #16]\n\t"
+        "ldr q4, [%[b], #32]\n\t"
+        "add %[a], %[a], #32\n\t"
+        "add %[b], %[b], #48\n\t"
+        "cmp %[n], #2\n\t"
+        "b.lt 2f\n\t"
+        "1:\n\t"
+        "sdot v8.4s, v2.16b, v0.4b[0]\n\t"
+        "ldr d5, [%[a]]\n\t"
+        "sdot v11.4s, v2.16b, v0.4b[1]\n\t"
+        "ldr x9, [%[a], #8]\n\t"
+        "sdot v14.4s, v2.16b, v0.4b[2]\n\t"
+        "ins v5.d[1], x9\n\t"
+        "sdot v17.4s, v2.16b, v0.4b[3]\n\t"
+        "ldr d6, [%[a], #16]\n\t"
+        "sdot v20.4s, v2.16b, v1.4b[0]\n\t"
+        "ldr x10, [%[a], #24]\n\t"
+        "sdot v23.4s, v2.16b, v1.4b[1]\n\t"
+        "ins v6.d[1], x10\n\t"
+        "sdot v26.4s, v2.16b, v1.4b[2]\n\t"
+        "sdot v29.4s, v2.16b, v1.4b[3]\n\t"
+        "sdot v9.4s, v3.16b, v0.4b[0]\n\t"
+        "ldr d2, [%[b]]\n\t"
+        "sdot v12.4s, v3.16b, v0.4b[1]\n\t"
+        "ldr x11, [%[b], #8]\n\t"
+        "sdot v15.4s, v3.16b, v0.4b[2]\n\t"
+        "ins v2.d[1], x11\n\t"
+        "sdot v18.4s, v3.16b, v0.4b[3]\n\t"
+        "ldr d7, [%[b], #32]\n\t"
+        "sdot v21.4s, v3.16b, v1.4b[0]\n\t"
+        "ldr x12, [%[b], #40]\n\t"
+        "sdot v24.4s, v3.16b, v1.4b[1]\n\t"
+        "ins v7.d[1], x12\n\t"
+        "sdot v27.4s, v3.16b, v1.4b[2]\n\t"
+        "sdot v30.4s, v3.16b, v1.4b[3]\n\t"
+        "sdot v10.4s, v4.16b, v0.4b[0]\n\t"
+        "ldr d3, [%[b], #16]\n\t"
+        "sdot v13.4s, v4.16b, v0.4b[1]\n\t"
+        "ldr x13, [%[b], #24]\n\t"
+        "sdot v16.4s, v4.16b, v0.4b[2]\n\t"
+        "add %[a], %[a], #32\n\t"
+        "sdot v19.4s, v4.16b, v0.4b[3]\n\t"
+        "ins v3.d[1], x13\n\t"
+        "sdot v22.4s, v4.16b, v1.4b[0]\n\t"
+        "add %[b], %[b], #48\n\t"
+        "sdot v25.4s, v4.16b, v1.4b[1]\n\t"
+        "sdot v28.4s, v4.16b, v1.4b[2]\n\t"
+        "sdot v31.4s, v4.16b, v1.4b[3]\n\t"
+        "sdot v8.4s, v2.16b, v5.4b[0]\n\t"
+        "ldr d0, [%[a]]\n\t"
+        "sdot v11.4s, v2.16b, v5.4b[1]\n\t"
+        "ldr x9, [%[a], #8]\n\t"
+        "sdot v14.4s, v2.16b, v5.4b[2]\n\t"
+        "ins v0.d[1], x9\n\t"
+        "sdot v17.4s, v2.16b, v5.4b[3]\n\t"
+        "ldr d1, [%[a], #16]\n\t"
+        "sdot v20.4s, v2.16b, v6.4b[0]\n\t"
+        "ldr x10, [%[a], #24]\n\t"
+        "sdot v23.4s, v2.16b, v6.4b[1]\n\t"
+        "ins v1.d[1], x10\n\t"
+        "sdot v26.4s, v2.16b, v6.4b[2]\n\t"
+        "sdot v29.4s, v2.16b, v6.4b[3]\n\t"
+        "sdot v9.4s, v3.16b, v5.4b[0]\n\t"
+        "ldr d2, [%[b]]\n\t"
+        "sdot v12.4s, v3.16b, v5.4b[1]\n\t"
+        "ldr x11, [%[b], #8]\n\t"
+        "sdot v15.4s, v3.16b, v5.4b[2]\n\t"
+        "ins v2.d[1], x11\n\t"
+        "sdot v18.4s, v3.16b, v5.4b[3]\n\t"
+        "ldr d4, [%[b], #32]\n\t"
+        "sdot v21.4s, v3.16b, v6.4b[0]\n\t"
+        "ldr x12, [%[b], #40]\n\t"
+        "sdot v24.4s, v3.16b, v6.4b[1]\n\t"
+        "ins v4.d[1], x12\n\t"
+        "sdot v27.4s, v3.16b, v6.4b[2]\n\t"
+        "sdot v30.4s, v3.16b, v6.4b[3]\n\t"
+        "sdot v10.4s, v7.16b, v5.4b[0]\n\t"
+        "ldr d3, [%[b], #16]\n\t"
+        "sdot v13.4s, v7.16b, v5.4b[1]\n\t"
+        "ldr x13, [%[b], #24]\n\t"
+        "sdot v16.4s, v7.16b, v5.4b[2]\n\t"
+        "add %[a], %[a], #32\n\t"
+        "sdot v19.4s, v7.16b, v5.4b[3]\n\t"
+        "ins v3.d[1], x13\n\t"
+        "sdot v22.4s, v7.16b, v6.4b[0]\n\t"
+        "add %[b], %[b], #48\n\t"
+        "sdot v25.4s, v7.16b, v6.4b[1]\n\t"
+        "sdot v28.4s, v7.16b, v6.4b[2]\n\t"
+        "sdot v31.4s, v7.16b, v6.4b[3]\n\t"
+        "sub %[n], %[n], #2\n\t"
+        "cmp %[n], #2\n\t"
+        "b.ge 1b\n\t"
+        "2:\n\t"
+        "cbz %[n], 3f\n\t"
+        "sdot v8.4s, v2.16b, v0.4b[0]\n\t"
+        "ldr d5, [%[a]]\n\t"
+        "sdot v11.4s, v2.16b, v0.4b[1]\n\t"
+        "ldr x9, [%[a], #8]\n\t"
+        "sdot v14.4s, v2.16b, v0.4b[2]\n\t"
+        "ins v5.d[1], x9\n\t"
+        "sdot v17.4s, v2.16b, v0.4b[3]\n\t"
+        "ldr d6, [%[a], #16]\n\t"
+        "sdot v20.4s, v2.16b, v1.4b[0]\n\t"
+        "ldr x10, [%[a], #24]\n\t"
+        "sdot v23.4s, v2.16b, v1.4b[1]\n\t"
+        "ins v6.d[1], x10\n\t"
+        "sdot v26.4s, v2.16b, v1.4b[2]\n\t"
+        "sdot v29.4s, v2.16b, v1.4b[3]\n\t"
+        "sdot v9.4s, v3.16b, v0.4b[0]\n\t"
+        "ldr d2, [%[b]]\n\t"
+        "sdot v12.4s, v3.16b, v0.4b[1]\n\t"
+        "ldr x11, [%[b], #8]\n\t"
+        "sdot v15.4s, v3.16b, v0.4b[2]\n\t"
+        "ins v2.d[1], x11\n\t"
+        "sdot v18.4s, v3.16b, v0.4b[3]\n\t"
+        "ldr d7, [%[b], #32]\n\t"
+        "sdot v21.4s, v3.16b, v1.4b[0]\n\t"
+        "ldr x12, [%[b], #40]\n\t"
+        "sdot v24.4s, v3.16b, v1.4b[1]\n\t"
+        "ins v7.d[1], x12\n\t"
+        "sdot v27.4s, v3.16b, v1.4b[2]\n\t"
+        "sdot v30.4s, v3.16b, v1.4b[3]\n\t"
+        "sdot v10.4s, v4.16b, v0.4b[0]\n\t"
+        "ldr d3, [%[b], #16]\n\t"
+        "sdot v13.4s, v4.16b, v0.4b[1]\n\t"
+        "ldr x13, [%[b], #24]\n\t"
+        "sdot v16.4s, v4.16b, v0.4b[2]\n\t"
+        "add %[a], %[a], #32\n\t"
+        "sdot v19.4s, v4.16b, v0.4b[3]\n\t"
+        "ins v3.d[1], x13\n\t"
+        "sdot v22.4s, v4.16b, v1.4b[0]\n\t"
+        "add %[b], %[b], #48\n\t"
+        "sdot v25.4s, v4.16b, v1.4b[1]\n\t"
+        "sdot v28.4s, v4.16b, v1.4b[2]\n\t"
+        "sdot v31.4s, v4.16b, v1.4b[3]\n\t"
+        "3:\n\t"
+        "st1 {v8.4s, v9.4s, v10.4s}, [%[c]], #48\n\t"
+        "st1 {v11.4s, v12.4s, v13.4s}, [%[c]], #48\n\t"
+        "st1 {v14.4s, v15.4s, v16.4s}, [%[c]], #48\n\t"
+        "st1 {v17.4s, v18.4s, v19.4s}, [%[c]], #48\n\t"
+        "st1 {v20.4s, v21.4s, v22.4s}, [%[c]], #48\n\t"
+        "st1 {v23.4s, v24.4s, v25.4s}, [%[c]], #48\n\t"
+        "st1 {v26.4s, v27.4s, v28.4s}, [%[c]], #48\n\t"
+        "st1 {v29.4s, v30.4s, v31.4s}, [%[c]], #48\n\t"
+        : [a] "+r"(a), [b] "+r"(b), [n] "+r"(nk4), [c] "+r"(c)
+        :
+        : "memory", "cc", "x9", "x10", "x11", "x12", "x13", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+          "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+          "v28", "v29", "v30", "v31");
+}
+
+/* core kind of the calling thread: Cortex-A55 (MIDR part 0xd05) runs kern_8x12_a55; --neon-kern 0 / 1 forces one */
+int k3_neon_kern = -1;
+static int g_part[64];
+static pthread_once_t g_part_once = PTHREAD_ONCE_INIT;
+static void read_parts(void)
+{
+    for (int c = 0; c < 64; c++) {
+        char p[128];
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/regs/identification/midr_el1", c);
+        FILE *f = fopen(p, "r");
+        unsigned long v = 0;
+        if (f) { if (fscanf(f, "%lx", &v) != 1) v = 0; fclose(f); }
+        g_part[c] = (int)((v >> 4) & 0xfff);
+    }
+}
+static __thread int t_a55 = -1;
+static inline int use_a55(void)
+{
+    if (k3_neon_kern >= 0) return k3_neon_kern == 1;
+    if (t_a55 < 0) {
+        extern int sched_getcpu(void);
+        pthread_once(&g_part_once, read_parts);
+        const int c = sched_getcpu();
+        t_a55 = c >= 0 && c < 64 && g_part[c] == 0xd05;
+    }
+    return t_a55;
+}
+static inline void kern_i8(const int8_t *a, const int8_t *b, int64_t nk4, int32_t *c)
+{
+    if (use_a55()) kern_8x12_a55(a, b, nk4, c); else kern_8x12(a, b, nk4, c);
 }
 
 typedef struct {
@@ -303,7 +523,12 @@ static void fqpack_range(void *vc, int64_t p0, int64_t p1, int wid)
                 uint8_t *d = gb;
                 if (P(13) == 1) {
                     for (int64_t kh = 0; kh < KH; kh++) {
-                        const int64_t ih = oh * SH - PH + kh * DH;
+                        const int64_t ih = oh * SH - PH + kh * DH, iw0 = ow * SW - PW;
+                        if (DW == 1 && ih >= 0 && ih < IH && iw0 >= 0 && iw0 + KW <= IW) {   /* the kernel row is one span */
+                            memcpy(d, x + (ih * IW + iw0) * IC * xs, KW * IC * xs);
+                            d += KW * IC * xs;
+                            continue;
+                        }
                         for (int64_t kw = 0; kw < KW; kw++, d += IC * xs) {
                             const int64_t iw = ow * SW - PW + kw * DW;
                             if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) memcpy(d, x + (ih * IW + iw) * IC * xs, IC * xs);
@@ -381,6 +606,7 @@ static void epilogue(gemm_run_t *c, const int32_t *t, int64_t m0, int64_t n0)
     }
 }
 
+int k3_neon_kc = 2048;               /* --neon-kc: K chunk (bytes of a row) when Kp > 2 * kc; 0 off */
 static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     (void)wid;
@@ -388,18 +614,43 @@ static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
     const gemm_t *G = c->G;
     const int64_t nk4 = G->Kp / 4;
     int32_t t[MR * NR] __attribute__((aligned(64)));
+    const int kblk = k3_neon_kc > 0 && G->Kp > 2 * k3_neon_kc;
+    int32_t *acc = kblk ? amalloc((size_t)c->mcp * c->ncp * MR * NR * 4) : NULL;
     for (int64_t u = u0; u < u1; u++) {
         const int64_t mu = u % c->nmu, nu = u / c->nmu;
         const int64_t mp0 = mu * c->mcp, mp1 = mp0 + c->mcp < c->mP ? mp0 + c->mcp : c->mP;
         const int64_t np0 = nu * c->ncp, np1 = np0 + c->ncp < c->nP ? np0 + c->ncp : c->nP;
-        for (int64_t mp = mp0; mp < mp1; mp++) {
-            const int8_t *a = G->ap + mp * MR * G->Kp;
-            for (int64_t np = np0; np < np1; np++) {
-                kern_8x12(a, G->bp + np * NR * G->Kp, nk4, t);
-                if (!(k3_neon_gemm_cfg & 1)) epilogue(c, t, mp * MR, np * NR);
+        if (!kblk) {
+            for (int64_t mp = mp0; mp < mp1; mp++) {
+                const int8_t *a = G->ap + mp * MR * G->Kp;
+                for (int64_t np = np0; np < np1; np++) {
+                    kern_i8(a, G->bp + np * NR * G->Kp, nk4, t);
+                    if (!(k3_neon_gemm_cfg & 1)) epilogue(c, t, mp * MR, np * NR);
+                }
+            }
+            continue;
+        }
+        /* K chunks: A chunk (8 x kc) stays in L1 across the unit's n panels; exact int32 accumulation over chunks */
+        const int64_t kc4 = k3_neon_kc / 4, nn = np1 - np0;
+        for (int64_t k0 = 0; k0 < nk4; k0 += kc4) {
+            const int64_t kn = nk4 - k0 < kc4 ? nk4 - k0 : kc4;
+            for (int64_t mp = mp0; mp < mp1; mp++) {
+                const int8_t *a = G->ap + mp * MR * G->Kp + k0 * MR * 4;
+                for (int64_t np = np0; np < np1; np++) {
+                    int32_t *ac = acc + ((mp - mp0) * nn + (np - np0)) * MR * NR;
+                    if (k0 == 0) kern_i8(a, G->bp + np * NR * G->Kp, kn, ac);
+                    else {
+                        kern_i8(a, G->bp + np * NR * G->Kp + k0 * NR * 4, kn, t);
+                        for (int e = 0; e < MR * NR; e += 4) vst1q_s32(ac + e, vaddq_s32(vld1q_s32(ac + e), vld1q_s32(t + e)));
+                    }
+                }
             }
         }
+        if (!(k3_neon_gemm_cfg & 1))
+            for (int64_t mp = mp0; mp < mp1; mp++)
+                for (int64_t np = np0; np < np1; np++) epilogue(c, acc + ((mp - mp0) * nn + (np - np0)) * MR * NR, mp * MR, np * NR);
     }
+    free(acc);
 }
 
 static void gemm_run(k3_graph *g, k3_op *op)
@@ -431,7 +682,8 @@ static void gemm_run(k3_graph *g, k3_op *op)
     else par(c.mP, M * G->Kp * 4, apack_range, &c, 1);
     /* units: n chunks of panels that stay in L2 (<= 160 KB of weights), m chunks of up to 8 panels; at least 3 units
      * per worker when the shape allows */
-    int64_t ncp = k3_neon_nc > 0 ? k3_neon_nc : 163840 / (NR * G->Kp);
+    const int64_t kbytes = k3_neon_kc > 0 && G->Kp > 2 * k3_neon_kc ? k3_neon_kc : G->Kp;
+    int64_t ncp = k3_neon_nc > 0 ? k3_neon_nc : 163840 / (NR * kbytes);
     if (ncp < 1) ncp = 1;
     if (ncp > c.nP) ncp = c.nP;
     int64_t mcp = k3_neon_mc > 0 ? k3_neon_mc : 8;
@@ -1088,6 +1340,11 @@ static void sg_store(const sg_t *s, const float *t, int64_t m0, int64_t n0)
             stx1(s->c, s->ch, (m0 + r) * s->cms + (n0 + j) * s->cns, v);
         }
 }
+static void sk_8x12_a55(const float *a, const float *b, int64_t nk4, float *c);
+static inline void sk_f32(const float *a, const float *b, int64_t K, float *c)
+{
+    if (use_a55()) sk_8x12_a55(a, b, K, c); else sk_8x12(a, b, K, c);
+}
 /* whole GEMM on the calling thread (bpack: K x Np floats; apack: K x 8) */
 static void sgemm_serial(const sg_t *s, float *apack, float *bpack)
 {
@@ -1097,7 +1354,7 @@ static void sgemm_serial(const sg_t *s, float *apack, float *bpack)
     for (int64_t m0 = 0; m0 < s->M; m0 += MR) {
         sg_packA(s, m0, apack);
         for (int64_t n0 = 0; n0 < Np; n0 += NR) {
-            sk_8x12(apack, bpack + n0 * s->K, s->K, t);
+            sk_f32(apack, bpack + n0 * s->K, s->K, t);
             sg_store(s, t, m0, n0);
         }
     }
@@ -1122,7 +1379,7 @@ static void sgM_range(void *vc, int64_t p0, int64_t p1, int wid)
     for (int64_t p = p0; p < p1; p++) {
         sg_packA(s, p * MR, ap);
         for (int64_t n0 = 0; n0 < Np; n0 += NR) {
-            sk_8x12(ap, c->bpack + n0 * s->K, s->K, t);
+            sk_f32(ap, c->bpack + n0 * s->K, s->K, t);
             sg_store(s, t, p * MR, n0);
         }
     }
@@ -1341,7 +1598,7 @@ static void sdpa_range(void *vc, int64_t u0, int64_t u1, int wid)
         }
         for (int64_t m0 = 0; m0 < qn; m0 += MR) {
             sg_packA(&s1, m0, ap);
-            for (int64_t n0 = 0; n0 < rup(S, NR); n0 += NR) { sk_8x12(ap, kp + n0 * D, D, t); sg_store(&s1, t, m0, n0); }
+            for (int64_t n0 = 0; n0 < rup(S, NR); n0 += NR) { sk_f32(ap, kp + n0 * D, D, t); sg_store(&s1, t, m0, n0); }
         }
         float sums[32];
         for (int64_t i = 0; i < qn; i++) {
@@ -1360,7 +1617,7 @@ static void sdpa_range(void *vc, int64_t u0, int64_t u1, int wid)
         }
         for (int64_t m0 = 0; m0 < qn; m0 += MR) {
             sg_packA(&s2, m0, ap);
-            for (int64_t n0 = 0; n0 < rup(D, NR); n0 += NR) { sk_8x12(ap, vp + n0 * S, S, t); sg_store(&s2, t, m0, n0); }
+            for (int64_t n0 = 0; n0 < rup(D, NR); n0 += NR) { sk_f32(ap, vp + n0 * S, S, t); sg_store(&s2, t, m0, n0); }
         }
         for (int64_t i = 0; i < qn; i++)
             for (int64_t d = 0; d < D; d++) stx1(OUT(0), yh, (b * S + q0 + i) * D + d, ob[i * D + d] / sums[i]);
@@ -1430,6 +1687,609 @@ int k3_neon_fuse(k3_graph *g)
         }
     }
     return nf;
+}
+
+
+/* ===================================================================================== fused attention ======= */
+/* QK^T [-> * c] [-> + mask] -> softmax -> PV chains (kern_attn.c's matcher, ISA independent) and sdpa ops, one fused op
+ * (impl 3 on the last op, impl 2 on the others). --attn 1: fp32 (FMA GEMM tiles, scores and probabilities kept in fp32 in
+ * cache: a numerics change against the unfused chain, which rounds them to the storage type); --attn 3: int8 (sdot):
+ * Q per row, K with its channel mean removed (softmax-invariant) per key row, P as round(127 p) per row (row max p = 1),
+ * V per channel; output divided by the sum of the quantised probabilities. Opt-in numerics. */
+int k3_attn_mode = 0;
+int k3_attn_i8_min = 128;
+int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
+int k3_attn_p16 = 0;          /* --attn-p16 1 (mode 3): probabilities as 16 bit (two sdot passes) */
+typedef struct {
+    int B0, B1, M, N, D, DV, NB;
+    int qt, kt, vt, ot, mt;
+    int64_t qo, qs0, qs1, qsm, ko, ks0, ks1, ksn, vo, vs0, vs1, vsn, oo, os0, os1, osm;
+    float scale;
+    int64_t *mrow, msn;
+    int mask_shared;
+    int ops[5], oimpl[5], nops, mode;
+    int f16, nh, hid[5];
+    float *hbuf[5];
+    /* NEON */
+    int64_t Np, Dp4, Np4, DVp;     /* keys padded to NR; D, N padded to 4; DV padded to NR */
+    float *kp, *vp;                /* fp32 mode: per batch K^T panels [D][Np], V panels [N][DVp] */
+    int8_t *k8, *v8;               /* int8 mode: per batch B panels (keys x Dp4), (dv x Np4) */
+    float *sk, *sv, *kmean;        /* per batch key scales [Np], V channel scales [DVp], K channel means [D] */
+    int32_t *vcs;                  /* int8 mode, 16-bit P: per batch column sums of V8 [DVp] */
+} attn_d;
+/* ======================================================================== matching */
+static int64_t tbytes(k3_graph *g, int id) { return g->t[id].nelem * (int64_t)k3_esz(g->t[id].dtype); }
+static int a_overlap(k3_graph *g, int a, int b)
+{
+    const char *pa = g->t[a].data, *pb = g->t[b].data;
+    return pa < pb + tbytes(g, b) && pb < pa + tbytes(g, a);
+}
+
+/* the next op after `from` that reads tensor `t` (same data pointer and size); -1 if none */
+static int next_reader(k3_graph *g, int from, int t, int *slot)
+{
+    for (int j = from + 1; j < g->n_ops; j++)
+        for (int s = 0; s < g->ops[j].nin; s++) {
+            int u = g->ops[j].in[s];
+            if (g->t[u].data == g->t[t].data && g->t[u].nelem == g->t[t].nelem) { *slot = s; return j; }
+        }
+    return -1;
+}
+
+static int bmm_contig_out(const int64_t *p)        /* C = [B0][B1][M][N] dense */
+{
+    const int64_t B1 = p[1], M = p[2], N = p[4];
+    return p[15] == 0 && p[19] == 1 && p[18] == N && (B1 == 1 || p[17] == M * N) &&
+           (p[0] == 1 || p[16] == B1 * M * N) && p[20] == p[0] * B1 * M * N;
+}
+
+static attn_d *match_chain(k3_graph *g, int i0)
+{
+    k3_op *b1 = &g->ops[i0];
+    const int64_t *p = b1->ip;
+    if (b1->kind != K_BMM_STRIDED || p[9] != 1 || p[13] != 1 || !bmm_contig_out(p)) return NULL;
+    attn_d a = {0};
+    a.B0 = (int)p[0]; a.B1 = (int)p[1]; a.M = (int)p[2]; a.D = (int)p[3]; a.N = (int)p[4];
+    a.qt = b1->in[0]; a.kt = b1->in[1];
+    a.qo = p[5]; a.qs0 = p[6]; a.qs1 = p[7]; a.qsm = p[8];
+    a.ko = p[10]; a.ks0 = p[11]; a.ks1 = p[12]; a.ksn = p[14];
+    a.scale = 1.0f;
+    a.mt = -1;
+    a.ops[a.nops++] = i0;
+    int cur = b1->out[0], j, slot;
+    int64_t rows = (int64_t)a.B0 * a.B1 * a.M;
+    for (;;) {
+        j = next_reader(g, a.ops[a.nops - 1], cur, &slot);
+        if (j < 0 || a.nops >= 4) return NULL;
+        k3_op *o = &g->ops[j];
+        if (o->kind == K_MUL_SCALAR && o->ip[0] == rows * a.N && a.nops == 1) {
+            a.scale = (float)o->fp[0];
+        } else if (o->kind == K_EWISE2 && o->ip[0] == 0 && o->fp[0] == 1.0 && a.mt < 0) {
+            const int64_t *d = o->ip + 1, *sa = o->ip + 7 + 6 * slot, *sb = o->ip + 7 + 6 * (1 - slot);
+            int64_t n = 1, st = 1;
+            for (int k = 5; k >= 0; k--) {                   /* chain operand dense in the 6-d space */
+                if (d[k] > 1 && sa[k] != st) return NULL;
+                st *= d[k];
+                n *= d[k];
+            }
+            if (n != rows * a.N || d[5] % a.N || (sb[5] != 0 && sb[5] != 1)) return NULL;
+            a.mt = o->in[1 - slot];
+            a.msn = sb[5];
+            a.mrow = malloc(sizeof(int64_t) * rows);
+            for (int64_t r = 0; r < rows; r++) {
+                int64_t f = r * a.N, i5 = f % d[5], t = f / d[5], off = i5 * sb[5];
+                for (int k = 4; k >= 0; k--) { off += (t % d[k]) * sb[k]; t /= d[k]; }
+                a.mrow[r] = off;
+            }
+            a.mask_shared = 1;
+            for (int64_t r = 0; r < rows; r++)
+                if (a.mrow[r] != a.mrow[r % a.M]) { a.mask_shared = 0; break; }
+        } else if (o->kind == K_SOFTMAX && o->ip[0] == rows && o->ip[1] == a.N) {
+            a.ops[a.nops++] = j;
+            cur = o->out[0];
+            break;
+        } else return NULL;
+        a.ops[a.nops++] = j;
+        cur = o->out[0];
+    }
+    /* final bmm: A = the softmax output, dense [B0][B1][M][N]; V with unit dv stride; O unit dv stride */
+    int jb = -1;
+    for (int k = a.ops[a.nops - 1] + 1; k < g->n_ops && jb < 0; k++) {
+        k3_op *o = &g->ops[k];
+        for (int s = 0; s < o->nin; s++)
+            if (a_overlap(g, o->in[s], cur)) {
+                if (o->kind != K_BMM_STRIDED || s != 0) return NULL;
+                jb = k;
+                break;
+            }
+    }
+    if (jb < 0) return NULL;
+    k3_op *b2 = &g->ops[jb];
+    const int64_t *q = b2->ip;
+    const char *pa = (const char *)g->t[b2->in[0]].data + q[5] * (int64_t)k3_esz(g->t[b2->in[0]].dtype);
+    if (pa != (const char *)g->t[cur].data || q[0] != a.B0 || q[1] != a.B1 || q[2] != a.M || q[3] != a.N ||
+        q[9] != 1 || q[8] != a.N || (a.B1 > 1 && q[7] != (int64_t)a.M * a.N) ||
+        (a.B0 > 1 && q[6] != (int64_t)a.B1 * a.M * a.N) || q[14] != 1 || q[19] != 1)
+        return NULL;
+    a.DV = (int)q[4];
+    a.vt = b2->in[1]; a.vo = q[10]; a.vs0 = q[11]; a.vs1 = q[12]; a.vsn = q[13];
+    a.ot = b2->out[0]; a.oo = q[15]; a.os0 = q[16]; a.os1 = q[17]; a.osm = q[18];
+    a.ops[a.nops++] = jb;
+    /* intermediates (every chain op's output but the last) read by nothing outside the chain, not outputs;
+     * Q, K, V, mask not written between the first and the last chain op */
+    for (int c = 0; c < a.nops - 1; c++) {
+        int t = g->ops[a.ops[c]].out[0];
+        for (int k = 0; k < g->n_ops; k++) {
+            int inchain = 0;
+            for (int e = 0; e < a.nops; e++) inchain |= a.ops[e] == k;
+            if (inchain) continue;
+            for (int s = 0; s < g->ops[k].nin; s++)
+                if (a_overlap(g, g->ops[k].in[s], t)) return NULL;
+        }
+        for (int s = 0; s < g->n_out; s++)
+            if (a_overlap(g, g->outputs[s], t)) return NULL;
+    }
+    for (int k = a.ops[0] + 1; k < jb; k++) {
+        int inchain = 0;
+        for (int e = 0; e < a.nops; e++) inchain |= a.ops[e] == k;
+        if (inchain) continue;
+        for (int s = 0; s < g->ops[k].nout; s++) {
+            int w = g->ops[k].out[s];
+            if (a_overlap(g, w, a.qt) || a_overlap(g, w, a.kt) || a_overlap(g, w, a.vt) || (a.mt >= 0 && a_overlap(g, w, a.mt)))
+                return NULL;
+        }
+    }
+    attn_d *r = malloc(sizeof a);
+    *r = a;
+    return r;
+}
+
+static attn_d *match_sdpa(k3_graph *g, int i)
+{
+    k3_op *o = &g->ops[i];
+    attn_d a = {0};
+    const int BH = (int)o->ip[0], S = (int)o->ip[1], D = (int)o->ip[2];
+    a.B0 = 1; a.B1 = BH; a.M = S; a.N = S; a.D = D; a.DV = D;
+    a.qt = o->in[0]; a.kt = o->in[1]; a.vt = o->in[2]; a.ot = o->out[0]; a.mt = -1;
+    a.qs1 = a.ks1 = a.vs1 = a.os1 = (int64_t)S * D;
+    a.qsm = a.ksn = a.vsn = a.osm = D;
+    a.scale = 1.0f / sqrtf((float)D);
+    a.ops[a.nops++] = i;
+    attn_d *r = malloc(sizeof a);
+    *r = a;
+    return r;
+}
+
+
+static int64_t aq_off(const attn_d *a, int64_t b, int64_t m) { return a->qo + (b / a->B1) * a->qs0 + (b % a->B1) * a->qs1 + m * a->qsm; }
+static int64_t ak_off(const attn_d *a, int64_t b, int64_t n) { return a->ko + (b / a->B1) * a->ks0 + (b % a->B1) * a->ks1 + n * a->ksn; }
+static int64_t av_off(const attn_d *a, int64_t b, int64_t n) { return a->vo + (b / a->B1) * a->vs0 + (b % a->B1) * a->vs1 + n * a->vsn; }
+static int64_t ao_off(const attn_d *a, int64_t b, int64_t m) { return a->oo + (b / a->B1) * a->os0 + (b % a->B1) * a->os1 + m * a->osm; }
+
+typedef struct { k3_graph *g; attn_d *a; } attnc_t;
+/* per batch operand preparation */
+static void attn_prep_range(void *vc, int64_t b0, int64_t b1, int wid)
+{
+    (void)wid;
+    attnc_t *c = vc;
+    k3_graph *g = c->g;
+    attn_d *a = c->a;
+    const void *K = k3_ptr(g, a->kt), *V = k3_ptr(g, a->vt);
+    const int kh = DT(a->kt) == DT_F16, vh = DT(a->vt) == DT_F16;
+    const int64_t D = a->D, N = a->N, DV = a->DV;
+    float *row = amalloc((size_t)(D > DV ? D : DV) * 4 + 64);
+    for (int64_t b = b0; b < b1; b++) {
+        if (a->mode == 1) {
+            sg_t s = {0};
+            s.K = D; s.N = N; s.b = (const uint8_t *)K + ak_off(a, b, 0) * (kh ? 2 : 4); s.bh = kh; s.bks = 1; s.bns = a->ksn;
+            float *kp = a->kp + b * D * a->Np;
+            for (int64_t n0 = 0; n0 < a->Np; n0 += NR) sg_packB(&s, n0, kp + n0 * D);
+            sg_t t = {0};
+            t.K = N; t.N = DV; t.b = (const uint8_t *)V + av_off(a, b, 0) * (vh ? 2 : 4); t.bh = vh; t.bks = a->vsn; t.bns = 1;
+            float *vp = a->vp + b * N * a->DVp;
+            for (int64_t n0 = 0; n0 < a->DVp; n0 += NR) sg_packB(&t, n0, vp + n0 * N);
+            continue;
+        }
+        /* int8: K channel means, K' = K - mean quantised per key row, V per channel */
+        float *km = a->kmean + b * D, *sk = a->sk + b * a->Np, *sv = a->sv + b * a->DVp;
+        for (int64_t d = 0; d < D; d++) km[d] = 0.0f;
+        for (int64_t n = 0; n < N; n++) {
+            widen(row, (const uint8_t *)K + ak_off(a, b, n) * (kh ? 2 : 4), kh, D);
+            for (int64_t d = 0; d < D; d++) km[d] += row[d];
+        }
+        for (int64_t d = 0; d < D; d++) km[d] /= (float)N;
+        int8_t *k8 = a->k8 + b * a->Np * a->Dp4;
+        memset(k8, 0, (size_t)(a->Np * a->Dp4));
+        for (int64_t n = 0; n < a->Np; n++) {
+            if (n >= N) { sk[n] = 0.0f; continue; }
+            widen(row, (const uint8_t *)K + ak_off(a, b, n) * (kh ? 2 : 4), kh, D);
+            float mx = 0.0f;
+            for (int64_t d = 0; d < D; d++) { row[d] -= km[d]; mx = fabsf(row[d]) > mx ? fabsf(row[d]) : mx; }
+            const float s = mx > 0 ? mx / 127.0f : 1.0f, inv = 1.0f / s;
+            sk[n] = s;
+            const int64_t p = n / NR, cc = n % NR;
+            for (int64_t d = 0; d < D; d++)
+                k8[((p * (a->Dp4 / 4) + d / 4) * NR + cc) * 4 + (d & 3)] = (int8_t)lrintf(row[d] * inv);
+        }
+        int8_t *v8 = a->v8 + b * a->DVp * a->Np4;
+        memset(v8, 0, (size_t)(a->DVp * a->Np4));
+        float *vmx = row;
+        for (int64_t d = 0; d < DV; d++) vmx[d] = 0.0f;
+        for (int64_t n = 0; n < N; n++)
+            for (int64_t d = 0; d < DV; d++) { const float x = fabsf(ldx1(V, vh, av_off(a, b, n) + d)); vmx[d] = x > vmx[d] ? x : vmx[d]; }
+        for (int64_t d = 0; d < a->DVp; d++) sv[d] = d < DV && vmx[d] > 0 ? vmx[d] / 127.0f : (d < DV ? 1.0f : 0.0f);
+        int32_t *cs = a->vcs + b * a->DVp;
+        for (int64_t d = 0; d < a->DVp; d++) cs[d] = 0;
+        for (int64_t n = 0; n < N; n++)
+            for (int64_t d = 0; d < DV; d++) {
+                const int8_t q = (int8_t)lrintf(ldx1(V, vh, av_off(a, b, n) + d) / sv[d]);
+                v8[(((d / NR) * (a->Np4 / 4) + n / 4) * NR + d % NR) * 4 + (n & 3)] = q;
+                cs[d] += q;
+            }
+    }
+    free(row);
+}
+
+#define ARB 32
+static void attn_unit_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    attnc_t *c = vc;
+    k3_graph *g = c->g;
+    attn_d *a = c->a;
+    const int64_t nrb = (a->M + ARB - 1) / ARB, N = a->N, D = a->D, DV = a->DV, Np = a->Np;
+    const int qh = DT(a->qt) == DT_F16, oh = DT(a->ot) == DT_F16, mh = a->mt >= 0 && DT(a->mt) == DT_F16;
+    const void *Q = k3_ptr(g, a->qt), *Mk = a->mt >= 0 ? k3_ptr(g, a->mt) : NULL;
+    void *O = k3_ptr(g, a->ot);
+    float *S = amalloc((size_t)ARB * Np * 4), *ap = amalloc((size_t)(D > N ? D : N) * MR * 4 + (size_t)a->Np4 * MR);
+    float *ob = amalloc((size_t)ARB * a->DVp * 4), sums[ARB], qs[ARB];
+    int8_t *qa = amalloc((size_t)ARB * (a->Dp4 > a->Np4 ? a->Dp4 : a->Np4) * 2 + 64);
+    int8_t *pa = amalloc((size_t)MR * a->Np4 * 2 + 64), *pl = amalloc((size_t)ARB * a->Np4 + 64);
+    float *qrow = amalloc((size_t)D * 4 + 64);
+    float tf[MR * NR] __attribute__((aligned(64)));
+    int32_t ti[MR * NR] __attribute__((aligned(64)));
+    for (int64_t u = u0; u < u1; u++) {
+        const int64_t b = u / nrb, m0 = (u % nrb) * ARB, mn = a->M - m0 < ARB ? a->M - m0 : ARB;
+        /* scores S[i][n] (scaled), padding keys -inf */
+        if (a->mode == 1) {
+            sg_t s = {0};
+            s.M = mn; s.K = D; s.N = Np;
+            s.a = (const uint8_t *)Q + aq_off(a, b, m0) * (qh ? 2 : 4); s.ah = qh; s.ams = a->qsm; s.aks = 1;
+            s.c = S; s.cms = Np; s.cns = 1; s.alpha = a->scale;
+            const float *kp = a->kp + b * D * Np;
+            for (int64_t i0 = 0; i0 < mn; i0 += MR) {
+                sg_packA(&s, i0, ap);
+                for (int64_t n0 = 0; n0 < Np; n0 += NR) { sk_f32(ap, kp + n0 * D, D, tf); sg_store(&s, tf, i0, n0); }
+            }
+        } else {
+            const float *km = a->kmean + b * D, *sk = a->sk + b * Np;
+            for (int64_t i = 0; i < mn; i++) {           /* Q rows quantised per row (mean removal is on K only) */
+                widen(qrow, (const uint8_t *)Q + aq_off(a, b, m0 + i) * (qh ? 2 : 4), qh, D);
+                float mx = 0.0f;
+                for (int64_t d = 0; d < D; d++) mx = fabsf(qrow[d]) > mx ? fabsf(qrow[d]) : mx;
+                qs[i] = mx > 0 ? mx / 127.0f : 1.0f;
+                const float inv = 1.0f / qs[i];
+                int8_t *y = qa + i * a->Dp4;
+                for (int64_t d = 0; d < a->Dp4; d++) y[d] = d < D ? (int8_t)lrintf(qrow[d] * inv) : 0;
+            }
+            (void)km;
+            const int8_t *k8 = a->k8 + b * Np * a->Dp4;
+            for (int64_t i0 = 0; i0 < mn; i0 += MR) {
+                const int8_t *rows[MR];
+                for (int r = 0; r < MR; r++) rows[r] = i0 + r < mn ? qa + (i0 + r) * a->Dp4 : NULL;
+                pack_rows8(rows, a->Dp4, a->Dp4, pa);
+                for (int64_t n0 = 0; n0 < Np; n0 += NR) {
+                    kern_i8(pa, k8 + n0 * a->Dp4, a->Dp4 / 4, ti);
+                    const int64_t mr = mn - i0 < MR ? mn - i0 : MR;
+                    for (int64_t r = 0; r < mr; r++) {
+                        const float32x4_t f = vdupq_n_f32(qs[i0 + r] * a->scale);
+                        for (int j = 0; j < NR; j += 4)
+                            vst1q_f32(S + (i0 + r) * Np + n0 + j, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vld1q_s32(ti + r * NR + j)), f), vld1q_f32(sk + n0 + j)));
+                    }
+                }
+            }
+        }
+        /* mask, softmax (vector exp), padding keys excluded */
+        for (int64_t i = 0; i < mn; i++) {
+            float *r = S + i * Np;
+            if (Mk) {
+                const int64_t mo = a->mrow[b * a->M + m0 + i];
+                for (int64_t n = 0; n < N; n++) r[n] += ldx1(Mk, mh, mo + n * a->msn);
+            }
+            for (int64_t n = N; n < Np; n++) r[n] = -INFINITY;
+            float32x4_t mx = vdupq_n_f32(-INFINITY);
+            for (int64_t n = 0; n < Np; n += 4) mx = vmaxq_f32(mx, vld1q_f32(r + n));
+            const float32x4_t vm = vdupq_n_f32(vmaxvq_f32(mx));
+            float32x4_t vs = vdupq_n_f32(0.0f);
+            for (int64_t n = 0; n < Np; n += 4) { const float32x4_t e = vexpq(vsubq_f32(vld1q_f32(r + n), vm)); vst1q_f32(r + n, e); vs = vaddq_f32(vs, e); }
+            sums[i] = vaddvq_f32(vs);
+        }
+        /* O = P V */
+        if (a->mode == 1) {
+            sg_t s = {0};
+            s.M = mn; s.K = N; s.N = a->DVp;
+            s.a = S; s.ams = Np; s.aks = 1;
+            s.c = ob; s.cms = a->DVp; s.cns = 1; s.alpha = 1.0f;
+            const float *vp = a->vp + b * N * a->DVp;
+            for (int64_t i0 = 0; i0 < mn; i0 += MR) {
+                sg_packA(&s, i0, ap);
+                for (int64_t n0 = 0; n0 < a->DVp; n0 += NR) { sk_f32(ap, vp + n0 * N, N, tf); sg_store(&s, tf, i0, n0); }
+            }
+        } else {
+            /* P quantised: q = round(127 p) (row max p = 1); the row sum of q replaces the fp32 sum */
+            const int8_t *v8 = a->v8 + b * a->DVp * a->Np4;
+            const float *sv = a->sv + b * a->DVp;
+            for (int64_t i = 0; i < mn; i++) {
+                const float *r = S + i * Np;
+                int8_t *y = pl + i * a->Np4;
+                int32_t qsum = 0;
+                for (int64_t n = 0; n < a->Np4; n++) { const int q = n < N ? (int)lrintf(r[n] * 127.0f) : 0; y[n] = (int8_t)q; qsum += q; }
+                sums[i] = (float)qsum;
+            }
+            for (int64_t i0 = 0; i0 < mn; i0 += MR) {
+                const int8_t *rows[MR];
+                for (int r = 0; r < MR; r++) rows[r] = i0 + r < mn ? pl + (i0 + r) * a->Np4 : NULL;
+                pack_rows8(rows, a->Np4, a->Np4, pa);
+                for (int64_t n0 = 0; n0 < a->DVp; n0 += NR) {
+                    kern_i8(pa, v8 + n0 * a->Np4, a->Np4 / 4, ti);
+                    const int64_t mr = mn - i0 < MR ? mn - i0 : MR;
+                    for (int64_t r = 0; r < mr; r++)
+                        for (int j = 0; j < NR; j += 4)
+                            vst1q_f32(ob + (i0 + r) * a->DVp + n0 + j, vmulq_f32(vcvtq_f32_s32(vld1q_s32(ti + r * NR + j)), vld1q_f32(sv + n0 + j)));
+                }
+            }
+        }
+        for (int64_t i = 0; i < mn; i++) {
+            const float inv = 1.0f / sums[i];
+            const float32x4_t vi = vdupq_n_f32(inv);
+            const int64_t o = ao_off(a, b, m0 + i);
+            int64_t d = 0;
+            for (; d + 4 <= DV; d += 4) stx4(O, oh, o + d, vmulq_f32(vld1q_f32(ob + i * a->DVp + d), vi));
+            for (; d < DV; d++) stx1(O, oh, o + d, ob[i * a->DVp + d] * inv);
+        }
+    }
+    free(S); free(ap); free(ob); free(qa); free(pa); free(pl); free(qrow);
+}
+
+int k3_attn_fuse(k3_graph *g)
+{
+    if (!k3_attn_mode) return 0;
+    int n = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        attn_d *a = NULL;
+        if (g->ops[i].kind == K_SDPA) a = match_sdpa(g, i);
+        else if (g->ops[i].kind == K_BMM_STRIDED && g->ops[i].impl != 2) a = match_chain(g, i);
+        if (!a) continue;
+        a->mode = k3_attn_mode == 3 ? 3 : k3_attn_mode == 5 ? (a->N >= k3_attn_i8_min ? 3 : 1) : 1;
+        a->NB = a->B0 * a->B1;
+        a->Np = rup(a->N, NR);
+        a->Dp4 = rup(a->D, 4);
+        a->Np4 = rup(a->N, 4);
+        a->DVp = rup(a->DV, NR);
+        if (a->mode == 1) {
+            a->kp = amalloc((size_t)a->NB * a->D * a->Np * 4);
+            a->vp = amalloc((size_t)a->NB * a->N * a->DVp * 4);
+        } else {
+            a->k8 = amalloc((size_t)a->NB * a->Np * a->Dp4);
+            a->v8 = amalloc((size_t)a->NB * a->DVp * a->Np4);
+            a->sk = amalloc((size_t)a->NB * a->Np * 4);
+            a->sv = amalloc((size_t)a->NB * a->DVp * 4);
+            a->kmean = amalloc((size_t)a->NB * a->D * 4);
+            a->vcs = amalloc((size_t)a->NB * a->DVp * 4);
+        }
+        for (int e = 0; e < a->nops; e++) a->oimpl[e] = g->ops[a->ops[e]].impl;
+        for (int e = 0; e < a->nops - 1; e++) g->ops[a->ops[e]].impl = 2;
+        k3_op *h = &g->ops[a->ops[a->nops - 1]];
+        h->impl = 3;
+        h->prep.wpack = a;
+        n++;
+    }
+    return n;
+}
+void k3_attn_run(k3_graph *g, k3_op *op)
+{
+    attn_d *a = op->prep.wpack;
+    attnc_t c = {g, a};
+    par(a->NB, (int64_t)a->NB * a->N * a->D * 8, attn_prep_range, &c, 1);
+    const int64_t nrb = (a->M + ARB - 1) / ARB;
+    par(a->NB * nrb, (int64_t)a->NB * a->M * a->N * (a->D + a->DV), attn_unit_range, &c, 1);
+}
+void k3_attn_report(k3_graph *g, const char *tag)
+{
+    int n = 0;
+    for (int i = 0; i < g->n_ops; i++)
+        if (g->ops[i].impl == 3) {
+            attn_d *a = g->ops[i].prep.wpack;
+            if (!n) printf("ATTN %s mode=%d B=%dx%d M=%d N=%d D=%d DV=%d scale=%g mask=%d\n", tag, a->mode, a->B0, a->B1, a->M, a->N, a->D, a->DV, a->scale, a->mt >= 0);
+            n++;
+        }
+    printf("ATTN %s fused_groups=%d\n", tag, n);
+}
+void k3_attn_verify(k3_graph *g, k3_op *op) { (void)g; (void)op; }
+void k3_attn_summary(void) {}
+
+/* Cortex-A55 variant of sk_8x12 (same operand schedule as kern_8x12_a55, FMLA by element; K steps of 8 + 12 floats) */
+static void sk_8x12_a55(const float *a, const float *b, int64_t nk4, float *c)
+{
+    if (nk4 <= 0) { memset(c, 0, MR * NR * 4); return; }
+    /* the prologue loads k4 0; every half consumes one k4 and loads the next */
+    __asm__ volatile(
+        "movi v8.4s, #0\n\t"
+        "mov v9.16b, v8.16b\n\t"
+        "mov v10.16b, v8.16b\n\t"
+        "mov v11.16b, v8.16b\n\t"
+        "mov v12.16b, v8.16b\n\t"
+        "mov v13.16b, v8.16b\n\t"
+        "mov v14.16b, v8.16b\n\t"
+        "mov v15.16b, v8.16b\n\t"
+        "mov v16.16b, v8.16b\n\t"
+        "mov v17.16b, v8.16b\n\t"
+        "mov v18.16b, v8.16b\n\t"
+        "mov v19.16b, v8.16b\n\t"
+        "mov v20.16b, v8.16b\n\t"
+        "mov v21.16b, v8.16b\n\t"
+        "mov v22.16b, v8.16b\n\t"
+        "mov v23.16b, v8.16b\n\t"
+        "mov v24.16b, v8.16b\n\t"
+        "mov v25.16b, v8.16b\n\t"
+        "mov v26.16b, v8.16b\n\t"
+        "mov v27.16b, v8.16b\n\t"
+        "mov v28.16b, v8.16b\n\t"
+        "mov v29.16b, v8.16b\n\t"
+        "mov v30.16b, v8.16b\n\t"
+        "mov v31.16b, v8.16b\n\t"
+        "ldr q0, [%[a]]\n\t"
+        "ldr q1, [%[a], #16]\n\t"
+        "ldr q2, [%[b]]\n\t"
+        "ldr q3, [%[b], #16]\n\t"
+        "ldr q4, [%[b], #32]\n\t"
+        "add %[a], %[a], #32\n\t"
+        "add %[b], %[b], #48\n\t"
+        "cmp %[n], #2\n\t"
+        "b.lt 2f\n\t"
+        "1:\n\t"
+        "fmla v8.4s, v2.4s, v0.s[0]\n\t"
+        "ldr d5, [%[a]]\n\t"
+        "fmla v11.4s, v2.4s, v0.s[1]\n\t"
+        "ldr x9, [%[a], #8]\n\t"
+        "fmla v14.4s, v2.4s, v0.s[2]\n\t"
+        "ins v5.d[1], x9\n\t"
+        "fmla v17.4s, v2.4s, v0.s[3]\n\t"
+        "ldr d6, [%[a], #16]\n\t"
+        "fmla v20.4s, v2.4s, v1.s[0]\n\t"
+        "ldr x10, [%[a], #24]\n\t"
+        "fmla v23.4s, v2.4s, v1.s[1]\n\t"
+        "ins v6.d[1], x10\n\t"
+        "fmla v26.4s, v2.4s, v1.s[2]\n\t"
+        "fmla v29.4s, v2.4s, v1.s[3]\n\t"
+        "fmla v9.4s, v3.4s, v0.s[0]\n\t"
+        "ldr d2, [%[b]]\n\t"
+        "fmla v12.4s, v3.4s, v0.s[1]\n\t"
+        "ldr x11, [%[b], #8]\n\t"
+        "fmla v15.4s, v3.4s, v0.s[2]\n\t"
+        "ins v2.d[1], x11\n\t"
+        "fmla v18.4s, v3.4s, v0.s[3]\n\t"
+        "ldr d7, [%[b], #32]\n\t"
+        "fmla v21.4s, v3.4s, v1.s[0]\n\t"
+        "ldr x12, [%[b], #40]\n\t"
+        "fmla v24.4s, v3.4s, v1.s[1]\n\t"
+        "ins v7.d[1], x12\n\t"
+        "fmla v27.4s, v3.4s, v1.s[2]\n\t"
+        "fmla v30.4s, v3.4s, v1.s[3]\n\t"
+        "fmla v10.4s, v4.4s, v0.s[0]\n\t"
+        "ldr d3, [%[b], #16]\n\t"
+        "fmla v13.4s, v4.4s, v0.s[1]\n\t"
+        "ldr x13, [%[b], #24]\n\t"
+        "fmla v16.4s, v4.4s, v0.s[2]\n\t"
+        "add %[a], %[a], #32\n\t"
+        "fmla v19.4s, v4.4s, v0.s[3]\n\t"
+        "ins v3.d[1], x13\n\t"
+        "fmla v22.4s, v4.4s, v1.s[0]\n\t"
+        "add %[b], %[b], #48\n\t"
+        "fmla v25.4s, v4.4s, v1.s[1]\n\t"
+        "fmla v28.4s, v4.4s, v1.s[2]\n\t"
+        "fmla v31.4s, v4.4s, v1.s[3]\n\t"
+        "fmla v8.4s, v2.4s, v5.s[0]\n\t"
+        "ldr d0, [%[a]]\n\t"
+        "fmla v11.4s, v2.4s, v5.s[1]\n\t"
+        "ldr x9, [%[a], #8]\n\t"
+        "fmla v14.4s, v2.4s, v5.s[2]\n\t"
+        "ins v0.d[1], x9\n\t"
+        "fmla v17.4s, v2.4s, v5.s[3]\n\t"
+        "ldr d1, [%[a], #16]\n\t"
+        "fmla v20.4s, v2.4s, v6.s[0]\n\t"
+        "ldr x10, [%[a], #24]\n\t"
+        "fmla v23.4s, v2.4s, v6.s[1]\n\t"
+        "ins v1.d[1], x10\n\t"
+        "fmla v26.4s, v2.4s, v6.s[2]\n\t"
+        "fmla v29.4s, v2.4s, v6.s[3]\n\t"
+        "fmla v9.4s, v3.4s, v5.s[0]\n\t"
+        "ldr d2, [%[b]]\n\t"
+        "fmla v12.4s, v3.4s, v5.s[1]\n\t"
+        "ldr x11, [%[b], #8]\n\t"
+        "fmla v15.4s, v3.4s, v5.s[2]\n\t"
+        "ins v2.d[1], x11\n\t"
+        "fmla v18.4s, v3.4s, v5.s[3]\n\t"
+        "ldr d4, [%[b], #32]\n\t"
+        "fmla v21.4s, v3.4s, v6.s[0]\n\t"
+        "ldr x12, [%[b], #40]\n\t"
+        "fmla v24.4s, v3.4s, v6.s[1]\n\t"
+        "ins v4.d[1], x12\n\t"
+        "fmla v27.4s, v3.4s, v6.s[2]\n\t"
+        "fmla v30.4s, v3.4s, v6.s[3]\n\t"
+        "fmla v10.4s, v7.4s, v5.s[0]\n\t"
+        "ldr d3, [%[b], #16]\n\t"
+        "fmla v13.4s, v7.4s, v5.s[1]\n\t"
+        "ldr x13, [%[b], #24]\n\t"
+        "fmla v16.4s, v7.4s, v5.s[2]\n\t"
+        "add %[a], %[a], #32\n\t"
+        "fmla v19.4s, v7.4s, v5.s[3]\n\t"
+        "ins v3.d[1], x13\n\t"
+        "fmla v22.4s, v7.4s, v6.s[0]\n\t"
+        "add %[b], %[b], #48\n\t"
+        "fmla v25.4s, v7.4s, v6.s[1]\n\t"
+        "fmla v28.4s, v7.4s, v6.s[2]\n\t"
+        "fmla v31.4s, v7.4s, v6.s[3]\n\t"
+        "sub %[n], %[n], #2\n\t"
+        "cmp %[n], #2\n\t"
+        "b.ge 1b\n\t"
+        "2:\n\t"
+        "cbz %[n], 3f\n\t"
+        "fmla v8.4s, v2.4s, v0.s[0]\n\t"
+        "ldr d5, [%[a]]\n\t"
+        "fmla v11.4s, v2.4s, v0.s[1]\n\t"
+        "ldr x9, [%[a], #8]\n\t"
+        "fmla v14.4s, v2.4s, v0.s[2]\n\t"
+        "ins v5.d[1], x9\n\t"
+        "fmla v17.4s, v2.4s, v0.s[3]\n\t"
+        "ldr d6, [%[a], #16]\n\t"
+        "fmla v20.4s, v2.4s, v1.s[0]\n\t"
+        "ldr x10, [%[a], #24]\n\t"
+        "fmla v23.4s, v2.4s, v1.s[1]\n\t"
+        "ins v6.d[1], x10\n\t"
+        "fmla v26.4s, v2.4s, v1.s[2]\n\t"
+        "fmla v29.4s, v2.4s, v1.s[3]\n\t"
+        "fmla v9.4s, v3.4s, v0.s[0]\n\t"
+        "ldr d2, [%[b]]\n\t"
+        "fmla v12.4s, v3.4s, v0.s[1]\n\t"
+        "ldr x11, [%[b], #8]\n\t"
+        "fmla v15.4s, v3.4s, v0.s[2]\n\t"
+        "ins v2.d[1], x11\n\t"
+        "fmla v18.4s, v3.4s, v0.s[3]\n\t"
+        "ldr d7, [%[b], #32]\n\t"
+        "fmla v21.4s, v3.4s, v1.s[0]\n\t"
+        "ldr x12, [%[b], #40]\n\t"
+        "fmla v24.4s, v3.4s, v1.s[1]\n\t"
+        "ins v7.d[1], x12\n\t"
+        "fmla v27.4s, v3.4s, v1.s[2]\n\t"
+        "fmla v30.4s, v3.4s, v1.s[3]\n\t"
+        "fmla v10.4s, v4.4s, v0.s[0]\n\t"
+        "ldr d3, [%[b], #16]\n\t"
+        "fmla v13.4s, v4.4s, v0.s[1]\n\t"
+        "ldr x13, [%[b], #24]\n\t"
+        "fmla v16.4s, v4.4s, v0.s[2]\n\t"
+        "add %[a], %[a], #32\n\t"
+        "fmla v19.4s, v4.4s, v0.s[3]\n\t"
+        "ins v3.d[1], x13\n\t"
+        "fmla v22.4s, v4.4s, v1.s[0]\n\t"
+        "add %[b], %[b], #48\n\t"
+        "fmla v25.4s, v4.4s, v1.s[1]\n\t"
+        "fmla v28.4s, v4.4s, v1.s[2]\n\t"
+        "fmla v31.4s, v4.4s, v1.s[3]\n\t"
+        "3:\n\t"
+        "st1 {v8.4s, v9.4s, v10.4s}, [%[c]], #48\n\t"
+        "st1 {v11.4s, v12.4s, v13.4s}, [%[c]], #48\n\t"
+        "st1 {v14.4s, v15.4s, v16.4s}, [%[c]], #48\n\t"
+        "st1 {v17.4s, v18.4s, v19.4s}, [%[c]], #48\n\t"
+        "st1 {v20.4s, v21.4s, v22.4s}, [%[c]], #48\n\t"
+        "st1 {v23.4s, v24.4s, v25.4s}, [%[c]], #48\n\t"
+        "st1 {v26.4s, v27.4s, v28.4s}, [%[c]], #48\n\t"
+        "st1 {v29.4s, v30.4s, v31.4s}, [%[c]], #48\n\t"
+        : [a] "+r"(a), [b] "+r"(b), [n] "+r"(nk4), [c] "+r"(c)
+        :
+        : "memory", "cc", "x9", "x10", "x11", "x12", "x13", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+          "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+          "v28", "v29", "v30", "v31");
 }
 
 /* ======================================================================================== dispatch =========== */
