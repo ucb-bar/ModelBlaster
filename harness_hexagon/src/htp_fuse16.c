@@ -170,7 +170,8 @@ static int pass_sdpaio(htp_graph *G)
         t->ip[10] = (int)D;
         fuse_away(G, r);
         G->oi[s].impl = "hmx16_sdpa+io";
-        if (!noenv("HTP_NOP1HI")) t->ip[17] |= 1;            /* pass-1 maxima from the hi key limb (bounded class) */
+        if (!noenv("HTP_NOP1HI")) t->ip[17] |= 1;
+        if (!noenv("HTP_NOWT32")) t->ip[17] |= 2;            /* direct Q^T / V^T tiles (data movement only) */            /* pass-1 maxima from the hi key limb (bounded class) */
         n++;
     }
     return n;
