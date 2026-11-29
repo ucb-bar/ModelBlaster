@@ -16,5 +16,9 @@ build/libaocl.a: $(LIBSRCS) src/aocl.h src/xk_aocl.h build/kernels_cl.h
 	ar rcs $@ build/o/*.o
 build/gbench: tools/gbench.c
 	mkdir -p build && $(CC) -O2 -o $@ $< -lOpenCL -lm
+build/ub2: tools/ub2.c
+	mkdir -p build && $(CC) -O2 -o $@ $< -lOpenCL -lm
+build/dqtest: tools/dqtest.c
+	mkdir -p build && $(CC) -O2 -ffp-contract=off -o $@ $< -lOpenCL -lm
 clean:
 	rm -rf build
