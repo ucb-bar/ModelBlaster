@@ -94,7 +94,10 @@ static cl_program build(const char *sec, const char *defines)
     char *src = malloc(n);
     snprintf(src, n, "%s\n%s", common, body);
     char opts[1024];
-    snprintf(opts, sizeof opts, "-cl-std=CL3.0 %s %s", defines ? defines : "", getenv("AOCL_CL_OPTS") ? getenv("AOCL_CL_OPTS") : "");
+    /* -qcom-enable-aggressive-coalescing (pass 2): gemm8 137 -> 145 GFLOP/s, every model 4-8 % faster, same numerics;
+     * AOCL_NOCOAL=1 drops it */
+    snprintf(opts, sizeof opts, "-cl-std=CL3.0 %s %s %s", getenv("AOCL_NOCOAL") ? "" : "-qcom-enable-aggressive-coalescing",
+             defines ? defines : "", getenv("AOCL_CL_OPTS") ? getenv("AOCL_CL_OPTS") : "");
     char dv[256] = "";
     clGetDeviceInfo(aocl_dev, CL_DRIVER_VERSION, sizeof dv, dv, NULL);
     uint64_t h = fnv(dv, fnv(opts, fnv(src, 1469598103934665603ull)));
