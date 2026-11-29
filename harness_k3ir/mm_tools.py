@@ -333,11 +333,11 @@ def group_spec(nodespec, out, rates=None, hyper=None):
 def split_job(name, known):
     best = None
     for k in known:
-        if name.startswith(k) and name[len(k):].isdigit() and (best is None or len(k) > len(best)):
+        if name.startswith(k) and (name[len(k):].isdigit() or name == k) and (best is None or len(k) > len(best)):
             best = k
     if best is None:
         raise SystemExit(f"job {name}: unknown node")
-    return best, int(name[len(best):])
+    return best, int(name[len(best):] or 0)      # an aperiodic network's job has no instance suffix
 
 
 def hw_cpus(hw):

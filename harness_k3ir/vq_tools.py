@@ -190,7 +190,8 @@ def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment=""):
     eid = 0
     for node, inst in sorted(rows, key=lambda x: (known.index(x[0]), x[1])):
         gs = rows[(node, inst)]
-        T, Dl = nets[node]["period"], nets[node]["window_duration"]
+        T = nets[node].get("period") or 0.0          # aperiodic: released at 0, window = the hyperperiod
+        Dl = nets[node].get("window_duration") or (T if T else H)
         jobs[(node, inst)] = len(jobs)
         durs = [float(gs[g]["duration"]) for g in range(len(gs))]
         for g in range(len(gs)):
@@ -208,9 +209,10 @@ def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment=""):
         last[(node, inst)] = eid - 1
     for e in ents:
         if e.group == 0:
-            n = nets[e.node]["num_instances"]
+            n = nets[e.node].get("num_instances") or 1
             e.preds.append((last[(e.node, e.inst - 1)], 0) if e.inst > 0 else (last[(e.node, n - 1)], 1))
-    nl = [(n, nodes[n], nets[n]["period"], nets[n]["window_duration"]) for n in known]
+    nl = [(n, nodes[n], nets[n].get("period") or 0.0, nets[n].get("window_duration") or nets[n].get("period") or H)
+          for n in known]
     mt.write_table(out, H, epochs, warm, 0.0, nl, len(jobs), ents, comment=comment)
     return ents
 
