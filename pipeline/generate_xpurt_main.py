@@ -48,6 +48,8 @@ The generated main:
 
 from __future__ import annotations
 
+import os as _os_guard
+_XPURT_IRQ_GUARD = 1 if _os_guard.environ.get("XPURT_IRQ_GUARD", "0") == "1" else 0
 import argparse
 import json
 import os
@@ -525,7 +527,7 @@ def _emit(networks: list[str], schedule_name: str,
                 f"                model_{mid}_state_t st_ = s_{mid}_{kind};\n"
                 f"                st_.buf_set = e_->instance % model_{mid}_n_buf_sets;\n"
                 f"                if (xpurt_entry_pool[i_] != NULL) st_.pool = xpurt_entry_pool[i_];\n"
-                f"                MODEL_{umid}_DISPATCH_FNS_{BS}[e_->dispatch_id](&st_);\n"
+                f"                XPURT_KCALL_ENTER(); MODEL_{umid}_DISPATCH_FNS_{BS}[e_->dispatch_id](&st_); XPURT_KCALL_EXIT();\n"
                 f"            }}"
             )
         for kind, bs in kind_backend_pairs:
@@ -536,7 +538,7 @@ def _emit(networks: list[str], schedule_name: str,
                 f"                model_{mid}_state_t st_ = s_{mid}_{kind};\n"
                 f"                st_.buf_set = e_->instance % model_{mid}_n_buf_sets;\n"
                 f"                if (xpurt_entry_pool[i_] != NULL) st_.pool = xpurt_entry_pool[i_];\n"
-                f"                MODEL_{umid}_DISPATCH_FNS_{BS}[e_->dispatch_id](&st_);\n"
+                f"                XPURT_KCALL_ENTER(); MODEL_{umid}_DISPATCH_FNS_{BS}[e_->dispatch_id](&st_); XPURT_KCALL_EXIT();\n"
                 f"            }}"
             )
         # A dispatch whose core kind has no backend in this build cannot run;
@@ -962,6 +964,19 @@ static void xpurt_unlock_entry(const xpurt_sched_entry_t *e)
 #include <zephyr/sys/reboot.h>
 #endif
 #include "mb_placement.h"       /* thread placement incl. the K3 A100 cluster (Linux) */
+
+/* Per-dispatch IRQ guard (opt-in at generation: XPURT_IRQ_GUARD=1 in the environment). A plain per-hart
+ * arch_irq_lock() around each kernel call, the same guard harness_microros applies per dispatch: a timer
+ * interrupt in the middle of a vector kernel can return with a scalar register corrupted (store fault at a
+ * garbage address, seen on FireSim rvv yolov8_nano_sh). Zephyr only; a no-op elsewhere. */
+#define XPURT_IRQ_GUARD {_XPURT_IRQ_GUARD}
+#if XPURT_IRQ_GUARD && !defined(MB_PLATFORM_POSIX)
+#define XPURT_KCALL_ENTER() unsigned int xpurt_irqk_ = arch_irq_lock()
+#define XPURT_KCALL_EXIT()  arch_irq_unlock(xpurt_irqk_)
+#else
+#define XPURT_KCALL_ENTER() do {{ }} while (0)
+#define XPURT_KCALL_EXIT()  do {{ }} while (0)
+#endif
 
 /* Stop on a fatal error. On hosted Linux sys_reboot is a clean exit(0), so a
  * fatal error exits non-zero there; on Zephyr it reboots, as before. */
