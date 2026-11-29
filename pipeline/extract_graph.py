@@ -1418,14 +1418,23 @@ def _promote_ops_to_fp16(ops, fp16_names, tensors_meta, weights_blob,
     an op that is not in the graph is reported rather than silently ignored).
     """
     promoted: list[str] = []
+    out_ops: list[dict] = []
     for op in ops:
+        out_ops.append(op)
         if op["name"] not in fp16_names:
             op.setdefault("precision", "int8")
             continue
         op["precision"] = "fp16"
+        if op["op"] in _NO_F16_FORM:
+            raise NotImplementedError(
+                f"int8 extract: fp16 promotion of {op['op']} ({op['name']}) is "
+                f"not supported: its fused activation / pool has no _f16 kernel")
         if op["op"].endswith("_s8"):
             op["op"] = op["op"][:-3] + "_f16"
         promoted.append(op["name"])
+        relu = _materialize_fused_activation_f16(op, tensors_meta)
+        if relu is not None:
+            out_ops.append(relu)
 
         if op["op"] == "lstm_f16":
             # The int8 cell carries separate int32-quantized b_ih / b_hh in the
@@ -1461,7 +1470,67 @@ def _promote_ops_to_fp16(ops, fp16_names, tensors_meta, weights_blob,
                 meta["dtype"] = "f16"
                 meta["quant"] = None
                 tensors_meta[t] = meta
+    ops[:] = out_ops
     return promoted
+
+
+# int8 op kinds that fuse a non-clamp epilogue (SiLU LUT, max-pool, BN sub-op)
+# and have no _f16 kernel to promote to.
+_NO_F16_FORM = ("conv2d_silu_s8", "conv2d_pool_s8", "conv2d_batchnorm2d_s8",
+                "conv2d_batchnorm2d_silu_s8")
+
+# Promoted kinds whose int8 form carries its activation in the requantize clamp
+# (activation_min / activation_max) but whose _f16 kernel has no activation
+# argument.
+_F16_CLAMP_FUSED_KINDS = ("conv2d_f16", "depthwise_conv2d_f16", "linear_f16",
+                          "add_f16", "batchnorm2d_f16")
+
+
+def _materialize_fused_activation_f16(op: dict, tensors_meta: dict):
+    """An int8 op with a fused ReLU clamps at activation_min = 0 in its
+    requantize; the fp16 kernel it is promoted to (conv2d_f16,
+    depthwise_conv2d_f16, ...) takes no activation, so promoting it alone
+    would silently drop the ReLU. Split it: the promoted op writes a new
+    `<out>__pre_act` f16 tensor and an explicit `relu_f16` op writes the
+    original output name (which is the absorbed ReLU node's name), so every
+    consumer is unchanged. Returns the new op, or None when the op carries no
+    fused activation.
+
+    The int8 extractor fuses only ReLU into a clamp (ReLU6 stays a standalone
+    relu6_s8, which promotes to relu6_f16), so (0, 127) is the one clamp
+    recognised here; any other narrowed clamp raises rather than guessing what
+    real-valued bound it encoded."""
+    if op["op"] not in _F16_CLAMP_FUSED_KINDS:
+        return None
+    q = op.get("quant") or {}
+    lo = int(q.get("activation_min", -128))
+    hi = int(q.get("activation_max", 127))
+    if (lo, hi) == (-128, 127):
+        return None
+    if (lo, hi) != (0, 127):
+        raise NotImplementedError(
+            f"int8 extract: {op['name']} has fused clamp [{lo}, {hi}]; only a "
+            f"fused ReLU ([0, 127]) can be materialized for its fp16 promotion")
+    out = op["outputs"][0]
+    pre = f"{out}__pre_act"
+    meta = dict(tensors_meta[out])
+    meta["dtype"] = "f16"
+    meta["quant"] = None
+    tensors_meta[pre] = meta
+    tensors_meta[out] = dict(meta)
+    op["outputs"] = [pre] + list(op["outputs"][1:])
+    op["fused_activation_materialized"] = "relu"
+    n = 1
+    for d in meta["shape"]:
+        n *= int(d)
+    return {
+        "name": f"{op['name']}.relu",
+        "op": "relu_f16",
+        "precision": "fp16",
+        "inputs": [pre],
+        "outputs": [out],
+        "shape": {"n": n},
+    }
 
 
 def _insert_casts_i8_f16(ops, tensors_meta, scales) -> list[dict]:
@@ -1517,6 +1586,131 @@ def _insert_casts_i8_f16(ops, tensors_meta, scales) -> list[dict]:
             op["inputs"][i] = cast_out
         new_ops.append(op)
     return new_ops
+
+
+# ---- fp16 island simulators (mixed precision) ---------------------------
+# Each mirrors its KernelSpec.reference_impl in pipeline/reference_kernels.py:
+# _Float16 storage, every load widened to float32, the accumulator float32 in
+# the reference's own loop order (acc = bias; acc += v * w per tap, product
+# and sum each rounded to float32 -- no fused multiply-add), one rounding to
+# fp16 at the store. An out-of-bounds tap the reference skips is added here as
+# a zero product, which leaves a float32 sum unchanged. All of them take a
+# leading batch dimension inferred from the array, so the same code serves the
+# N=1 golden and a batched accuracy walk.
+
+def _sim_conv2d_f16(in_arr, sh, w16, b16):
+    """kernel_conv2d_f16 (groups=1, dilation DH/DW)."""
+    IC, IH, IW = int(sh["IC"]), int(sh["IH"]), int(sh["IW"])
+    OC, KH, KW = int(sh["OC"]), int(sh["KH"]), int(sh["KW"])
+    SH, SW, PH, PW = int(sh["SH"]), int(sh["SW"]), int(sh["PH"]), int(sh["PW"])
+    DH, DW = int(sh.get("DH", 1)), int(sh.get("DW", 1))
+    OH = (IH + 2 * PH - DH * (KH - 1) - 1) // SH + 1
+    OW = (IW + 2 * PW - DW * (KW - 1) - 1) // SW + 1
+    x = np.asarray(in_arr).astype(np.float16).astype(np.float32).reshape(-1, IC, IH, IW)
+    N = x.shape[0]
+    ph_hi = max(0, (OH - 1) * SH + DH * (KH - 1) - PH - IH + 1)
+    pw_hi = max(0, (OW - 1) * SW + DW * (KW - 1) - PW - IW + 1)
+    xp = np.pad(x, ((0, 0), (0, 0), (PH, ph_hi), (PW, pw_hi)))
+    w = np.asarray(w16).astype(np.float16).astype(np.float32).reshape(OC, IC, KH, KW)
+    acc = np.zeros((N, OC, OH, OW), dtype=np.float32)
+    if b16 is not None:
+        acc += np.asarray(b16).astype(np.float16).astype(np.float32).reshape(1, OC, 1, 1)
+    prod = np.empty_like(acc)
+    for ic in range(IC):
+        for kh in range(KH):
+            h0 = kh * DH
+            for kw in range(KW):
+                w0 = kw * DW
+                tap = xp[:, ic, h0:h0 + (OH - 1) * SH + 1:SH, w0:w0 + (OW - 1) * SW + 1:SW]
+                np.multiply(tap[:, None, :, :], w[:, ic, kh, kw].reshape(1, OC, 1, 1), out=prod)
+                acc += prod
+    return acc.astype(np.float16)
+
+
+def _sim_depthwise_conv2d_f16(in_arr, sh, w16, b16):
+    """kernel_depthwise_conv2d_f16 (groups == IC == OC, no dilation argument)."""
+    C, IH, IW = int(sh["OC"]), int(sh["IH"]), int(sh["IW"])
+    KH, KW = int(sh["KH"]), int(sh["KW"])
+    SH, SW, PH, PW = int(sh["SH"]), int(sh["SW"]), int(sh["PH"]), int(sh["PW"])
+    if int(sh.get("DH", 1)) != 1 or int(sh.get("DW", 1)) != 1:
+        raise NotImplementedError("depthwise_conv2d_f16 has no dilation argument")
+    OH = (IH + 2 * PH - KH) // SH + 1
+    OW = (IW + 2 * PW - KW) // SW + 1
+    x = np.asarray(in_arr).astype(np.float16).astype(np.float32).reshape(-1, C, IH, IW)
+    N = x.shape[0]
+    ph_hi = max(0, (OH - 1) * SH + KH - PH - IH)
+    pw_hi = max(0, (OW - 1) * SW + KW - PW - IW)
+    xp = np.pad(x, ((0, 0), (0, 0), (PH, ph_hi), (PW, pw_hi)))
+    w = np.asarray(w16).astype(np.float16).astype(np.float32).reshape(C, KH, KW)
+    acc = np.zeros((N, C, OH, OW), dtype=np.float32)
+    if b16 is not None:
+        acc += np.asarray(b16).astype(np.float16).astype(np.float32).reshape(1, C, 1, 1)
+    prod = np.empty_like(acc)
+    for kh in range(KH):
+        for kw in range(KW):
+            tap = xp[:, :, kh:kh + (OH - 1) * SH + 1:SH, kw:kw + (OW - 1) * SW + 1:SW]
+            np.multiply(tap, w[:, kh, kw].reshape(1, C, 1, 1), out=prod)
+            acc += prod
+    return acc.astype(np.float16)
+
+
+def _sim_upsample_nearest_f16(in_arr, sh):
+    """kernel_upsample_nearest_f16: output[oh, ow] = input[oh/scale, ow/scale]."""
+    s = int(sh["scale"])
+    t = np.asarray(in_arr).astype(np.float16).reshape(-1, int(sh["C"]), int(sh["IH"]), int(sh["IW"]))
+    return np.repeat(np.repeat(t, s, axis=2), s, axis=3)
+
+
+def _sim_add_f16(a, b):
+    """kernel_add_f16: output[i] = (_Float16)((float)a[i] + (float)b[i])."""
+    a = np.asarray(a).astype(np.float16).astype(np.float32)
+    b = np.asarray(b).astype(np.float16).astype(np.float32)
+    if a.shape != b.shape:
+        a, b = a.reshape(-1), b.reshape(-1)
+    return (a + b).astype(np.float16)
+
+
+def _sim_relu_f16(x):
+    """kernel_relu_f16: v > 0 ? v : 0, compared and stored in _Float16."""
+    v = np.asarray(x).astype(np.float16)
+    return np.where(v > np.float16(0), v, np.float16(0)).astype(np.float16)
+
+
+def _sim_relu6_f16(x):
+    """kernel_relu6_f16 (the fp16 variant synthesized from kernel_relu6):
+    float v = input[i]; clamp to [0, 6] in float; one rounding at the store."""
+    v = np.asarray(x).astype(np.float16).astype(np.float32)
+    v = np.where(v < np.float32(0), np.float32(0), v)
+    v = np.where(v > np.float32(6), np.float32(6), v)
+    return v.astype(np.float16)
+
+
+_F16_ISLAND_SIM_OPS = ("conv2d_f16", "depthwise_conv2d_f16", "upsample_nearest_f16",
+                       "add_f16", "relu_f16", "relu6_f16")
+
+
+def _sim_f16_island_op(op, activations, weights_blob) -> None:
+    """Run one fp16-island op of a mixed int8/fp16 IR (see _F16_ISLAND_SIM_OPS)
+    on `activations` in place."""
+    k = op["op"]
+    a0 = activations[op["inputs"][0]]
+    out = op["outputs"][0]
+    if k == "conv2d_f16":
+        b = weights_blob[op["bias"]] if op.get("bias") else None
+        activations[out] = _sim_conv2d_f16(a0, op["shape"], weights_blob[op["weight"]], b)
+    elif k == "depthwise_conv2d_f16":
+        b = weights_blob[op["bias"]] if op.get("bias") else None
+        activations[out] = _sim_depthwise_conv2d_f16(a0, op["shape"], weights_blob[op["weight"]], b)
+    elif k == "upsample_nearest_f16":
+        activations[out] = _sim_upsample_nearest_f16(a0, op["shape"])
+    elif k == "add_f16":
+        activations[out] = _sim_add_f16(a0, activations[op["inputs"][1]])
+    elif k == "relu_f16":
+        activations[out] = _sim_relu_f16(a0)
+    elif k == "relu6_f16":
+        activations[out] = _sim_relu6_f16(a0)
+    else:
+        raise NotImplementedError(f"fp16 island simulator: unsupported op {k}")
 
 
 def _requantize_int_per_oc(acc, mult_arr, shift_arr, oc_axis):
@@ -4402,6 +4596,8 @@ def extract_int8(
             parts = [activations[n].reshape(N_, c, H_, W_).astype(np.float16)
                      for n, c in zip(op["inputs"], sh["C_inputs"])]
             activations[out_name] = np.concatenate(parts, axis=1)
+        elif op["op"] in _F16_ISLAND_SIM_OPS:
+            _sim_f16_island_op(op, activations, weights_blob)
         elif op["op"] == "linear_f16":
             # fp16 storage, fp32 accumulate -- matches kernel_linear_f16.
             sh = op["shape"]

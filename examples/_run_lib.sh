@@ -90,7 +90,12 @@ _mb_stage_end() {
     echo "MODELBLASTER_STAGE_END:$1:${delta}"
 }
 
-IR_DIR="${EXAMPLE_DIR}/${QUANT}/generated"
+# QUANT_DIR: the per-quant subtree. Defaults to ${QUANT}; set MB_QUANT_DIR to
+# build a variant of the same quant side by side without touching the default
+# tree (e.g. MB_QUANT_DIR=int8_mixed_a18 for fastdepth's int8 + fp16-island
+# build next to its all-int8 examples/fastdepth/int8).
+QUANT_DIR="${MB_QUANT_DIR:-${QUANT}}"
+IR_DIR="${EXAMPLE_DIR}/${QUANT_DIR}/generated"
 GEN_DIR="${IR_DIR}/${TARGET}"
 # Two build dirs because the LLM verify path (inside generate_kernels)
 # always invokes spike with board=spike_riscv64, while RUNNER=firesim's
@@ -100,13 +105,13 @@ GEN_DIR="${IR_DIR}/${TARGET}"
 #   BUILD_DIR        — runtime, suffixed _firesim when applicable
 # For RUNNER=spike the two are the same (no suffix). cache/ is shared
 # (kernel source isn't board-dependent).
-VERIFY_BUILD_DIR="${EXAMPLE_DIR}/${QUANT}/build/${TARGET}"
+VERIFY_BUILD_DIR="${EXAMPLE_DIR}/${QUANT_DIR}/build/${TARGET}"
 BUILD_SUFFIX=""
 if [[ "${RUNNER:-spike}" == "firesim" ]]; then
     BUILD_SUFFIX="_firesim"
 fi
-BUILD_DIR="${EXAMPLE_DIR}/${QUANT}/build/${TARGET}${BUILD_SUFFIX}"
-CACHE_DIR="${EXAMPLE_DIR}/${QUANT}/cache/${TARGET}"
+BUILD_DIR="${EXAMPLE_DIR}/${QUANT_DIR}/build/${TARGET}${BUILD_SUFFIX}"
+CACHE_DIR="${EXAMPLE_DIR}/${QUANT_DIR}/cache/${TARGET}"
 mkdir -p "${GEN_DIR}" "${BUILD_DIR%/*}" "${CACHE_DIR}"
 
 echo "[1/5] extract_graph (quant=${QUANT}) -> ${IR_DIR}"
