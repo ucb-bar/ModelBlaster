@@ -1687,6 +1687,403 @@ static void xa_tiles(int qk, const int8_t *a0, const int8_t *a1, const int8_t *b
     }
 }
 
+/* r8's i8_unit, kept verbatim for every path but the X100 --attn-x26 one (the restructured multi-unit loop below costs the
+ * A100 ~4 % in Q K / softmax code generation: board v2 units 81.2 -> 84.6 ms per 5 CLIPSeg runs) */
+static void i8_unit_a(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    tiles();
+    actx *c = vc;
+    attn_d *a = c->a;
+    k3_graph *g = c->g;
+    const int T = TM * TN, NKT = a->NKT, ksq = a->ksq, ksp = a->ksp, RB = a->RB, tt = TM * TK, bt_ = TN * TK;
+    const int p16 = a->mode == 3 || a->mode == 6;           /* P as 16 bits = two u8 IME passes */
+    const int q16 = a->mode == 6;                           /* Q as 16 bits too (s8 high byte, u8 low byte) */
+    const int gl = k3_gload > 0 || (k3_gload < 0 && TM == 8);    /* grouped operand loads (A100 auto) */
+    const int vp = k3_vpack != 0 && TM == 8;                   /* vpack pack networks (A100) */
+    const void *q = k3_ptr(g, a->qt);
+    void *o = k3_ptr(g, a->ot);
+    const int hq = !!(c->h & AH_Q), ho = !!(c->h & AH_O);
+    const int smf = (k3_attn_smf > 0 || (k3_attn_smf < 0 && TM == 8)) && vp && TM == 8 && TN == 8 && TK == 16 && !(NKT & 3);
+    const int t2 = smf && (k3_attn_smf == 2 || k3_attn_smf < 0);
+    int frm_rne = 0;
+    if (t2) { long fr; __asm__ volatile("frrm %0" : "=r"(fr)); frm_rne = fr == 0; }
+    const int qkf = k3_attn_qkf != 0;            /* grouped loads in QK_SLABS on both clusters */
+    /* --attn-xpd (k3_kernopt8, X100 auto): the softmax's u8 P chunk (two key tiles of 4 rows x 4 keys = slab sl of the
+     * P V A layout) leaves through one in-register e32 gather (words 0 4 1 5 2 6 3 7) straight into ap2 / ap2lo: the
+     * bytes phase 4 wrote with segment loads / stores (board pb2: 128 cycles per 8 slabs vs ~1.5 cycles per gather) */
+    const int xpd = !smf && k3_attn_xpd != 0 && TN == 4 && TK == 8 && TM == 4 && __riscv_vlenb() == 32;
+    static const uint32_t xpd_idx[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+    static int phdbg = -1;                       /* K3_ATTN_PH (timing only, wrong results): 1 no P V K loop, 2 no P V epilogue, 4 no Q K K loop */
+    if (phdbg < 0) { const char *e = getenv("K3_ATTN_PH"); phdbg = e ? atoi(e) : 0; }
+    static int pfdbg = -1;                       /* K3_ATTN_PF (probe): 1 prefetch V after Q K, 2 prefetch V at the unit start, 4 next dv block at each P V block */
+    if (pfdbg < 0) { const char *e = getenv("K3_ATTN_PF"); pfdbg = e ? atoi(e) : 0; }
+    const int grpq = (k3_attn_grp > 0 || (k3_attn_grp < 0 && TM == 8)) && __riscv_vlenb() == 128 && a->D == 64 && a->Dp == 64;
+    int8_t *ap = scratch(1, 4 * (size_t)RB * a->Dp + 64), *qrows = ap + (size_t)RB * a->Dp;
+    int8_t *aplo = qrows + (size_t)RB * a->Dp, *qlo = aplo + (size_t)RB * a->Dp;
+    int32_t *sacc = scratch(2, sizeof(int32_t) * (size_t)MBT * NKT * T + 64);
+    uint8_t *p8 = scratch(3, 2 * (size_t)MBT * NKT * T + 64), *p8lo = p8 + (size_t)MBT * NKT * T;
+    int8_t *ap2 = scratch(4, 2 * (size_t)RB * a->Npad + 64), *ap2lo = ap2 + (size_t)RB * a->Npad;
+    float *pat = scratch(5, sizeof(float) * 8 * T + 64);
+    float *sq = scratch(6, sizeof(float) * 3 * (RB + 16)), *iq = sq + RB + 16, *amx = iq + RB + 16;
+    int32_t *cb = scratch(7, sizeof(int32_t) * 2 * MBT * NBT * T + 64);
+    float *ybt = (float *)scratch(0, sizeof(float) * (MBT * NBT + 2) * T + 64), *ppat = ybt + MBT * NBT * T;
+    for (int64_t u = u0; u < u1; u++) {
+        const int bt = (int)(u / a->nrb), rb = (int)(u % a->nrb), m0 = rb * RB;
+        const int nrow = a->M - m0 < RB ? a->M - m0 : RB;
+        uint64_t p0 = k3_now_ns(), p1;
+#define PH(k) do { p1 = k3_now_ns(); g_ph[wid & 15][k] += p1 - p0; p0 = p1; } while (0)
+        if (pfdbg & 2) { const int8_t *v_ = a->v8 + (size_t)bt * a->DVp * a->Npad; for (size_t o_ = 0; o_ < (size_t)a->DVp * a->Npad; o_ += 64) __asm__ volatile("prefetch.r 0(%0)" ::"r"(v_ + o_)); }
+        /* 1. Q rows -> int8 per-row scale, A layout [ksq][MBT][TM][TK] */
+        const void *Q = FP(q, hq, qbase(a, bt) + (int64_t)m0 * a->qsm);
+        if (grpq) absmax_rows4(Q, hq, a->qsm, nrow, NULL, amx, pat);
+        else rows_absmax(Q, hq, a->qsm, nrow, a->D, NULL, amx);
+        scales(amx, nrow, sq, iq);
+        for (int r = nrow; r < RB; r++) sq[r] = 0.0f;
+        memset(qrows, 0, (size_t)RB * a->Dp);
+        if (grpq) {                                            /* grouped rows (A100, D 64): same values */
+            if (q16) {
+                memset(qlo, 0, (size_t)RB * a->Dp);
+                for (int r = 0; r < nrow; r++) { sq[r] *= 127.0f / 32767.0f; iq[r] = 1.0f / sq[r]; }
+                quant_rows4_16(Q, hq, a->qsm, nrow, iq, qrows, (uint8_t *)qlo, pat);
+            } else quant_rows4(Q, hq, a->qsm, nrow, NULL, NULL, iq, qrows, pat);
+        } else
+        if (q16) {
+            memset(qlo, 0, (size_t)RB * a->Dp);
+            for (int r = 0; r < nrow; r++) {
+                sq[r] *= 127.0f / 32767.0f;
+                quant_row16(FP(Q, hq, (int64_t)r * a->qsm), hq, a->D, 1.0f / sq[r], qrows + (size_t)r * a->Dp, (uint8_t *)qlo + (size_t)r * a->Dp);
+            }
+        } else
+            for (int r = 0; r < nrow; r++) quant_row(FP(Q, hq, (int64_t)r * a->qsm), hq, a->D, NULL, iq[r], NULL, qrows + (size_t)r * a->Dp);
+        if (vp)                                                /* A100: the vpack network, same bytes */
+            for (int h = 0; h <= q16; h++)
+                for (int i = 0; i < MBT; i++)
+                    k3_pack_vpack_rows((h ? qlo : qrows) + (size_t)i * TM * a->Dp, (size_t)a->Dp, TM, (h ? aplo : ap) + (size_t)i * tt, (size_t)MBT * tt);
+        else
+        for (int h = 0; h <= q16; h++)
+            for (int r = 0; r < RB; r++)
+                for (int sl = 0; sl < ksq; sl++) {
+                    int8_t *d = (h ? aplo : ap) + ((size_t)sl * MBT + r / TM) * tt + (r % TM) * TK;
+                    const int8_t *s = (h ? qlo : qrows) + (size_t)r * a->Dp + sl * TK;
+                    cp8(d, s);
+                    if (TK == 16) cp8(d + 8, s + 8);
+                }
+        PH(0);
+        /* 2. scores on the IME -> sacc [MBT][NKT][T] */
+        const int8_t *kb = a->k8 + (size_t)bt * a->Npad * a->Dp;
+        if (phdbg & 4) ;
+        else if (qkf) {
+            for (int nb = 0; nb < a->Npad / (NBT * TN); nb++) {
+                const int8_t *kbb = kb + (size_t)nb * ksq * NBT * bt_;
+                size_t v32 = __riscv_vsetvl_e32m2(T);
+                vint32m2_t c00 = __riscv_vmv_v_x_i32m2(0, v32), c01 = c00, c02 = c00, c03 = c00;
+                vint32m2_t c10 = c00, c11 = c00, c12 = c00, c13 = c00;
+                QK_SLABS(VMADOT, ap);
+                if (q16) {
+                    v32 = __riscv_vsetvl_e32m2(T);
+                    c00 = __riscv_vsll_vx_i32m2(c00, 8, v32); c01 = __riscv_vsll_vx_i32m2(c01, 8, v32);
+                    c02 = __riscv_vsll_vx_i32m2(c02, 8, v32); c03 = __riscv_vsll_vx_i32m2(c03, 8, v32);
+                    c10 = __riscv_vsll_vx_i32m2(c10, 8, v32); c11 = __riscv_vsll_vx_i32m2(c11, 8, v32);
+                    c12 = __riscv_vsll_vx_i32m2(c12, 8, v32); c13 = __riscv_vsll_vx_i32m2(c13, 8, v32);
+                    QK_SLABS(VMADOTUS, aplo);
+                }
+                v32 = __riscv_vsetvl_e32m2(T);
+                int32_t *s0 = sacc + (size_t)nb * NBT * T, *s1 = sacc + ((size_t)NKT + nb * NBT) * T;
+                __riscv_vse32_v_i32m2(s0 + 0 * T, c00, v32); __riscv_vse32_v_i32m2(s0 + 1 * T, c01, v32);
+                __riscv_vse32_v_i32m2(s0 + 2 * T, c02, v32); __riscv_vse32_v_i32m2(s0 + 3 * T, c03, v32);
+                __riscv_vse32_v_i32m2(s1 + 0 * T, c10, v32); __riscv_vse32_v_i32m2(s1 + 1 * T, c11, v32);
+                __riscv_vse32_v_i32m2(s1 + 2 * T, c12, v32); __riscv_vse32_v_i32m2(s1 + 3 * T, c13, v32);
+            }
+        } else
+        for (int nb = 0; nb < a->Npad / (NBT * TN); nb++) {
+            IME_BLK(VMADOT, ap, kb + (size_t)nb * ksq * NBT * bt_, ksq, cb);
+            if (q16) {                                         /* acc = 256 acc_hi + acc_lo, exact in int32 */
+                int32_t *cl = cb + MBT * NBT * T;
+                IME_BLK(VMADOTUS, aplo, kb + (size_t)nb * ksq * NBT * bt_, ksq, cl);
+                for (int e = 0; e < MBT * NBT * T;) {
+                    size_t vl = __riscv_vsetvl_e32m4(MBT * NBT * T - e);
+                    __riscv_vse32_v_i32m4(cb + e, __riscv_vadd_vv_i32m4(__riscv_vsll_vx_i32m4(__riscv_vle32_v_i32m4(cb + e, vl), 8, vl), __riscv_vle32_v_i32m4(cl + e, vl), vl), vl);
+                    e += (int)vl;
+                }
+            }
+            for (int i = 0; i < MBT; i++) memcpy(sacc + ((size_t)i * NKT + nb * NBT) * T, cb + (size_t)i * NBT * T, sizeof(int32_t) * NBT * T);
+        }
+        if (pfdbg & 1) { const int8_t *v_ = a->v8 + (size_t)bt * a->DVp * a->Npad; for (size_t o_ = 0; o_ < (size_t)a->DVp * a->Npad; o_ += 64) __asm__ volatile("prefetch.r 0(%0)" ::"r"(v_ + o_)); }
+        PH(1);
+        /* 3. per m-tile: t = acc sq sk c log2e + mask; base-2 softmax; P quantised in the tile layout */
+        const float *skp = a->skp + (size_t)bt * NKT * T;
+        const float *mpb = a->mt < 0 ? NULL : a->mp + (size_t)((a->mask_shared ? 0 : bt) * a->nrb + rb) * MBT * NKT * T;
+        float spv[16];
+        const float pq = p16 ? 65535.0f : 255.0f;
+        if (smf) {
+            /* --attn-smf (A100 auto): smf_tile per m-tile, then the P V row-scale pattern */
+            /* --attn-smf 2 (A100 auto): m2 reduction tails, and the dynamic rounding mode when frm is RNE on entry
+             * (read once per unit call; the static-RNE converts cost two frm writes each, ~25-40 cycles of vector
+             * pipeline drain per pair, board p2b: 0.6 of 3.4 cycles per element) */
+            const int dyn = (k3_frm_bits() & 2) || (t2 && frm_rne), mk = mpb != NULL;
+            for (int i = 0; i < MBT; i++) {
+                float *sqp = pat;
+                if (t2) {                  /* constant geometry (T, TN are thread-locals: two divisions per lane) */
+                    const float *sqi = sq + i * S_TN;
+                    for (int e = 0; e < 2 * S_T; e += S_TN) {
+                        const float x = sqi[(e & (S_T - 1)) >> 3];
+                        for (int c = 0; c < S_TN; c++) sqp[e + c] = x;
+                    }
+                } else
+                for (int e = 0; e < 2 * T; e++) sqp[e] = sq[i * TM + (e % T) / TN];
+                const float *mpi = mpb ? mpb + (size_t)i * NKT * T : a->mp;
+                float *st = (float *)(sacc + (size_t)i * NKT * T);
+                if (t2) smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, dyn, 1);
+                else if (dyn) smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, 1, 0);
+                else smf_tile(st, skp, mpi, mk, a->N, NKT, sqp, pq, p16, ap2 + (size_t)i * 128, ap2lo + (size_t)i * 128, ppat + i * T, 0, 0);
+            }
+            memcpy(pat, ppat, sizeof(float) * 2 * T);
+        } else
+        for (int i = 0; i < MBT; i++) {
+            float *sqp = pat, *rmp = pat + 2 * T, *red = pat + 4 * T;
+            /* lane e of a 2-tile chunk belongs to row (e % T) / TN; --smvec: the per-row fills, maxima and sums
+             * as strided vector ops over the TM rows (column j = lanes h T + c, c < TN, stride TN), in the scalar
+             * loops' exact order (sums: lanes added column by column, h then c; vfrdiv = 1 / x): the A100 spent ~30 %
+             * of its softmax in the scalar loops (board kernopt4 t3) */
+            const int smv = k3_smvec == 1 || (k3_smvec < 0 && TM == 8), smv2 = k3_smvec2 > 0 || (k3_smvec2 < 0 && TM == 8);
+            if (smv) {
+                const size_t vr = __riscv_vsetvl_e32m1(TM);
+                const vfloat32m1_t vq = __riscv_vle32_v_f32m1(sq + i * TM, vr);
+                for (int j = 0; j < 2 * TN; j++) __riscv_vsse32_v_f32m1(sqp + (j / TN) * T + j % TN, TN * 4, vq, vr);
+            } else
+            for (int e = 0; e < 2 * T; e++) sqp[e] = sq[i * TM + (e % T) / TN];
+            const float *mpi = mpb ? mpb + (size_t)i * NKT * T : a->mp;
+            float *st = (float *)(sacc + (size_t)i * NKT * T);
+            const size_t vl = __riscv_vsetvl_e32m4(2 * T);
+            const vfloat32m4_t vsq = __riscv_vle32_v_f32m4(sqp, vl);
+            vfloat32m4_t vmx0 = __riscv_vfmv_v_f_f32m4(-INFINITY, vl), vmx1 = vmx0;
+            for (int e = 0; e < NKT * T; e += 4 * T) {     /* NKT is a multiple of 4: two chunks per step */
+                vfloat32m4_t t0 = __riscv_vfcvt_f_x_v_f32m4(__riscv_vle32_v_i32m4((const int32_t *)st + e, vl), vl);
+                vfloat32m4_t t1 = __riscv_vfcvt_f_x_v_f32m4(__riscv_vle32_v_i32m4((const int32_t *)st + e + 2 * T, vl), vl);
+                t0 = __riscv_vfmul_vv_f32m4(t0, __riscv_vfmul_vv_f32m4(vsq, __riscv_vle32_v_f32m4(skp + e, vl), vl), vl);
+                t1 = __riscv_vfmul_vv_f32m4(t1, __riscv_vfmul_vv_f32m4(vsq, __riscv_vle32_v_f32m4(skp + e + 2 * T, vl), vl), vl);
+                if (mpb || e + 4 * T > a->N / TN * T) {      /* no mask: only the padded key tiles */
+                    t0 = __riscv_vfadd_vv_f32m4(t0, __riscv_vle32_v_f32m4(mpi + e, vl), vl);
+                    t1 = __riscv_vfadd_vv_f32m4(t1, __riscv_vle32_v_f32m4(mpi + e + 2 * T, vl), vl);
+                }
+                __riscv_vse32_v_f32m4(st + e, t0, vl);
+                __riscv_vse32_v_f32m4(st + e + 2 * T, t1, vl);
+                vmx0 = __riscv_vfmax_vv_f32m4(vmx0, t0, vl);
+                vmx1 = __riscv_vfmax_vv_f32m4(vmx1, t1, vl);
+            }
+            __riscv_vse32_v_f32m4(red, __riscv_vfmax_vv_f32m4(vmx0, vmx1, vl), vl);
+            if (smv2) {                                 /* register slides, no strided ops (A100) */
+                const size_t vl2 = __riscv_vsetvl_e32m4(2 * T);
+                vfloat32m4_t v = __riscv_vle32_v_f32m4(red, vl2);
+                vfloat32m4_t w = __riscv_vfmax_vv_f32m4(v, __riscv_vslidedown_vx_f32m4(v, T, vl2), vl2);   /* h folded */
+                for (int sh = TN / 2; sh >= 1; sh /= 2) w = __riscv_vfmax_vv_f32m4(w, __riscv_vslidedown_vx_f32m4(w, sh, vl2), vl2);
+                w = __riscv_vfmax_vf_f32m4(w, -126.0f, vl2);          /* lane r TN: row r's clamped max */
+                const vuint32m4_t id = __riscv_vand_vx_u32m4(__riscv_vid_v_u32m4(vl2), TN - 1, vl2);
+                for (int sh = 1; sh < TN; sh *= 2)                    /* spread lane r TN over its TN lanes */
+                    w = __riscv_vmerge_vvm_f32m4(w, __riscv_vslideup_vx_f32m4(w, w, sh, vl2), __riscv_vmsgeu_vx_u32m4_b8(id, sh, vl2), vl2);
+                w = __riscv_vslideup_vx_f32m4(w, w, T, vl2);          /* second key tile: the same rows */
+                __riscv_vse32_v_f32m4(rmp, w, vl2);
+            } else
+            if (smv) {                                  /* max is exact and order-free; vfmax(NaN, -126) = -126 */
+                const size_t vr = __riscv_vsetvl_e32m1(TM);
+                vfloat32m1_t m = __riscv_vfmv_v_f_f32m1(-INFINITY, vr);
+                for (int j = 0; j < 2 * TN; j++)
+                    m = __riscv_vfmax_vv_f32m1(m, __riscv_vlse32_v_f32m1(red + (j / TN) * T + j % TN, TN * 4, vr), vr);
+                m = __riscv_vfmax_vf_f32m1(m, -126.0f, vr);
+                for (int j = 0; j < 2 * TN; j++) __riscv_vsse32_v_f32m1(rmp + (j / TN) * T + j % TN, TN * 4, m, vr);
+            } else {
+            float rm[8];
+            for (int r = 0; r < TM; r++) {
+                float m = -INFINITY;
+                for (int h = 0; h < 2; h++)
+                    for (int cc = 0; cc < TN; cc++) m = red[h * T + r * TN + cc] > m ? red[h * T + r * TN + cc] : m;
+                rm[r] = m > -126.0f ? m : -126.0f;
+            }
+            for (int e = 0; e < 2 * T; e++) rmp[e] = rm[(e % T) / TN];
+            }
+            const vfloat32m4_t vrm = __riscv_vle32_v_f32m4(rmp, vl);
+            vfloat32m4_t vs0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), vs1 = vs0;
+            uint8_t *pi = p8 + (size_t)i * NKT * T, *pl = p8lo + (size_t)i * NKT * T;
+            for (int e = 0; e < NKT * T; e += 4 * T) {
+                vfloat32m4_t x0 = vexp2_fast(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(st + e, vl), vrm, vl), vl);
+                vfloat32m4_t x1 = vexp2_fast(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(st + e + 2 * T, vl), vrm, vl), vl);
+                vs0 = __riscv_vfadd_vv_f32m4(vs0, x0, vl);
+                vs1 = __riscv_vfadd_vv_f32m4(vs1, x1, vl);
+                vuint16m2_t h0 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x0, pq, vl), __RISCV_FRM_RNE, vl));
+                vuint16m2_t h1 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x1, pq, vl), __RISCV_FRM_RNE, vl));
+                if (xpd) {
+                    const vuint32m1_t gi = __riscv_vle32_v_u32m1(xpd_idx, 8);
+                    const size_t so = ((size_t)(e / (2 * T)) * MBT + i) * TM * TK, s1 = so + (size_t)MBT * TM * TK;
+#define XPD(dst, h, sh) __riscv_vse32_v_u32m1((uint32_t *)(dst), __riscv_vrgather_vv_u32m1(__riscv_vreinterpret_v_u8m1_u32m1(__riscv_vnsrl_wx_u8m1(h, sh, vl)), gi, 8), 8)
+                    if (p16) { XPD(ap2 + so, h0, 8); XPD(ap2 + s1, h1, 8); XPD(ap2lo + so, h0, 0); XPD(ap2lo + s1, h1, 0); }
+                    else { XPD(ap2 + so, h0, 0); XPD(ap2 + s1, h1, 0); }
+#undef XPD
+                } else
+                if (p16) {
+                    __riscv_vse8_v_u8m1(pi + e, __riscv_vnsrl_wx_u8m1(h0, 8, vl), vl);
+                    __riscv_vse8_v_u8m1(pi + e + 2 * T, __riscv_vnsrl_wx_u8m1(h1, 8, vl), vl);
+                    __riscv_vse8_v_u8m1(pl + e, __riscv_vnsrl_wx_u8m1(h0, 0, vl), vl);
+                    __riscv_vse8_v_u8m1(pl + e + 2 * T, __riscv_vnsrl_wx_u8m1(h1, 0, vl), vl);
+                } else {
+                    __riscv_vse8_v_u8m1(pi + e, __riscv_vnsrl_wx_u8m1(h0, 0, vl), vl);
+                    __riscv_vse8_v_u8m1(pi + e + 2 * T, __riscv_vnsrl_wx_u8m1(h1, 0, vl), vl);
+                }
+            }
+            __riscv_vse32_v_f32m4(red, __riscv_vfadd_vv_f32m4(vs0, vs1, vl), vl);
+            if (smv2) {                                 /* row sums in the scalar loop's order: column j of every row
+                                                           lands on lane r TN by a slide; added j = 0 .. 2 TN - 1 */
+                const size_t vl2 = __riscv_vsetvl_e32m4(2 * T);
+                vfloat32m4_t v = __riscv_vle32_v_f32m4(red, vl2);
+                vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl2);
+                for (int j = 0; j < 2 * TN; j++)
+                    acc = __riscv_vfadd_vv_f32m4(acc, __riscv_vslidedown_vx_f32m4(v, (j / TN) * T + j % TN, vl2), vl2);
+                const vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(acc, 0.0f, vl2);
+                vfloat32m4_t rv = __riscv_vfrdiv_vf_f32m4(__riscv_vfmul_vf_f32m4(acc, pq, vl2), 1.0f, vl2);
+                rv = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(0.0f, vl2), rv, pos, vl2);
+                __riscv_vse32_v_f32m4(red, rv, vl2);
+                for (int r = 0; r < TM; r++) spv[i * TM + r] = red[r * TN];
+            } else
+            if (smv) {
+                const size_t vr = __riscv_vsetvl_e32m1(TM);
+                vfloat32m1_t sv = __riscv_vfmv_v_f_f32m1(0.0f, vr);
+                for (int j = 0; j < 2 * TN; j++)
+                    sv = __riscv_vfadd_vv_f32m1(sv, __riscv_vlse32_v_f32m1(red + (j / TN) * T + j % TN, TN * 4, vr), vr);
+                const vbool32_t pos = __riscv_vmfgt_vf_f32m1_b32(sv, 0.0f, vr);
+                vfloat32m1_t rv = __riscv_vfrdiv_vf_f32m1(__riscv_vfmul_vf_f32m1(sv, pq, vr), 1.0f, vr);
+                rv = __riscv_vmerge_vvm_f32m1(__riscv_vfmv_v_f_f32m1(0.0f, vr), rv, pos, vr);
+                __riscv_vse32_v_f32m1(spv + i * TM, rv, vr);
+            } else
+            for (int r = 0; r < TM; r++) {
+                float s = 0.0f;
+                for (int h = 0; h < 2; h++)
+                    for (int cc = 0; cc < TN; cc++) s += red[h * T + r * TN + cc];
+                spv[i * TM + r] = s > 0.0f ? 1.0f / (pq * s) : 0.0f;
+            }
+        }
+        PH(2);
+        /* 4. P tiles -> A layout [ksp][MBT][TM][TK] (a slab = TK / TN = 2 key tiles side by side) */
+        if (smf || xpd) ;                                      /* written by the softmax */
+        else if (vp) {                                              /* A100: slab = zip8(key tile 2sl, key tile 2sl + 1) */
+            for (int h = 0; h <= p16; h++) {
+                const uint8_t *src = h ? p8lo : p8;
+                int8_t *dst = h ? ap2lo : ap2;
+                for (int sl = 0; sl < ksp; sl++)
+                    for (int i = 0; i < MBT; i++) {
+                        const uint8_t *s0 = src + ((size_t)i * NKT + sl * 2) * T;
+                        const size_t v64 = __riscv_vsetvl_e8m1(T);
+                        vint8m1_t x = __riscv_vle8_v_i8m1((const int8_t *)s0, v64), y = __riscv_vle8_v_i8m1((const int8_t *)s0 + T, v64);
+                        vint8m2_t z;
+                        A_E64M1(16);
+                        ZIP_SEW(z, x, y);
+                        __riscv_vse8_v_i8m1(dst + ((size_t)sl * MBT + i) * TM * TK, __riscv_vget_v_i8m2_i8m1(z, 0), __riscv_vsetvl_e8m1(128));
+                    }
+            }
+        } else if (TN == 4 && TK == 8 && k3_attn_xpp != 0) {
+            /* X100: a slab's two key tiles (4 rows x 4 bytes each, 32 contiguous bytes) as 8 e32 segment fields,
+             * stored as fields (0 4 1 5 2 6 3 7) at the A layout's slab stride: same bytes as the copies below */
+            for (int h = 0; h <= p16; h++) {
+                const uint8_t *src = h ? p8lo : p8;
+                int8_t *dst = h ? ap2lo : ap2;
+                for (int i = 0; i < MBT; i++)
+                    for (int sl0 = 0; sl0 < ksp; sl0 += 8) {
+                        const size_t vs = __riscv_vsetvl_e32m1(ksp - sl0 < 8 ? ksp - sl0 : 8);
+                        const vuint32m1x8_t f = __riscv_vlseg8e32_v_u32m1x8((const uint32_t *)(src + ((size_t)i * NKT + sl0 * 2) * T), vs);
+                        vuint32m1x8_t o8 = f;
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 0, __riscv_vget_v_u32m1x8_u32m1(f, 0));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 1, __riscv_vget_v_u32m1x8_u32m1(f, 4));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 2, __riscv_vget_v_u32m1x8_u32m1(f, 1));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 3, __riscv_vget_v_u32m1x8_u32m1(f, 5));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 4, __riscv_vget_v_u32m1x8_u32m1(f, 2));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 5, __riscv_vget_v_u32m1x8_u32m1(f, 6));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 6, __riscv_vget_v_u32m1x8_u32m1(f, 3));
+                        o8 = __riscv_vset_v_u32m1_u32m1x8(o8, 7, __riscv_vget_v_u32m1x8_u32m1(f, 7));
+                        __riscv_vssseg8e32_v_u32m1x8((uint32_t *)(dst + ((size_t)sl0 * MBT + i) * TM * TK), (ptrdiff_t)MBT * TM * TK, o8, vs);
+                    }
+            }
+        } else
+        for (int h = 0; h <= p16; h++) {
+            const uint8_t *src = h ? p8lo : p8;
+            int8_t *dst = h ? ap2lo : ap2;
+            for (int sl = 0; sl < ksp; sl++)
+                for (int i = 0; i < MBT; i++)
+                    for (int r = 0; r < TM; r++) {
+                        int8_t *d = dst + (((size_t)sl * MBT + i) * TM + r) * TK;
+                        const uint8_t *s0 = src + ((size_t)i * NKT + sl * 2) * T + r * TN;
+                        if (TN == 8) { cp8(d, s0); cp8(d + 8, s0 + T); }
+                        else { cp4(d, s0); cp4(d + 4, s0 + T); }
+                    }
+        }
+        PH(3);
+        /* 5. O = P V on the IME: y = (256 acc_hi + acc_lo) sp sv */
+        const int8_t *vb = a->v8 + (size_t)bt * a->DVp * a->Npad;
+        const float *svp = a->svp + (size_t)bt * (a->DVp / TN) * T;
+        if (!smf) for (int e = 0; e < 2 * T; e++) pat[e] = spv[(e / T) * TM + (e % T) / TN];
+        const int64_t Oi = obase(a, bt) + (int64_t)m0 * a->osm;
+        float *yb = pat + 4 * T;
+        k3_epi16 eo;
+        const int pvst = k3_attn_pvst != 0 && a->DV % (NBT * TN) == 0;
+        if (pvst) {                            /* the unit's O rows as a GEMM output: row stride osm, columns dv */
+            memset(&eo, 0, sizeof eo);
+            eo.out[0] = (char *)o + (Oi << (ho ? 1 : 2));
+            eo.is16[0] = ho;
+            eo.M = nrow; eo.N = a->DV; eo.N0 = (int)a->osm; eo.tm = TM; eo.tn = TN; eo.nbt = NBT;
+        }
+        for (int dvb = 0; dvb < a->ndvb; dvb++) {
+            const int8_t *bb = vb + (size_t)dvb * ksp * NBT * bt_;
+            if ((pfdbg & 4) && dvb + 1 < a->ndvb) for (size_t o_ = 0; o_ < (size_t)ksp * NBT * bt_; o_ += 64) __asm__ volatile("prefetch.r 0(%0)" ::"r"(bb + (size_t)ksp * NBT * bt_ + o_));
+            if (!(phdbg & 1)) {
+            IME_BLK(VMADOTUS, ap2, bb, ksp, cb);
+            if (p16) IME_BLK(VMADOTUS, ap2lo, bb, ksp, cb + MBT * NBT * T);
+            }
+            if (phdbg & 2) continue;
+            const size_t vl32 = __riscv_vsetvl_e32m2(T);
+            if (pvst) {                        /* same y per element into 8 distinct tile slots, one block store */
+                float *yt = ybt;
+                const int ni = nrow > TM ? 2 : 1;
+                for (int i = 0; i < ni; i++) {
+                    const vfloat32m2_t vsp = __riscv_vle32_v_f32m2(pat + i * T, vl32);
+                    for (int j = 0; j < NBT; j++) {
+                        const int dv0 = (dvb * NBT + j) * TN;
+                        const int32_t *ch = cb + (size_t)(i * NBT + j) * T;
+                        vfloat32m2_t y = __riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(ch, vl32), vl32);
+                        if (p16) y = __riscv_vfmacc_vf_f32m2(__riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(ch + MBT * NBT * T, vl32), vl32), 256.0f, y, vl32);
+                        y = __riscv_vfmul_vv_f32m2(y, __riscv_vfmul_vv_f32m2(vsp, __riscv_vle32_v_f32m2(svp + (size_t)(dv0 / TN) * T, vl32), vl32), vl32);
+                        __riscv_vse32_v_f32m2(yt + (size_t)(i * NBT + j) * T, y, vl32);
+                    }
+                }
+                k3_f16_block_store(&eo, yt, ni, 0, dvb * NBT);
+                continue;
+            }
+            for (int i = 0; i < MBT; i++) {
+                const int rows = nrow - i * TM < TM ? nrow - i * TM : TM;
+                if (rows <= 0) break;
+                const vfloat32m2_t vsp = __riscv_vle32_v_f32m2(pat + i * T, vl32);
+                for (int j = 0; j < NBT; j++) {
+                    const int dv0 = (dvb * NBT + j) * TN;
+                    if (dv0 >= a->DV) break;
+                    const int32_t *ch = cb + (size_t)(i * NBT + j) * T;
+                    vfloat32m2_t y = __riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(ch, vl32), vl32);
+                    if (p16) y = __riscv_vfmacc_vf_f32m2(__riscv_vfcvt_f_x_v_f32m2(__riscv_vle32_v_i32m2(ch + MBT * NBT * T, vl32), vl32), 256.0f, y, vl32);
+                    y = __riscv_vfmul_vv_f32m2(y, __riscv_vfmul_vv_f32m2(vsp, __riscv_vle32_v_f32m2(svp + (size_t)(dv0 / TN) * T, vl32), vl32), vl32);
+                    const int64_t oe = Oi + (int64_t)(i * TM) * a->osm + dv0;
+                    const int cols = a->DV - dv0 < TN ? a->DV - dv0 : TN;
+                    if (ho) {                          /* the conversion pass's narrowing (dynamic frm), rows of TN halves */
+                        _Float16 *y16 = (_Float16 *)yb;
+                        __riscv_vse16_v_f16m1(y16, __riscv_vfncvt_f_f_w_f16m1(y, vl32), vl32);
+                        _Float16 *d = (_Float16 *)o + oe;
+                        for (int r = 0; r < rows; r++) memcpy(d + (int64_t)r * a->osm, y16 + r * TN, sizeof(_Float16) * cols);
+                    } else {
+                        __riscv_vse32_v_f32m2(yb, y, vl32);
+                        store_rows((float *)o + oe, a->osm, yb, rows, cols);
+                    }
+                }
+            }
+        }
+        PH(4);
+#undef PH
+    }
+}
+
 static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
 {
     tiles();
@@ -2201,7 +2598,10 @@ static void attn_run32(k3_graph *g, k3_op *op, int hf)
         t1 = k3_now_ns();
         if (a->mt >= 0) PAR(a->nmask, i8_mask);
         t2 = k3_now_ns();
-        PAR(nu, i8_unit);
+        {   /* the X100 x26 path (modes 3 / 6) in the multi-unit i8_unit, every other path in r8's i8_unit_a */
+            const int x26 = k3_attn_x26 != 0 && TM == 4 && TN == 4 && TK == 8 && __riscv_vlenb() == 32 && (a->mode == 3 || a->mode == 6);
+            if (x26) PAR(nu, i8_unit); else PAR(nu, i8_unit_a);
+        }
         g_tprep += t1 - t0; g_tmask += t2 - t1; g_tunit += k3_now_ns() - t2;
         return;
     }
