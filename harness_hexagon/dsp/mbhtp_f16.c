@@ -254,15 +254,7 @@ static inline __attribute__((always_inline)) HVX_Vector lsadd16(HVX_Vector h, HV
     const HVX_VectorPair mw = Q6_Wsf_vcvt_Vhf(m), xw = Q6_Wsf_vcvt_Vhf(x);
     return Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(mw), Q6_V_lo_W(xw)), Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(mw), Q6_V_hi_W(xw)));
 }
-/* layer norm of one binary16 row, the arithmetic of mbhtp_glue.c norm_task (a16 = o16 = 1): byte-identical */
-static inline float ln_hsum(HVX_Vector v)
-{
-    for (int sh = 64; sh >= 4; sh >>= 1) v = Q6_Vsf_vadd_VsfVsf(v, Q6_V_vror_VR(v, sh));
-    int32_t i = Q6_R_vextract_VR(v, 0);
-    float f;
-    memcpy(&f, &i, 4);
-    return f;
-}
+/* layer norm of one binary16 row, the arithmetic of mbhtp_glue.c norm_task (a16 = o16 = 1): byte-identical (ln_hsum above) */
 static inline HVX_Vector ln_tail(HVX_Vector v, int n, HVX_Vector fill)
 {
     if (n >= 32) return v;

@@ -48,7 +48,7 @@ AO ?= ../aocl/harness_adreno
 ventuno_a9: build/k3ir_vqa9
 build/k3ir_vqa9: $(SRCS) src/kern_neon.c src/neon_stub.c src/k3ir.h
 	mkdir -p build/o_a9 && gcc $(COMMON) -march=armv8.2-a+dotprod+fp16 -mcpu=cortex-a78 -DMODELBLASTER_PLATFORM_LINUX -c src/kern_neon.c -o build/o_a9/kern_neon.o
-	for f in htp_rt htp_kern mbhtp_stub; do gcc $(COMMON) -Dk3_kind_names=htp_k3_kind_names -I$(HX)/sdkinc -I$(HX) -I src -c $(HX)/$$f.c -o build/o_a9/$$f.o || exit 1; done
+	for f in htp_rt htp_kern htp_fuse16 mbhtp_stub; do gcc $(COMMON) -Dk3_kind_names=htp_k3_kind_names -I$(HX)/sdkinc -I$(HX) -I src -c $(HX)/$$f.c -o build/o_a9/$$f.o || exit 1; done
 	gcc $(COMMON) -march=armv8.2-a+dotprod+fp16 -DMODELBLASTER_PLATFORM_LINUX -DXK_HTP -DXK_AOCL -DXK_QNN -I$(QNN_INC) -I$(HX)/sdkinc -I$(HX) -I$(AO)/src \
 	  -o $@ $(SRCS) src/neon_stub.c src/xk_qnn.c $(RT)/mb_placement.c build/o_a9/*.o $(AO)/build/libaocl.a \
 	  -L/home/arduino/vq/syslink -lcdsprpc -lOpenCL -lm -lpthread -ldl
