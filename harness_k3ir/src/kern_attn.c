@@ -355,7 +355,7 @@ static inline vfloat32m4_t vexp_acc(vfloat32m4_t x, size_t vl)     /* as kern_op
 {
     x = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(x, -87.3f, vl), 88.3f, vl);
     vfloat32m4_t t = __riscv_vfmul_vf_f32m4(x, 1.44269504088896341f, vl);
-    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl));
+    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4(t, vl));
     vfloat32m4_t nf = __riscv_vfcvt_f_x_v_f32m4(n, vl);
     vfloat32m4_t r = __riscv_vfnmsac_vf_f32m4(x, 0.693359375f, nf, vl);
     r = __riscv_vfnmsac_vf_f32m4(r, -2.12194440e-4f, nf, vl);
@@ -397,7 +397,7 @@ static inline vfloat32m4_t vexp_dyn(vfloat32m4_t x, size_t vl)
 static inline vfloat32m4_t vexp2_fast(vfloat32m4_t t, size_t vl)
 {
     t = __riscv_vfmax_vf_f32m4(t, -125.0f, vl);
-    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl));
+    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4(t, vl));
     vfloat32m4_t f = __riscv_vfsub_vv_f32m4(t, __riscv_vfcvt_f_x_v_f32m4(n, vl), vl);
     vfloat32m4_t p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vf_f32m4(f, 9.6181291e-3f, vl), 5.5504109e-2f, vl);
     p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, f, vl), 2.4022651e-1f, vl);
@@ -761,7 +761,7 @@ static inline void quant_row(const void *x, int h, int n, const float *sub, floa
         vfloat32m4_t v = ldf(FP(x, h, k), h, vl);
         if (sub) v = __riscv_vfsub_vv_f32m4(v, __riscv_vle32_v_f32m4(sub + k, vl), vl);
         v = vinv ? __riscv_vfmul_vv_f32m4(v, __riscv_vle32_v_f32m4(vinv + k, vl), vl) : __riscv_vfmul_vf_f32m4(v, inv, vl);
-        vint32m4_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(v, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RNE, vl);
+        vint32m4_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(v, vl) : __riscv_vfcvt_x_f_v_i32m4(v, vl);
         q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
         __riscv_vse8_v_i8m1(q8 + k, __riscv_vnsra_wx_i8m1(__riscv_vnsra_wx_i16m2(q, 0, vl), 0, vl), vl);
         k += (int)vl;
@@ -774,7 +774,7 @@ static inline void quant_row16(const void *x, int h, int n, float inv, int8_t *h
     for (int k = 0; k < n;) {
         size_t vl = __riscv_vsetvl_e32m4(n - k);
         vfloat32m4_t vq = __riscv_vfmul_vf_f32m4(ldf(FP(x, h, k), h, vl), inv, vl);
-        vint32m4_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(vq, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(vq, __RISCV_FRM_RNE, vl);
+        vint32m4_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(vq, vl) : __riscv_vfcvt_x_f_v_i32m4(vq, vl);
         q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 32767, vl), -32767, vl);
         __riscv_vse8_v_i8m1(hi + k, __riscv_vnsra_wx_i8m1(__riscv_vnsra_wx_i16m2(q, 8, vl), 0, vl), vl);
         vuint32m4_t l = __riscv_vand_vx_u32m4(__riscv_vreinterpret_v_i32m4_u32m4(q), 255, vl);
@@ -809,7 +809,7 @@ static void xq_rows(const void *Q, int hq, int64_t qsm, int nrow, int RB, int q1
     if (r < nrow) __riscv_vse32_v_f32m1(amax + r, __riscv_vfredmax_vs_f32m8_f32m1(__riscv_vfabs_v_f32m8(QLD(r), v), z, v), 1);
     scales(amax, nrow, sq, iq);
     if (q16) for (r = 0; r < nrow; r++) { sq[r] *= 127.0f / 32767.0f; iq[r] = 1.0f / sq[r]; }
-#define QST(x, r) do { vint32m8_t q_ = dyn ? __riscv_vfcvt_x_f_v_i32m8(x, v) : __riscv_vfcvt_x_f_v_i32m8_rm(x, __RISCV_FRM_RNE, v);            \
+#define QST(x, r) do { vint32m8_t q_ = dyn ? __riscv_vfcvt_x_f_v_i32m8(x, v) : __riscv_vfcvt_x_f_v_i32m8(x, v);            \
         if (q16) {                                                                                                                   \
             q_ = __riscv_vmax_vx_i32m8(__riscv_vmin_vx_i32m8(q_, 32767, v), -32767, v);                                              \
             const vint8m2_t hi_ = __riscv_vnsra_wx_i8m2(__riscv_vnsra_wx_i16m4(q_, 8, v), 0, v);                                     \
@@ -882,7 +882,7 @@ static void xpb_block(attn_d *a, const void *K, int hk, int64_t ksn, const void 
         if (r < nk) __riscv_vse32_v_f32m1(amax + r, __riscv_vfredmax_vs_f32m8_f32m1(__riscv_vfabs_v_f32m8(__riscv_vfsub_vv_f32m8(XLD(K, hk, ksn, r), vm, v), v), z, v), 1);
         scales(amax, nk, sk, ik);
         /* pass 2: quant_row (x - mean) ik, two rows per step, each into the B layout by one 8-byte strided store */
-#define KQ(x, r) do { vint32m8_t q_ = dyn ? __riscv_vfcvt_x_f_v_i32m8(x, v) : __riscv_vfcvt_x_f_v_i32m8_rm(x, __RISCV_FRM_RNE, v);          \
+#define KQ(x, r) do { vint32m8_t q_ = dyn ? __riscv_vfcvt_x_f_v_i32m8(x, v) : __riscv_vfcvt_x_f_v_i32m8(x, v);          \
             q_ = __riscv_vmax_vx_i32m8(__riscv_vmin_vx_i32m8(q_, 127, v), -127, v);                                                    \
             const vint8m2_t b_ = __riscv_vnsra_wx_i8m2(__riscv_vnsra_wx_i16m4(q_, 0, v), 0, v);                                       \
             __riscv_vsse64_v_u64m2((uint64_t *)(kb + 8 * (r)), 128, __riscv_vreinterpret_v_i64m2_u64m2(__riscv_vreinterpret_v_i8m2_i64m2(b_)), 8); } while (0)
@@ -898,7 +898,7 @@ static void xpb_block(attn_d *a, const void *K, int hk, int64_t ksn, const void 
     }
     if (!(pbdbg & 2)) {
         const vfloat32m8_t vi = __riscv_vle32_v_f32m8(vinv, v);
-#define VQ(x, r) do { vint32m8_t q_ = dyn ? __riscv_vfcvt_x_f_v_i32m8(x, v) : __riscv_vfcvt_x_f_v_i32m8_rm(x, __RISCV_FRM_RNE, v);          \
+#define VQ(x, r) do { vint32m8_t q_ = dyn ? __riscv_vfcvt_x_f_v_i32m8(x, v) : __riscv_vfcvt_x_f_v_i32m8(x, v);          \
             q_ = __riscv_vmax_vx_i32m8(__riscv_vmin_vx_i32m8(q_, 127, v), -127, v);                                                    \
             __riscv_vse8_v_i8m2(rows + 64 * (r), __riscv_vnsra_wx_i8m2(__riscv_vnsra_wx_i16m4(q_, 0, v), 0, v), 64); } while (0)
         int r = 0;
@@ -1157,7 +1157,7 @@ static void quant_rows4(const void *X, int h, int64_t ld, int nr, const float *s
     const size_t vl = 256;
     for (int r0 = 0; r0 < nr; r0 += GQ) {
         const vfloat32m8_t v = scaled_rows4(X, h, ld, r0, nr, subp, vinvp, inv, pat);
-        vint32m8_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m8(v, vl) : __riscv_vfcvt_x_f_v_i32m8_rm(v, __RISCV_FRM_RNE, vl);
+        vint32m8_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m8(v, vl) : __riscv_vfcvt_x_f_v_i32m8(v, vl);
         q = __riscv_vmax_vx_i32m8(__riscv_vmin_vx_i32m8(q, 127, vl), -127, vl);
         const vint8m2_t b = __riscv_vnsra_wx_i8m2(__riscv_vnsra_wx_i16m4(q, 0, vl), 0, vl);
         __riscv_vse8_v_i8m2(q8 + (size_t)r0 * 64, b, (size_t)(nr - r0 < GQ ? nr - r0 : GQ) * 64);
@@ -1169,7 +1169,7 @@ static void quant_rows4_16(const void *X, int h, int64_t ld, int nr, const float
     const size_t vl = 256;
     for (int r0 = 0; r0 < nr; r0 += GQ) {
         const vfloat32m8_t v = scaled_rows4(X, h, ld, r0, nr, NULL, NULL, inv, pat);
-        vint32m8_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m8(v, vl) : __riscv_vfcvt_x_f_v_i32m8_rm(v, __RISCV_FRM_RNE, vl);
+        vint32m8_t q = (k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m8(v, vl) : __riscv_vfcvt_x_f_v_i32m8(v, vl);
         q = __riscv_vmax_vx_i32m8(__riscv_vmin_vx_i32m8(q, 32767, vl), -32767, vl);
         const size_t n = (size_t)(nr - r0 < GQ ? nr - r0 : GQ) * 64;
         __riscv_vse8_v_i8m2(hi + (size_t)r0 * 64, __riscv_vnsra_wx_i8m2(__riscv_vnsra_wx_i16m4(q, 8, vl), 0, vl), n);
@@ -1448,7 +1448,7 @@ static inline void store_rows(float *dst, int64_t ld, const float *y, int rows, 
 static inline __attribute__((always_inline)) vfloat32m4_t vexp2_d(vfloat32m4_t t, size_t vl, const int dyn)
 {
     t = __riscv_vfmax_vf_f32m4(t, -125.0f, vl);
-    vint32m4_t n = dyn ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl);
+    vint32m4_t n = dyn ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4(t, vl);
     vfloat32m4_t f = __riscv_vfsub_vv_f32m4(t, __riscv_vfcvt_f_x_v_f32m4(n, vl), vl);
     vfloat32m4_t p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vf_f32m4(f, 9.6181291e-3f, vl), 5.5504109e-2f, vl);
     p = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vv_f32m4(p, f, vl), 2.4022651e-1f, vl);
@@ -1515,8 +1515,8 @@ static inline __attribute__((always_inline)) void smf_tile(float *st, const floa
         vfloat32m4_t x1 = vexp2_d(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(st + e + 2 * S_T, vl), vrm, vl), vl, dyn);
         vs0 = __riscv_vfadd_vv_f32m4(vs0, x0, vl);
         vs1 = __riscv_vfadd_vv_f32m4(vs1, x1, vl);
-        vuint16m2_t h0 = dyn ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x0, pq, vl), __RISCV_FRM_RNE, vl);
-        vuint16m2_t h1 = dyn ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x1, pq, vl), __RISCV_FRM_RNE, vl);
+        vuint16m2_t h0 = dyn ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl);
+        vuint16m2_t h1 = dyn ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl);
         const int sl = e >> 7;                     /* e / (2 T) */
         int8_t *d0 = ap2i + (size_t)sl * 256, *d1 = d0 + 256;   /* slab tile (sl MBT + i) TM TK, i folded in ap2i */
         if (p16) {
@@ -1909,8 +1909,8 @@ static void i8_unit_a(void *vc, int64_t u0, int64_t u1, int wid)
                 vfloat32m4_t x1 = vexp2_fast(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(st + e + 2 * T, vl), vrm, vl), vl);
                 vs0 = __riscv_vfadd_vv_f32m4(vs0, x0, vl);
                 vs1 = __riscv_vfadd_vv_f32m4(vs1, x1, vl);
-                vuint16m2_t h0 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x0, pq, vl), __RISCV_FRM_RNE, vl));
-                vuint16m2_t h1 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x1, pq, vl), __RISCV_FRM_RNE, vl));
+                vuint16m2_t h0 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl));
+                vuint16m2_t h1 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl));
                 if (xpd) {
                     const vuint32m1_t gi = __riscv_vle32_v_u32m1(xpd_idx, 8);
                     const size_t so = ((size_t)(e / (2 * T)) * MBT + i) * TM * TK, s1 = so + (size_t)MBT * TM * TK;
@@ -2346,8 +2346,8 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
                 vfloat32m4_t x1 = vexp2_fast(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(st + e + 2 * T, vl), vrm, vl), vl);
                 vs0 = __riscv_vfadd_vv_f32m4(vs0, x0, vl);
                 vs1 = __riscv_vfadd_vv_f32m4(vs1, x1, vl);
-                vuint16m2_t h0 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x0, pq, vl), __RISCV_FRM_RNE, vl));
-                vuint16m2_t h1 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2_rm(__riscv_vfmul_vf_f32m4(x1, pq, vl), __RISCV_FRM_RNE, vl));
+                vuint16m2_t h0 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x0, pq, vl), vl));
+                vuint16m2_t h1 = ((k3_frm_bits() & 2) ? __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl) : __riscv_vfncvt_xu_f_w_u16m2(__riscv_vfmul_vf_f32m4(x1, pq, vl), vl));
                 if (xpd) {
                     const vuint32m1_t gi = __riscv_vle32_v_u32m1(xpd_idx, 8);
                     const size_t so = ((size_t)(e / (2 * T)) * MBT + i) * TM * TK, s1 = so + (size_t)MBT * TM * TK;

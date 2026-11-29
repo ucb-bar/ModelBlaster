@@ -2000,6 +2000,21 @@ static void gemm_run(k3_graph *g, k3_op *op)
 /* ======================================================================== quantize_rows_s8 */
 typedef struct { k3_graph *g; k3_op *op; } opctx;
 
+/* static-RMM fallback (--frm-once 0) in its own function: a _rm intrinsic makes GCC switch frm around every call in
+ * the function that contains it (an fsrm, i.e. a vector pipeline drain, before each call; k3_kernopt10) */
+static __attribute__((noinline)) void q8_rmm_xc(int8_t *orow, const float *x, const float *ci, int K, float inv)
+{
+        for (int k = 0; k < K;) {
+            size_t vl = __riscv_vsetvl_e32m4(K - k);
+            vfloat32m4_t v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
+            v = __riscv_vfmul_vf_f32m4(v, inv, vl);
+            vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
+            q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
+            vint16m2_t q16 = __riscv_vnsra_wx_i16m2(q, 0, vl);
+            __riscv_vse8_v_i8m1(orow + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
+            k += (int)vl;
+        }
+}
 static void qrows_range(void *vc, int64_t m0, int64_t m1, int wid)
 {
     (void)wid;
@@ -2037,16 +2052,7 @@ static void qrows_range(void *vc, int64_t m0, int64_t m1, int wid)
             }
             k3_q8_i32(orow, sb, K);
         } else
-        for (int k = 0; k < K;) {
-            size_t vl = __riscv_vsetvl_e32m4(K - k);
-            vfloat32m4_t v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
-            v = __riscv_vfmul_vf_f32m4(v, inv, vl);
-            vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
-            q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
-            vint16m2_t q16 = __riscv_vnsra_wx_i16m2(q, 0, vl);
-            __riscv_vse8_v_i8m1(orow + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
-            k += (int)vl;
-        }
+        q8_rmm_xc(orow, x, ci, K, inv);
         k3_lay_done(op, out, K, m, P(0));
     }
 }
@@ -2450,7 +2456,7 @@ static inline vfloat32m4_t vexp(vfloat32m4_t x, size_t vl)
     /* exp(x) = 2^n * p(r), r = x - n ln2, |r| <= ln2/2; degree-6 polynomial (rel. err ~2e-7) */
     x = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(x, -87.3f, vl), 88.3f, vl);
     vfloat32m4_t t = __riscv_vfmul_vf_f32m4(x, 1.44269504088896341f, vl);
-    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl));
+    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4(t, vl));
     vfloat32m4_t nf = __riscv_vfcvt_f_x_v_f32m4(n, vl);
     vfloat32m4_t r = __riscv_vfnmsac_vf_f32m4(x, 0.693359375f, nf, vl);
     r = __riscv_vfnmsac_vf_f32m4(r, -2.12194440e-4f, nf, vl);
@@ -2941,6 +2947,9 @@ int k3_layout_plan(k3_graph *g)
             if (!fused) continue;
         }
         if (q->impl != 1 && q->impl != 2 && q->impl != 5) continue;
+        { const char *e = getenv("K3_LAY_SKIPK");                    /* probe (k3_kernopt10): ",K1,K2," not packed */
+          char kb[32]; snprintf(kb, sizeof kb, ",%lld,", (long long)q->ip[1]);
+          if (e && strstr(e, kb)) continue; }
         if (q->impl == 2 && !(i > 0 && g->ops[i - 1].impl == 4 && g->ops[i - 1].prep.npad == i)) continue;
         const int t = q->out[0];
         k3_tensor *tt = &g->t[t];

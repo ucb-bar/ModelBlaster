@@ -34,6 +34,9 @@ void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int
 { (void)e; (void)yb; (void)ni; (void)mt0; (void)nt0; }
 int k3_i2cq_enable;
 int k3_i2cq_px = 1;
+int k3_i2px_b = -1;
+int k3_i2px_g = 1;
+int k3_i2px_nc = 1;
 int k3_i2gemm = 0;
 int k3_qgelu = 1;
 int k3_hlut = 0, k3_hlut_dbg;
