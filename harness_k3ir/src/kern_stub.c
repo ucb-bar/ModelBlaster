@@ -12,7 +12,7 @@ int k3_attn_mode;
 int k3_t2_parts, k3_t2_ovl, k3_t2_dma, k3_dconv, k3_dconv_wkb;
 int k3_dconv_plan(k3_graph *g) { (void)g; return 0; }
 void k3_t2_dma_summary(void) {}
-int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_xpd, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
+int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_xpd, k3_attn_x26, k3_attn_np, k3_attn_xq, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
 int k3_attn_fuse(k3_graph *g) { (void)g; return 0; }
 void k3_attn_run(k3_graph *g, k3_op *op) { (void)g; (void)op; }
 void k3_attn_report(k3_graph *g, const char *tag) { (void)g; (void)tag; }
@@ -65,3 +65,4 @@ void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *c
 int k3_hsmm;
 int k3_i2gemm_r;
 int k3_i2cq_batch;
+long k3_attn_xq_test(int nrow, unsigned seed) { (void)nrow; (void)seed; return -1; }

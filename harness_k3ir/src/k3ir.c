@@ -616,6 +616,17 @@ static void print_prof(k3_graph *g, const char *tag, int iters)
     for (int i = 0; i < g->n_ops; i++)
         printf("PROF_OP %s %d %s impl=%d f16=%d us=%.1f\n", tag, i, k3_kind_names[g->ops[i].kind], g->ops[i].impl,
                g->ops[i].f16, g->prof[i] / (double)iters / 1e3);
+    if (getenv("K3_OPINFO"))                   /* k3_kernopt9: operand shapes for the per-op tables */
+        for (int i = 0; i < g->n_ops; i++) {
+            const k3_op *o = &g->ops[i];
+            printf("OPINFO %d %s in", i, k3_kind_names[o->kind]);
+            for (int j = 0; j < o->nin; j++) printf(" %d:%lld", o->in[j], (long long)g->t[o->in[j]].nelem);
+            printf(" out");
+            for (int j = 0; j < o->nout; j++) printf(" %d:%lld", o->out[j], (long long)g->t[o->out[j]].nelem);
+            printf(" ip");
+            for (int j = 0; j < 16; j++) printf(" %lld", (long long)o->ip[j]);
+            printf("\n");
+        }
     printf("PROF_END %s\n", tag);
 }
 
@@ -748,6 +759,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_attn_smf; k3_attn_smf = atoi(argval(argc, argv, "--attn-smf", "-1")); }
     { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
     { extern int k3_attn_xpd; k3_attn_xpd = atoi(argval(argc, argv, "--attn-xpd", "-1")); }
+    { extern int k3_attn_x26, k3_attn_xq; k3_attn_x26 = atoi(argval(argc, argv, "--attn-x26", "-1")); { extern int k3_attn_np; k3_attn_np = atoi(argval(argc, argv, "--attn-np", "0")); } k3_attn_xq = atoi(argval(argc, argv, "--attn-xq", "-1")); }
     { extern int k3_hsmm; k3_hsmm = atoi(argval(argc, argv, "--hsmm", "-1")); }
     { extern int k3_i2cq_batch; k3_i2cq_batch = atoi(argval(argc, argv, "--i2cq-batch", "-1")); }
     { extern int k3_t2_parts; k3_t2_parts = atoi(argval(argc, argv, "--t2-parts", "0")); }
@@ -1151,6 +1163,18 @@ static int cmd_bench(int argc, char **argv)
     const int M = atoi(argv[2]), K = atoi(argv[3]), N = atoi(argv[4]);
     const int iters = atoi(argval(argc, argv, "--iters", "20"));
     const char *kind = argval(argc, argv, "--kind", "linear_dq_s8");
+    if (!strcmp(kind, "xq")) {           /* k3_kernopt9 --attn-xq check (pure vector): every nrow 1..8, 4 seeds */
+        extern long k3_attn_xq_test(int nrow, unsigned seed);
+        long bad = 0;
+        for (int n = 1; n <= 8; n++)
+            for (unsigned sd = 1; sd <= 4; sd++) bad += k3_attn_xq_test(n, sd * 7919u);
+#ifdef __riscv
+        printf("RESULT bench xq vlenb=%d cases=32 check_mismatches=%ld\n", (int)__riscv_vlenb(), bad);
+#else
+        printf("RESULT bench xq cases=32 check_mismatches=%ld\n", bad);
+#endif
+        return 0;
+    }
     if (!strcmp(kind, "i2cq")) {         /* fp16 NHWC im2col (KxK = argv[4], IC = argv[3], IH = IW = argv[2]) + quantize_rows_s8,
                                             fused path vs the reference ops: q8 and row scales compared byte for byte (k3_kernopt8) */
         const int IH = M, IC = K, KS = N, OH = IH, rows = OH * OH, KK = IC * KS * KS;
