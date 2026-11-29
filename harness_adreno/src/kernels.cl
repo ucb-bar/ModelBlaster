@@ -1084,8 +1084,6 @@ __kernel void bpack(__global const T1 *b, __write_only image2d_t img, int B1, in
 #define RB8(y) convert_float8(as_half8(read_imagef(B, smp, (int2)(nx, (y)))))
 #define MKS(q) f = RB8(kr + q); c0 = mad((float8)(x0.s##q), f, c0); c1 = mad((float8)(x1.s##q), f, c1); \
     c2 = mad((float8)(x2.s##q), f, c2); c3 = mad((float8)(x3.s##q), f, c3);
-#define LT(i, j) (k + j < K ? (float)ar##i[k + j] : 0.0f)
-#define LTAIL(i) float8 x##i = (float8)(LT(i, 0), LT(i, 1), LT(i, 2), LT(i, 3), LT(i, 4), LT(i, 5), LT(i, 6), LT(i, 7));
 __kernel void bg8(__global const T0 *a, __read_only image2d_t B, __global U0 *c, int B1, int M, int K, int N, int Kp,
                   int ao, int as0, int as1, int asm_, int co, int cs0, int cs1, int csm, int csn)
 {
@@ -1096,17 +1094,13 @@ __kernel void bg8(__global const T0 *a, __read_only image2d_t B, __global U0 *c,
     __global const T0 *ar0 = ab + (long)m0 * asm_, *ar1 = ab + (long)min(m0 + 1, M - 1) * asm_;
     __global const T0 *ar2 = ab + (long)min(m0 + 2, M - 1) * asm_, *ar3 = ab + (long)min(m0 + 3, M - 1) * asm_;
     float8 c0 = (float8)(0.0f), c1 = c0, c2 = c0, c3 = c0, f;
-    const int K8 = K & ~7, zb = z * Kp;
-    int k = 0;
-    for (; k < K8; k += 8) {
+    /* as gemm8: the last 8-step may read A past K; the image rows k >= K are zero, so those products are 0 (a masked
+     * tail step cost 16 B of registers: 544 vs 528 B; both are above gemm8's 512, i.e. 2 instead of 3 resident waves) */
+    const int zb = z * Kp;
+    for (int k = 0; k < K; k += 8) {
         int kr = zb + k;
         float8 x0 = convert_float8(vload8(0, ar0 + k)), x1 = convert_float8(vload8(0, ar1 + k));
         float8 x2 = convert_float8(vload8(0, ar2 + k)), x3 = convert_float8(vload8(0, ar3 + k));
-        MKS(0) MKS(1) MKS(2) MKS(3) MKS(4) MKS(5) MKS(6) MKS(7)
-    }
-    if (k < K) {
-        int kr = zb + k;
-        LTAIL(0) LTAIL(1) LTAIL(2) LTAIL(3)
         MKS(0) MKS(1) MKS(2) MKS(3) MKS(4) MKS(5) MKS(6) MKS(7)
     }
     __global U0 *cb = c + co + x * cs0 + yy * cs1;
