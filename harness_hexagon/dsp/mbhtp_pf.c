@@ -139,13 +139,84 @@ typedef struct { uint32_t op, off, end, req, start; } pf_ent;   /* ring copy of 
                                                                   * from ring byte start (monotonic) to end; req = id */
 static pf_ent pf_e[PF_NENT];
 static unsigned pf_eh, pf_et, pf_ec;       /* entries pushed / freed / first not known complete */
-uint32_t g_pf_cap = 1u << 20;              /* bytes issued and not complete (bounds the burst at a range start) */
+uint32_t g_pf_cap = 1u << 20;              /* bytes issued and not complete (bounds the burst at a range start;
+                                            * one larger request may go when nothing is in flight) */
 static uint32_t pf_wr, pf_rd;              /* ring bytes allocated / freed (monotonic) */
 static uint32_t pf_rs, pf_cursor, pf_i1;   /* ring size (0: inactive), next op to look at, range end */
 static uint8_t *pf_ring, *pf_base;
 static const mbh_op *pf_tab;
 static uint32_t pf_vtcm_saved;
 static int pf_cur = -1;                    /* entry of the running op (-1: none) */
+/* output handoff + forwarding (prefetch ranges only): a ring of PF_NHO slots of PF_HOS bytes below the weight ring.
+ * A kernel stages its output rows in a slot and returns without waiting for the output UDMA; before a slot is handed
+ * out again its last reader UDMA (mbh_handoff_done) is waited for. A slot that holds whole output rows is registered
+ * (mbh_fwd_put: DDR address, rows, row bytes -> VTCM rows), and a later kernel whose input is exactly that tensor reads
+ * the VTCM rows instead of staging them by UDMA (mbh_fwd_get). Entries die with their slot, when run_range sees an op
+ * write the same address (mbh_fwd_kill), and at the range end. The DDR tensor is always written too. */
+#define PF_NHO 8
+#define PF_HOS (64u << 10)
+#define PF_HO (PF_NHO * PF_HOS)
+static uint8_t *pf_ho;
+static unsigned pf_hon;                    /* slots handed out (monotonic) */
+static int pf_hodma[PF_NHO];               /* last UDMA reading each slot */
+typedef struct { const uint8_t *ddr; const uint8_t *v; uint32_t rowb, rows, vstr; int slot; } pf_fwd;
+#define PF_NFWD 16
+static pf_fwd pf_f[PF_NFWD];
+static int pf_fn;
+int g_fwd_on = 1;
+uint64_t g_fwdstat[4];                     /* 0 puts, 1 hits, 2 misses */
+uint8_t *mbh_handoff(uint32_t bytes)
+{
+    if (!pf_rs || !pf_ho || bytes > PF_HOS) return NULL;
+    const int k = (int)(pf_hon++ % PF_NHO);
+    mbh_dma_wait(pf_hodma[k]);
+    pf_hodma[k] = -1;
+    for (int i = 0; i < pf_fn; i++)
+        if (pf_f[i].slot == k) { pf_f[i] = pf_f[--pf_fn]; i--; }
+    return pf_ho + (size_t)k * PF_HOS;
+}
+void mbh_handoff_done(const uint8_t *slot, int dma)
+{
+    if (!slot || !pf_ho) return;
+    pf_hodma[(slot - pf_ho) / PF_HOS] = dma;
+}
+void mbh_fwd_kill(const void *ddr)
+{
+    for (int i = 0; i < pf_fn; i++)
+        if (pf_f[i].ddr == ddr) { pf_f[i] = pf_f[--pf_fn]; i--; }
+}
+void mbh_fwd_put(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v, uint32_t vstr)
+{
+    if (!pf_ho || !g_fwd_on || v < pf_ho || v >= pf_ho + PF_HO) return;
+    mbh_fwd_kill(ddr);
+    if (pf_fn == PF_NFWD) pf_f[0] = pf_f[--pf_fn];
+    pf_f[pf_fn++] = (pf_fwd){(const uint8_t *)ddr, v, rowb, rows, vstr, (int)((v - pf_ho) / PF_HOS)};
+    g_fwdstat[0]++;
+}
+/* pinned forwarded copies (MBH_F_PIN outputs: read again many ops later), two buffers of PF_PIN bytes after the slots */
+#define PF_PIN (32u << 10)
+static unsigned pf_pinn;
+void mbh_fwd_pin(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v, uint32_t vstr)
+{
+    const uint32_t n = rows * vstr;
+    if (!pf_ho || !g_fwd_on || n > PF_PIN || (vstr & 127) || ((uintptr_t)v & 127)) return;
+    const int k = (int)(pf_pinn++ & 1);
+    uint8_t *d = pf_ho + PF_HO + (size_t)k * PF_PIN;
+    for (int i = 0; i < pf_fn; i++)
+        if (pf_f[i].slot == -2 - k || pf_f[i].ddr == ddr) { pf_f[i] = pf_f[--pf_fn]; i--; }
+    for (uint32_t o = 0; o < n; o += 128) *(HVX_Vector *)(d + o) = *(const HVX_Vector *)(v + o);
+    if (pf_fn == PF_NFWD) pf_f[0] = pf_f[--pf_fn];
+    pf_f[pf_fn++] = (pf_fwd){(const uint8_t *)ddr, d, rowb, rows, vstr, -2 - k};
+    g_fwdstat[0]++;
+}
+const uint8_t *mbh_fwd_get(const void *ddr, uint32_t rowb, uint32_t rows, uint32_t *vstr)
+{
+    if (pf_ho && g_fwd_on)
+        for (int i = 0; i < pf_fn; i++)
+            if (pf_f[i].ddr == ddr && pf_f[i].rowb == rowb && pf_f[i].rows >= rows) { *vstr = pf_f[i].vstr; g_fwdstat[1]++; return pf_f[i].v; }
+    g_fwdstat[2]++;
+    return NULL;
+}
 
 static inline uint32_t pf_al(uint32_t x, uint32_t a) { return (x + a - 1) & ~(a - 1); }
 static inline uint32_t pf_bank_bytes(const mbh_op *op) { return pf_al((uint32_t)op->nt * 256, 4096); }
@@ -154,12 +225,20 @@ static inline uint32_t pf_size(const mbh_op *op) { return pf_bank_bytes(op) + (u
 int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uint32_t ring_kb)
 {
     pf_rs = 0;
+    const int noho = (ring_kb >> 31) & 1;                  /* bit 31: no output handoff */
+    g_fwd_on = !((ring_kb >> 30) & 1);                     /* bit 30: no forwarding */
+    ring_kb &= 0xffff;
     if (!pf_up || !ring_kb) return 0;
     const uint32_t rs = ring_kb << 10;
-    if (rs + (1u << 20) > g_vtcm_size) return 0;
+    if (rs + PF_HO + 2 * PF_PIN + (1u << 20) > g_vtcm_size) return 0;
     pf_vtcm_saved = g_vtcm_size;
     g_vtcm_size -= rs;
     pf_ring = g_vtcm + g_vtcm_size;
+    g_vtcm_size -= PF_HO + 2 * PF_PIN;
+    pf_ho = noho ? NULL : g_vtcm + g_vtcm_size;
+    pf_hon = 0;
+    pf_fn = 0;
+    for (int k = 0; k < PF_NHO; k++) pf_hodma[k] = -1;
     pf_rs = rs;
     pf_tab = tab;
     pf_base = base;
@@ -180,10 +259,10 @@ void mbh_pf_pump(uint32_t i)
     if ((int)(pf_ec - pf_et) < 0) pf_ec = pf_et;
     while (pf_ec != pf_eh && (int)(dn - pf_e[pf_ec % PF_NENT].req) >= 0) pf_ec++;
     while (pf_cursor < pf_i1 && pf_eh - pf_et < PF_NENT) {
-        if (pf_ec != pf_eh && pf_wr - pf_e[pf_ec % PF_NENT].start > g_pf_cap) break;   /* enough in flight */
         const mbh_op *op = &pf_tab[pf_cursor];
         if (op->kind != MBH_LIN16 || !(op->flags & MBH_F_WPF)) { pf_cursor++; continue; }
         const uint32_t sz = pf_size(op);
+        if (pf_ec != pf_eh && pf_wr - pf_e[pf_ec % PF_NENT].start + sz > g_pf_cap) break;   /* enough in flight */
         if (sz > pf_rs / 2) { pf_cursor++; continue; }
         uint32_t w = pf_wr;
         const uint32_t pos = w % pf_rs;
@@ -237,8 +316,11 @@ void mbh_pf_end(void)
     if (!pf_rs) return;
     const unsigned q = atomic_load(&pf_qhead);
     while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - q) < 0) __asm__ volatile("pause(#4)");
+    mbh_dma_drain();                                       /* outputs left in flight by handoff kernels */
     atomic_store(&pf_active, 0);
     g_vtcm_size = pf_vtcm_saved;
+    pf_ho = NULL;
+    pf_fn = 0;
     pf_rs = 0;
     pf_cur = -1;
 }

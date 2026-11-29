@@ -310,17 +310,29 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
     Cb[0] = V + off; off = al(off + (uint32_t)MB * pcb, 2048);
     Cb[1] = V + off; off = al(off + (uint32_t)MB * pcb, 2048);
     uint16_t *ob[2], *ab[2] = {NULL, NULL};
-    ob[0] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
-    ob[1] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
+    /* one row block: output staging in the range's handoff region, the op returns without waiting for its output */
+    const uint32_t hb = al((uint32_t)((M + 31) & ~31) * pcb, 2048);
+    uint8_t *ho = M <= MB ? mbh_handoff((ln ? 4 : 2) * hb) : NULL;
+    if (ho) {
+        ob[0] = (uint16_t *)ho; ob[1] = (uint16_t *)(ho + hb);
+    } else {
+        ob[0] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
+        ob[1] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
+    }
     if (add) {
         ab[0] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
         ab[1] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
     }
     uint16_t *lb[2] = {NULL, NULL};
     float *lgam = NULL, *lbet = NULL;
+    if (ln && ho) {
+        lb[0] = (uint16_t *)(ho + 2 * hb); lb[1] = (uint16_t *)(ho + 3 * hb);
+    }
     if (ln) {
-        lb[0] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
-        lb[1] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
+        if (!ho) {
+            lb[0] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
+            lb[1] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
+        }
         lgam = (float *)(V + off); lbet = lgam + N; off = al(off + (uint32_t)N * 8, 2048);   /* N % 64 == 0 */
     }
     if (off > g_vtcm_size) return AEE_ENOMEMORY;
@@ -347,10 +359,23 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
         /* ---- stage + pack the block ---- */
         uint64_t t0 = mbh_qt();
         const int nch = (rows + CH - 1) / CH;
+        /* forwarded input: the producer's output rows are still in a VTCM handoff slot (one chunk, no padding) */
+        uint32_t fstr = 0;
+        const uint8_t *fw = (M <= (int)CH && K == Kp && !(K & 63)) ? mbh_fwd_get(Ad, (uint32_t)K * 2, (uint32_t)M, &fstr) : NULL;
+        if (fw) {
+            if (!resident) wnext = mbh_dma_1d(Wb[0], Wd, (uint32_t)(pw < nt ? pw : nt) * wtile);
+            mbh_tr(6);
+            pk16 p = {fw, fstr, tiles, kt, 0, (rows + 1) / 2, Kp / 64};
+            atomic_store(&p.next, 0);
+            mbh_parallel(pk16_task, &p, nw);
+            g_f16stat[0] += mbh_qt() - t0;
+            goto staged;
+        }
         int dsl = mbh_dma_2d(stg[0], Ad + (size_t)rb * K, (uint32_t)K * 2, (uint32_t)(rows < (int)CH ? rows : (int)CH), sstr, (uint32_t)K * 2);
         if (!resident) wnext = mbh_dma_1d(Wb[0], Wd, (uint32_t)(pw < nt ? pw : nt) * wtile);   /* behind the first chunk */
         for (int c = 0; c < nch; c++) {
             mbh_dma_wait(dsl);
+            if (!c) mbh_tr(6);
             if (c + 1 < nch) {
                 const int r1 = (c + 1) * CH, n1 = rows - r1 < (int)CH ? rows - r1 : (int)CH;
                 dsl = mbh_dma_2d(stg[(c + 1) & 1], Ad + (size_t)(rb + r1) * K, (uint32_t)K * 2, (uint32_t)n1, sstr, (uint32_t)K * 2);
@@ -361,6 +386,7 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
             mbh_parallel(pk16_task, &p, nw);
         }
         g_f16stat[0] += mbh_qt() - t0;
+    staged:
         mbh_tr(1);
         /* ---- panels (the first weight panel was issued before staging) ---- */
         if (pfW) mbh_pf_wait_cur();
@@ -441,10 +467,18 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
             odma[pb] = mbh_dma_2d(Y + (size_t)rb * N + pcc0, ec[pb].out, (uint32_t)ccw * 2, (uint32_t)rows, (uint32_t)N * 2, (uint32_t)pcwn * 64);
             if (ln) odma[pb] = mbh_dma_2d(Y2 + (size_t)rb * N + pcc0, ec[pb].lnout, (uint32_t)ccw * 2, (uint32_t)rows, (uint32_t)N * 2,
                                           (uint32_t)pcwn * 64);
+            if (ho) {
+                mbh_handoff_done(ho, odma[pb]);
+                if (jc == 1 && pcc0 == 0 && ccw == N) {   /* one panel: whole rows in the slot */
+                    if (op->flags & MBH_F_PIN) mbh_fwd_pin(Y, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)ec[pb].out, (uint32_t)pcwn * 64);
+                    else mbh_fwd_put(Y, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)ec[pb].out, (uint32_t)pcwn * 64);
+                    if (ln) mbh_fwd_put(Y2, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)ec[pb].lnout, (uint32_t)pcwn * 64);
+                }
+            }
         }
-        mbh_dma_drain();                                   /* staging and tiles are reused by the next block */
+        if (!ho) mbh_dma_drain();                          /* staging and tiles are reused by the next block */
     }
-    mbh_dma_drain();
+    if (!ho) mbh_dma_drain();
     mbh_tr(5);
     return 0;
 }

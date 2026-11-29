@@ -352,7 +352,12 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
         if (op->kind == MBH_NONE) { if (ts) ts[2 * i] = ts[2 * i + 1] = 0; continue; }   /* fused / CPU op */
-        if (pf) mbh_pf_pump(i);
+        if (pf) {
+            mbh_pf_pump(i);
+            mbh_fwd_kill(base + op->out0);           /* forwarded copies of what this op overwrites */
+            mbh_fwd_kill(base + op->out1);
+            mbh_fwd_kill(base + op->out2);
+        }
         if (g_tron && g_tr_n < MBH_TRN) { memset(g_tr[g_tr_n], 0, 64); g_tr_op[g_tr_n] = i | op->kind << 16; }
         mbh_tr(0);
         uint64_t a = mbh_qt();

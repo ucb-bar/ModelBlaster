@@ -14,4 +14,4 @@ case $mode in
   acc)  f16; timeout 600 ./htp ddpm $P/pk.plan $P/pk.wblob $P/pk.cblob $A --iters 1 --out out/dlm_f16hmx.bin "$@" ;;
   chk)  f16; timeout 300 ./htp ddpm $P/pk.plan $P/pk.wblob $P/pk.cblob $A --check "$@" ;;
   def)  P=$M/dlm/mixed; timeout 300 ./htp ddpm $P/pk.plan $P/pk.wblob $P/pk.cblob $A --iters 20 --nwin 8 "$@" ;;
-esac 2>&1 | grep -E "RESULT|PROF|LSTAT|RSTAT|HTP_PREP|CHECK|TRACE|rror|htp:"
+esac 2>&1 | grep -E "RESULT|PROF|LSTAT|RSTAT|HTP_|CHECK|TRACE|rror|htp:"

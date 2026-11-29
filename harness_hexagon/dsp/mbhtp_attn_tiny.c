@@ -54,8 +54,9 @@ static inline void tt_rn16(HVX_Vector *a, HVX_Vector *b)
 }
 
 typedef struct {
-    const uint8_t *Qs, *Ks, *Vs;            /* VTCM staging, row stride rb bytes */
-    uint8_t *Ys;
+    const uint8_t *Qs, *Ks, *Vs;            /* VTCM rows (staged or forwarded), row strides qst / kst / vs2 bytes */
+    uint8_t *Ys;                            /* row stride rb */
+    uint32_t qst, kst, vs2;
     uint8_t *scr;                           /* per job: 64 + 64 transpose, 64 kT2, 64 v2 vectors */
     const float *mtab;                      /* VTCM [mrows][32] fp32 mask rows in key order (NULL: none) */
     uint32_t rb;
@@ -78,12 +79,12 @@ static void tt_task(void *vc, int w, int nw)
         HVX_Vector *tb = (HVX_Vector *)(t->scr + (size_t)col * 256 * 128), *tb2 = tb + 64, *kt2 = tb + 128, *v2 = tb + 192;
         const uint32_t co = (uint32_t)col * 128;
         /* K^T of both heads: rows = keys (zero beyond Sk), one 64 x 64 transpose -> row c = (head c / 32, d = c % 32) */
-        for (int j = 0; j < 64; j++) tb[j] = j < t->Sk ? vld(t->Ks + (size_t)j * t->rb + co) : zero;
+        for (int j = 0; j < 64; j++) tb[j] = j < t->Sk ? vld(t->Ks + (size_t)j * t->kst + co) : zero;
         tt_trans64(tb, tb2);
         for (int c = 0; c < 64; c++) kt2[c] = Q6_V_lo_W(Q6_W_vshuff_VVR(tb[c], tb[c], -2));     /* keys 0..31 doubled */
         /* V rows doubled per lane pair: v2[2j] = head A, v2[2j + 1] = head B */
         for (int j = 0; j < t->Sk; j++) {
-            const HVX_Vector r = vld(t->Vs + (size_t)j * t->rb + co);
+            const HVX_Vector r = vld(t->Vs + (size_t)j * t->vs2 + co);
             const HVX_VectorPair p = Q6_W_vshuff_VVR(r, r, -2);
             v2[2 * j] = Q6_V_lo_W(p);
             v2[2 * j + 1] = Q6_V_hi_W(p);
@@ -91,8 +92,8 @@ static void tt_task(void *vc, int w, int nw)
         /* query pair words */
         const int npq = (t->Sq + 1) / 2;
         for (int p = 0; p < npq; p++) {
-            const HVX_Vector r0 = vld(t->Qs + (size_t)(2 * p) * t->rb + co);
-            const HVX_Vector r1 = 2 * p + 1 < t->Sq ? vld(t->Qs + (size_t)(2 * p + 1) * t->rb + co) : zero;
+            const HVX_Vector r0 = vld(t->Qs + (size_t)(2 * p) * t->qst + co);
+            const HVX_Vector r1 = 2 * p + 1 < t->Sq ? vld(t->Qs + (size_t)(2 * p + 1) * t->qst + co) : zero;
             const HVX_VectorPair s = Q6_W_vshuff_VVR(r1, r0, -2);
             *(HVX_Vector *)qw[0][p] = Q6_V_lo_W(s);
             *(HVX_Vector *)qw[1][p] = Q6_V_hi_W(s);
@@ -151,7 +152,9 @@ int mbh_attn_tiny(const mbh_op *op, uint8_t *base)
     uint8_t *Qs = V + off; off = al(off + 32 * rb, 2048);
     uint8_t *Ks = V + off; off = al(off + 32 * rb, 2048);
     uint8_t *Vs = V + off; off = al(off + 32 * rb, 2048);
-    uint8_t *Ys = V + off; off = al(off + 32 * rb, 2048);
+    uint8_t *Ys = mbh_handoff(32 * rb);                              /* output left in flight when there is a handoff */
+    const int hoy = Ys != NULL;
+    if (!Ys) { Ys = V + off; off = al(off + 32 * rb, 2048); }
     uint8_t *Ms = V + off; off = al(off + 32 * 128, 2048);           /* mask rows, row stride 128 bytes */
     float *mtab = (float *)(V + off); off = al(off + 32 * 128, 2048);
     uint8_t *scr = V + off; off = al(off + (uint32_t)ncol * 256 * 128, 2048);
@@ -159,9 +162,14 @@ int mbh_attn_tiny(const mbh_op *op, uint8_t *base)
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
     uint16_t *y = (uint16_t *)(base + op->out0);
-    mbh_dma_2d(Qs, q, W, (uint32_t)Sq, rb, (uint32_t)qrs * 2);
-    mbh_dma_2d(Ks, k, W, (uint32_t)Sk, rb, (uint32_t)krs * 2);
-    mbh_dma_2d(Vs, v, W, (uint32_t)Sk, rb, (uint32_t)vrs * 2);
+    /* q / k / v forwarded from the producers' VTCM handoff slots when they hold exactly these rows (else staged) */
+    uint32_t qst = rb, kst = rb, vs2 = rb, fs;
+    const uint8_t *fq = (uint32_t)qrs * 2 == W ? mbh_fwd_get(q, W, (uint32_t)Sq, &fs) : NULL;
+    if (fq && !(fs & 127)) { Qs = (uint8_t *)fq; qst = fs; } else mbh_dma_2d(Qs, q, W, (uint32_t)Sq, rb, (uint32_t)qrs * 2);
+    const uint8_t *fk = (uint32_t)krs * 2 == W ? mbh_fwd_get(k, W, (uint32_t)Sk, &fs) : NULL;
+    if (fk && !(fs & 127)) { Ks = (uint8_t *)fk; kst = fs; } else mbh_dma_2d(Ks, k, W, (uint32_t)Sk, rb, (uint32_t)krs * 2);
+    const uint8_t *fv = (uint32_t)vrs * 2 == W ? mbh_fwd_get(v, W, (uint32_t)Sk, &fs) : NULL;
+    if (fv && !(fs & 127)) { Vs = (uint8_t *)fv; vs2 = fs; } else mbh_dma_2d(Vs, v, W, (uint32_t)Sk, rb, (uint32_t)vrs * 2);
     if (mask) mbh_dma_2d(Ms, base + op->ip[17], (uint32_t)Sk * 2, (uint32_t)mrows, 128, (uint32_t)Sk * 2);
     mbh_dma_drain();
     mbh_tr(1);
@@ -170,12 +178,17 @@ int mbh_attn_tiny(const mbh_op *op, uint8_t *base)
             const HVX_VectorPair wv = Q6_Wsf_vcvt_Vhf(vld(Ms + (size_t)r * 128));
             vst(mtab + (size_t)r * 32, Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(wv), Q6_V_lo_W(wv), -4)));
         }
-    tt_ctx c = {Qs, Ks, Vs, Ys, scr, mask ? mtab : NULL, rb, Sq, Sk, mrows, ncol, op->fp[3] != 0.0f ? op->fp[3] : 1.0f};
+    tt_ctx c = {Qs, Ks, Vs, Ys, qst, kst, vs2, scr, mask ? mtab : NULL, rb, Sq, Sk, mrows, ncol, op->fp[3] != 0.0f ? op->fp[3] : 1.0f};
     atomic_store(&c.next, 0);
     mbh_tr(2);
     mbh_parallel(tt_task, &c, mbh_nworkers());
     mbh_tr(3);
-    mbh_dma_wait(mbh_dma_2d(y, Ys, W, (uint32_t)Sq, (uint32_t)yrs * 2, rb));
+    const int ly = mbh_dma_2d(y, Ys, W, (uint32_t)Sq, (uint32_t)yrs * 2, rb);
+    if (!hoy) mbh_dma_wait(ly);
+    else {
+        mbh_handoff_done(Ys, ly);
+        if ((uint32_t)yrs * 2 == W) mbh_fwd_put(y, W, (uint32_t)Sq, Ys, rb);
+    }
     mbh_tr(5);
     return 0;
 }
