@@ -404,6 +404,7 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     }
     if (op->kind == K_MATMUL || op->kind == K_BMM_STRIDED) {
         t->kind = MBH_BMM;
+        t->ip[21] = getenv("HTP_BMM_HMX") && atoi(getenv("HTP_BMM_HMX")) ? 1 : 0;   /* opt-in HMX fp16 (bounded) */
         if (op->kind == K_MATMUL) {
             const int M = (int)op->ip[0], K = (int)op->ip[1], N = (int)op->ip[2];
             int p[20] = {1, 1, M, K, N, 0, 0, 0, K, 1, 0, 0, 0, N, 1, 0, 0, 0, N, 1};
@@ -413,7 +414,7 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             for (int i = 0; i < 20; i++) t->ip[i] = (int32_t)op->ip[i];
             oi->macs = (double)op->ip[0] * op->ip[1] * op->ip[2] * op->ip[3] * op->ip[4];
         }
-        oi->impl = "hvx_gemm16";
+        oi->impl = t->ip[21] ? "hmx16_gemm" : "hvx_gemm16";
         return;
     }
     if (op->kind == K_SDPA) {
