@@ -209,7 +209,7 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
         pthread_barrier_wait(&g_warm_b1);   /* all workers warmed */
         uint64_t warm_t1 = (uint64_t)k_cycle_get_64();
 @RESTORE@
-        __asm__ volatile("fence rw, rw" ::: "memory");
+        MB_FENCE_RW();
         printf("xpurt: warmup done %d entries in %.3f ms\n", g_n_warm,
                (double)(warm_t1 - warm_t0) * 1000.0 / (double)XPURT_TICKS_PER_SEC);
         run_t0 = (uint64_t)k_cycle_get_64();   /* the REAL t=0 */
@@ -1732,9 +1732,9 @@ def _emit(networks: list[str], schedule_name: str,
             kw = "if" if i == 0 else "else if"
             bs_select_lines.append(
                 f'            {kw} (strcmp(e_->impl, "{kind}") == 0) {{\n'
-                f"                __asm__ volatile(\"fence rw,rw\" ::: \"memory\");\n"
+                f"                MB_FENCE_RW();\n"
                 f"                MODEL_{umid}_DISPATCH_FNS_{BS}[e_->dispatch_id](&dispatch_state_{mid});\n"
-                f"                __asm__ volatile(\"fence rw,rw\" ::: \"memory\");\n"
+                f"                MB_FENCE_RW();\n"
                 f"            }}"
             )
         bs_select_lines.append(
@@ -1876,7 +1876,7 @@ def _emit(networks: list[str], schedule_name: str,
             f"                 * later invocations advance its state. The baked\n"
             f"                 * golden is a one-invocation golden. */\n"
             f"                if (e_->instance == 0) {{\n"
-            f"                    __asm__ volatile(\"fence rw, rw\" ::: \"memory\");\n"
+            f"                    MB_FENCE_RW();\n"
             f"                    float _mae = 0.0f, _mre = 0.0f;\n"
             f"                    for (int _v = 0; _v < MODEL_{umid}_TEST_OUTPUT_LEN; _v++) {{\n"
             f"                        float a = (float)out_{mid}[_v];\n"

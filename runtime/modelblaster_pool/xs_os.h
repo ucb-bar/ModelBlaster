@@ -31,6 +31,16 @@
 #ifndef XS_OS_H
 #define XS_OS_H
 
+/* Full read/write fence around dispatches: the RISC-V `fence rw,rw` the walker always emitted, a sequentially
+ * consistent thread fence elsewhere (aarch64: dmb ish) so the hosted walker also builds for non-RISC-V boards. */
+#ifndef MB_FENCE_RW
+#if defined(__riscv)
+#define MB_FENCE_RW() __asm__ volatile("fence rw, rw" ::: "memory")
+#else
+#define MB_FENCE_RW() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+#endif
+
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
