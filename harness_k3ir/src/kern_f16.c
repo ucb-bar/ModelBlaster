@@ -492,9 +492,15 @@ int k3_bil_plan(k3_graph *g)
     int n = 0;
     for (int i4 = 0; i4 < g->n_ops; i4++) {
         k3_op *s4 = &g->ops[i4];
-        if (s4->kind != K_STRIDED_COPY || s4->impl != 5) continue;
-        const int64_t Pn = s4->ip[5], C = s4->ip[6];
-        if (!sc_is(s4, 1, Pn, C, 0, 1, Pn)) continue;
+        int64_t Pn, C;
+        const int64_t *q = s4->ip;
+        if (s4->kind == K_STRIDED_COPY && s4->impl == 5) {
+            Pn = q[5]; C = q[6];
+            if (!sc_is(s4, 1, Pn, C, 0, 1, Pn)) continue;
+        } else if (s4->kind == K_IM2COL && s4->impl == 5 && q[13] == 0 && q[1] == q[3] && q[2] == q[4] && q[5] == 1 && q[6] == 1 &&
+                   q[7] == 1 && q[8] == 1 && q[9] == 0 && q[10] == 0 && q[11] == 1 && q[12] == 1) {
+            C = q[0]; Pn = q[1] * q[2];         /* 1 x 1 im2col of an NCHW tensor: rows [H' W'][C], the transpose S4 does */
+        } else continue;
         const int im2 = producer(g, s4->in[0], i4);
         if (im2 < 0) continue;
         k3_op *m2 = &g->ops[im2];
@@ -2852,7 +2858,7 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         break;
     }
     case K_STRIDED_COPY: {
-        if (op->prep.kpad == BIL_MARK) { par(((const bil_d *)op->prep.wpack)->H2, P(5) * P(6) * 4, bil_range, &c); break; }
+        if (op->prep.kpad == BIL_MARK) { const bil_d *b_ = op->prep.wpack; par(b_->H2, (int64_t)b_->H2 * b_->W2 * b_->C * 4, bil_range, &c); break; }
         const int64_t *d = op->ip + 1, *s = op->ip + 7, rows = d[0] * d[1] * d[2] * d[3] * d[4];
         if ((k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
             s[5] * 2 * 16 <= (1 << 20) && rows < 8 * 4 * k3_pool_size() && d[5] >= 4096) {
@@ -2873,7 +2879,9 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         else par(P(0) * P(1), P(0) * P(1) * P(4) * P(5) * P(6) * P(7), hmaxpool_range, &c);
         break;
     case K_UPSAMPLE_NEAREST: par(P(0), P(0) * P(3) * P(4), hups_range, &c); break;
-    case K_IM2COL: par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), him2col_range, &c); break;
+    case K_IM2COL:
+        if (op->prep.kpad == BIL_MARK) { const bil_d *b_ = op->prep.wpack; par(b_->H2, (int64_t)b_->H2 * b_->W2 * b_->C * 4, bil_range, &c); break; }
+        par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), him2col_range, &c); break;
     case K_CONV2D_GROUPED: par(P(1), P(1) * P(5) * P(6) * P(7) * P(8), hdw_range, &c); break;
     default: k3_ref_run(g, op);
     }
