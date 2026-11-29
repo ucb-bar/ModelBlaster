@@ -1318,8 +1318,6 @@ int main(void)
         printf("xpurt: warm start: one untimed frame of every network took %.3f ms\\n",
                (double)(run_t0 - warm_t0_) / (double)XPURT_CYCLES_PER_MS);
         for (int k = 0; k < {loop_bound}; k++) k_sem_give(&xpurt_warm_go);
-    }} else {{
-        printf("xpurt: cold start\\n");
     }}
 
     /* Wait for every worker to drain. */
@@ -1327,6 +1325,10 @@ int main(void)
         pthread_join(tids[k], NULL);
         pthread_attr_destroy(&attrs[k].a);
     }}
+    /* Printed only now: main shares a hart with a worker, and a console print
+     * inside the run window holds that hart for the whole HTIF syscall
+     * (~10 ms on FireSim), delaying every entry pinned there. */
+    if (!g_xpurt_warm) printf("xpurt: cold start\\n");
 
     /* Now safe to flush the spawn diagnostics — workers are done, so
      * nothing pinned to hart 0 is competing with main for UART time. */
