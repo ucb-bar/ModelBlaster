@@ -278,7 +278,7 @@ static inline int getenv_noresident(void) { return 0; }
 static int mbh_lin16p(const mbh_op *op, uint8_t *base);
 int mbh_lin16(const mbh_op *op, uint8_t *base)
 {
-    if (op->ip[21] & 1) {                                    /* row-chunk pipelined variant (htp-dav2): resident weights */
+    if (op->ip[22] & 1) {                                    /* row-chunk pipelined variant (htp-dav2): resident weights */
         const int e = mbh_lin16p(op, base);
         if (e != AEE_ENOMEMORY) return e;
     }
@@ -293,7 +293,7 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
         mbh_op l;
         memset(&l, 0, sizeof l);
         l.kind = MBH_COPY2D;
-        l.cs = (uint32_t)op->ip[20];
+        l.cs = (uint32_t)op->ip[23];
         const int e = mbh_glue(&l, base);
         if (e) return e;
     }
@@ -1007,8 +1007,8 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
     uint8_t *V = g_vtcm, *banks, *lsv = NULL, *Wr, *stg[2], *tiles[2], *Cb[2];
     uint16_t *ob[2], *ab[2] = {NULL, NULL}, *lb[2] = {NULL, NULL};
     float *lng = NULL, *lnb = NULL;
-    /* fused layer norm of the output (ip[22] bit 8; out1 = its output, in1 = gamma | beta f32 [N] each, fp[3] eps,
-     * ip[22] bits 0 / 1 = no gamma / no beta): only with a full-row epilogue (EPI_LSADD, all columns per unit) */
+    /* fused layer norm of the output (ip[22] bit 8; out2 = its output, in1 = gamma | beta f32 [N] each, fp[5] eps,
+     * ip[22] bits 9 / 10 = no gamma / no beta; htp-student's MBH_F_LN is the same idea on other fields, 16e): only with a full-row epilogue (EPI_LSADD, all columns per unit) */
     const int lnf = (op->ip[22] & 0x100) && act == EPI_LSADD && N == nt * 32;
     uint32_t off;
     for (;;) {
@@ -1034,7 +1034,7 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
         mbh_op l;
         memset(&l, 0, sizeof l);
         l.kind = MBH_COPY2D;
-        l.cs = (uint32_t)op->ip[20];
+        l.cs = (uint32_t)op->ip[23];
         const int e = mbh_glue(&l, base);
         if (e) return e;
     }
@@ -1057,8 +1057,8 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
     wl = mbh_dma_1d(Wr, base + op->w, wall);
     if (add) adma[0] = ADDEND(0);
     if (lnf) { mbh_dma_1d(lng, base + op->in1, (uint32_t)N * 4); wl = mbh_dma_1d(lnb, base + op->in1 + (uint32_t)N * 4, (uint32_t)N * 4); }
-    uint16_t *Yl = lnf ? (uint16_t *)(base + op->out1) : NULL;
-    const float *gm = lnf && !(op->ip[22] & 1) ? lng : NULL, *bt = lnf && !(op->ip[22] & 2) ? lnb : NULL;
+    uint16_t *Yl = lnf ? (uint16_t *)(base + op->out2) : NULL;
+    const float *gm = lnf && !(op->ip[22] & 0x200) ? lng : NULL, *bt = lnf && !(op->ip[22] & 0x400) ? lnb : NULL;
     const int nw = mbh_nworkers();
     pk16 pk[2];
     ep16 ec[2];
@@ -1090,7 +1090,7 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
             e->C = Cb[b]; e->out = ob[b]; e->add = add ? ab[b] : NULL; e->pc = nt; e->npair = ((CROWS(c - 1) + 31) & ~31) / 2;
             e->act = op->ip[18] && act && act != EPI_LSADD ? act + EPI_SF : act;
             e->ls = (const uint16_t *)lsv;
-            e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[3];
+            e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[5];
             atomic_store(&e->next, 0);
             l.e = e;
         }
@@ -1127,7 +1127,7 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
         e->C = Cb[b]; e->out = ob[b]; e->add = add ? ab[b] : NULL; e->pc = nt; e->npair = ((CROWS(c - 1) + 31) & ~31) / 2;
         e->act = op->ip[18] && act && act != EPI_LSADD ? act + EPI_SF : act;
         e->ls = (const uint16_t *)lsv;
-        e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[3];
+        e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[5];
         atomic_store(&e->next, 0);
         mbh_parallel(ep16_task, e, nw);
         mbh_dma_2d(Y + (size_t)(c - 1) * RC * N, ob[b], (uint32_t)N * 2, (uint32_t)CROWS(c - 1), (uint32_t)N * 2, pcb);
