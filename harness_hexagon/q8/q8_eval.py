@@ -159,15 +159,21 @@ def contrib(m, sc, z, idx):
         kp = np.stack(kps)
         e = np.linalg.norm(kp - z["ref_kp"][idx], axis=-1)
         return 100 * e.mean(), 100 * e.max(1).max()
-    layers = ["in"] + [f"{e}.stem" for e in Q.ENC] + [f"{e}.l{li}.{bi}.{t}" for e in Q.ENC for li, _, _ in Q.LAYERS
-                                                       for bi in (0, 1) for t in ("h", "y")] + ["dc1", "dc2", "fc1", "fc2", "fc3"]
+    groups = {"inputs": {"in"}, "stems": {f"{e}.stem" for e in Q.ENC}}
+    for li, _, _ in Q.LAYERS:
+        for e in Q.ENC:
+            groups[f"{e}.layer{li}"] = {f"{e}.l{li}.{bi}.{t}" for bi in (0, 1) for t in ("h", "y")}
+    groups["dec_conv"] = {"dc1", "dc2"}
+    groups["dec_fc"] = {"fc1", "fc2", "fc3"}
+    groups["depth_encoder"] = {"in", "d.stem"} | {n for k, v in list(groups.items()) if k.startswith("d.") for n in v}
+    groups["sem_encoder"] = {"s.stem"} | {n for k, v in list(groups.items()) if k.startswith("s.") for n in v}
+    allg = set().union(*groups.values())
     base = run(set())
-    print(json.dumps({"fakequant_all": True, "wp_mean_cm": base[0], "wp_max_cm": base[1]}))
-    print(json.dumps({"fp32_all": True, "wp_mean_cm": run(set(layers))[0]}))
-    for L in layers:
-        r = run({L})
-        print(json.dumps({"fp32_layer": L, "wp_mean_cm": r[0], "wp_max_cm": r[1], "delta_mean_cm": r[0] - base[0]}))
-
+    print(json.dumps({"fakequant_all": True, "wp_mean_cm": base[0], "wp_max_cm": base[1]}), flush=True)
+    print(json.dumps({"fp32_all": True, "wp_mean_cm": run(allg)[0]}), flush=True)
+    for g, L in groups.items():
+        r = run(L)
+        print(json.dumps({"fp32_group": g, "wp_mean_cm": r[0], "wp_max_cm": r[1], "delta_mean_cm": r[0] - base[0]}), flush=True)
 
 if __name__ == "__main__":
     main()
