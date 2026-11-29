@@ -967,7 +967,7 @@ static int cmd_probe(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2") || !strcmp(argv[1], "fprobe") || !strcmp(argv[1], "q8probe")))) {
+    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2") || !strcmp(argv[1], "fprobe") || !strcmp(argv[1], "q8probe") || !strcmp(argv[1], "q8bw")))) {
         fprintf(stderr, "usage: htp run|feed|ddpm|chunk PLAN WBLOB CBLOB ... | htp probe (see htp_main.c)\n");
         return 2;
     }
@@ -980,6 +980,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "hprobe")) return cmd_hprobe();
     if (!strcmp(argv[1], "fprobe")) return cmd_fprobe();
     if (!strcmp(argv[1], "q8probe")) return htp_q8_probe(argc, argv);
+    if (!strcmp(argv[1], "q8bw")) return htp_q8_bw(argc, argv);
     if (!strcmp(argv[1], "dprobe")) return cmd_dprobe();
     if (!strcmp(argv[1], "hprobe2")) return cmd_hprobe2();
     if (!strcmp(argv[1], "lintest")) return cmd_lintest(argc, argv);

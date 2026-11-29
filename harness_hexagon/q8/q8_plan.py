@@ -154,15 +154,14 @@ def build(qm, out, meta):
         W32 = np.zeros((64, 7, 32), np.int64)
         W32[:, :, :7 * Cs] = Wq.reshape(64, 7, 7 * Cs)
         tiles, nt, kt = pack_tiles(W32.reshape(64, -1))
-        S = P.tensor(f"{e}.stem", nbytes=182 * 322 * 64)
+        # stem 7x7 s2 p3 + fused maxpool 3x3 s2 p1 (ip[24] = 1) -> padded (pad 1) [90][160][64]
+        Pl = P.tensor(f"{e}.pool", nbytes=92 * 162 * 64)
         ip = [0] * NIP
         ip[:18] = [SUB_CONV, CV_U8, 360, 640, Cs, 3, 7, 7, 2, 3, 180, 320, 64, 64, 0, 1, kt * 32, kt]
         ip[22] = 1
+        ip[24] = 1
         w0 = P.packed(ip, tiles, banks(cv.sh, cv.ib, nt, False))
-        P.op(f"{e}.stem", K_Q8, [X], [S], ip, w=[w0])
-        # ---- maxpool 3x3 s2 p1 -> padded (pad 1) [90][160][64]
-        Pl = P.tensor(f"{e}.pool", nbytes=92 * 162 * 64)
-        P.op(f"{e}.pool", K_Q8, [S], [Pl], [SUB_POOL, 180, 320, 64, 1, 90, 160, 1])
+        P.op(f"{e}.stem", K_Q8, [X], [Pl], ip, w=[w0])
         x, IH, IW, Cx = Pl, 90, 160, 64
         for li, N, st in Q.LAYERS:
             for bi in (0, 1):

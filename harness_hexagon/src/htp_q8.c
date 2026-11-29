@@ -103,6 +103,7 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     t->w = doff;
     t->bank = t->cs = doff + (uint32_t)op->ip[31];
     t->fp[0] = (float)op->fp[0];
+    t->flags = (uint32_t)op->ip[24] & 1u;                          /* conv: fused 3x3 s2 maxpool (stem) */
     static const char *nm[] = {"?", "q8_in", "q8_conv", "q8_pool", "q8_dconv", "q8_fc"};
     oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : "?";
     switch (IP(0)) {
@@ -150,18 +151,31 @@ static void ref_in(htp_graph *G, const k3_op *op)
             }
 }
 
+static void ref_pool_buf(const uint8_t *X, uint8_t *Y, int IW, int C, int pin, int OH, int OW, int opad);
+static void ref_conv_to(htp_graph *G, const k3_op *op, uint8_t *Y, int opitch, int ocoff, int opad);
 static void ref_conv(htp_graph *G, const k3_op *op)
+{
+    if (op->ip[24] & 1) {                /* stem + maxpool: conv into a padded temporary, then pool */
+        const int OH = IP(10), OW = IP(11), N = IP(12);
+        uint8_t *tmp = calloc((size_t)(OH + 2) * (OW + 2) * N, 1);
+        ref_conv_to(G, op, tmp, N, 0, 1);
+        ref_pool_buf(tmp, G->g.t[op->out[0]].data, OW, N, 1, OH / 2, OW / 2, 1);
+        free(tmp);
+        return;
+    }
+    ref_conv_to(G, op, G->g.t[op->out[0]].data, IP(13), IP(14), IP(15));
+}
+static void ref_conv_to(htp_graph *G, const k3_op *op, uint8_t *Y, int opitch, int ocoff, int opad)
 {
     const uint8_t *X = G->g.t[op->in[0]].data;
     const int mode = IP(1), IH = IP(2), IW = IP(3), C = IP(4), pin = IP(5), KH = IP(6), KW = IP(7), S = IP(8), P = IP(9);
-    const int OH = IP(10), OW = IP(11), N = IP(12), opitch = IP(13), ocoff = IP(14), opad = IP(15), kt = IP(17);
+    const int OH = IP(10), OW = IP(11), N = IP(12), kt = IP(17);
     const int spitch = IP(18), spad = IP(19), R = IP(20), q = IP(21), st32 = IP(22);
     (void)IH;
     const int IWp = IW + 2 * pin, OWp = OW + 2 * opad;
     const int8_t *Wt = op->wp[0];
     const int32_t *Bk = (const int32_t *)((const uint8_t *)op->wp[0] + op->ip[31]);
     const int nb = mode == Q8CV_U8 ? 1 : 2;
-    uint8_t *Y = G->g.t[op->out[0]].data;
     const uint8_t *Sk = op->nin > 1 && op->in[1] >= 0 ? G->g.t[op->in[1]].data : NULL;
     int32_t *acc = malloc(sizeof(int32_t) * N);
     for (int oy = 0; oy < OH; oy++)
@@ -201,9 +215,10 @@ static void ref_conv(htp_graph *G, const k3_op *op)
 
 static void ref_pool(htp_graph *G, const k3_op *op)
 {
-    const uint8_t *X = G->g.t[op->in[0]].data;
-    uint8_t *Y = G->g.t[op->out[0]].data;
-    const int IW = IP(2), C = IP(3), pin = IP(4), OH = IP(5), OW = IP(6), opad = IP(7);
+    ref_pool_buf(G->g.t[op->in[0]].data, G->g.t[op->out[0]].data, IP(2), IP(3), IP(4), IP(5), IP(6), IP(7));
+}
+static void ref_pool_buf(const uint8_t *X, uint8_t *Y, int IW, int C, int pin, int OH, int OW, int opad)
+{
     const int IWp = IW + 2 * pin, OWp = OW + 2 * opad;
     for (int oy = 0; oy < OH; oy++)
         for (int ox = 0; ox < OW; ox++)
@@ -330,4 +345,21 @@ void htp_q8_stat_print(int iters)
     printf("Q8STAT per run (ms):");
     for (int i = 0; i < 6; i++) printf(" %s %.3f", nm[i], st[i] / 19200.0 / iters);
     printf(" %s %.1f\n", nm[6], (double)st[6] / iters);
+}
+
+/* q8bw: UDMA DDR -> VTCM read bandwidth with 1 and 2 issuing threads (probe 31) */
+int htp_q8_bw(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    for (int th = 1; th <= 2; th++)
+        for (int kb = 256; kb <= 4096; kb *= 4) {
+            int32_t a[3] = {th, 16, kb};
+            int64_t st[3] = {0};
+            uint8_t d[4];
+            int e = htp_probe(31, a, 12, d, 4, st, 3);
+            const double s0 = st[1] / 19.2e6, s1 = st[2] / 19.2e6, mb = 16.0 * 1048576 * th;
+            const double t = th == 1 ? s0 : (s0 > s1 ? s0 : s1);
+            printf("Q8BW rc=%d threads=%d chunk_KB=%d MB=%.0f GB/s=%.1f (t0 %.2f ms t1 %.2f ms)\n", e, th, kb, mb / 1048576, mb / t / 1e9, s0 * 1e3, s1 * 1e3);
+        }
+    return 0;
 }
