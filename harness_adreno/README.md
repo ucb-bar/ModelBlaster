@@ -32,7 +32,9 @@ OCL_ICD_VENDORS=/etc/OpenCL/vendors/adrenocl.icd \
 `tools/sync.sh` copies the sources to the VENTUNO Q and builds there (under `vq_lock.sh`); `tools/r.sh MODEL BUILD
 TAG KIND` runs one measurement (`lat`, `acc`, `prof`, `feed`). Environment: `AOCL_PROF=1`, `AOCL_REC=1`,
 `AOCL_CPU_KINDS=hex` (force kinds onto the CPU), `AOCL_CONV=i` (im2col-image conv), `AOCL_NOGEMM8`, `AOCL_NOCONVH`,
-`AOCL_NOBMM2`, `AOCL_SDPA_NAIVE`, `AOCL_CL_OPTS`, `AOCL_CACHE`, `AOCL_VERBOSE`.
+`AOCL_NOBMM2`, `AOCL_SDPA_NAIVE`, `AOCL_CL_OPTS`, `AOCL_CACHE`, `AOCL_VERBOSE`; pass 2: `AOCL_CONV=h` (convh instead of
+im2col8 + convg), `AOCL_I2C_MB` (im2col scratch, default 96), `AOCL_NOBMMI`, `AOCL_SPLITK=1`, `AOCL_NOCOAL=1` (drop
+`-qcom-enable-aggressive-coalescing`), `AOCL_SHAPES=1` (PROFSHAPE lines with `--prof`).
 
 ## Kernels
 
@@ -40,9 +42,9 @@ TAG KIND` runs one measurement (`lat`, `acc`, `prof`, `feed`). Environment: `AOC
 |---|---|---|
 | linear, matmul (constant B) | `gemm8` | W packed into an RGBA-float image holding 8 halves per texel (texel (n/8, k)); A read 8 k at a time; 4 x 8 outputs per work-item, fp32 accumulators, work-group 8 x 16. K > 16384 folds the image. |
 | linear with M <= 4 | `gemv` | split-K over a work-group, bandwidth-bound |
-| conv2d (N = 1, IC >= 3) | `nchw2nhwc` + `convh` | implicit GEMM over a zero-bordered NHWC copy (no bounds checks), weights in the gemm8 image layout; `AOCL_CONV=i`: im2col written as an image + gemm8 with roles swapped (output NCHW directly) |
+| conv2d (N = 1, IC >= 3) | `nchw2nhwc` + `im2col8` + `convg` | pass 2: im2col of the zero-bordered NHWC copy into a shared scratch, then gemm8's 512-B loop with an NCHW epilogue (convh, the implicit GEMM, needs 544-592 B of registers = 2 instead of 3 resident waves: 70-83 vs 134 GFLOP/s; `AOCL_CONV=h`), weights in the gemm8 image layout; `AOCL_CONV=i`: im2col written as an image + gemm8 with roles swapped (output NCHW directly) |
 | bmm_strided (k-contiguous A) | `bmm2` | NT (q k^T: 4 x 4 dot products) / NN (p v: 4 x 8) |
-| sdpa | `bmm2` + scaled `softmax` + `bmm2` | fp32 scores / probabilities in a scratch buffer (the naive one-kernel version: `AOCL_SDPA_NAIVE=1`) |
+| sdpa | `bmm2` / `bmmi` (bpack + bg8, products >= 20 MFLOP) + scaled `softmax` + same | fp32 scores / probabilities in a scratch buffer (the naive one-kernel version: `AOCL_SDPA_NAIVE=1`) |
 | quantize_rows_s8 | `quant` | bit-exact: FP_CONTRACT off, correctly rounded division by residual checks (the driver rejects `-cl-fp32-correctly-rounded-divide-sqrt`) |
 | linear_dq_s8 / linear3_dq_s8 / linear_dq_add_s8 | `lins8` | `qcom_dot8_acc` (s8 x u8): weights stored as w + 128, corrected by 128 x rowsum(a); dequantisation emulates the reference's double product with error-free fp32 products; weights in an RGBA-uint32 image, 16 k per step, exact int32 sums to a scratch and a separate `dqepi` kernel (an inline epilogue was 2-8x slower) |
 | softmax, layer_norm, rms_norm | row kernels | one work-group per row, local-memory reductions |
