@@ -23,6 +23,9 @@ if(NOT TARGET modelblaster_pool)
     )
     target_include_directories(modelblaster_pool PUBLIC
         ${CMAKE_CURRENT_LIST_DIR}
+        # runtime/: mb_placement.h (stubbed on Zephyr) is included by the pool
+        # and the generated walker; the Zephyr builds had no path to it.
+        ${CMAKE_CURRENT_LIST_DIR}/..
     )
     # zephyr_interface gives us Zephyr's compile flags (incl. -march/-mabi
     # matching the rest of the app) plus the kernel headers needed by
