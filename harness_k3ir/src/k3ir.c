@@ -730,7 +730,7 @@ static void setup_flags(int argc, char **argv)
       if (bf) sscanf(bf, "%lf,%lf,%lf", &k3_blis_f[0], &k3_blis_f[1], &k3_blis_f[2]);
       extern int k3_blis_grid[1]; k3_blis_grid[0] = atoi(argval(argc, argv, "--blis-pj", "0"));
       extern int k3_blis_pf; k3_blis_pf = atoi(argval(argc, argv, "--blis-pf", "1")); }
-    k3_layout_mode = atoi(argval(argc, argv, "--layout", "0"));   /* opt-in: in-model gain within noise (k3_kernopt3) */
+    k3_layout_mode = atoi(argval(argc, argv, "--layout", "-1"));  /* -1 auto (k3_kernopt9): 2 on the X100 (im2col-fused quantizes only), off on the A100; 1 every eligible (k3_kernopt3: in-model gain within noise) */
     { extern int k3_vpack, k3_gload; k3_vpack = atoi(argval(argc, argv, "--vpack", "-1"));
       k3_gload = atoi(argval(argc, argv, "--gload", "-1")); }
     { extern int k3_fstore16; k3_fstore16 = atoi(argval(argc, argv, "--fstore16", "-1")); }

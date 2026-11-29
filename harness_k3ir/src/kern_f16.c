@@ -1286,6 +1286,30 @@ static void i2cq_range1(void *vc, int64_t R0, int64_t R1, int wid)
  * rows instead of one per row: byte-identical. Board (DA-V2 head 1x1 conv, 32-element rows): ~366 cycles per row, mostly
  * the per-row frm pair, vector -> scalar move and two scalar divisions. */
 int k3_i2cq_batch = -1;   /* --i2cq-batch 0/1 (-1 auto: X100) */
+/* --layout 2 (k3_kernopt9, X100: TM 4, TK 8, MBT 2): k3_q8_rmm over nr rows of K (a multiple of 8) floats, each row's
+ * int8 bytes stored as the 8-byte slab pieces of its place in a packed m-block (slab s, row j at 64 s + 8 j: one strided
+ * store per conversion chunk), inside one RMM window; the same conversion, max and saturating narrow as k3_q8_rmm */
+static inline void q8_rmm_pk(int8_t *pk, const float *v, int64_t K, int nr)
+{
+    unsigned long t;
+    __asm__ volatile("frrm %0\n\tfsrmi 4" : "=r"(t) : : "memory");
+    for (int j = 0; j < nr; j++) {
+        const float *vj = v + (size_t)j * K;
+        int8_t *o = pk + 8 * j;
+        int64_t n = K;
+        unsigned long vl, sh, v8;
+        __asm__ volatile("1:\n\tvsetvli %[vl],%[n],e32,m8,ta,ma\n\tvle32.v v8,(%[v])\n\t"
+                         "vsetvli zero,%[vl],e16,m4,ta,ma\n\tvfncvt.x.f.w v24,v8\n\tvmax.vx v24,v24,%[m]\n\t"
+                         "vsetvli zero,%[vl],e8,m2,ta,ma\n\tvnclip.wi v0,v24,0\n\t"
+                         "srli %[v8],%[vl],3\n\tvsetvli zero,%[v8],e64,m2,ta,ma\n\tvsse64.v v0,(%[o]),%[st]\n\t"
+                         "sub %[n],%[n],%[vl]\n\tslli %[sh],%[vl],2\n\tadd %[v],%[v],%[sh]\n\tslli %[sh],%[v8],6\n\tadd %[o],%[o],%[sh]\n\t"
+                         "bnez %[n],1b"
+                         : [vl] "=&r"(vl), [sh] "=&r"(sh), [v8] "=&r"(v8), [n] "+r"(n), [v] "+r"(vj), [o] "+r"(o)
+                         : [m] "r"(-127L), [st] "r"(64L)
+                         : "memory", "v0", "v1", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v24", "v25", "v26", "v27");
+    }
+    __asm__ volatile("fsrm %0" : : "r"(t) : "memory");
+}
 static void i2cq_rangeB(void *vc, int64_t R0, int64_t R1, int wid)
 {
     (void)wid;
@@ -1299,7 +1323,7 @@ static void i2cq_rangeB(void *vc, int64_t R0, int64_t R1, int wid)
     int8_t *out = k3_ptr(g, q->out[0]);
     float *rs = k3_ptr(g, q->out[1]);
     h16 *y = k3_check_on ? OUT(0) : NULL;
-    const int RBm = KK <= 64 ? 32 : KK <= 512 ? 8 : 4;
+    const int RBm = KK <= 64 ? 32 : KK <= 512 || (q->lay && KK <= 1024) ? 8 : 4;
     h16 *row = scratch(4, sizeof(h16) * (size_t)KK + 64);
     float *prod = scratch(5, sizeof(float) * (size_t)KK * RBm);
     float amx[32];
@@ -1341,6 +1365,30 @@ static void i2cq_rangeB(void *vc, int64_t R0, int64_t R1, int wid)
             j += (int)vl;
         }
         for (int j = 0; j < nb; j++) k3_scale_f32(prod + (size_t)j * KK, prod + (size_t)j * KK, KK, amx[j]);
+        if (q->lay) {                                      /* --layout 2: the batch's rows (whole m-tiles: tile-aligned
+                                                              ranges, RBm a multiple of the tile) straight into the
+                                                              GEMM's packed A tiles */
+            const int mbr = 2 * q->lay_tm;                 /* rows per m-block (MBT 2) */
+            if (q->lay_tm == 4 && q->lay_tk == 8 && !(KK & 7)) {   /* X100: bytes straight into the packed m-block (L1), one copy out */
+                const size_t mbb = (size_t)KK * 8;
+                int8_t *pk = scratch(6, mbb + 64);
+                for (int t = 0; t < nb; t += 8) {
+                    const int nr = nb - t < 8 ? nb - t : 8;
+                    if (nr < 8) memset(pk, 0, mbb);
+                    q8_rmm_pk(pk, prod + (size_t)t * KK, KK, nr);
+                    int8_t *d = out + (size_t)((rb + t) / 8) * mbb;
+                    for (size_t o = 0; o < mbb;) {
+                        const size_t vl = __riscv_vsetvl_e8m8(mbb - o);
+                        __riscv_vse8_v_i8m8(d + o, __riscv_vle8_v_i8m8(pk + o, vl), vl);
+                        o += vl;
+                    }
+                }
+            } else {
+            int8_t *qb = scratch(6, (size_t)RBm * KK + 64);
+            k3_q8_i16(qb, prod, (int64_t)nb * KK);
+            for (int t = 0; t < nb; t += mbr) k3_lay_put_block(q, out, KK, qb + (size_t)t * KK, (rb + t) / mbr, nb - t < mbr ? nb - t : mbr);
+            }
+        } else
         k3_q8_i16(out + rb * KK, prod, (int64_t)nb * KK);
     }
 }
@@ -1964,9 +2012,12 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
             }
         }
     }
-    if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_range1, &c);
-    else if ((k3_i2cq_batch > 0 || (k3_i2cq_batch < 0 && __riscv_vlenb() == 32)) && (k3_frm_bits() & 1) && !(k3_frm_bits() & 4) &&
-             !k3_i2cq_grp)
+    const int i2b = (k3_i2cq_batch > 0 || (k3_i2cq_batch < 0 && __riscv_vlenb() == 32)) && (k3_frm_bits() & 1) && !(k3_frm_bits() & 4) &&
+                    !k3_i2cq_grp;
+    if (c.q->lay && i2b && (P(0) * P(5) * P(6) <= 64 ? 32 : P(0) * P(5) * P(6) <= 1024 ? 8 : 4) % (2 * c.q->lay_tm) == 0)
+        k3_lay_par_rows(P(3) * P(4), 2 * c.q->lay_tm, P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_rangeB, &c);
+    else if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_range1, &c);
+    else if (i2b)
         par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_rangeB, &c);
     else par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, k3_i2cq_grp && P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
 }

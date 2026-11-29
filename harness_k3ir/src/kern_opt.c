@@ -2922,11 +2922,20 @@ int k3_layout_plan(k3_graph *g)
     return 0;
 #else
     extern int k3_i2cq_grp;
-    if (!k3_layout_mode || k3_i2cq_grp) return 0;
+    /* --layout 2 (k3_kernopt9; -1 auto = 2 on the X100): only the quantizes fused into an im2col (their batched row
+     * producer writes the packed tiles itself, i2cq_rangeB); 1: every eligible quantize */
+    const int lmode = k3_layout_mode < 0 ? (k3_backend == BK_X100 ? 2 : 0) : k3_layout_mode;
+    if (!lmode || k3_i2cq_grp) return 0;
     int n = 0;
     for (int i = 0; i < g->n_ops; i++) {
         k3_op *q = &g->ops[i];
         if (q->kind != K_QUANTIZE_ROWS_S8 || q->lay) continue;
+        if (lmode == 2) {
+            int fused = 0;
+            for (int j = 0; j < g->n_ops && !fused; j++)
+                fused = g->ops[j].kind == K_IM2COL && g->ops[j].impl == 4 && g->ops[j].prep.npad == i;
+            if (!fused) continue;
+        }
         if (q->impl != 1 && q->impl != 2 && q->impl != 5) continue;
         if (q->impl == 2 && !(i > 0 && g->ops[i - 1].impl == 4 && g->ops[i - 1].prep.npad == i)) continue;
         const int t = q->out[0];
@@ -3021,6 +3030,33 @@ void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M)
     else pack_rows_x100(lay_stage, (size_t)K, nrows, d0, dstr);
 #endif
 }
+/* k3_kernopt9: one whole m-block (MBT m-tiles, row-major rows, nrows valid) packed in an L1 buffer and written to its
+ * place in one contiguous copy (the per-tile strided stores write 8 bytes into each of ks lines of the packed tensor
+ * per row: piecewise write-allocation of every line) */
+void k3_lay_put_block(const k3_op *q, int8_t *out, int64_t K, const int8_t *rows, int64_t mb, int nrows)
+{
+#ifdef K3_NO_IME
+    (void)q; (void)out; (void)K; (void)rows; (void)mb; (void)nrows;
+#else
+    init_tiles();
+    (void)q;
+    const size_t ks = (size_t)((K + TK - 1) / TK), tt = (size_t)TM * TK, dstr = MBT * tt, nb = ks * dstr;
+    static __thread int8_t *pk;
+    static __thread size_t npk;
+    if (npk < nb) { free(pk); npk = (nb + 4095) & ~(size_t)4095; pk = aligned_alloc(64, npk); }
+    for (int i = 0; i < MBT; i++) {
+        const int nr = nrows - i * TM < 0 ? 0 : (nrows - i * TM > TM ? TM : nrows - i * TM);
+        if (TM == 8) k3_pack_vpack_rows(rows + (size_t)i * TM * K, (size_t)K, nr, pk + (size_t)i * tt, dstr);
+        else pack_rows_x100(rows + (size_t)i * TM * K, (size_t)K, nr, pk + (size_t)i * tt, dstr);
+    }
+    int8_t *d = out + (size_t)mb * nb;
+    for (size_t o = 0; o < nb;) {
+        const size_t vl = __riscv_vsetvl_e8m8(nb - o);
+        __riscv_vse8_v_i8m8(d + o, __riscv_vle8_v_i8m8(pk + o, vl), vl);
+        o += vl;
+    }
+#endif
+}
 /* tile-aligned split of a packed producer's rows */
 typedef struct { k3_range_fn fn; void *ctx; int64_t M; int tm; } lay_tramp;
 static void lay_tramp_fn(void *vc, int64_t t0, int64_t t1, int wid)
@@ -3028,6 +3064,11 @@ static void lay_tramp_fn(void *vc, int64_t t0, int64_t t1, int wid)
     lay_tramp *c = vc;
     const int64_t r1 = t1 * c->tm < c->M ? t1 * c->tm : c->M;
     c->fn(c->ctx, t0 * c->tm, r1, wid);
+}
+void k3_lay_par_rows(int64_t M, int rows, int64_t work, k3_range_fn fn, void *ctx)   /* k3_kernopt9: units of `rows` rows */
+{
+    lay_tramp c = {fn, ctx, M, rows};
+    par((M + rows - 1) / rows, work, lay_tramp_fn, &c);
 }
 void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx)
 {
