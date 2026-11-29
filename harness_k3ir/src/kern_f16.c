@@ -399,6 +399,173 @@ static void hsmm_range(void *vc, int64_t u0, int64_t u1, int wid)
     }
 }
 
+
+/* ---- --bil (k3_kernopt9): DA-V2's DPT upsampling chain, run as one NHWC separable bilinear. The graph does
+ *   S1 strided_copy X [H W][C] -> [C][H W], S2 [C][H][W] -> [C][W][H], M1 matmul [C W][H] x B1 [H][H'] (hsmm),
+ *   S3 [C][W][H'] -> [C][H'][W], M2 matmul [C H'][W] x B2 [W][W'] (hsmm), S4 [C][H' W'] -> [H' W'][C].
+ * Per element M1 / M2 are hsmm's acc = +0, acc += a_k0 b_k0, acc += a_k1 b_k1 (vfwmacc, exact binary16 products, one
+ * fp32 rounding each), one RNE narrowing to binary16; the transposes only move elements. The fused op computes, per
+ * output row h': T[w][c] = M1's value for (c, w, h') (taps h0 h1 of column h'), stored as binary16 in an L1 row, then
+ * Y[h'][w'][c] = M2's value for (c, h', w') from T (taps w0 w1 of column w'): the same two vfwmaccs from +0 and the same
+ * narrowing per element, channel-contiguous vectors, no transposes: byte-identical (hsmm's caveat: a skipped tap on an
+ * inf / NaN activation). Planned after preparation (S1 .. M2 get impl 2, S4 runs the fused kernel), not under --check
+ * (its per-op reference reruns read the skipped intermediates). */
+int k3_bil = -1;          /* --bil 0/1 (-1 auto: on) */
+extern int k3_check_on;
+#define BIL_MARK (-7178)
+typedef struct { int H, W, C, H2, W2, xt; const hsmm_w *wh, *ww; } bil_d;
+static void bil_rows(const bil_d *b, const h16 *X, h16 *Y, int r0, int r1)
+{
+    const int W = b->W, C = b->C, W2 = b->W2, WC = W * C;
+    h16 *T = scratch(7, sizeof(h16) * (size_t)WC + 64);
+    for (int h2 = r0; h2 < r1; h2++) {
+        const int h0 = b->wh->o0[h2] / 2, h1 = b->wh->o1[h2] / 2;
+        const h16 a0 = b->wh->w0[h2], a1 = b->wh->w1[h2];
+        const h16 *x0 = X + (size_t)h0 * WC, *x1 = X + (size_t)h1 * WC;
+        for (int e = 0; e < WC;) {
+            const size_t vl = __riscv_vsetvl_e16m4(WC - e);
+            vfloat32m8_t acc = __riscv_vfwmacc_vf_f32m8(__riscv_vfmv_v_f_f32m8(0.0f, vl), a0, __riscv_vle16_v_f16m4(x0 + e, vl), vl);
+            acc = __riscv_vfwmacc_vf_f32m8(acc, a1, __riscv_vle16_v_f16m4(x1 + e, vl), vl);
+            __riscv_vse16_v_f16m4(T + e, __riscv_vfncvt_f_f_w_f16m4(acc, vl), vl);
+            e += (int)vl;
+        }
+        h16 *y = Y + (size_t)h2 * W2 * C;
+        for (int w2 = 0; w2 < W2; w2++) {
+            const h16 *t0 = T + (size_t)(b->ww->o0[w2] / 2) * C, *t1 = T + (size_t)(b->ww->o1[w2] / 2) * C;
+            const h16 c0 = b->ww->w0[w2], c1 = b->ww->w1[w2];
+            for (int e = 0; e < C;) {
+                const size_t vl = __riscv_vsetvl_e16m4(C - e);
+                vfloat32m8_t acc = __riscv_vfwmacc_vf_f32m8(__riscv_vfmv_v_f_f32m8(0.0f, vl), c0, __riscv_vle16_v_f16m4(t0 + e, vl), vl);
+                acc = __riscv_vfwmacc_vf_f32m8(acc, c1, __riscv_vle16_v_f16m4(t1 + e, vl), vl);
+                __riscv_vse16_v_f16m4(y + (size_t)w2 * C + e, __riscv_vfncvt_f_f_w_f16m4(acc, vl), vl);
+                e += (int)vl;
+            }
+        }
+    }
+}
+static void bil_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const bil_d *b = op->prep.wpack;
+    bil_rows(b, k3_ptr(g, b->xt), OUT(0), (int)u0, (int)u1);
+}
+static int sc_is(const k3_op *o, int64_t d3, int64_t d4, int64_t d5, int64_t s3, int64_t s4, int64_t s5)
+{
+    const int64_t *p = o->ip;
+    return o->kind == K_STRIDED_COPY && o->impl == 5 && p[0] == 0 && p[1] == 1 && p[2] == 1 && p[3] == 1 && p[4] == d3 &&
+           p[5] == d4 && p[6] == d5 && p[7] == 0 && p[8] == 0 && p[9] == 0 && p[10] == s3 && p[11] == s4 && p[12] == s5 &&
+           p[13] == 0 && p[14] == 0 && p[15] == 0;
+}
+static int alias_base(k3_graph *g, int t)        /* a whole-tensor view (offset 0, same size) -> its base */
+{
+    while (g->t[t].kind == TK_ALIAS && g->t[t].b == 0 && g->t[g->t[t].a].nelem == g->t[t].nelem) t = (int)g->t[t].a;
+    return t;
+}
+static int producer(k3_graph *g, int t, int before)
+{
+    t = alias_base(g, t);
+    for (int i = before - 1; i >= 0; i--)
+        for (int j = 0; j < g->ops[i].nout; j++) if (g->ops[i].out[j] == t) return i;
+    return -1;
+}
+static int sole_reader(k3_graph *g, int t, int r)    /* t (or a view of it) read by op r only, not a graph output */
+{
+    for (int x = 0; x < g->n_tensors; x++) {
+        if (alias_base(g, x) != t) continue;
+        if (x != t && (g->t[x].kind != TK_ALIAS || g->t[x].b != 0)) return 0;
+        for (int j = 0; j < g->n_out; j++) if (g->outputs[j] == x) return 0;
+        for (int i = 0; i < g->n_ops; i++) {
+            if (i == r) continue;
+            for (int j = 0; j < g->ops[i].nin; j++) if (g->ops[i].in[j] == x) return 0;
+        }
+    }
+    for (int x = 0; x < g->n_tensors; x++)            /* partial views of t: not handled */
+        if (g->t[x].kind == TK_ALIAS && g->t[x].a == t && alias_base(g, x) != t) return 0;
+    return 1;
+}
+int k3_bil_plan(k3_graph *g)
+{
+    if (!k3_bil || k3_check_on) return 0;
+    int n = 0;
+    for (int i4 = 0; i4 < g->n_ops; i4++) {
+        k3_op *s4 = &g->ops[i4];
+        if (s4->kind != K_STRIDED_COPY || s4->impl != 5) continue;
+        const int64_t Pn = s4->ip[5], C = s4->ip[6];
+        if (!sc_is(s4, 1, Pn, C, 0, 1, Pn)) continue;
+        const int im2 = producer(g, s4->in[0], i4);
+        if (im2 < 0) continue;
+        k3_op *m2 = &g->ops[im2];
+        if (m2->kind != K_MATMUL || m2->impl != 5 || !m2->prep.wpack || m2->ip[0] % C) continue;
+        const int64_t H2 = m2->ip[0] / C, W = m2->ip[1], W2 = m2->ip[2];
+        if (H2 * W2 != Pn) continue;
+        const int is3 = producer(g, m2->in[0], im2);
+        if (is3 < 0 || !sc_is(&g->ops[is3], C, H2, W, W * H2, 1, H2)) continue;
+        const int im1 = producer(g, g->ops[is3].in[0], is3);
+        if (im1 < 0) continue;
+        k3_op *m1 = &g->ops[im1];
+        if (m1->kind != K_MATMUL || m1->impl != 5 || !m1->prep.wpack || m1->ip[0] != C * W || m1->ip[2] != H2) continue;
+        const int64_t H = m1->ip[1];
+        const int is2 = producer(g, m1->in[0], im1);
+        if (is2 < 0 || !sc_is(&g->ops[is2], C, W, H, H * W, 1, W)) continue;
+        const int is1 = producer(g, g->ops[is2].in[0], is2);
+        if (is1 < 0 || !sc_is(&g->ops[is1], 1, C, H * W, 0, 1, C)) continue;
+        const int ts[5] = {alias_base(g, g->ops[is1].out[0]), alias_base(g, g->ops[is2].out[0]), alias_base(g, m1->out[0]),
+                           alias_base(g, g->ops[is3].out[0]), alias_base(g, m2->out[0])};
+        const int rd[5] = {is2, im1, is3, im2, i4};
+        int ok = 1;
+        for (int k = 0; k < 5 && ok; k++) ok = sole_reader(g, ts[k], rd[k]);
+        if (!ok) continue;
+        const hsmm_w *wh = m1->prep.wpack, *ww = m2->prep.wpack;
+        if (wh->K != H || wh->N != H2 || ww->K != W || ww->N != W2) continue;
+        bil_d *b = calloc(1, sizeof(bil_d));
+        b->H = (int)H; b->W = (int)W; b->C = (int)C; b->H2 = (int)H2; b->W2 = (int)W2; b->xt = g->ops[is1].in[0]; b->wh = wh; b->ww = ww;
+        if (getenv("K3_BIL_DBG")) fprintf(stderr, "BIL ops %d %d %d %d %d %d: H %d W %d C %d -> %d x %d\n", is1, is2, im1, is3, im2, i4, b->H, b->W, b->C, b->H2, b->W2);
+        g->ops[is1].impl = 2; g->ops[is2].impl = 2; m1->impl = 2; g->ops[is3].impl = 2; m2->impl = 2;
+        s4->prep.wpack = b; s4->prep.kpad = BIL_MARK;
+        n++;
+    }
+    return n;
+}
+/* bench --kind bil (k3_kernopt9; pure vector, runs on Spike): bil_rows against a scalar model of the unfused chain
+ * (transposes by index, the two fp32 fmas from +0 per element with the same taps, binary16 rounding of M1 / M2) on a
+ * random 2-tap align-corners-like geometry: mismatching output elements */
+long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed)
+{
+    hsmm_w wh = {0}, ww = {0};
+    wh.K = H; wh.N = H2; ww.K = W; ww.N = W2;
+    wh.o0 = calloc(H2, 2); wh.o1 = calloc(H2, 2); wh.w0 = calloc(H2, 2); wh.w1 = calloc(H2, 2);
+    ww.o0 = calloc(W2, 2); ww.o1 = calloc(W2, 2); ww.w0 = calloc(W2, 2); ww.w1 = calloc(W2, 2);
+    for (int n = 0; n < H2; n++) { const float f = (float)n * (H - 1) / (H2 - 1); const int k0 = (int)f, k1 = k0 + 1 < H ? k0 + 1 : k0;
+        wh.o0[n] = (uint16_t)(2 * k0); wh.o1[n] = (uint16_t)(2 * k1); wh.w0[n] = (h16)(1.0f - (f - k0)); wh.w1[n] = (h16)(k1 == k0 ? 0.0f : f - k0); }
+    for (int n = 0; n < W2; n++) { const float f = (float)n * (W - 1) / (W2 - 1); const int k0 = (int)f, k1 = k0 + 1 < W ? k0 + 1 : k0;
+        ww.o0[n] = (uint16_t)(2 * k0); ww.o1[n] = (uint16_t)(2 * k1); ww.w0[n] = (h16)(1.0f - (f - k0)); ww.w1[n] = (h16)(k1 == k0 ? 0.0f : f - k0); }
+    bil_d b = {H, W, C, H2, W2, 0, &wh, &ww};
+    h16 *X = calloc((size_t)H * W * C, 2), *Y = calloc((size_t)H2 * W2 * C, 2), *T = calloc((size_t)C * W * H2, 2);
+    for (size_t i = 0; i < (size_t)H * W * C; i++) { seed = seed * 1103515245u + 12345u; X[i] = (h16)(((int)(seed >> 9 & 0xffff) - 32768) / 1024.0f); }
+    bil_rows(&b, X, Y, 0, H2);
+    long bad = 0;
+    for (int c = 0; c < C; c++)                       /* M1 on [C][W][H] (= X transposed): T[c][w][h2] */
+        for (int w = 0; w < W; w++)
+            for (int h2 = 0; h2 < H2; h2++) {
+                float acc = fmaf((float)X[((size_t)(wh.o0[h2] / 2) * W + w) * C + c], (float)wh.w0[h2], 0.0f);
+                acc = fmaf((float)X[((size_t)(wh.o1[h2] / 2) * W + w) * C + c], (float)wh.w1[h2], acc);
+                T[((size_t)c * W + w) * H2 + h2] = (h16)acc;
+            }
+    for (int c = 0; c < C; c++)                       /* M2 on [C][H2][W]: out[c][h2][w2], compared in NHWC */
+        for (int h2 = 0; h2 < H2; h2++)
+            for (int w2 = 0; w2 < W2; w2++) {
+                float acc = fmaf((float)T[((size_t)c * W + ww.o0[w2] / 2) * H2 + h2], (float)ww.w0[w2], 0.0f);
+                acc = fmaf((float)T[((size_t)c * W + ww.o1[w2] / 2) * H2 + h2], (float)ww.w1[w2], acc);
+                const h16 r = (h16)acc, y = Y[((size_t)h2 * W2 + w2) * C + c];
+                bad += memcmp(&r, &y, 2) != 0;
+            }
+    free(X); free(Y); free(T);
+    return bad;
+}
+
 /* ---- bmm_strided: unit k-stride A, unit n-stride C, B with unit n- or k-stride (the latter transposed) */
 typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; h16 *bt; } hbmm_ctx;
 
@@ -2685,6 +2852,7 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         break;
     }
     case K_STRIDED_COPY: {
+        if (op->prep.kpad == BIL_MARK) { par(((const bil_d *)op->prep.wpack)->H2, P(5) * P(6) * 4, bil_range, &c); break; }
         const int64_t *d = op->ip + 1, *s = op->ip + 7, rows = d[0] * d[1] * d[2] * d[3] * d[4];
         if ((k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
             s[5] * 2 * 16 <= (1 << 20) && rows < 8 * 4 * k3_pool_size() && d[5] >= 4096) {

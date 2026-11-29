@@ -394,6 +394,7 @@ static void prepare_tag(k3_graph *g, const char *tag)
     }
     if (k3_backend != BK_REF && k3_rowq_mode) printf("ROWQ %s fused=%d\n", tag, k3_rowq_fuse(g));
     if (k3_backend != BK_REF && k3_layout_mode) printf("LAYOUT %s packed_tensors=%d\n", tag, k3_layout_plan(g));
+    { extern int k3_bil, k3_bil_plan(k3_graph *); if (k3_backend != BK_REF && k3_bil) { const int nb = k3_bil_plan(g); if (nb) printf("BIL %s chains=%d\n", tag, nb); } }
     { extern int k3_dconv, k3_dconv_plan(k3_graph *); if (k3_backend != BK_REF && k3_dconv && !g_check) printf("DCONV %s convs=%d\n", tag, k3_dconv_plan(g)); }
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
 }
@@ -759,6 +760,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_attn_smf; k3_attn_smf = atoi(argval(argc, argv, "--attn-smf", "-1")); }
     { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
     { extern int k3_attn_xpd; k3_attn_xpd = atoi(argval(argc, argv, "--attn-xpd", "-1")); }
+    { extern int k3_bil; k3_bil = atoi(argval(argc, argv, "--bil", "-1")); }
     { extern int k3_attn_x26, k3_attn_xq; k3_attn_x26 = atoi(argval(argc, argv, "--attn-x26", "-1")); { extern int k3_attn_np, k3_attn_xpb; k3_attn_np = atoi(argval(argc, argv, "--attn-np", "0")); k3_attn_xpb = atoi(argval(argc, argv, "--attn-xpb", "-1")); { extern int k3_attn_xpa; k3_attn_xpa = atoi(argval(argc, argv, "--attn-xpa", "-1")); } } k3_attn_xq = atoi(argval(argc, argv, "--attn-xq", "-1")); }
     { extern int k3_hsmm; k3_hsmm = atoi(argval(argc, argv, "--hsmm", "-1")); }
     { extern int k3_i2cq_batch; k3_i2cq_batch = atoi(argval(argc, argv, "--i2cq-batch", "-1")); }
@@ -1163,6 +1165,13 @@ static int cmd_bench(int argc, char **argv)
     const int M = atoi(argv[2]), K = atoi(argv[3]), N = atoi(argv[4]);
     const int iters = atoi(argval(argc, argv, "--iters", "20"));
     const char *kind = argval(argc, argv, "--kind", "linear_dq_s8");
+    if (!strcmp(kind, "bil")) {          /* k3_kernopt9 --bil check (pure vector): DA-V2's two upsampling geometries + odd sizes */
+        extern long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed);
+        long bad = k3_bil_test(160, 216, 32, 280, 378, 11) + k3_bil_test(80, 108, 64, 160, 216, 12) + k3_bil_test(7, 9, 24, 13, 17, 13) +
+                   k3_bil_test(5, 6, 72, 9, 11, 14);
+        printf("RESULT bench bil cases=4 check_mismatches=%ld\n", bad);
+        return 0;
+    }
     if (!strcmp(kind, "xpb")) {          /* k3_kernopt9 --attn-xpb check (pure vector): nk 1..16, 3 seeds */
         extern long k3_attn_xpb_test(int nk, unsigned seed);
         long bad = 0;

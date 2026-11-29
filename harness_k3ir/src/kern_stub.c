@@ -67,3 +67,6 @@ int k3_i2gemm_r;
 int k3_i2cq_batch;
 long k3_attn_xq_test(int nrow, unsigned seed) { (void)nrow; (void)seed; return -1; }
 long k3_attn_xpb_test(int nk, unsigned seed) { (void)nk; (void)seed; return -1; }
+int k3_bil;
+int k3_bil_plan(k3_graph *g) { (void)g; return 0; }
+long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed) { (void)H; (void)W; (void)C; (void)H2; (void)W2; (void)seed; return -1; }
