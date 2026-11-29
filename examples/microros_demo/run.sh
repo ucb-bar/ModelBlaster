@@ -8,7 +8,9 @@
 # scheduler.
 #
 # Env:
-#   MODELS         comma list of 2-3 networks (default: dronet,yolov8_nano)
+#   MODELS         comma list of 2..UROS_MAX_NETS (default 8) networks
+#                  (default: dronet,yolov8_nano). >3 engages the generated
+#                  per-network table + per-hart executor in harness_microros.
 #   BACKENDS       comma list of HW backends to BUILD (default: gemmini_q31,rvv)
 #   PIN_BACKENDS   comma list — which backend each network's executor
 #                  uses for kernels (parallel to MODELS, default
@@ -66,7 +68,7 @@ case "${RUNNER}" in
         ;;
 esac
 
-EXAMPLE_DIR="${REPO_ROOT}/examples/microros_demo"
+EXAMPLE_DIR="${MICROROS_EXAMPLE_DIR:-${REPO_ROOT}/examples/microros_demo}"
 GEN_DIR="${EXAMPLE_DIR}/${QUANT}/generated"
 BUILD_TAG="$(echo "${BACKENDS}" | tr ',' '_')"
 if [[ "${RUNNER}" == "firesim" ]]; then
@@ -81,8 +83,14 @@ IFS=',' read -ra PIN_BS_LIST  <<< "${PIN_BACKENDS}"
 IFS=',' read -ra PIN_HART_LIST <<< "${PIN_HARTS}"
 IFS=',' read -ra PERIOD_LIST  <<< "${PERIODS_MS}"
 
-if [[ ${#MODEL_LIST[@]} -lt 2 || ${#MODEL_LIST[@]} -gt 3 ]]; then
-    echo "ERROR: microros_demo supports 2 or 3 networks; got ${#MODEL_LIST[@]}" >&2
+# >3 networks go through harness_microros's GENERATED per-network table and
+# per-hart executor (MICROROS_NET_TABLE). The ceiling is the rmw session cap:
+# networks are grouped by hart, and at most LOOPBACK_MAX_SESSIONS=4 distinct
+# harts may be used. <=3 networks still build the legacy NET_A/NET_B/NET_C
+# path unchanged.
+UROS_MAX_NETS="${UROS_MAX_NETS:-8}"
+if [[ ${#MODEL_LIST[@]} -lt 2 || ${#MODEL_LIST[@]} -gt ${UROS_MAX_NETS} ]]; then
+    echo "ERROR: microros_demo supports 2..${UROS_MAX_NETS} networks; got ${#MODEL_LIST[@]}" >&2
     exit 1
 fi
 
@@ -171,9 +179,40 @@ WEST_CMAKE_ARGS=(
 if [[ -n "${MICROROS_BROKER_HART:-}" ]]; then
     WEST_CMAKE_ARGS+=("-DMICROROS_BROKER_HART=${MICROROS_BROKER_HART}")
 fi
+
+# OPT-IN: per-network instance counts (the wl_sweep spec's num_instances) and
+# a cross-network precedence edge. Unset => the build is unchanged.
+#   INSTANCES=2,2          parallel to MODELS
+#   EDGE=fastdepth,dronet_sf   producer,consumer (must both be in MODELS)
+#   MICROROS_EDGE_MODE=1|2 1 = k_sem rendezvous, 2 = ROS pub/sub (default)
+if [[ -n "${INSTANCES:-}" ]]; then
+    IFS=',' read -ra INST_LIST <<< "${INSTANCES}"
+    if [[ ${#INST_LIST[@]} -ne ${#MODEL_LIST[@]} ]]; then
+        echo "ERROR: INSTANCES length ${#INST_LIST[@]} != MODELS length ${#MODEL_LIST[@]}" >&2
+        exit 1
+    fi
+    WEST_CMAKE_ARGS+=("-DMODEL_INSTANCES=$(IFS=';'; echo "${INST_LIST[*]}")")
+fi
+if [[ -n "${EDGE:-}" ]]; then
+    IFS=',' read -ra EDGE_LIST <<< "${EDGE}"
+    if [[ ${#EDGE_LIST[@]} -ne 2 ]]; then
+        echo "ERROR: EDGE must be '<from>,<to>'; got '${EDGE}'" >&2
+        exit 1
+    fi
+    WEST_CMAKE_ARGS+=("-DMODEL_EDGE=$(IFS=';'; echo "${EDGE_LIST[*]}")")
+fi
+for _v in MICROROS_EDGE_MODE MICROROS_INSTANCE_WINDOW \
+          MICROROS_WINDOW_DEADLINE_MS MICROROS_EDGE_WAIT_MS \
+          MICROROS_EDGE_SPIN_MS NET_A_MAX_ITERS ROS_TRACE_MAX \
+          MB_MAX_RCL_TIMERS; do
+    if [[ -n "${!_v:-}" ]]; then
+        WEST_CMAKE_ARGS+=("-D${_v}=${!_v}")
+    fi
+done
 # run_graph_b interrupt-mask debug knob (default MICROROS_MASK_TIMER).
 # See modelblaster/harness_microros/src/main.c::run_graph_b.
-for _knob in MICROROS_MASK_ALL MICROROS_MASK_TIMER MICROROS_MASK_IPI MICROROS_MASK_EXT \
+for _knob in MICROROS_FORCE_NET_TABLE \
+             MICROROS_MASK_ALL MICROROS_MASK_TIMER MICROROS_MASK_IPI MICROROS_MASK_EXT \
              MICROROS_SINGLE_EXECUTOR MICROROS_NO_BROKER MICROROS_NO_MICROROS \
              MICROROS_NO_PUBLISH MICROROS_SKIP_TRACE MICROROS_NO_LOCK_A \
              MICROROS_NO_FPREGS_C MICROROS_2EXEC_BC \
@@ -215,7 +254,19 @@ if [[ -z "${EXTRA_CONF:-}" || ! -f "${EXTRA_CONF}" ]]; then
     echo "ERROR: per-target overlay not found (RUNNER=${RUNNER}, EXTRA_CONF=${EXTRA_CONF:-<unset>})" >&2
     exit 1
 fi
-WEST_BUILD_EXTRA+=(-DEXTRA_CONF_FILE="${EXTRA_CONF}")
+# MICROROS_EXTRA_CONF appends a second Kconfig overlay (e.g.
+# harness_microros/overlays/edge_pubsub.conf, which raises
+# CONFIG_MICROROS_SUBSCRIBERS for the pub/sub edge). Kept as an overlay so
+# prj.conf stays exactly as every other cell in the campaign builds it.
+EXTRA_CONF_LIST="${EXTRA_CONF}"
+if [[ -n "${MICROROS_EXTRA_CONF:-}" ]]; then
+    if [[ ! -f "${MICROROS_EXTRA_CONF}" ]]; then
+        echo "ERROR: MICROROS_EXTRA_CONF not found: ${MICROROS_EXTRA_CONF}" >&2
+        exit 1
+    fi
+    EXTRA_CONF_LIST="${EXTRA_CONF};${MICROROS_EXTRA_CONF}"
+fi
+WEST_BUILD_EXTRA+=(-DEXTRA_CONF_FILE="${EXTRA_CONF_LIST}")
 
 # 5) west build.
 echo "[microros_demo] west build (BACKENDS=${BACKENDS}, MODELS=${MODELS})"
@@ -234,8 +285,8 @@ if [[ "${RUNNER}" == "spike" ]]; then
     if [[ -z "${SPIKE_BIN}" ]]; then
         if [[ ",${BACKENDS}," == *,gemmini,* || ",${BACKENDS}," == *,gemmini_q31,* ]]; then
             # gemmini ROCC ops → chipyard spike with --extension=gemmini
-            SPIKE_BIN="${MODELBLASTER_GEMMINI_SPIKE:-${RISCV:-}/bin/spike}"
-            export LD_LIBRARY_PATH="${MODELBLASTER_GEMMINI_LIB_DIR:-${RISCV:-}/lib}:${LD_LIBRARY_PATH:-}"
+            SPIKE_BIN="${MODELBLASTER_GEMMINI_SPIKE:-/scratch2/dima/chipyard-fsim/.conda-env/riscv-tools/bin/spike}"
+            export LD_LIBRARY_PATH="${MODELBLASTER_GEMMINI_LIB_DIR:-/scratch2/dima/chipyard-fsim/.conda-env/riscv-tools/lib}:${LD_LIBRARY_PATH:-}"
         fi
     fi
     SPIKE_CMD=()
