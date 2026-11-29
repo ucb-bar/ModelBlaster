@@ -42,6 +42,7 @@ typedef struct {
     uint8_t *tiles;
     int Kp, kt, ngroups;                /* row groups of 4 rows */
     atomic_int next;
+    int rstride;                        /* staging row stride (bytes) */
 } pack_ctx;
 
 static void pack_task(void *vc, int w, int nw)
@@ -55,10 +56,10 @@ static void pack_task(void *vc, int w, int nw)
         int ge = g + 8 < c->ngroups ? g + 8 : c->ngroups;
         for (; g < ge; g++) {
             const int m = 4 * g, rt = m >> 6, gi = (m & 63) >> 2;
-            const uint8_t *r = c->raw + (size_t)m * c->Kp;
+            const int rs_ = c->rstride;
+            const uint8_t *r = c->raw + (size_t)m * rs_;
             for (int k = 0; k < c->Kp; k += 128) {
-                HVX_Vector r0 = vldu(r + k), r1 = vldu(r + c->Kp + k), r2 = vldu(r + 2 * c->Kp + k),
-                           r3 = vldu(r + 3 * c->Kp + k);
+                HVX_Vector r0 = vldu(r + k), r1 = vldu(r + rs_ + k), r2 = vldu(r + 2 * rs_ + k), r3 = vldu(r + 3 * rs_ + k);
                 HVX_VectorPair a = Q6_W_vshuff_VVR(r1, r0, -1), b = Q6_W_vshuff_VVR(r3, r2, -1);
                 HVX_VectorPair lo = Q6_W_vshuff_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -2);
                 HVX_VectorPair hi = Q6_W_vshuff_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -2);
@@ -141,28 +142,34 @@ static inline __attribute__((always_inline)) HVX_Vector finish_row(const epi_ctx
 static inline __attribute__((always_inline)) uint32_t pass1(const epi_ctx *e, int rt, int g0, int c, const int bias, const int add)
 {
     const HVX_Vector zero = Q6_V_vzero(), four = Q6_V_vsplat_R(4);
-    const HVX_Vector wsv[2] = {vld(e->ws + c * 32), vld(e->ws + c * 32 + 32)};
+    const HVX_Vector ws0 = vld(e->ws + c * 32), ws1 = vld(e->ws + c * 32 + 32);
     const HVX_Vector bv[2] = {vld(e->bs + c * 32), vld(e->bs + c * 32 + 32)};
+    const float *rsp = e->rs + rt * 64;
+    uint16_t *outp = e->outs + c * 32;
+    const int ostr = e->pc * 32;
     HVX_Vector flags = zero;
     for (int g = g0; g < g0 + 4; g++) {
         HVX_Vector accs[2][4];
         group_accs(e, rt, g, c, accs);
+        /* four rows straight-line so the scheduler interleaves their dependency chains */
+        HVX_Vector hl[4], hh[4];
+#pragma clang loop unroll(full)
         for (int r = 0; r < 4; r++) {
-            const int m = rt * 64 + g * 4 + r;
-            const HVX_Vector rsv = Q6_V_vsplat_R(*(const int32_t *)&e->rs[m]);
-            HVX_Vector lo[2], hi[2];
-            for (int t = 0; t < 2; t++) {
-                const HVX_Vector a = accs[t][r];
-                HVX_Vector y = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(a), Q6_Vsf_vmpy_VsfVsf(rsv, wsv[t]));
-                HVX_Vector d = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(a, zero), zero, four);
-                lo[t] = Q6_Vw_vsub_VwVw(y, d);
-                hi[t] = Q6_Vw_vadd_VwVw(y, d);
-            }
-            HVX_Vector hl = finish_row(e, m, c, lo[0], lo[1], bias, add, bv);
-            HVX_Vector hh = finish_row(e, m, c, hi[0], hi[1], bias, add, bv);
+            const int m = g * 4 + r;
+            const HVX_Vector rsv = Q6_V_vsplat_R(*(const int32_t *)&rsp[m]);
+            const HVX_Vector s0 = Q6_Vsf_vmpy_VsfVsf(rsv, ws0), s1 = Q6_Vsf_vmpy_VsfVsf(rsv, ws1);
+            const HVX_Vector a0 = accs[0][r], a1 = accs[1][r];
+            const HVX_Vector y0 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(a0), s0), y1 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(a1), s1);
+            const HVX_Vector d0 = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(a0, zero), zero, four);
+            const HVX_Vector d1 = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(a1, zero), zero, four);
+            hl[r] = finish_row(e, rt * 64 + m, c, Q6_Vw_vsub_VwVw(y0, d0), Q6_Vw_vsub_VwVw(y1, d1), bias, add, bv);
+            hh[r] = finish_row(e, rt * 64 + m, c, Q6_Vw_vadd_VwVw(y0, d0), Q6_Vw_vadd_VwVw(y1, d1), bias, add, bv);
+        }
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; r++) {
             const int bit = (g - g0) * 4 + r;
-            flags = Q6_V_vor_VV(flags, Q6_V_vand_QR(Q6_Q_vcmp_gt_VuhVuh(Q6_V_vxor_VV(hl, hh), zero), 0x00010001u << bit));
-            vst(e->outs + (size_t)m * e->pc * 32 + c * 32, Q6_Vh_vdeal_Vh(hl));
+            flags = Q6_V_vor_VV(flags, Q6_V_vand_QR(Q6_Q_vcmp_gt_VuhVuh(Q6_V_vxor_VV(hl[r], hh[r]), zero), 0x00010001u << bit));
+            vst(outp + (size_t)(rt * 64 + g * 4 + r) * ostr, Q6_Vh_vdeal_Vh(hl[r]));
         }
     }
     for (int sh = 64; sh >= 4; sh >>= 1) flags = Q6_V_vor_VV(flags, Q6_V_vror_VR(flags, sh));
@@ -257,7 +264,8 @@ static inline int vany(HVX_Vector v)
     return Q6_R_vextract_VR(v, 0) != 0;
 }
 
-static void epi_unit(epi_ctx *e, int rt, int g0, int c, uint32_t *hard, uint32_t *nfl, uint32_t *nsc, const int bias, const int add)
+static inline __attribute__((always_inline)) void epi_unit(epi_ctx *e, int rt, int g0, int c, uint32_t *hard, uint32_t *nfl, uint32_t *nsc,
+                                                          const int bias, const int add)
 {
     uint32_t fl = pass1(e, rt, g0, c, bias, add);
     while (fl) {
@@ -382,13 +390,21 @@ int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard_out)
     /* per row of a block: raw + tiles + 2 x C planes + 2 x out staging + addend staging + row scale */
     /* per row of a block: tiles + 2 x C planes + 2 x out staging + addend staging + row scale; raw staging only for
      * the rows that exist (M = 1 layers with K = 32768) */
+    const int qf = (op->flags & MBH_F_QFUSE) != 0, in16 = (op->flags & MBH_F_IN16) != 0;
+    const int Kv = (K + 63) & ~63;
+    const uint32_t rstr = qf ? al((uint32_t)Kv, 128) : (uint32_t)Kp;                 /* int8 staging row stride */
+    const uint32_t xstr = qf ? al((uint32_t)Kv * (in16 ? 2 : 4), 128) : 0;           /* float rows (fused quantize) */
+    float *civ = NULL;
+    if (qf) { civ = (float *)(V + off); off = al(off + (uint32_t)Kv * 4 + 512, 128); }
     const uint32_t rowb = 1u * Kp + 2u * pc * 128 + 2u * pc * 32 * osz + (add ? (uint32_t)pc * 32 * asz : 0) + 4;
     const uint32_t avail = g_vtcm_size - off - 16384;
     const int Mp = (M + 63) & ~63;
-    int MB = Mp;
-    while (MB >= 64 && (uint64_t)MB * rowb + (uint64_t)(MB < M ? MB : M) * Kp + 8 * 2048 > avail) MB -= 64;
+    int MB = Mp > 8192 ? 8192 : Mp;
+    while (MB >= 64 && (uint64_t)MB * rowb + (uint64_t)(MB < M ? MB : M) * (rstr + xstr) + 8 * 2048 > avail) MB -= 64;
     if (MB < 64) return AEE_ENOMEMORY;
-    uint8_t *raw = V + off; off = al(off + (uint32_t)(MB < M ? MB : M) * Kp + 128, 2048);
+    uint8_t *raw = V + off; off = al(off + (uint32_t)(MB < M ? MB : M) * rstr + 128, 2048);
+    uint8_t *xst = NULL;
+    if (qf) { xst = V + off; off = al(off + (uint32_t)(MB < M ? MB : M) * xstr + 128, 2048); }
     uint8_t *tiles = V + off; off = al(off + (uint32_t)MB * Kp, 2048);
     uint8_t *Cb[2];
     Cb[0] = V + off; off = al(off + (uint32_t)MB * pc * 128, 2048);
@@ -402,6 +418,7 @@ int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard_out)
     if (off > g_vtcm_size) return AEE_ENOMEMORY;
 
     /* ---- constants ---- */
+    if (qf) { memset(civ, 0, (size_t)Kv * 4 + 512); mbh_dma_1d(civ, base + op->in1, (uint32_t)K * 4); }
     mbh_dma_1d(banks, Bd, (uint32_t)nt * 4 * BANK);
     int last = mbh_dma_1d(cs, csd, (uint32_t)nt * 32 * 8);
     const int npw = (nt + pw - 1) / pw;
@@ -416,9 +433,25 @@ int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard_out)
     for (int rb = 0; rb < M; rb += MB) {
         const int rows = M - rb < MB ? M - rb : MB, nrt = (rows + 63) >> 6;
         /* A block + row scales */
-        mbh_dma_2d(raw, Ad + (size_t)rb * K, (uint32_t)K, (uint32_t)rows, (uint32_t)Kp, (uint32_t)K);
-        mbh_dma_wait(mbh_dma_1d(rs, rsd + rb, (uint32_t)rows * 4));
+        const float *rsb;
+        if (qf) {                                /* fused quantize: float rows -> int8 staging + row scales (cached) */
+            static float rsheap[8192];
+            mbh_dma_wait(mbh_dma_2d(xst, Ad + (size_t)rb * K * (in16 ? 2 : 4), (uint32_t)K * (in16 ? 2 : 4), (uint32_t)rows, xstr,
+                                    (uint32_t)K * (in16 ? 2 : 4)));
+            uint64_t tq = mbh_qt();
+            mbh_quant_rows(xst, (int)xstr, civ, (int8_t *)raw, (int)rstr, rsheap, K, rows, in16);
+            g_lstat[1] += mbh_qt() - tq;
+            rsb = rsheap;
+        } else {
+            mbh_dma_2d(raw, Ad + (size_t)rb * K, (uint32_t)K, (uint32_t)rows, (uint32_t)Kp, (uint32_t)K);
+            mbh_dma_drain();
+            mbh_inval(rsd + rb, (uint32_t)rows * 4);      /* row scales read as scalars through the DSP cache (a scalar
+                                                             VTCM load costs about 45 cycles, probe 12) */
+            rsb = rsd + rb;
+        }
+        (void)rs;
         pack_ctx pk = {raw, tiles, Kp, kt, nrt * 16};
+        pk.rstride = (int)rstr;
         atomic_store(&pk.next, 0);
         uint64_t tp = mbh_qt();
         mbh_parallel(pack_task, &pk, nw);
@@ -476,7 +509,7 @@ int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard_out)
                                             (uint32_t)pcn * 32 * asz, (uint32_t)N * asz));
                     e->adds = ab;
                 }
-                e->rs = rs;
+                e->rs = rsb;
                 e->ws = cs + ctile * 32;
                 e->bs = cs + nt * 32 + ctile * 32;
                 e->pc = pcn;

@@ -66,6 +66,7 @@ void mbh_inval(const void *p, uint32_t n);
 int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard);
 int mbh_quant(const mbh_op *op, uint8_t *base);
 int mbh_glue(const mbh_op *op, uint8_t *base);
+void mbh_quant_rows(const uint8_t *x, int xs, const float *ci, int8_t *q, int qs, float *rs, int K, int rows, int in16);
 int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *st, int ns);
 
 /* exact scalar arithmetic without double / _Float16 (mbhtp_exact.c): dq = (float)((double)acc * ((double)rs * ws)),

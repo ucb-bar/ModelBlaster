@@ -214,6 +214,40 @@ void htp_prepare(htp_graph *G)
     }
     free(toff);
     free(poff);
+    /* quantize -> int8 linear fusion: a quantize whose int8 rows and row scales are read only by NPU linears is
+     * skipped (npu = 2); each linear quantizes its own row blocks in VTCM from the quantize's float input */
+    int nfused = 0;
+    if (!getenv("HTP_NOFUSE"))
+        for (int i = 0; i < g->n_ops; i++) {
+            if (!G->oi[i].npu || G->tab[i].kind != MBH_QUANT || G->tab[i].K > 4096) continue;
+            k3_op *q = &g->ops[i];
+            const int A = q->out[0], RS = q->out[1];
+            int ok = 1, ncons = 0;
+            for (int o = 0; o < g->n_out; o++) ok &= g->outputs[o] != A && g->outputs[o] != RS;
+            for (int j = 0; j < g->n_ops && ok; j++) {
+                k3_op *c = &g->ops[j];
+                int reads = 0;
+                for (int t = 0; t < c->nin; t++) reads |= c->in[t] == A || c->in[t] == RS;
+                if (!reads) continue;
+                if (!G->oi[j].npu || G->tab[j].kind != MBH_LINEAR || c->in[0] != A || c->in[1] != RS || j < i) ok = 0;
+                for (int t = 2; t < c->nin; t++) if (c->in[t] == A || c->in[t] == RS) ok = 0;
+                ncons++;
+            }
+            if (!ok || !ncons) continue;
+            for (int j = 0; j < g->n_ops; j++) {
+                k3_op *c = &g->ops[j];
+                if (c->nin < 2 || c->in[0] != A) continue;
+                mbh_op *t = &G->tab[j];
+                t->flags |= MBH_F_QFUSE | (G->tab[i].flags & MBH_F_IN16);
+                t->in0 = G->tab[i].in0;
+                t->in1 = G->tab[i].in1;
+                G->oi[j].impl = "hmx_i32+q8";
+            }
+            G->tab[i].kind = MBH_NONE;
+            G->oi[i].npu = 2;
+            G->oi[i].impl = "fused";
+            nfused++;
+        }
     G->slot = g_nslot++;
     int e = fastrpc_mmap(CDSP_DOMAIN_ID, G->afd, G->arena, 0, G->asize, FASTRPC_MAP_FD);
     if (e) DIE("fastrpc_mmap failed 0x%x (size %zu)", e, G->asize);
@@ -221,8 +255,8 @@ void htp_prepare(htp_graph *G)
     e = mbhtp_map(H, G->slot, G->afd, (unsigned)G->asize, &va, 1);
     if (e) DIE("mbhtp_map failed 0x%x", e);
     G->nfallback = ncpu;
-    printf("HTP_PREPARE %s ops=%d npu=%d cpu=%d%s%s arena_MB=%.1f prep_ms=%.0f\n", G->tag, g->n_ops, nnpu, ncpu,
-           ncpu ? " cpu_kinds=" : "", miss, G->asize / 1048576.0, htp_now_ms() - t0);
+    printf("HTP_PREPARE %s ops=%d npu=%d cpu=%d%s%s fused_quant=%d arena_MB=%.1f prep_ms=%.0f\n", G->tag, g->n_ops, nnpu, ncpu,
+           ncpu ? " cpu_kinds=" : "", miss, nfused, G->asize / 1048576.0, htp_now_ms() - t0);
 }
 
 void htp_set_input(htp_graph *G, int i, const void *src)
@@ -242,8 +276,19 @@ static void wait_one(void)
     uint32_t flags, len, nb;
     struct dspqueue_buffer b[1];
     int e;
-    do e = dspqueue_read_noblock(Q, &flags, 1, &nb, b, sizeof r, &len, (uint8_t *)&r);
-    while (e == AEE_EWOULDBLOCK);
+    const double t0 = htp_now_ms(), lim = getenv("HTP_TIMEOUT_MS") ? atof(getenv("HTP_TIMEOUT_MS")) : 20000.0;
+    long spins = 0;
+    do {
+        e = dspqueue_read_noblock(Q, &flags, 1, &nb, b, sizeof r, &len, (uint8_t *)&r);
+        if (e == AEE_EWOULDBLOCK && (++spins & 1023) == 0 && htp_now_ms() - t0 > lim)
+        {
+            if (g_last)
+                for (int k = 0; k < g_last->g.n_ops; k++)
+                    if (g_last->ts[2 * k] && !g_last->ts[2 * k + 1])
+                        fprintf(stderr, "htp: op %d (%s) started and did not finish\n", k, k3_kind_names[g_last->g.ops[k].kind]);
+            DIE("DSP range timed out after %.0f ms (graph %s, last message seq %u)", lim, g_last ? g_last->tag : "?", g_seq);
+        }
+    } while (e == AEE_EWOULDBLOCK);
     if (e) DIE("dspqueue_read failed 0x%x", e);
     if (r.status) DIE("DSP range failed status %d (seq %u)", (int)r.status, r.seq);
     if (g_last) g_last->hard += r.hard;

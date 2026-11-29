@@ -354,9 +354,15 @@ static int dma_list(const mbh_op *op, uint8_t *base)
     mbh_inval(L, 4 + n * 24);
     const uint32_t *e = L + 1;
     for (uint32_t i = 0; i < n; i++, e += 6) {
-        uint32_t rb = e[2], nr = e[3];
-        if (e[4] == rb && e[5] == rb && nr > 1 && (uint64_t)rb * nr < (1u << 24)) { rb *= nr; nr = 1; }
-        mbh_dma_2d(base + e[1], base + e[0], rb, nr, e[5], e[4]);
+        uint32_t rb = e[2], nr = e[3], ss = e[4], ds = e[5];
+        if (ss == rb && ds == rb && nr > 1 && (uint64_t)rb * nr < (1u << 24)) { rb *= nr; nr = 1; }
+        if (nr == 1) ss = ds = rb;               /* a stride below the row size hangs the UDMA (board, 2026-11-29) */
+        if (rb >= (1u << 24)) {                  /* 24-bit row size: split long single rows */
+            for (uint32_t o = 0; o < rb; o += (1u << 22))
+                mbh_dma_1d(base + e[1] + o, base + e[0] + o, rb - o < (1u << 22) ? rb - o : (1u << 22));
+            continue;
+        }
+        mbh_dma_2d(base + e[1], base + e[0], rb, nr, ds, ss);
     }
     mbh_dma_drain();
     return 0;
@@ -412,6 +418,30 @@ typedef struct {
 } gemm_ctx;
 
 #define GNB 8                              /* 64-column blocks per pass (16 accumulator vectors) */
+/* one row m, NB column blocks: the accumulators stay in registers only when NB is a compile-time constant */
+static inline __attribute__((always_inline)) void gemm_row(const gemm_ctx *g, const uint16_t *a, int b0, uint16_t *cr, const int NB)
+{
+    HVX_VectorPair acc[GNB];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < NB; j++) acc[j] = Q6_W_vcombine_VV(Q6_V_vzero(), Q6_V_vzero());
+    const uint16_t *bp = g->Bv + (size_t)b0 * 64;
+    const int Np = g->Np;
+    for (int k = 0; k < g->K; k++) {
+        const uint32_t h = a[k];
+        const HVX_Vector av = Q6_V_vsplat_R((int32_t)(h | h << 16));
+        const uint16_t *br = bp + (size_t)k * Np;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < NB; j++) acc[j] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[j], av, vld(br + 64 * j));
+    }
+    const HVX_Vector sc = fsplat(g->scale);
+#pragma clang loop unroll(full)
+    for (int j = 0; j < NB; j++) {
+        HVX_Vector lo = Q6_V_lo_W(acc[j]), hi = Q6_V_hi_W(acc[j]);
+        if (g->scale != 1.0f) { lo = Q6_Vsf_vmpy_VsfVsf(lo, sc); hi = Q6_Vsf_vmpy_VsfVsf(hi, sc); }
+        vst(cr + 64 * j, Q6_Vhf_vcvt_VsfVsf(lo, hi));      /* lo = even, hi = odd columns: out[2j], out[2j+1] */
+    }
+}
+
 static void gemm_task(void *vc, int w, int nw)
 {
     (void)w; (void)nw;
@@ -423,21 +453,16 @@ static void gemm_task(void *vc, int w, int nw)
         const uint16_t *a = g->A + (size_t)m * g->lda;
         for (int b0 = 0; b0 < nblk; b0 += GNB) {
             const int nb = nblk - b0 < GNB ? nblk - b0 : GNB;
-            HVX_VectorPair acc[GNB];
-            for (int j = 0; j < nb; j++) acc[j] = Q6_W_vcombine_VV(Q6_V_vzero(), Q6_V_vzero());
-            const uint16_t *bp = g->Bv + (size_t)b0 * 64;
-            for (int k = 0; k < g->K; k++) {
-                const uint32_t h = a[k];
-                const HVX_Vector av = Q6_V_vsplat_R((int32_t)(h | h << 16));
-                const uint16_t *br = bp + (size_t)k * g->Np;
-                for (int j = 0; j < nb; j++) acc[j] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[j], av, vld(br + 64 * j));
-            }
             uint16_t *cr = g->Cv + (size_t)m * g->Np + (size_t)b0 * 64;
-            const HVX_Vector sc = fsplat(g->scale);
-            for (int j = 0; j < nb; j++) {
-                HVX_Vector lo = Q6_V_lo_W(acc[j]), hi = Q6_V_hi_W(acc[j]);
-                if (g->scale != 1.0f) { lo = Q6_Vsf_vmpy_VsfVsf(lo, sc); hi = Q6_Vsf_vmpy_VsfVsf(hi, sc); }
-                vst(cr + 64 * j, Q6_Vhf_vcvt_VsfVsf(lo, hi));      /* lo = even, hi = odd columns: out[2j], out[2j+1] */
+            switch (nb) {
+            case 1: gemm_row(g, a, b0, cr, 1); break;
+            case 2: gemm_row(g, a, b0, cr, 2); break;
+            case 3: gemm_row(g, a, b0, cr, 3); break;
+            case 4: gemm_row(g, a, b0, cr, 4); break;
+            case 5: gemm_row(g, a, b0, cr, 5); break;
+            case 6: gemm_row(g, a, b0, cr, 6); break;
+            case 7: gemm_row(g, a, b0, cr, 7); break;
+            default: gemm_row(g, a, b0, cr, 8); break;
             }
         }
     }
@@ -529,6 +554,27 @@ typedef struct {
     atomic_int next;
 } sdpa_ctx;
 
+static inline __attribute__((always_inline)) void sdpa_scores(const sdpa_ctx *c, const uint16_t *qi, float *sc, int b0, const int NB)
+{
+    const HVX_Vector zero = Q6_V_vzero(), scv = fsplat(c->scale);
+    HVX_VectorPair acc[GNB];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < NB; j++) acc[j] = Q6_W_vcombine_VV(zero, zero);
+    for (int d = 0; d < c->D; d++) {
+        const uint32_t h = qi[d];
+        const HVX_Vector av = Q6_V_vsplat_R((int32_t)(h | h << 16));
+        const uint16_t *kr = c->Kt + (size_t)d * c->Sp + (size_t)b0 * 64;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < NB; j++) acc[j] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[j], av, vld(kr + 64 * j));
+    }
+#pragma clang loop unroll(full)
+    for (int j = 0; j < NB; j++) {          /* lo = even, hi = odd columns: re-interleave to column order */
+        HVX_VectorPair o = Q6_W_vshuff_VVR(Q6_V_hi_W(acc[j]), Q6_V_lo_W(acc[j]), -4);
+        vst(sc + (size_t)(b0 + j) * 64, Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(o), scv));
+        vst(sc + (size_t)(b0 + j) * 64 + 32, Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(o), scv));
+    }
+}
+
 static void sdpa_task(void *vc, int w, int nw)
 {
     (void)nw;
@@ -536,26 +582,22 @@ static void sdpa_task(void *vc, int w, int nw)
     const int nblk = c->Sp / 64, ndb = c->Dp / 64;
     float *sc = c->sc + (size_t)w * c->Sp;
     uint16_t pbuf[2048 + 64] __attribute__((aligned(128)));
-    const HVX_Vector ninf = Q6_V_vsplat_R(0xff800000), zero = Q6_V_vzero(), scv = fsplat(c->scale);
+    const HVX_Vector ninf = Q6_V_vsplat_R(0xff800000), zero = Q6_V_vzero();
     for (;;) {
         const int i = atomic_fetch_add(&c->next, 1);
         if (i >= c->S) break;
         const uint16_t *qi = c->q + (size_t)i * c->D;
         for (int b0 = 0; b0 < nblk; b0 += GNB) {
             const int nb = nblk - b0 < GNB ? nblk - b0 : GNB;
-            HVX_VectorPair acc[GNB];
-            for (int j = 0; j < nb; j++) acc[j] = Q6_W_vcombine_VV(zero, zero);
-            for (int d = 0; d < c->D; d++) {
-                const uint32_t h = qi[d];
-                const HVX_Vector av = Q6_V_vsplat_R((int32_t)(h | h << 16));
-                const uint16_t *kr = c->Kt + (size_t)d * c->Sp + (size_t)b0 * 64;
-                for (int j = 0; j < nb; j++) acc[j] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[j], av, vld(kr + 64 * j));
-            }
-            /* lo = even, hi = odd columns: re-interleave to column order (word shuffle) */
-            for (int j = 0; j < nb; j++) {
-                HVX_VectorPair o = Q6_W_vshuff_VVR(Q6_V_hi_W(acc[j]), Q6_V_lo_W(acc[j]), -4);
-                vst(sc + (size_t)(b0 + j) * 64, Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(o), scv));
-                vst(sc + (size_t)(b0 + j) * 64 + 32, Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(o), scv));
+            switch (nb) {
+            case 1: sdpa_scores(c, qi, sc, b0, 1); break;
+            case 2: sdpa_scores(c, qi, sc, b0, 2); break;
+            case 3: sdpa_scores(c, qi, sc, b0, 3); break;
+            case 4: sdpa_scores(c, qi, sc, b0, 4); break;
+            case 5: sdpa_scores(c, qi, sc, b0, 5); break;
+            case 6: sdpa_scores(c, qi, sc, b0, 6); break;
+            case 7: sdpa_scores(c, qi, sc, b0, 7); break;
+            default: sdpa_scores(c, qi, sc, b0, 8); break;
             }
         }
         HVX_Vector m = ninf;
@@ -571,12 +613,26 @@ static void sdpa_task(void *vc, int w, int nw)
         const float inv = 1.0f / hsum(s);
         HVX_VectorPair acc[2];
         acc[0] = acc[1] = Q6_W_vcombine_VV(zero, zero);
-        for (int j = 0; j < c->S; j++) {
-            const uint32_t h = pbuf[j];
-            const HVX_Vector pv = Q6_V_vsplat_R((int32_t)(h | h << 16));
-            const uint16_t *vr = c->Vv + (size_t)j * c->Dp;
-            for (int t = 0; t < ndb; t++) acc[t] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[t], pv, vld(vr + 64 * t));
-        }
+        if (ndb == 1) {
+            HVX_VectorPair a0 = acc[0], a1 = acc[0];          /* two chains (even / odd j), summed at the end */
+            int j = 0;
+            for (; j + 1 < c->S; j += 2) {
+                const uint32_t h0 = pbuf[j], h1 = pbuf[j + 1];
+                a0 = Q6_Wsf_vmpyacc_WsfVhfVhf(a0, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)), vld(c->Vv + (size_t)j * c->Dp));
+                a1 = Q6_Wsf_vmpyacc_WsfVhfVhf(a1, Q6_V_vsplat_R((int32_t)(h1 | h1 << 16)), vld(c->Vv + (size_t)(j + 1) * c->Dp));
+            }
+            if (j < c->S) {
+                const uint32_t h0 = pbuf[j];
+                a0 = Q6_Wsf_vmpyacc_WsfVhfVhf(a0, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)), vld(c->Vv + (size_t)j * c->Dp));
+            }
+            acc[0] = Q6_W_vcombine_VV(Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(a0), Q6_V_hi_W(a1)), Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(a0), Q6_V_lo_W(a1)));
+        } else
+            for (int j = 0; j < c->S; j++) {
+                const uint32_t h = pbuf[j];
+                const HVX_Vector pv = Q6_V_vsplat_R((int32_t)(h | h << 16));
+                const uint16_t *vr = c->Vv + (size_t)j * c->Dp;
+                for (int t = 0; t < ndb; t++) acc[t] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[t], pv, vld(vr + 64 * t));
+            }
         const HVX_Vector iv = fsplat(inv);
         for (int t = 0; t < ndb; t++)
             vst(c->Y + (size_t)i * c->Dp + 64 * t,

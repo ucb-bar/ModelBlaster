@@ -132,6 +132,7 @@ static inline void dma_poll_slot(unsigned i)
 int mbh_dma_2d(void *dst, const void *src, uint32_t row, uint32_t nrows, uint32_t dst_stride, uint32_t src_stride)
 {
     if (!row || !nrows) return -1;
+    if (nrows == 1) dst_stride = src_stride = row;   /* strides below the row size hang the UDMA (board, 2026-11-29) */
     if (!g_tail) {
         memset(&g_dummy, 0, sizeof g_dummy);
         g_dummy.done = 1;
@@ -246,9 +247,9 @@ static void pool_start(int n)
         qurt_sem_init_val(&w->go, 0);
         qurt_thread_attr_t a;
         qurt_thread_attr_init(&a);
-        w->stack = memalign(128, 32768);
+        w->stack = memalign(128, 262144);
         qurt_thread_attr_set_stack_addr(&a, w->stack);
-        qurt_thread_attr_set_stack_size(&a, 32768);
+        qurt_thread_attr_set_stack_size(&a, 262144);
         qurt_thread_attr_set_priority(&a, prio > 2 ? prio - 1 : 1);
         char nm[16] = "mbhw0";
         nm[4] = '0' + i;
@@ -295,6 +296,7 @@ static qurt_mutex_t g_jmx;
 static qurt_thread_t g_exec_tid;
 static void *g_exec_stack;
 static int g_exec_up;
+uint64_t g_acq_ticks;
 
 static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1)
 {
@@ -309,6 +311,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
         const mbh_op *op = &tab[i];
         uint64_t a = mbh_qt();
         uint32_t h = 0;
+        if (ts) { ts[2 * i] = a; ts[2 * i + 1] = 0; mbh_clean(&ts[2 * i], 16); }     /* hang diagnosis on the host */
         switch (op->kind) {
         case MBH_NONE: break;
         case MBH_LINEAR: rc = mbh_linear(op, base, &h); break;
@@ -324,16 +327,31 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     return rc;
 }
 
+/* share mode (init mode bit 8): VTCM + HMX are acquired per range and released after it, so QNN contexts on the same
+ * HTP lane can run between ranges (both need the HMX lock and VTCM) */
+static int g_share;
+static void vtcm_release(void)
+{
+    if (g_rctx) { HAP_compute_res_release(g_rctx); g_rctx = 0; g_vtcm = NULL; }
+}
 static void exec_main(void *arg)
 {
     (void)arg;
     qurt_hvx_lock(QURT_HVX_MODE_128B);
-    int hl = g_rctx ? HAP_compute_res_hmx_lock(g_rctx) : -1;
+    int hl = (g_rctx && !g_share) ? HAP_compute_res_hmx_lock(g_rctx) : -1;
     for (;;) {
         qurt_sem_down(&g_jsem);
         job_t *j = &g_jobs[g_jtail % NJOB];
         if (j->kind == 3) { g_jtail++; break; }
-        if (j->kind == 1) j->status = run_range(&j->m, &j->hard, &j->t0, &j->t1);
+        if (j->kind == 1 && g_share) {
+            uint64_t a0 = mbh_qt();
+            int e = vtcm_acquire();
+            int l = e ? -1 : HAP_compute_res_hmx_lock(g_rctx);
+            g_acq_ticks += mbh_qt() - a0;
+            j->status = e ? e : run_range(&j->m, &j->hard, &j->t0, &j->t1);
+            if (l == 0) HAP_compute_res_hmx_unlock(g_rctx);
+            vtcm_release();
+        } else if (j->kind == 1) j->status = run_range(&j->m, &j->hard, &j->t0, &j->t1);
         else if (j->kind == 2) j->status = mbh_test(j->which, j->src, j->n, j->dst, j->mlen, j->st, j->ns);
         if (j->from_dq && g_mbh->q) {
             mbh_rsp r;
@@ -373,9 +391,9 @@ static void exec_start(void)
     qurt_mutex_init(&g_jmx);
     qurt_thread_attr_t a;
     qurt_thread_attr_init(&a);
-    g_exec_stack = memalign(128, 65536);
+    g_exec_stack = memalign(128, 262144);
     qurt_thread_attr_set_stack_addr(&a, g_exec_stack);
-    qurt_thread_attr_set_stack_size(&a, 65536);
+    qurt_thread_attr_set_stack_size(&a, 262144);
     int prio = qurt_thread_get_priority(qurt_thread_get_id());
     qurt_thread_attr_set_priority(&a, prio > 2 ? prio - 1 : 1);
     qurt_thread_attr_set_name(&a, "mbhexec");
@@ -436,7 +454,8 @@ int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoL
 {
     (void)h;
     mbh_ctx *c = g_mbh;
-    int bad = power_set(c, mode);
+    g_share = (mode >> 8) & 1;
+    int bad = power_set(c, mode & 0xff);
     int e = vtcm_acquire();
     if (e) return e;
     if (g_nw == 1 && nworkers > 1) pool_start(nworkers);
@@ -451,6 +470,7 @@ int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoL
     if (infoLen > 2) info[2] = bad;
     if (infoLen > 3) info[3] = g_vtcm_size;
     if (infoLen > 4) info[4] = g_nw;
+    if (g_share) vtcm_release();      /* the executor took the HMX lock at start; share mode re-acquires per range */
     return 0;
 }
 
