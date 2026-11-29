@@ -1314,7 +1314,20 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 			       g->node_name, (int)_rc, (long long)k_uptime_get());
 			_diag++;
 		}
-		if (min_period_us && min_period_us < 4000ULL) {
+		/* vsros_sweep: a one-shot network with instances left is ready
+		 * again at once (its instances run back to back), so do not
+		 * sleep between them -- the 1 ms nap put a 1 ms gap between
+		 * consecutive aperiodic instances. */
+		bool oneshot_pending = false;
+		for (int i = 0; i < g->n_nets; i++) {
+			const struct net_ctx *c = &mb_ctx[g->net[i]];
+			if (c->period_us == 0 && c->iter < c->target_iters) {
+				oneshot_pending = true;
+			}
+		}
+		if (oneshot_pending) {
+			k_yield();
+		} else if (min_period_us && min_period_us < 4000ULL) {
 			uint64_t y = min_period_us / 4;
 			k_usleep(y < 100ULL ? 100ULL : (int32_t)y);
 		} else {
