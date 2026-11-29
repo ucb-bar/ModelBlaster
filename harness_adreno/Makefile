@@ -20,5 +20,7 @@ build/ub2: tools/ub2.c
 	mkdir -p build && $(CC) -O2 -o $@ $< -lOpenCL -lm
 build/dqtest: tools/dqtest.c
 	mkdir -p build && $(CC) -O2 -ffp-contract=off -o $@ $< -lOpenCL -lm
+build/cbench: tools/cbench.c
+	mkdir -p build && $(CC) -O2 -o $@ $< -lOpenCL -lm
 clean:
 	rm -rf build
