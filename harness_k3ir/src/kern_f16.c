@@ -1684,6 +1684,7 @@ static inline void k3_q8r_tri_nf(int8_t *o0, const float *s0, size_t a, int8_t *
 /* k3_q8r_tri with the clamp to -127 after the saturating narrow to int8 (e8 vmax: half the i16 vmax's bytes):
  * max(-127, sat8(v)) = sat8(max(-127, v)) for every int16 v, so the same bytes. --i2px-nc 0/1 (k3_kernopt10) */
 int k3_i2px_nc = 1;
+int k3_i2px_il = 1;                  /* --i2px-il 0/1 (k3_kernopt10): tight loop over an image row's interior rows */
 static inline void k3_q8r_tri2(int8_t *o0, const float *s0, size_t a, int8_t *o1, const float *s1, size_t b,
                                int8_t *o2, const float *s2, size_t d, float inv)
 {
@@ -1739,6 +1740,9 @@ static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring 
         for (int64_t j = 0; j < bpad; j++) { cmz[j] = 0.0f; cm[IW + j] = 0.0f; }
     }
     int64_t coh = -1;
+    const int il = k3_i2px_il && bat && cm && KH == 3 && DW == 1 && !y && !k3_i2px_ph && k3_i2px_nc && (k3_frm_bits() & 4) &&
+                   kwic <= (int64_t)__riscv_vsetvlmax_e32m8();
+    const int64_t owlo = (PW + SW - 1) / SW, owhi0 = IW - KW + PW >= 0 ? (IW - KW + PW) / SW + 1 : 0, owhi = owhi0 < OW ? owhi0 : OW;
     int64_t oh_ = R0 / OW, ow_ = R0 % OW - 1;              /* row -> (oh, ow) by counting, not two divisions */
     for (int64_t r = R0; r < R1; r++) {
         if (++ow_ == OW) { ow_ = 0; oh_++; }
@@ -1784,6 +1788,21 @@ static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring 
                     for (int64_t kh = 0; kh < KH; kh++) if (rpm[kh]) { const float v = rpm[kh][iw]; m = v > m ? v : m; }
                     cm[iw] = m;
                 }
+            }
+            if (il && ow >= owlo && ow < owhi && rpp[0] && rpp[1] && rpp[2]) {
+                /* --i2px-il (k3_kernopt10): the interior rows of this image row in one tight loop (same scales,
+                 * the same k3_q8r_tri2 per row as below: byte-identical; no per-row branch chain) */
+                int64_t n = owhi - ow; if (n > R1 - r) n = R1 - r;
+                const int64_t st = SW * IC;
+                const float *b0 = rpp[0] + iw0 * IC, *b1 = rpp[1] + iw0 * IC, *b2 = rpp[2] + iw0 * IC;
+                for (int64_t i = 0; i < n; i++, b0 += st, b1 += st, b2 += st) {
+                    rs[r + i] = bs[ow + i];
+                    int8_t *o = q->lay ? k3_lay_row(q, out, KK, r + i) : out + (r + i) * KK;
+                    k3_q8r_tri2(o, b0, (size_t)kwic, o + kwic, b1, (size_t)kwic, o + 2 * kwic, b2, (size_t)kwic, bi[ow + i]);
+                    if (q->lay) k3_lay_done(q, out, KK, r + i, P(3) * P(4));
+                }
+                r += n - 1; ow_ += n - 1;
+                continue;
             }
             if (bat) goto have_s;
             for (int64_t kw = 0; kw < KW; kw++) {

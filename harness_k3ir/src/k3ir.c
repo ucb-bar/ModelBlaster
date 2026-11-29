@@ -712,6 +712,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_i2cq_px; k3_i2cq_px = atoi(argval(argc, argv, "--i2cq-px", "1")); }
     { extern int k3_i2px_g; k3_i2px_g = atoi(argval(argc, argv, "--i2px-g", "1")); }
     { extern int k3_i2px_nc; k3_i2px_nc = atoi(argval(argc, argv, "--i2px-nc", "1")); }
+    { extern int k3_i2px_il; k3_i2px_il = atoi(argval(argc, argv, "--i2px-il", "1")); }
     { extern int k3_i2px_b; k3_i2px_b = atoi(argval(argc, argv, "--i2px-b", "-1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
@@ -1214,6 +1215,10 @@ static int cmd_bench(int argc, char **argv)
         for (int64_t i = 0; i < ne[0]; i++) x[i] = (_Float16)((rand() % 4001 - 2000) / (1.0f + rand() % 300));
         for (int i = 0; i < 64 && i < ne[0]; i++) x[i * 7 % ne[0]] = (_Float16)0.0f;     /* some zero rows' worth */
         for (int k = 0; k < KK; k++) ci[k] = 0.25f + (rand() % 1000) / 500.0f;
+        if (atoi(argval(argc, argv, "--per", "0")))       /* k3_kernopt10: factors with period IC (the per-pixel i2px path) */
+            for (int k = IC; k < KK; k++) ci[k] = ci[k % IC];
+        { const char *e = argval(argc, argv, "--env", "");    /* k3_kernopt10: NAME=VAL for pk runs (pk passes no environment) */
+          if (*e) { char nm[64]; const char *eq = strchr(e, '='); if (eq && eq - e < 63) { memcpy(nm, e, (size_t)(eq - e)); nm[eq - e] = 0; setenv(nm, eq + 1, 1); } } }
         g.n_ops = 2; g.ops = calloc(2, sizeof(k3_op));
         k3_op *im = &g.ops[0], *qo = &g.ops[1];
         im->kind = K_IM2COL; im->nin = 1; im->nout = 1; im->in[0] = 0; im->out[0] = 1; im->f16 = 1;

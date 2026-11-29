@@ -37,6 +37,7 @@ int k3_i2cq_px = 1;
 int k3_i2px_b = -1;
 int k3_i2px_g = 1;
 int k3_i2px_nc = 1;
+int k3_i2px_il = 1;
 int k3_i2gemm = 0;
 int k3_qgelu = 1;
 int k3_hlut = 0, k3_hlut_dbg;
