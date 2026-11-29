@@ -109,6 +109,15 @@ static void print_prof(aocl_graph *G, int iters)
         printf("PROFOP %s %d %s %s %.4f %.1f %.2f %.0f %.0f\n", G->tag, i, k3_kind_names[G->g.ops[i].kind],
                o->gpu == 1 ? (o->impl ? o->impl : "?") : o->gpu == 2 ? "fused" : "CPU", ms,
                ms > 0 ? o->flops / ms / 1e6 : 0, ms > 0 ? o->bytes / ms / 1e6 : 0, o->flops, o->bytes);
+        if (o->gpu == 1 && o->nk > 1) {
+            char nm[64];
+            for (int k = 0; k < o->nk; k++) {
+                size_t sz = 0;
+                clGetKernelInfo(o->k[k], CL_KERNEL_FUNCTION_NAME, sizeof nm, nm, &sz);
+                printf("PROFK %s %d %d %s %.4f\n", G->tag, i, k, nm, o->kns[k] / iters / 1e6);
+            }
+        }
+        for (int k = 0; k < AOCL_MAXK; k++) o->kns[k] = 0;
         G->prof_ns[i] = 0;
     }
 }

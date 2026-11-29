@@ -397,6 +397,30 @@ static int prep_linear(aocl_graph *G, k3_op *op, aocl_op *o)
     return 1;
 }
 
+
+/* one bmm2 kernel on arbitrary tensors (p = the bmm_strided parameter block, p[9] == 1) */
+static void bmm2_add(aocl_op *o, const void *A, const char *ta, const void *B, const char *tb_, void *C, const char *tc,
+                     const int64_t *p, int nt)
+{
+    char d[300];
+    snprintf(d, sizeof d, "-DT0=%s -DT1=%s -DU0=%s -DNT=%d", ta, tb_, tc, nt);
+    cl_kernel k = aocl_kernel("bmm2", "bmm2", d);
+    int a = 0;
+    aocl_arg_ptr(k, a++, A);
+    aocl_arg_ptr(k, a++, B);
+    aocl_arg_ptr(k, a++, C);
+    aocl_arg_i(k, a++, (int)p[1]);
+    aocl_arg_i(k, a++, (int)p[2]);
+    aocl_arg_i(k, a++, (int)p[3]);
+    aocl_arg_i(k, a++, (int)p[4]);
+    for (int i = 5; i < 20; i++) if (i != 9) aocl_arg_i(k, a++, (int)p[i]);
+    size_t g[3] = {(size_t)(p[4] + (nt ? 3 : 7)) / (nt ? 4 : 8), (size_t)(p[2] + 3) / 4, (size_t)(p[0] * p[1])};
+    size_t l[3] = {g[0] < 8 ? g[0] : 8, 1, 1};
+    l[1] = 64 / l[0] < g[1] ? 64 / l[0] : g[1];
+    aocl_add(o, k, 3, g, l);
+    o->flops += 2.0 * p[0] * p[1] * p[2] * p[3] * p[4];
+}
+
 static int prep_bmm(aocl_graph *G, k3_op *op, aocl_op *o, const int64_t *p)
 {
     const int64_t B0 = p[0], B1 = p[1], M = p[2], K = p[3], N = p[4];
@@ -500,6 +524,60 @@ static int prep_conv(aocl_graph *G, k3_op *op, aocl_op *o)
     float *bias = bias_pad(G, o, op, 1, OC, OCp);
     o->flops = 2.0 * N * OC * OH * OW * (double)KK;
     o->bytes = (double)(tb(G, op->in[0]) + tb(G, op->out[0])) + (double)OC * KK * (wf16(op, 0) ? 2 : 4);
+    static int convmode = -1;                       /* AOCL_CONV=i: im2col image + gemm8 (roles swapped), else convh */
+    if (convmode < 0) convmode = getenv("AOCL_CONV") && getenv("AOCL_CONV")[0] == 'i';
+    if (convmode && N == 1 && wf16(op, 0) && (OH * OW + 7) / 8 * ((rup(KK, 8) + 16383) / 16384) <= 16384) {
+        const int Pn = OH * OW, Kp = (int)rup(KK, 8), P8 = (Pn + 7) / 8, nf = (Kp + 16383) / 16384;
+        /* weights as the gemm8 A operand: [OC][Kp] half (rows zero-padded) */
+        uint16_t *wa = calloc((size_t)OC * Kp + 8, 2);
+        const uint16_t *w = (const uint16_t *)(G->wh + op->w[0]);
+        for (int oc = 0; oc < OC; oc++) memcpy(wa + (size_t)oc * Kp, w + (size_t)oc * KK, (size_t)KK * 2);
+        void *A = aocl_svm((size_t)OC * Kp * 2 + 64);
+        aocl_svm_write(A, wa, (size_t)OC * Kp * 2);
+        free(wa);
+        o->own[3] = A;
+        cl_image_format fm = {CL_RGBA, CL_FLOAT};
+        cl_image_desc ds;
+        memset(&ds, 0, sizeof ds);
+        ds.image_type = CL_MEM_OBJECT_IMAGE2D;
+        ds.image_width = (size_t)P8 * nf;
+        ds.image_height = nf > 1 ? 16384 : (size_t)Kp;
+        cl_int e;
+        cl_mem img = clCreateImage(aocl_ctx, CL_MEM_READ_WRITE, &fm, &ds, NULL, &e);
+        if (e != CL_SUCCESS) { fprintf(stderr, "aocl: im2col image: %d\n", e); exit(4); }
+        o->img[0] = img;
+        char d[256];
+        iodefs(G, op, d, sizeof d);
+        if (nf > 1) snprintf(d + strlen(d), sizeof d - strlen(d), " -DNXW=%d", P8);
+        cl_kernel ki = aocl_kernel("im2img", "im2img", d);
+        int a = 0;
+        aocl_arg_ptr(ki, a++, G->g.t[op->in[0]].data);
+        aocl_arg_mem(ki, a++, img);
+        int vi[15] = {IC, IH, IW, OW, KH, KW, (int)P(9), (int)P(10), (int)P(11), (int)P(12), (int)P(13), (int)P(14), Pn, KK, Kp};
+        for (int i = 0; i < 15; i++) aocl_arg_i(ki, a++, vi[i]);
+        size_t gi[2] = {(size_t)P8, (size_t)Kp}, li[2] = {64, 1};
+        aocl_add(o, ki, 2, gi, li);
+        /* gemm8: M = OC rows of weights, N = pixels, image B = im2col; bias per row: a row-bias epilogue */
+        char d2[256];
+        snprintf(d2, sizeof d2, "-DT0=half -DU0=%s -DROWBIAS=1%s", tout(G, op, 0), d + strlen(d) - (nf > 1 ? strlen(strstr(d, " -DNXW")) : 0));
+        cl_kernel k = aocl_kernel("gemm8", "gemm8", d2);
+        a = 0;
+        aocl_arg_ptr(k, a++, A);
+        aocl_arg_mem(k, a++, img);
+        aocl_arg_ptr(k, a++, G->g.t[op->out[0]].data);
+        aocl_arg_ptr(k, a++, bias);
+        aocl_arg_i(k, a++, OC);
+        aocl_arg_i(k, a++, Kp);
+        aocl_arg_i(k, a++, Pn);
+        aocl_arg_i(k, a++, Kp);
+        aocl_arg_i(k, a++, Pn);
+        size_t g[2] = {(size_t)P8, (size_t)(OC + 3) / 4}, l[2] = {8, 16};
+        if (g[0] < 8) { l[0] = g[0]; l[1] = 128 / l[0]; }
+        if (l[1] > g[1]) l[1] = g[1];
+        aocl_add(o, k, 2, g, l);
+        o->impl = "convi";
+        return 1;
+    }
     static int noconvh = -1;
     if (noconvh < 0) noconvh = getenv("AOCL_NOCONVH") ? atoi(getenv("AOCL_NOCONVH")) : 0;
     if (!noconvh && N == 1 && IC >= 3 && wf16(op, 0) && OCp / 8 * ((rup(IC, 8) * KH * KW + 16383) / 16384) <= 16384) {
@@ -577,6 +655,22 @@ static int prep_convt(aocl_graph *G, k3_op *op, aocl_op *o)
     char d[256];
     iodefs(G, op, d, sizeof d);
     snprintf(d + strlen(d), sizeof d - strlen(d), "-DWT=%s", wf16(op, 0) ? "half" : "float");
+    if (N == 1 && Gp == 1 && P(9) == KH && P(10) == KW && !P(11) && !P(12) && P(13) == 1 && P(14) == 1) {
+        cl_kernel k = aocl_kernel("convts", "convts", d);
+        int a = 0;
+        aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
+        aocl_arg_ptr(k, a++, op->wp[0]);
+        aocl_arg_ptr(k, a++, bias);
+        aocl_arg_ptr(k, a++, G->g.t[op->out[0]].data);
+        int v[8] = {IC, (int)P(2), (int)P(3), OC, OH, OW, KH, KW};
+        for (int i = 0; i < 8; i++) aocl_arg_i(k, a++, v[i]);
+        size_t g[3] = {(size_t)OW, (size_t)OH, (size_t)(OC + 3) / 4}, l[3] = {OW >= 64 ? 64 : (size_t)OW, 1, 1};
+        aocl_add(o, k, 3, g, l);
+        o->impl = "convts";
+        o->flops = 2.0 * OC * OH * OW * (double)IC;
+        o->bytes = (double)(tb(G, op->in[0]) + tb(G, op->out[0]));
+        return 1;
+    }
     cl_kernel k = aocl_kernel("convt", "convt", d);
     int a = 0;
     aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
@@ -632,9 +726,33 @@ static int prep_im2col(aocl_graph *G, k3_op *op, aocl_op *o)
 static int prep_sdpa(aocl_graph *G, k3_op *op, aocl_op *o)
 {
     const int64_t BH = P(0), S = P(1), D = P(2);
-    if (S > 6144) return 0;
+    static int naive = -1;
+    if (naive < 0) naive = getenv("AOCL_SDPA_NAIVE") ? atoi(getenv("AOCL_SDPA_NAIVE")) : 0;
     char d[320];
     iodefs(G, op, d, sizeof d);
+    if (!naive && D % 8 == 0 && D >= 8) {
+        /* q k^T (fp32 scores) -> softmax(scale *) in place (fp32 P) -> P v: the reference's arithmetic in three kernels */
+        float *sc = aocl_svm((size_t)BH * S * S * 4 + 64);
+        o->own[0] = sc;
+        const int64_t pqk[21] = {BH, 1, S, D, S, 0, S * D, 0, D, 1, 0, S * D, 0, 1, D, 0, S * S, 0, S, 1, BH * S * S};
+        bmm2_add(o, G->g.t[op->in[0]].data, tin(G, op, 0), G->g.t[op->in[1]].data, tin(G, op, 1), sc, "float", pqk, 1);
+        int lw = row_lws(S);
+        char ds[160];
+        snprintf(ds, sizeof ds, "-DT0=float -DU0=float -DLWS=%d -DSCALED=1", lw);
+        cl_kernel k = aocl_kernel("softmax", "softmax", ds);
+        aocl_arg_ptr(k, 0, sc);
+        aocl_arg_ptr(k, 1, sc);
+        aocl_arg_i(k, 2, (int)S);
+        aocl_arg_f(k, 3, 1.0f / sqrtf((float)D));
+        size_t g = (size_t)(BH * S) * lw, l = (size_t)lw;
+        aocl_add(o, k, 1, &g, &l);
+        const int64_t ppv[21] = {BH, 1, S, S, D, 0, S * S, 0, S, 1, 0, S * D, 0, D, 1, 0, S * D, 0, D, 1, BH * S * D};
+        bmm2_add(o, sc, "float", G->g.t[op->in[2]].data, tin(G, op, 2), G->g.t[op->out[0]].data, tout(G, op, 0), ppv, 0);
+        o->impl = "sdpa3";
+        o->bytes = 4.0 * (double)tb(G, op->out[0]);
+        return 1;
+    }
+    if (S > 6144) return 0;
     snprintf(d + strlen(d), sizeof d - strlen(d), "-DLWS=64 -DSMAX=%d", (int)rup(S, 64));
     cl_kernel k = aocl_kernel("sdpa", "sdpa", d);
     for (int j = 0; j < 3; j++) aocl_arg_ptr(k, j, G->g.t[op->in[j]].data);
@@ -687,10 +805,17 @@ static int prep_lins8(aocl_graph *G, k3_op *op, aocl_op *o)
             for (int j = 0; j < 4; j++) v |= (uint32_t)(uint8_t)((n < N ? w[(size_t)n * K + kw * 4 + j] : 0) + 128) << (8 * j);
             q[(size_t)kw * Np + n] = v;
         }
-    void *Bq = aocl_svm((size_t)(K4 > 0 ? K4 : 1) * Np * 4);
-    aocl_svm_write(Bq, q, (size_t)(K4 > 0 ? K4 : 1) * Np * 4);
+    cl_image_format fm = {CL_RGBA, CL_UNSIGNED_INT32};
+    cl_image_desc ds;
+    memset(&ds, 0, sizeof ds);
+    ds.image_type = CL_MEM_OBJECT_IMAGE2D;
+    ds.image_width = (size_t)Np / 4;
+    ds.image_height = (size_t)(K4 > 0 ? K4 : 1);
+    cl_int ie;
+    cl_mem Bq = clCreateImage(aocl_ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fm, &ds, q, &ie);
+    if (ie != CL_SUCCESS || K4 > 16384) { free(q); return 0; }
     free(q);
-    o->own[0] = Bq;
+    o->img[0] = Bq;
     float *bias = bias_pad(G, o, op, 1, N, Np);
     char d[384];
     snprintf(d, sizeof d, "-DT2=%s -DU0=%s -DU1=%s -DU2=%s -DNOUT3=%d -DADD=%d -DHAS_BIAS=%d", add ? tin(G, op, 2) : "float",
@@ -700,7 +825,7 @@ static int prep_lins8(aocl_graph *G, k3_op *op, aocl_op *o)
     int a = 0;
     aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
     aocl_arg_ptr(k, a++, G->g.t[op->in[1]].data);
-    aocl_arg_ptr(k, a++, Bq);
+    aocl_arg_mem(k, a++, Bq);
     aocl_arg_ptr(k, a++, op->wp[0]);
     aocl_arg_ptr(k, a++, bias);
     aocl_arg_ptr(k, a++, op->wp[2]);
