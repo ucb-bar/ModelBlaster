@@ -921,6 +921,58 @@ __kernel void im2img(__global const T0 *x, __write_only image2d_t img, int IC, i
     write_imagef(img, (int2)(pb, k), as_float4(h));
 #endif
 }
+//@@ convg
+// conv2d as im2col + the gemm8 body (pass 2). convh (implicit GEMM) needs 544-592 B of registers per fibre against
+// gemm8's 512 B; above 512 B only 2 instead of 3 waves of 64 fit the 96 KB register file and the same arithmetic runs
+// at 70-83 instead of 134-139 GFLOP/s (tools/cbench.c). Here im2col8 copies the zero-bordered NHWC input to a
+// [P][KK] half scratch (8 channels per work-item, a pure copy), and convg runs gemm8's loop (512 B) on it with the
+// conv's NCHW epilogue. Same arithmetic order as convh (k = (kh * KW + kw) * IC + ic, fp32 sums of exact products).
+__constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
+#ifndef RELU
+#define RELU 0
+#endif
+#ifdef NXW
+#define RB8(y) convert_float8(as_half8(read_imagef(B, smp, (int2)(nx + ((y) >> 14) * NXW, (y) & 16383))))
+#else
+#define RB8(y) convert_float8(as_half8(read_imagef(B, smp, (int2)(nx, (y)))))
+#endif
+#define MKS(q) f = RB8(k + q); c0 = mad((float8)(x0.s##q), f, c0); c1 = mad((float8)(x1.s##q), f, c1); \
+    c2 = mad((float8)(x2.s##q), f, c2); c3 = mad((float8)(x3.s##q), f, c3);
+/* padded NHWC x [IH + 2 PH][IW + 2 PW][IC] -> col [P][KK] (KK = KH * KW * IC, IC % 8 == 0); work-item = 8 channels */
+__kernel void im2col8(__global const half *x, __global half *col, int IC, int IW, int OW, int KW, int SH, int SW,
+                      int PW, int DH, int DW, int P, int KK)
+{
+    int kb = (int)get_global_id(0) * 8, p = (int)get_global_id(1);
+    if (kb >= KK || p >= P) return;
+    int IWp = IW + 2 * PW, tap = kb / IC, ic = kb - tap * IC, kh = tap / KW, kw = tap - kh * KW;
+    int oh = p / OW, ow = p - oh * OW;
+    vstore8(vload8(0, x + ((long)(oh * SH + kh * DH) * IWp + ow * SW + kw * DW) * IC + ic), 0, col + (long)p * KK + kb);
+}
+__kernel void convg(__global const half *A, __read_only image2d_t B, __global const float *bias, __global U0 *y,
+                    int M, int K, int N)
+{
+    /* = gemm8 with A = col [M = P][K = KK], N = OC; output NCHW y[n][p] */
+    int nx = (int)get_global_id(0), m0 = (int)get_global_id(1) * 4, n0 = nx * 8;
+    if (n0 >= N || m0 >= M) return;
+    float8 c0 = (float8)(0.0f), c1 = c0, c2 = c0, c3 = c0, f;
+    __global const half *a0 = A + (long)m0 * K;
+    __global const half *a1 = A + (long)min(m0 + 1, M - 1) * K;
+    __global const half *a2 = A + (long)min(m0 + 2, M - 1) * K;
+    __global const half *a3 = A + (long)min(m0 + 3, M - 1) * K;
+    for (int k = 0; k < K; k += 8) {
+        float8 x0 = convert_float8(vload8(0, a0 + k)), x1 = convert_float8(vload8(0, a1 + k));
+        float8 x2 = convert_float8(vload8(0, a2 + k)), x3 = convert_float8(vload8(0, a3 + k));
+        MKS(0) MKS(1) MKS(2) MKS(3) MKS(4) MKS(5) MKS(6) MKS(7)
+    }
+    float8 bv = vload8(0, bias + n0);
+    c0 += bv; c1 += bv; c2 += bv; c3 += bv;
+    if (RELU) { c0 = fmax(c0, 0.0f); c1 = fmax(c1, 0.0f); c2 = fmax(c2, 0.0f); c3 = fmax(c3, 0.0f); }
+#define OCJ(j) if (n0 + j < N) { __global U0 *yo = y + (long)(n0 + j) * M + m0; \
+        float4 ov = (float4)(c0.s##j, c1.s##j, c2.s##j, c3.s##j); \
+        if (m0 + 4 <= M) vstore4(CVT4(U0)(ov), 0, yo); \
+        else { yo[0] = (U0)ov.s0; if (m0 + 1 < M) yo[1] = (U0)ov.s1; if (m0 + 2 < M) yo[2] = (U0)ov.s2; } }
+    OCJ(0) OCJ(1) OCJ(2) OCJ(3) OCJ(4) OCJ(5) OCJ(6) OCJ(7)
+}
 //@@ convts
 // conv_transpose2d with stride == kernel, no padding / dilation, groups 1 (DPT / CLIPSeg upsampling heads): every
 // output pixel has exactly one tap, y[oc][oh][ow] = b[oc] + sum_ic x[ic][oh / S][ow / S] w[ic][oc][oh % S][ow % S];

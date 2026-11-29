@@ -157,3 +157,43 @@ __kernel ATTR_RQ ATTR_SG void g8b(__global const half *A, __read_only image2d_t 
     float8 bv = vload8(0, bias + n0);
     ROWS(ST, 0)
 }
+
+// g8p: g8t with explicit software pipelining: the raw texels (float4 = 8 halves) and A slices of step k + 8 are loaded
+// before the arithmetic of step k (AIMG 0: A from the buffer as float4; 2: A from the image2d).
+#if AIMG == 2
+#define PA_ARG __read_only image2d_t A
+#define PDCL(i, q) float8 c##i = (float8)(0.0f); int a##i = min(m0 + i, M - 1);
+#define PLA(i, kk) read_imagef(A, smp, (int2)((kk) >> 3, a##i))
+#else
+#define PA_ARG __global const half *A
+#define PDCL(i, q) float8 c##i = (float8)(0.0f); __global const float4 *a##i = (__global const float4 *)(A + (long)min(m0 + i, M - 1) * lda);
+#define PLA(i, kk) a##i[(kk) >> 3]
+#endif
+#define PL0(i, q) float4 u##i = PLA(i, 0);
+#define PLN(i, q) float4 v##i = PLA(i, kn);
+#define PCV(i, q) float8 x##i = convert_float8(as_half8(u##i));
+#define PSW(i, q) u##i = v##i;
+#define PT(y) read_imagef(B, smp, (int2)(nx, (y)))
+#define PMK(q) f = convert_float8(as_half8(t##q)); ROWS(MKR, q)
+__kernel ATTR_RQ ATTR_SG void g8p(PA_ARG, __read_only image2d_t B, __global half *C, __global const float *bias,
+                                  int M, int K, int N, int lda, int ldc)
+{
+    int nx = (int)get_global_id(0), m0 = (int)get_global_id(1) * TM, n0 = nx * 8;
+    if (n0 >= N || m0 >= M) return;
+    float8 f;
+    ROWS(PDCL, 0)
+    ROWS(PL0, 0)
+    float4 t0 = PT(0), t1 = PT(1), t2 = PT(2), t3 = PT(3), t4 = PT(4), t5 = PT(5), t6 = PT(6), t7 = PT(7);
+    for (int k = 0; k < K; k += 8) {
+        int kn = min(k + 8, K - 8);
+        ROWS(PLN, 0)
+        float4 s0 = PT(kn), s1 = PT(kn + 1), s2 = PT(kn + 2), s3 = PT(kn + 3), s4 = PT(kn + 4), s5 = PT(kn + 5),
+               s6 = PT(kn + 6), s7 = PT(kn + 7);
+        ROWS(PCV, 0)
+        PMK(0) PMK(1) PMK(2) PMK(3) PMK(4) PMK(5) PMK(6) PMK(7)
+        ROWS(PSW, 0)
+        t0 = s0; t1 = s1; t2 = s2; t3 = s3; t4 = s4; t5 = s5; t6 = s6; t7 = s7;
+    }
+    float8 bv = vload8(0, bias + n0);
+    ROWS(ST, 0)
+}

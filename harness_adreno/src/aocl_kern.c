@@ -609,6 +609,41 @@ static int prep_conv(aocl_graph *G, k3_op *op, aocl_op *o)
         aocl_arg_i(kt, 7, ICp);
         size_t gt[2] = {(size_t)IH * IW, (size_t)ICp / 8}, lt[2] = {64, 1};
         aocl_add(o, kt, 2, gt, lt);
+        /* pass 2: im2col8 into a shared scratch + convg (gemm8's 512-B loop; convh's 544-592 B cost one of three
+         * resident waves: 70-83 vs 134-139 GFLOP/s). AOCL_CONV=h keeps convh; AOCL_I2C_MB sizes the scratch (one
+         * buffer shared by all convs: the queue is in order). */
+        static void *i2c = NULL;
+        static size_t i2c_cap = 0;
+        static int cmode = -1;
+        if (cmode < 0) cmode = getenv("AOCL_CONV") && getenv("AOCL_CONV")[0] == 'h';
+        if (!i2c_cap) i2c_cap = (size_t)(getenv("AOCL_I2C_MB") ? atoi(getenv("AOCL_I2C_MB")) : 96) << 20;
+        const size_t Pn = (size_t)OH * OW, colb = Pn * KKp * 2;
+        if (!cmode && colb <= i2c_cap) {
+            if (!i2c) i2c = aocl_svm(i2c_cap + 64);
+            cl_kernel ki = aocl_kernel("convg", "im2col8", d);
+            int a = 0;
+            aocl_arg_ptr(ki, a++, xh);
+            aocl_arg_ptr(ki, a++, i2c);
+            int vi[11] = {ICp, IW, OW, KW, (int)P(9), (int)P(10), PWw, (int)P(13), (int)P(14), (int)Pn, KKp};
+            for (int i = 0; i < 11; i++) aocl_arg_i(ki, a++, vi[i]);
+            size_t gi[2] = {(size_t)KKp / 8, Pn}, li[2] = {KKp / 8 < 64 ? (size_t)KKp / 8 : 64, 1};
+            aocl_add(o, ki, 2, gi, li);
+            cl_kernel k = aocl_kernel("convg", "convg", d);
+            a = 0;
+            aocl_arg_ptr(k, a++, i2c);
+            aocl_arg_mem(k, a++, img);
+            aocl_arg_ptr(k, a++, bias);
+            aocl_arg_ptr(k, a++, G->g.t[op->out[0]].data);
+            aocl_arg_i(k, a++, (int)Pn);
+            aocl_arg_i(k, a++, KKp);
+            aocl_arg_i(k, a++, OC);
+            size_t g[2] = {(size_t)OCp / 8, (Pn + 3) / 4}, l[2] = {8, 16};
+            if (g[0] < 8) { l[0] = g[0]; l[1] = 128 / l[0]; }
+            if (l[1] > g[1]) l[1] = g[1];
+            aocl_add(o, k, 2, g, l);
+            o->impl = "convg";
+            return 1;
+        }
         cl_kernel k = aocl_kernel("convh", "convh", d);
         int a = 0;
         aocl_arg_ptr(k, a++, xh);

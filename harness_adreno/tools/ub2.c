@@ -60,6 +60,15 @@ int main(int argc, char **argv)
     }
     cl_kernel k = clCreateKernel(pr, kname, &e);
     CK(e);
+    if (getenv("UB_INFO")) {                /* register footprint / wave size of any kernel, no launch */
+        size_t wg = 0, pw = 0;
+        cl_ulong pmm = 0;
+        clGetKernelWorkGroupInfo(k, d, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, NULL);
+        clGetKernelWorkGroupInfo(k, d, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof pmm, &pmm, NULL);
+        clGetKernelWorkGroupInfo(k, d, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, sizeof pw, &pw, NULL);
+        printf("UBINFO %s wgmax=%zu pwm=%zu priv=%llu opts=%s\n", kname, wg, pw, (unsigned long long)pmm, opts);
+        return 0;
+    }
     size_t NB = 64 << 20;
     float *h = malloc(NB);
     for (size_t i = 0; i < NB / 4; i++) h[i] = 1e-3f * (float)(i % 977);
