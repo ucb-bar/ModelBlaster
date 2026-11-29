@@ -1448,6 +1448,16 @@ def _promote_ops_to_fp16(ops, fp16_names, tensors_meta, weights_blob,
                 key = op.get(wk)
                 if key and key in fp32_stash:
                     weights_blob[key] = fp32_stash[key].astype(np.float16)
+                elif key and key in weights_blob and np.asarray(weights_blob[key]).dtype.kind == "f":
+                    # float parameters the int8 op already keeps unquantized (batchnorm2d_s8's folded
+                    # per-channel scale / bias) have no stash entry: the _f16 kernel reads them as
+                    # _Float16, so store them as such rather than leaving fp32 bytes behind a
+                    # _Float16 pointer.
+                    weights_blob[key] = np.asarray(weights_blob[key]).astype(np.float16)
+                elif key and key in weights_blob:
+                    raise RuntimeError(
+                        f"int8 extract: fp16 promotion of {op['name']}: integer {wk} {key} has no "
+                        f"fp32 stash entry to re-store as float16")
 
         # Outputs and recurrent state become f16 surfaces.
         touched = list(op.get("outputs", []))
@@ -1523,6 +1533,21 @@ def _materialize_fused_activation_f16(op: dict, tensors_meta: dict):
         "outputs": [out],
         "shape": {"n": n},
     }
+
+
+def _read_fp16_island_list(spec: str) -> "set[str]":
+    """An fp16 island list for any network: either comma-separated IR op names or
+    `@path` / a path ending in .json naming a JSON list of op names (or a dict with
+    an 'fp16_ops' list, the shape get_precision_spec() returns). Used by --fp16-ops
+    and MB_FP16_ISLANDS, so a run.sh flow can pass a network's islands without code."""
+    spec = spec.strip()
+    if spec.startswith("@") or spec.endswith(".json"):
+        with open(spec.lstrip("@")) as fh:
+            obj = json.load(fh)
+        if isinstance(obj, dict):
+            obj = obj.get("fp16_ops", [])
+        return {str(t).strip() for t in obj if str(t).strip()}
+    return {t.strip() for t in spec.split(",") if t.strip()}
 
 
 def _insert_casts_i8_f16(ops, tensors_meta, scales) -> list[dict]:
@@ -1677,8 +1702,54 @@ def _sim_relu6_f16(x):
     return v.astype(np.float16)
 
 
+def _sim_silu_f16(x):
+    """kernel_silu_f16: float v = input[i]; s = 1 / (1 + expf(-v)); output = (_Float16)(v * s)."""
+    v = np.asarray(x).astype(np.float16).astype(np.float32)
+    s = (np.float32(1.0) / (np.float32(1.0) + _exp32(-v))).astype(np.float32)
+    return (v * s).astype(np.float16)
+
+
+def _sim_sigmoid_f16(x):
+    """kernel_sigmoid_f16: (_Float16)(1 / (1 + expf(-(float)input[i])))."""
+    v = np.asarray(x).astype(np.float16).astype(np.float32)
+    return (np.float32(1.0) / (np.float32(1.0) + _exp32(-v))).astype(np.float16)
+
+
+def _sim_maxpool2d_f16(in_arr, sh):
+    """kernel_maxpool2d_f16: max over the (dilated) window, OOB taps at -65504 (the most-negative
+    finite _Float16) so they never win; a max of fp16 values is exact."""
+    C, IH, IW = int(sh["C"]), int(sh["IH"]), int(sh["IW"])
+    KH, KW, SH, SW = int(sh["KH"]), int(sh["KW"]), int(sh["SH"]), int(sh["SW"])
+    PH, PW = int(sh.get("PH", 0)), int(sh.get("PW", 0))
+    DH, DW = int(sh.get("DH", 1)), int(sh.get("DW", 1))
+    OH, OW = int(sh["OH"]), int(sh["OW"])
+    x = np.asarray(in_arr).astype(np.float16).reshape(-1, C, IH, IW)
+    ph_hi = max(PH, (OH - 1) * SH + DH * (KH - 1) - PH - IH + 1)
+    pw_hi = max(PW, (OW - 1) * SW + DW * (KW - 1) - PW - IW + 1)
+    xp = np.pad(x, ((0, 0), (0, 0), (PH, ph_hi), (PW, pw_hi)), constant_values=np.float16(-65504.0))
+    out = None
+    for kh in range(KH):
+        for kw in range(KW):
+            h0, w0 = kh * DH, kw * DW
+            tap = xp[:, :, h0:h0 + (OH - 1) * SH + 1:SH, w0:w0 + (OW - 1) * SW + 1:SW]
+            out = tap.copy() if out is None else np.maximum(out, tap)
+    return out
+
+
+def _sim_batchnorm2d_f16(in_arr, sh, scale16, bias16, relu: bool):
+    """kernel_batchnorm2d_f16: (_Float16)(scale[c] * x + bias[c]) in float32 (the kernel takes no
+    activation; `relu` is only for an IR whose fused ReLU was not materialized as relu_f16)."""
+    x = np.asarray(in_arr).astype(np.float16).astype(np.float32).reshape(
+        -1, int(sh["C"]), int(sh["H"]), int(sh["W"]))
+    sc = np.asarray(scale16).astype(np.float16).astype(np.float32).reshape(1, -1, 1, 1)
+    bi = np.asarray(bias16).astype(np.float16).astype(np.float32).reshape(1, -1, 1, 1)
+    y = (sc * x + bi).astype(np.float16)
+    return np.maximum(y, np.float16(0)) if relu else y
+
+
 _F16_ISLAND_SIM_OPS = ("conv2d_f16", "depthwise_conv2d_f16", "upsample_nearest_f16",
-                       "add_f16", "relu_f16", "relu6_f16")
+                       "add_f16", "relu_f16", "relu6_f16", "silu_f16", "sigmoid_f16",
+                       "maxpool2d_f16", "batchnorm2d_f16")
 
 
 def _sim_f16_island_op(op, activations, weights_blob) -> None:
@@ -1701,6 +1772,18 @@ def _sim_f16_island_op(op, activations, weights_blob) -> None:
         activations[out] = _sim_relu_f16(a0)
     elif k == "relu6_f16":
         activations[out] = _sim_relu6_f16(a0)
+    elif k == "silu_f16":
+        activations[out] = _sim_silu_f16(a0)
+    elif k == "sigmoid_f16":
+        activations[out] = _sim_sigmoid_f16(a0)
+    elif k == "maxpool2d_f16":
+        activations[out] = _sim_maxpool2d_f16(a0, op["shape"])
+    elif k == "batchnorm2d_f16":
+        q = op.get("quant") or {}
+        relu = (int(q.get("activation_min", -128)) == 0
+                and not op.get("fused_activation_materialized"))
+        activations[out] = _sim_batchnorm2d_f16(a0, op["shape"], weights_blob[op["weight"]],
+                                                weights_blob[op["bias"]], relu)
     else:
         raise NotImplementedError(f"fp16 island simulator: unsupported op {k}")
 
@@ -7576,8 +7659,10 @@ def main() -> None:
                          "the float weights direct (Lab B75).")
     ap.add_argument("--fp16-ops", default=None,
                     help="comma-separated IR op names to promote to fp16 in an "
-                         "int8 extract (mixed precision). Additive to the "
-                         "model's get_precision_spec(). No-op for fp32/fp16.")
+                         "int8 extract (mixed precision), or @FILE with a JSON "
+                         "list of names (an fp16 island list for any network). "
+                         "Additive to the model's get_precision_spec() and to "
+                         "MB_FP16_ISLANDS (same syntax). No-op for fp32/fp16.")
     ap.add_argument("--core-registry", default=None,
                     help="optional path to an modelblaster/cores/*.json registry. "
                          "When provided, the post-extraction pass validates "
@@ -7789,7 +7874,9 @@ def main() -> None:
             spec = model_mod.get_precision_spec() or {}
             _names |= set(spec.get("fp16_ops", []))
         if args.fp16_ops:
-            _names |= {t.strip() for t in args.fp16_ops.split(",") if t.strip()}
+            _names |= _read_fp16_island_list(args.fp16_ops)
+        if os.environ.get("MB_FP16_ISLANDS"):
+            _names |= _read_fp16_island_list(os.environ["MB_FP16_ISLANDS"])
         fp16_op_names = _names or None
         if fp16_op_names:
             print(f"[extract_graph] fp16 ops: {sorted(fp16_op_names)}",
