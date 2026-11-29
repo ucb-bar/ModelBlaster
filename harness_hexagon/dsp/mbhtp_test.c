@@ -7,6 +7,28 @@
 static inline HVX_Vector ld(const void *p) { return *(const HVX_UVector *)p; }
 static inline void st(void *p, HVX_Vector v) { *(HVX_UVector *)p = v; }
 
+typedef struct { uint8_t *s, *d; int mode, n; } cp_ctx;
+static void cp_task(void *vc, int w, int nw)
+{
+    (void)nw;
+    cp_ctx *c = vc;
+    uint8_t *s = c->s + (size_t)w * c->n, *d = c->d - (size_t)0 + (size_t)w * 0;
+    d = c->d + (size_t)w * c->n;
+    (void)nw;
+    if (c->mode == 0)
+        for (int i = 0; i < c->n; i += 128) *(HVX_Vector *)(d + i) = *(const HVX_Vector *)(s + i);
+    else if (c->mode == 1)
+        for (int i = 0; i < c->n; i += 128) *(HVX_UVector *)(d + i) = *(const HVX_UVector *)(s + i);
+    else if (c->mode == 2)
+        for (int i = 0; i < c->n - 128; i += 128) *(HVX_UVector *)(d + i + 64) = *(const HVX_UVector *)(s + i + 64);
+    else {                         /* mode 3: aligned copy whose source offset is a scalar load from a stack table */
+        int tbl[8];
+        for (int j = 0; j < 8; j++) tbl[j] = 128 * j;
+        __asm__ volatile("" ::"r"(tbl) : "memory");
+        for (int i = 0; i < c->n; i += 1024)
+            for (int j = 0; j < 8; j++) *(HVX_Vector *)(d + i + 128 * j) = *(const HVX_Vector *)(s + i + tbl[j]);
+    }
+}
 int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *stt, int ns)
 {
     uint64_t t0 = mbh_qt();
@@ -195,11 +217,90 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         stt[1] = (int64_t)(t1 - t0); stt[2] = (int64_t)(t2 - t1); stt[3] = (int64_t)(t3 - t2); stt[4] = (int64_t)(t4 - t3); stt[5] = (int64_t)(t5 - t4);
         return 0;
     }
+    case 14: {                   /* VTCM copy throughput (qtimer ticks): st[1..3] aligned / HVX_UVector aligned / unaligned+64,
+                                    one thread, 1 MB; st[4..6] the same on all HVX threads (4 MB total); st[7] 1-thread vmpy sf
+                                    dependent chain x4096 */
+        if (ns < 8) return AEE_EBADPARM;
+        extern uint8_t *g_vtcm;
+        static struct { uint8_t *s, *d; int mode, n; } cc;
+        cc.s = g_vtcm; cc.d = g_vtcm + (4u << 20);
+        for (int t = 0; t < 2; t++)
+            for (int mode = 0; mode < 3; mode++) {
+                if (!t && mode == 2) {     /* replaces the 1-thread unaligned slot: mode 3 (scalar table load per copy) */
+                    cc.mode = 3; cc.n = 1 << 20;
+                    uint64_t a1 = mbh_qt();
+                    cp_task(&cc, 0, 1);
+                    stt[3] = (int64_t)(mbh_qt() - a1);
+                    continue;
+                }
+                cc.mode = mode; cc.n = 1 << 20;
+                uint64_t a0 = mbh_qt();
+                if (!t) cp_task(&cc, 0, 1);
+                else mbh_parallel(cp_task, &cc, mbh_nworkers());
+                stt[1 + 3 * t + mode] = (int64_t)(mbh_qt() - a0);
+            }
+        HVX_Vector y = Q6_V_vsplat_R(0x3f800001), v = y;
+        uint64_t a0 = mbh_qt();
+        for (int k = 0; k < 4096; k++) v = Q6_Vsf_vmpy_VsfVsf(v, y);
+        stt[7] = (int64_t)(mbh_qt() - a0);
+        *(HVX_UVector *)dst = v;
+        return 0;
+    }
+    case 15: {                   /* HMX fp16, one 32 x 32 x 32 tile product: src = A tile | W tile | bias (2048 | 2048 | 256 bytes,
+                                    host-packed layouts); dst = output tile (2048 bytes); m >= 2048. src[4352..4355] = number of
+                                    k tiles to accumulate (the same A / W repeated, default 1) */
+        extern uint8_t *g_vtcm;
+        if (n < 4352 || m < 2048) return AEE_EBADPARM;
+        uint8_t *V = g_vtcm;
+        memcpy(V, src, 4096);
+        memcpy(V + 4096, src + 4096, 256);
+        int rep = 1;
+        if (n >= 4356) memcpy(&rep, src + 4352, 4);
+        if (rep < 1 || rep > 32) rep = 1;
+        for (int i = 1; i < rep; i++) { memcpy(V + 8192 + (i - 1) * 2048, src, 2048); }
+        uint8_t *A = V, *W = V + 2048, *S = V + 4096, *O = V + 6144;
+        uint8_t *Ab = V + 8192 - 2048 * 0;
+        /* rep > 1: A tiles at V (first) and V + 8192.. (copies); W tiles: the same W repeated at V + 2048 + .. -> lay out
+           contiguous kt tiles for both */
+        uint8_t *AA = V + 131072, *WW = V + 262144;
+        for (int i = 0; i < rep; i++) { memcpy(AA + i * 2048, src, 2048); memcpy(WW + i * 2048, src + 2048, 2048); }
+        (void)A; (void)W; (void)Ab;
+        __asm__ volatile("bias = mxmem2(%0)\n" ::"r"((uint32_t)(uintptr_t)S) : "memory");
+        __asm__ volatile("mxclracc.hf\n" ::: "memory");
+        const uint32_t rng = 2048u * (uint32_t)rep - 1;
+        __asm__ volatile("{\n activation.hf = mxmem(%1, %0):deep\n weight.hf = mxmem(%2, %0)\n}\n" ::"r"(rng), "r"(AA), "r"(WW) : "memory");
+        __asm__ volatile("mxmem(%0, %1):after.hf = acc\n" ::"r"(O), "r"(0) : "memory");
+        __asm__ volatile("syncht\n" ::: "memory");
+        memcpy(dst, O, 2048);
+        return 0;
+    }
+    case 16: {                   /* mbh_qscale vs scalar IEEE: src = n floats (n % 32 == 0); st[1] s mismatches, st[2] inv
+                                    mismatches, st[3] bad lanes, st[4] first mismatching index (or -1) */
+        if (ns < 5) return AEE_EBADPARM;
+        const float *a = (const float *)src;
+        int64_t ms = 0, mi = 0, nb = 0, first = -1;
+        for (int i = 0; i + 32 <= n / 4; i += 32) {
+            HVX_Vector av = *(const HVX_UVector *)(a + i), sv, iv;
+            HVX_VectorPred bad;
+            mbh_qscale(av, &sv, &iv, &bad);
+            float so[32] __attribute__((aligned(128))), io[32] __attribute__((aligned(128)));
+            int32_t bo[32] __attribute__((aligned(128)));
+            *(HVX_Vector *)so = sv; *(HVX_Vector *)io = iv; *(HVX_Vector *)bo = Q6_V_vand_QR(bad, -1);
+            for (int j = 0; j < 32; j++) {
+                if (bo[j]) { nb++; continue; }
+                const float sr = a[i + j] / 127.0f, ir = 1.0f / sr;
+                if (memcmp(&sr, &so[j], 4)) { ms++; if (first < 0) first = i + j; }
+                if (memcmp(&ir, &io[j], 4)) { mi++; if (first < 0) first = i + j; }
+            }
+        }
+        stt[1] = ms; stt[2] = mi; stt[3] = nb; stt[4] = first;
+        return 0;
+    }
     case 9: {                    /* linear debug counters (read and reset) */
-        extern uint64_t g_lstat[8];
+        extern uint64_t g_lstat[24];
         if (m < 64) return AEE_EBADPARM;
-        memcpy(dst, g_lstat, 64);
-        memset(g_lstat, 0, 64);
+        memcpy(dst, g_lstat, m >= 192 ? 192 : (m >= 128 ? 128 : 64));
+        memset(g_lstat, 0, 192);
         break;
     }
     default: return AEE_EBADPARM;

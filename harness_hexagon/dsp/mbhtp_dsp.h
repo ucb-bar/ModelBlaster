@@ -66,7 +66,13 @@ void mbh_inval(const void *p, uint32_t n);
 int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard);
 int mbh_quant(const mbh_op *op, uint8_t *base);
 int mbh_glue(const mbh_op *op, uint8_t *base);
-void mbh_quant_rows(const uint8_t *x, int xs, const float *ci, int8_t *q, int qs, float *rs, int K, int rows, int in16);
+uint32_t mbh_i2c_scratch(const mbh_op *op, int MB);
+int mbh_i2c_rows(const mbh_op *op, uint8_t *base, int rb, int rows, uint8_t *xst, uint32_t xstr, uint8_t *scr, int MB);
+void mbh_quant_rows(const uint8_t *x, int xs, const float *ci, int8_t *q, int qs, float *rs, int K, int rows, int in16,
+                    const float *ce, uint8_t *vb);
+void mbh_qscale(HVX_Vector a, HVX_Vector *s_out, HVX_Vector *inv_out, HVX_VectorPred *bad);
+void mbh_ci_order(const float *ci, float *ce, int Kv, int in16);
+#define MBH_QV_BYTES 131072u
 int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *st, int ns);
 
 /* exact scalar arithmetic without double / _Float16 (mbhtp_exact.c): dq = (float)((double)acc * ((double)rs * ws)),

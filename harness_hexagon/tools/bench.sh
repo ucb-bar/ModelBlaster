@@ -13,7 +13,12 @@ for m in "$@"; do
         *) HTP_PWR=1 timeout 900 $R run $(mdl $m) --iters 50 --warm 5 --power $pw ;;
       esac ;;
     per) timeout 900 $R run $(mdl $m) --iters 20 --warm 3 --period-ms 250 ;;
-    prof) timeout 900 $R run $(mdl $m) --iters 5 --warm 2 --prof ;;
+    prof)
+      case $m in
+        dlm) timeout 600 $R ddpm $M/dlm/mixed/pk.plan $M/dlm/mixed/pk.wblob $M/dlm/mixed/pk.cblob --win $M/dlm/win_5.bin --sched $M/dlm/sched_5.bin --temb $M/dlm/temb.bin --iters 4 --nwin 2 --prof ;;
+        svla) timeout 900 $R chunk $M/svla/mixall/vision.plan $M/svla/mixall/vision.wblob $M/svla/mixall/vision.cblob $M/svla/mixall/prefix.plan $M/svla/mixall/prefix.wblob $M/svla/mixall/prefix.cblob $M/svla/mixall/step.plan $M/svla/mixall/step.wblob $M/svla/mixall/step.cblob --obs $M/svla/obs_L6.bin --temb $M/svla/temb.bin --steps 5 --nobs 1 --iters 2 --warm 1 --prof ;;
+        *) timeout 900 $R run $(mdl $m) --iters 5 --warm 2 --prof ;;
+      esac ;;
     acc)
       case $m in
         vipl) timeout 900 $R run ${M}/vipl/mixed_nhwc/pk.plan ${M}/vipl/mixed_nhwc/pk.wblob ${M}/vipl/mixed_nhwc/pk.cblob --in $M/vipl/acc.bin --iters 1 --warm 0 --out out/vipl.bin ;;
