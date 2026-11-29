@@ -93,6 +93,12 @@ const uint8_t *mbh_pf_cur(const uint8_t **banks);
 void mbh_pf_wait_cur(void);
 void mbh_pf_end_op(uint32_t i);
 void mbh_pf_end(void);
+uint8_t *mbh_handoff(uint32_t bytes);
+void mbh_handoff_done(const uint8_t *slot, int dma);
+void mbh_fwd_kill(const void *ddr);
+void mbh_fwd_pin(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v, uint32_t vstr);
+void mbh_fwd_put(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v, uint32_t vstr);
+const uint8_t *mbh_fwd_get(const void *ddr, uint32_t rowb, uint32_t rows, uint32_t *vstr);
 
 /* exact scalar arithmetic without double / _Float16 (mbhtp_exact.c): dq = (float)((double)acc * ((double)rs * ws)),
  * f16 conversions with round-to-nearest-even */

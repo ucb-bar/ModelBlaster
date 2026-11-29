@@ -588,6 +588,21 @@ void htp_prepare(htp_graph *G)
             nln++;
         }
     if (nln && getenv("HTP_VERBOSE")) printf("HTP_LNFUSE %s fused=%d\n", G->tag, nln);
+    /* fp16 HMX linear outputs read by several NPU ops, the last more than 8 ops later (the student's condition memory
+     * read by every cross-attention k / v): MBH_F_PIN keeps the forwarded VTCM copy (dsp/mbhtp_pf.c) */
+    int npin = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        mbh_op *t = &G->tab[i];
+        if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || t->M > 64 || (uint32_t)t->N * 2 * ((t->M + 31) & ~31) > (32u << 10)) continue;
+        int nr = 0, last = i;
+        for (int j = i + 1; j < g->n_ops; j++) {
+            const mbh_op *c = &G->tab[j];
+            if (G->oi[j].npu != 1) continue;
+            if (c->in0 == t->out0 || c->in1 == t->out0 || c->in2 == t->out0) { nr++; last = j; }
+        }
+        if (nr >= 2 && last - i > 8) { t->flags |= MBH_F_PIN; npin++; }
+    }
+    if (npin && getenv("HTP_VERBOSE")) printf("HTP_PIN %s linears=%d\n", G->tag, npin);
     /* opt-in cross-op weight prefetch (fp16 HMX variant, dsp/mbhtp_pf.c): decode-like graphs only (every fp16 HMX
      * linear has M <= 64 rows, no fp16 HMX conv), so the kernels fit in VTCM minus the ring; linears whose packed
      * weights fit half the ring are marked MBH_F_WPF. HTP_WPF=0 disables, HTP_WPF_KB sets the ring (default 4 MB). */
@@ -606,7 +621,8 @@ void htp_prepare(htp_graph *G)
             t->flags |= MBH_F_WPF;
             nwpf++;
         }
-        if (nwpf) G->wpf_kb = kb;
+        if (nwpf) G->wpf_kb = kb | (getenv("HTP_HANDOFF") && !atoi(getenv("HTP_HANDOFF")) ? 0x80000000u : 0) |
+                              (getenv("HTP_FWD") && !atoi(getenv("HTP_FWD")) ? 0x40000000u : 0);
     }
     if (nwpf && getenv("HTP_VERBOSE")) printf("HTP_WPF %s linears=%d ring_kb=%u\n", G->tag, nwpf, G->wpf_kb);
     int nci1 = 0, nqf = 0;

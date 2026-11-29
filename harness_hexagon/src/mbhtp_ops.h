@@ -34,6 +34,7 @@ enum {
 #define MBH_F_QFUSE   (1u << 12)  /* linear: in0 = the quantize op's float input, in1 = its col_inv; rows quantized in VTCM */
 #define MBH_F_I2C     (1u << 13)  /* linear (with QFUSE): in0 = the im2col's input (fp16), ip[0..13] = im2col params; rows built in VTCM */
 #define MBH_F_LN      (1u << 15)  /* opt-in fp16 HMX linear: also writes out1 = layer_norm(out0 rows) (ip[20] gamma/beta, ip[21] flags, fp[4] eps) */
+#define MBH_F_PIN     (1u << 16)  /* opt-in fp16 HMX linear: output read again much later; keep a forwarded VTCM copy pinned */
 #define MBH_F_WPF     (1u << 14)  /* opt-in fp16 HMX linear: weights may come from the cross-op prefetch ring (dsp/mbhtp_pf.c) */
 #define MBH_F_CHECK   (1u << 8)   /* debug: count hard lanes */
 #define MBH_F_V16     (1u << 9)   /* opt-in variant: 16-bit shifted HMX output (not exact; Q222) */
