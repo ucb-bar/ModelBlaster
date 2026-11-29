@@ -1000,8 +1000,10 @@ static int rope_op(const mbh_op *op, uint8_t *base)
     mbh_dma_wait(mbh_dma_1d(sn, base + op->in2, nc));
     for (int r = 0; r < R; r++) {
         HVX_Vector c0, c1, s0, s1;
-        ld64((const uint8_t *)(cs + (size_t)r * 32), 1, &c0, &c1);    /* only lanes 0..31 (c0, s0) are used */
-        ld64((const uint8_t *)(sn + (size_t)r * 32), 1, &s0, &s1);
+        /* rows of 32 halves are 64-byte aligned only: unaligned loads (only lanes 0..31, c0 / s0, are used) */
+        HVX_Vector cu = *(const HVX_UVector *)(cs + (size_t)r * 32), su = *(const HVX_UVector *)(sn + (size_t)r * 32);
+        ld64((const uint8_t *)&cu, 1, &c0, &c1);
+        ld64((const uint8_t *)&su, 1, &s0, &s1);
         for (int h = 0; h < H; h++) {
             const size_t o = ((size_t)r * H + h) * 64;
             HVX_Vector a0, a1;
