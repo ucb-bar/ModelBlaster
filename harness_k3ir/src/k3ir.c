@@ -1549,8 +1549,9 @@ int main(int argc, char **argv)
     sigaction(SIGBUS, &sa, NULL);
     g_argc = argc;
     g_argv = argv;
-#ifdef K3_NO_IME
-    /* Spike + pk build: no clone() under pk, and no cluster migration to guard against */
+#if defined(K3_NO_IME) || defined(K3_SPIKE)
+    /* Spike + pk builds (with or without the IME kernels): no clone() under pk, and no cluster migration to guard
+     * against */
     return dispatch(argc, argv);
 #endif
     pthread_attr_t at;
