@@ -2,6 +2,7 @@
 #   make host                       x86 build, reference kernels (numerics model of the C kernels)
 #   make k3 CROSS=<prefix>          riscv64 static build for the K3 (IME + RVV kernels)
 #   make spike CROSS=<prefix>       riscv64 static build, reference + RVV kernels only (no IME), for Spike
+#   make spike_ime CROSS=<prefix>   riscv64 static build, IME + RVV kernels, for Spike + the K3 IME extension
 MBROOT  := $(abspath ..)
 RT      := $(MBROOT)/runtime
 COMMON  := -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wno-unused-function -I src -I $(RT)
@@ -52,6 +53,16 @@ build/k3ir_vqa9: $(SRCS) src/kern_neon.c src/neon_stub.c src/k3ir.h
 	gcc $(COMMON) -march=armv8.2-a+dotprod+fp16 -DMODELBLASTER_PLATFORM_LINUX -DXK_HTP -DXK_AOCL -DXK_QNN -I$(QNN_INC) -I$(HX)/sdkinc -I$(HX) -I$(AO)/src \
 	  -o $@ $(SRCS) src/neon_stub.c src/xk_qnn.c $(RT)/mb_placement.c build/o_a9/*.o $(AO)/build/libaocl.a \
 	  -L/home/arduino/vq/syslink -lcdsprpc -lOpenCL -lm -lpthread -ldl
+
+# Spike + pk with the IME kernels: the k3 kernel set (vmadot, smt.vpack) for Spike loaded with the K3 IME
+# extension library (spike_ime repo, libsmtime.so; ISA string ..._zvl1024b_xsmtime / _zvl256b_xsmtime), so the
+# IME kernels' --check runs without the board. K3_SPIKE: single thread, no TCM / AI DMA / placement.
+spike_ime: build/k3ir_spike_ime
+build/k3ir_spike_ime: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
+	mkdir -p build/o_spike_ime && for f in kern_ref kern_f16 kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
+	  -DK3_SPIKE -c src/$$f.c -o build/o_spike_ime/$$f.o || exit 1; done
+	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DK3_SPIKE \
+	  -o $@ src/k3ir.c src/k3mm.c src/rowinv.c src/kern_opt.c build/o_spike_ime/*.o -lm -lpthread
 
 spike: build/k3ir_spike
 build/k3ir_spike: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
