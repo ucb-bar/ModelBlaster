@@ -277,6 +277,7 @@ static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
         if (d[4] > 1 && sa[4] == 0 && !(sb[4] != 0 && (opc == 0 || opc == 2 || opc == 4 || opc == 5) && op->fp[0] == 1.0)) return 0;
         if (d[4] > 1 && sa[4] < d[5] && sa[4] != 0) return 0;      /* overlapping rows */
         if (d[4] > 1 && sb[4] < d[5] && sb[4] != 0) return 0;
+        if (d[4] == 1 && d[5] > 65536) return dense_cols(d[5]) > 0;    /* one long dense row: re-rowed at prepare */
         return d[5] <= 65536;
     }
     if (op->kind == K_LAYER_NORM || op->kind == K_RMS_NORM) {
@@ -383,6 +384,10 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         t->ip[6] = (int)d[5]; t->ip[7] = 2;
         t->fp[0] = alpha;
         if (d[4] == 1) { t->ip[3] = (int)d[5]; t->ip[4] = (int)d[5]; }
+        if (d[4] == 1 && d[5] > 65536) {                  /* dense: rows of C columns (same elementwise arithmetic) */
+            const int C = dense_cols(d[5]);
+            t->ip[1] = (int)(d[5] / C); t->ip[2] = C; t->ip[3] = C; t->ip[4] = C; t->ip[6] = C;
+        }
         if (d[4] > 1 && sa[4] == 0) {          /* a broadcast row: swap operands (commutative opcodes only) */
             uint32_t tmp = t->in0; t->in0 = t->in1; t->in1 = tmp;
             const uint32_t fa = t->flags & MBH_F_IN16, fb = t->flags & (1u << 11);
@@ -515,6 +520,7 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     }
     if (op->kind == K_MATMUL || op->kind == K_BMM_STRIDED) {
         t->kind = MBH_BMM;
+        t->cs = doff;                                     /* fp16 HMX variant: room for a fused attention's mask tiles */
         t->ip[21] = getenv("HTP_BMM_HMX") && atoi(getenv("HTP_BMM_HMX")) ? 1 : 0;   /* opt-in HMX fp16 (bounded) */
         if (op->kind == K_MATMUL) {
             const int M = (int)op->ip[0], K = (int)op->ip[1], N = (int)op->ip[2];
@@ -596,7 +602,11 @@ size_t htp_kern_size(htp_graph *G, int idx)
     if (lin16_ok(g, op)) return lin16_size(op);
     if (conv16_ok(g, op)) return conv16_size(op);
     size_t b;
-    if (glue_ok(G, op, &b)) return b;
+    if (glue_ok(G, op, &b)) {
+        if (op->kind == K_BMM_STRIDED && f16hmx())             /* mask tiles of a fused attention (htp_rt.c) */
+            b += (size_t)((P(2) + 63) & ~63) * ((P(3) + 63) & ~63) * 2 + 4096;
+        return b;
+    }
     return 0;
 }
 

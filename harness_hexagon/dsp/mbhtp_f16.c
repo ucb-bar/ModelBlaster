@@ -99,6 +99,8 @@ static inline __attribute__((always_inline)) HVX_Vector epi_act(int act, HVX_Vec
 }
 static uint16_t g_epi_ch;                    /* EPI_QGELU constant as binary16 bits */
 #define EPI_SF 100                           /* act + EPI_SF: fp32 math (HTP_EPI_SF, debug / reference) */
+#define EPI_SWA 21                           /* swiglu, the linear is the gate: y = silu(h) * addend */
+#define EPI_SWB 22                           /* swiglu, the linear is the up projection: y = silu(addend) * h */
 static inline __attribute__((always_inline)) HVX_Vector act16(HVX_Vector h, const uint16_t *ad, const int act)
 {
     HVX_Vector y;
@@ -109,6 +111,11 @@ static inline __attribute__((always_inline)) HVX_Vector act16(HVX_Vector h, cons
     case EW_SIGMOID: y = hsigmoid(h); break;
     case EW_SILU: y = hmul(h, hsigmoid(h)); break;
     case EW_GELU: y = hgelu(h); break;
+    case EPI_SWA: return hmul(hmul(h, hsigmoid(h)), vld(ad));
+    case EPI_SWB: { const HVX_Vector g = vld(ad); return hmul(hmul(g, hsigmoid(g)), h); }
+    case EW_GELU_TANH:                         /* x sigmoid(2 sqrt(2/pi) (x + 0.044715 x^3)) */
+        y = hmul(h, hsigmoid(hmul(h, hadd(Q6_Vh_vsplat_R(0x3E62), hmul(hmul(h, h), Q6_Vh_vsplat_R(0x2C91))))));
+        break;
     default: {                                 /* fp32 lanes: lo = even, hi = odd; vcvt(lo, hi) interleaves back */
         HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(h);
         const int a2 = act >= EPI_SF ? act - EPI_SF : act;
@@ -162,6 +169,9 @@ static void ep16_task(void *vc, int w, int nw)
     case 0: if (ad) ep16_units(e, 0, 1); else ep16_units(e, 0, 0); break;
     case EW_RELU: if (ad) ep16_units(e, EW_RELU, 1); else ep16_units(e, EW_RELU, 0); break;
     case EW_GELU: ep16_units(e, EW_GELU, 0); break;
+    case EW_GELU_TANH: ep16_units(e, EW_GELU_TANH, 0); break;
+    case EPI_SWA: ep16_units(e, EPI_SWA, 1); break;
+    case EPI_SWB: ep16_units(e, EPI_SWB, 1); break;
     case EW_SIGMOID: ep16_units(e, EW_SIGMOID, 0); break;
     case EW_SILU: ep16_units(e, EW_SILU, 0); break;
     case EPI_QGELU: ep16_units(e, EPI_QGELU, 0); break;
