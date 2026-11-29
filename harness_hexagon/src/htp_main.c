@@ -113,6 +113,12 @@ static void print_prof(htp_graph *G, int iters)
         printf("PROFOP %s %d %s %s %.4f %.1f %.2f %.0f %.0f\n", G->tag, i, k3_kind_names[G->g.ops[i].kind],
                o->npu ? (o->impl ? o->impl : "?") : "CPU", ms,
                ms > 0 ? 2 * o->macs / ms / 1e6 : 0, ms > 0 ? o->bytes / ms / 1e6 : 0, 2 * o->macs, o->bytes);
+        if (getenv("HTP_SHAPES")) {         /* shape line for per-shape attribution */
+            const mbh_op *t = &G->tab[i];
+            printf("PROFSHAPE %s %d k%u f%x M%d K%d N%d ip", G->tag, i, t->kind, t->flags, t->M, t->K, t->N);
+            for (int j = 0; j < 14; j++) printf(" %d", t->ip[j]);
+            printf("\n");
+        }
         G->prof_ms[i] = 0;
     }
 }
@@ -240,6 +246,7 @@ static void pwr_idle(void)
 
 static int cmd_run(int argc, char **argv)
 {
+    if (getenv("HTP_LDBG")) { int v = atoi(getenv("HTP_LDBG")); int64_t s1[1]; htp_probe(11, &v, 4, &v, 4, s1, 1); }
     htp_graph *G = htp_load(argv[2], argv[3], argv[4], "graph");
     htp_prepare(G);
     const int iters = atoi(argval(argc, argv, "--iters", "20")), warm = atoi(argval(argc, argv, "--warm", "3"));
@@ -285,12 +292,22 @@ static int cmd_run(int argc, char **argv)
     for (int i = 0; i < iters; i++) { mn = wall[i] < mn ? wall[i] : mn; mx = wall[i] > mx ? wall[i] : mx; }
     if (atof(argval(argc, argv, "--period-ms", "0")) > 0) printf("RESULT_PERIODIC period_ms=%s\n", argval(argc, argv, "--period-ms", "0"));
     if (getenv("HTP_LSTAT")) {
-        uint64_t ls[8];
+        uint64_t ls[24];
         int64_t st1[1];
-        htp_probe(9, ls, 0, ls, 64, st1, 1);
         set_inputs(G, in);
         run_graph(G);
-        htp_probe(9, ls, 0, ls, 64, st1, 1);
+        htp_probe(9, ls, 0, ls, 192, st1, 1);
+        if (getenv("HTP_LSTAT_OP")) {          /* one op alone (its inputs from the run above) */
+            const int o = atoi(getenv("HTP_LSTAT_OP"));
+            htp_enqueue_ops(G, o, o + 1);
+            htp_finish();
+        } else run_graph(G);
+        htp_probe(9, ls, 0, ls, 192, st1, 1);
+        printf("LSTAT4 quant_div_us(thread sum) %.1f | sdpa stage+pack %.1f hmx12+max %.1f softmax %.1f pass3+out %.1f\n", ls[13] / 19.2,
+               ls[16] / 19.2, ls[17] / 19.2, ls[18] / 19.2, ls[19] / 19.2);
+        if (ls[15]) printf("LSTAT3 rows %llu again_1thr_us %.1f again_all_us %.1f\n", (unsigned long long)ls[15], ls[13] / 19.2, ls[14] / 19.2);
+        printf("LSTAT2 us: i2c_stage %.1f i2c_rows %.1f quant %.1f ablock(incl i2c) %.1f out_drain %.1f\n", ls[8] / 19.2, ls[9] / 19.2,
+               ls[10] / 19.2, ls[11] / 19.2, ls[12] / 19.2);
         printf("LSTAT us (one run, all linears): hmx %.1f join_wait+fusedq %.1f pack %.1f | flagged_rows %llu scalar_rows %llu epi_us(sum) %.1f calls %llu\n",
                ls[0] / 19.2, ls[1] / 19.2, ls[2] / 19.2, (unsigned long long)ls[4], (unsigned long long)ls[3], ls[6] / 19.2,
                (unsigned long long)ls[7]);
@@ -588,6 +605,159 @@ static int cmd_lintest(int argc, char **argv)
     return 0;
 }
 
+static int cmd_vprobe(void)
+{
+    uint8_t d[256];
+    int64_t st[8] = {0};
+    int e = htp_probe(14, d, 0, d, 256, st, 8);
+    printf("VPROBE rc=%d copy1MB_1thr_ticks aligned %lld uvec %lld unaligned %lld | all-threads(4MB) %lld %lld %lld | vmpy_sf_chain4096 %lld ticks\n", e,
+           (long long)st[1], (long long)st[2], (long long)st[3], (long long)st[4], (long long)st[5], (long long)st[6], (long long)st[7]);
+    return 0;
+}
+/* HMX fp16 semantics (probe 15): layouts of REPORT 12.3 (element (r, c) at half (r/2)*64 + c*2 + r%2 for activations,
+ * weights with k as the row, outputs). Tests: (1) scale 1 bias 0: output vs RN16(exact); (2) A = one nonzero row, per
+ * column bias = -RN16(exact dot): output = HMX's own residual (internal precision, bias before the final rounding?);
+ * (3) bias = -exact max-ish offset: |out - (dot - b)| relative to |dot - b|; (4) column scale 0.125. */
+static inline int tix(int r, int c) { return (r / 2) * 64 + c * 2 + (r & 1); }
+static uint16_t f2h(float f) { _Float16 h = (_Float16)f; uint16_t u; memcpy(&u, &h, 2); return u; }
+static float h2f(uint16_t u) { _Float16 h; memcpy(&h, &u, 2); return (float)h; }
+static int cmd_hprobe(void)
+{
+    srand(7);
+    uint8_t src[4356], dst[2048];
+    uint16_t *A = (uint16_t *)src, *W = (uint16_t *)(src + 2048), *S = (uint16_t *)(src + 4096);
+    float a[32][32], w[32][32];
+    int64_t st[1];
+    for (int test = 0; test < 6; test++) {
+        const float amp = test >= 3 ? 3.0f : 1.0f;
+        int rep = test == 5 ? 2 : 1;
+        for (int r = 0; r < 32; r++)
+            for (int k = 0; k < 32; k++) {
+                a[r][k] = h2f(f2h(amp * ((rand() / (float)RAND_MAX) * 2 - 1)));
+                w[k][r] = h2f(f2h(amp * ((rand() / (float)RAND_MAX) * 2 - 1)));
+                if ((test == 1 || test == 4) && r > 0) a[r][k] = 0.0f;
+            }
+        double ex[32][32];
+        for (int r = 0; r < 32; r++)
+            for (int c = 0; c < 32; c++) {
+                double d = 0;
+                for (int k = 0; k < 32; k++) d += (double)a[r][k] * w[k][c];
+                ex[r][c] = d * rep;
+            }
+        float scale = test == 2 ? 0.125f : 1.0f;
+        float bias[32];
+        for (int c = 0; c < 32; c++) {
+            bias[c] = 0;
+            if (test == 1 || test == 4) bias[c] = -h2f(f2h((float)(ex[0][c] * scale)));
+            if (test == 3) bias[c] = -h2f(f2h((float)(ex[0][c] * scale))) - 0.3f;
+            bias[c] = h2f(f2h(bias[c]));
+        }
+        for (int r = 0; r < 32; r++)
+            for (int k = 0; k < 32; k++) { A[tix(r, k)] = f2h(a[r][k]); W[tix(k, r)] = f2h(w[k][r]); }
+        memset(S, 0, 256);
+        for (int c = 0; c < 32; c++) { S[2 * c] = f2h(scale); S[2 * c + 1] = f2h(bias[c]); }
+        memcpy(src + 4352, &rep, 4);
+        int e = htp_probe(15, src, 4356, dst, 2048, st, 1);
+        const uint16_t *O = (const uint16_t *)dst;
+        int nexact = 0, n = 0;
+        double maxe = 0, maxrel = 0;
+        for (int r = 0; r < (test == 1 || test == 4 ? 1 : 32); r++)
+            for (int c = 0; c < 32; c++) {
+                const double ref = ex[r][c] * scale + bias[c];
+                const double got = h2f(O[tix(r, c)]);
+                nexact += O[tix(r, c)] == f2h((float)ref);
+                const double er = fabs(got - ref);
+                if (er > maxe) maxe = er;
+                const double rel = er / (fabs(ref) > 1e-30 ? fabs(ref) : 1e-30);
+                if (rel > maxrel) maxrel = rel;
+                n++;
+                if (test == 1 && c < 6) printf("HPROBE1 c=%d dot=%.9g bias=%.9g ref_resid=%.6g got=%.6g\n", c, ex[0][c], bias[c], ref, got);
+            }
+        printf("HPROBE test=%d rc=%d amp=%.1f scale=%.3f rep=%d n=%d equal_RN16(ref)=%d max_abs_err=%.3g max_rel_err=%.3g\n", test, e, amp,
+               scale, rep, n, nexact, maxe, maxrel);
+    }
+    return 0;
+}
+/* exact vector divisions of the quantize (probe 16): random amax over many binades + edge mantissas */
+static int cmd_dprobe(void)
+{
+    const int N = 1 << 16;
+    float *a = malloc(sizeof(float) * N);
+    long tot[4] = {0, 0, 0, 0};
+    srand(11);
+    for (int rep = 0; rep < 64; rep++) {
+        for (int i = 0; i < N; i++) {
+            uint32_t u;
+            const int mode = i % 4;
+            const uint32_t e = 127 - 40 + (uint32_t)(rand() % 80);
+            uint32_t m = ((uint32_t)rand() << 8 ^ (uint32_t)rand()) & 0x7fffff;
+            if (mode == 1) m = 0;                                   /* powers of two */
+            if (mode == 2) m = 0x7fffff - (uint32_t)(rand() & 15);   /* top of binade */
+            if (mode == 3) m = (uint32_t)(rand() & 15);              /* bottom of binade */
+            u = e << 23 | m;
+            memcpy(&a[i], &u, 4);
+        }
+        int64_t st[5] = {0};
+        uint8_t d[4];
+        int e = htp_probe(16, a, 4 * N, d, 4, st, 5);
+        if (e) { printf("DPROBE rc=%d\n", e); return 1; }
+        for (int j = 0; j < 3; j++) tot[j] += st[j + 1];
+        if (st[4] >= 0 && !tot[3]) { tot[3] = 1; printf("DPROBE first mismatch amax=%.9g bits=%08x\n", a[st[4]], *(uint32_t *)&a[st[4]]); }
+    }
+    printf("DPROBE values=%d s_mismatch=%ld inv_mismatch=%ld scalar_lanes=%ld\n", 64 * N, tot[0], tot[1], tot[2]);
+    free(a);
+    return 0;
+}
+/* HMX fp16 accumulator format (probe 15, row 0 only, one test per column): {a0, a1, w0, w1, bias}; out = a0 w0 + a1 w1 + bias */
+static int cmd_hprobe2(void)
+{
+    uint8_t src[4356], dst[2048];
+    uint16_t *A = (uint16_t *)src, *W = (uint16_t *)(src + 2048), *S = (uint16_t *)(src + 4096);
+    double t[32][5];
+    int n = 0;
+    for (int e = 8; e <= 24 && n < 32; e += 2) { t[n][0] = 1; t[n][1] = ldexp(1, -e); t[n][2] = 1; t[n][3] = 1; t[n][4] = -1; n++; }   /* add */
+    for (int e = 8; e <= 24 && n < 32; e += 2) { t[n][0] = 1; t[n][1] = -ldexp(1, -e); t[n][2] = 1; t[n][3] = 1; t[n][4] = -1; n++; }
+    { t[n][0] = 1 + ldexp(1, -10); t[n][1] = 0; t[n][2] = 1 + ldexp(1, -10); t[n][3] = 0; t[n][4] = -(1 + ldexp(1, -9)); n++; }       /* product low bits */
+    { t[n][0] = 1 + ldexp(1, -10); t[n][1] = 0; t[n][2] = 1 + 3 * ldexp(1, -10); t[n][3] = 0; t[n][4] = -(1 + 4 * ldexp(1, -10)); n++; }
+    { t[n][0] = 1 + 1023 * ldexp(1, -10); t[n][1] = 0; t[n][2] = 1 + 1023 * ldexp(1, -10); t[n][3] = 0; t[n][4] = -4; n++; }
+    { t[n][0] = 1024; t[n][1] = 1; t[n][2] = 1; t[n][3] = ldexp(1, -6); t[n][4] = -1024; n++; }                               /* big + small */
+    { t[n][0] = 1024; t[n][1] = 1; t[n][2] = 1; t[n][3] = ldexp(1, -12); t[n][4] = -1024; n++; }
+    { t[n][0] = 64; t[n][1] = 1; t[n][2] = 1; t[n][3] = ldexp(1, -12); t[n][4] = -64; n++; }
+    { t[n][0] = 1; t[n][1] = 1; t[n][2] = ldexp(1, -14); t[n][3] = ldexp(1, -14); t[n][4] = 0; n++; }                          /* tiny */
+    while (n < 32) { t[n][0] = t[n][1] = t[n][2] = t[n][3] = t[n][4] = 0; n++; }
+    memset(src, 0, sizeof src);
+    for (int c = 0; c < 32; c++) {
+        A[tix(0, 2 * (c % 16))] = 0;
+    }
+    /* each column c uses k rows 2c', 2c'+1 of W only; A row 0 has a0 at k = 0 and a1 at k = 1 -> one shared A row: use
+       per-column k pairs instead: A[0][2j] = a0_j, A[0][2j+1] = a1_j for j = c (16 columns) -> 16 tests per call */
+    int tot = 0;
+    for (int base = 0; base < 32; base += 16) {
+        memset(src, 0, sizeof src);
+        for (int j = 0; j < 16; j++) {
+            const double *x = t[base + j];
+            A[tix(0, 2 * j)] = f2h((float)x[0]);
+            A[tix(0, 2 * j + 1)] = f2h((float)x[1]);
+            W[tix(2 * j, j)] = f2h((float)x[2]);
+            W[tix(2 * j + 1, j)] = f2h((float)x[3]);
+            S[2 * j] = 0x3c00;
+            S[2 * j + 1] = f2h((float)x[4]);
+        }
+        int rep = 1;
+        memcpy(src + 4352, &rep, 4);
+        int64_t st[1];
+        htp_probe(15, src, 4356, dst, 2048, st, 1);
+        const uint16_t *O = (const uint16_t *)dst;
+        for (int j = 0; j < 16; j++) {
+            const double *x = t[base + j];
+            const double ex = x[0] * x[2] + x[1] * x[3] + x[4];
+            printf("HPROBE2 a0=%.10g a1=%.10g w0=%.10g w1=%.10g bias=%.10g exact=%.6g got=%.6g\n", x[0], x[1], x[2], x[3], x[4], ex,
+                   h2f(O[tix(0, j)]));
+            tot++;
+        }
+    }
+    return 0;
+}
 static int cmd_probe(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -751,7 +921,7 @@ static int cmd_probe(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    if (argc < 5 && !(argc >= 2 && !strcmp(argv[1], "probe"))) {
+    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2")))) {
         fprintf(stderr, "usage: htp run|feed|ddpm|chunk PLAN WBLOB CBLOB ... | htp probe (see htp_main.c)\n");
         return 2;
     }
@@ -759,6 +929,10 @@ int main(int argc, char **argv)
     htp_verbose = getenv("HTP_VERBOSE") && atoi(getenv("HTP_VERBOSE"));
     htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0));
     if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);
+    if (!strcmp(argv[1], "vprobe")) return cmd_vprobe();
+    if (!strcmp(argv[1], "hprobe")) return cmd_hprobe();
+    if (!strcmp(argv[1], "dprobe")) return cmd_dprobe();
+    if (!strcmp(argv[1], "hprobe2")) return cmd_hprobe2();
     if (!strcmp(argv[1], "lintest")) return cmd_lintest(argc, argv);
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
     if (!strcmp(argv[1], "feed")) return cmd_feed(argc, argv);

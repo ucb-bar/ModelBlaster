@@ -418,12 +418,54 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     }
     if (op->kind == K_SDPA) {
         t->kind = MBH_SDPA;
+        t->ip[23] = getenv("HTP_SDPA_HMX") && atoi(getenv("HTP_SDPA_HMX")) ? 0 : 1;   /* opt-in HMX fp16 sdpa (bounded, 8.2e-4 vs 7.5e-4) */
+        t->ip[22] = getenv("HTP_SDPA_NOKC") ? 1 : 0;      /* key centring off (debug) */
         t->ip[0] = (int)op->ip[0]; t->ip[1] = (int)op->ip[1]; t->ip[2] = (int)op->ip[2];
         t->cs = doff;
-        oi->impl = "hvx_sdpa";
+        oi->impl = t->ip[23] ? "hvx_sdpa" : "hmx16_sdpa";
         oi->macs = 2.0 * op->ip[0] * op->ip[1] * op->ip[1] * op->ip[2];
         return;
     }
+}
+
+/* packed weights [nt][kt][1024]: (k, n) of a 32 x 32 tile at (k/4)*128 + n*4 + k%4; perm (or NULL): packed column k
+ * holds weight column perm[k] */
+static void pack_w(const int8_t *w, uint8_t *W, int N, int K, int kt, int nt, const int *perm)
+{
+    for (int ct = 0; ct < nt; ct++)
+        for (int kk = 0; kk < kt; kk++) {
+            uint8_t *tile = W + ((size_t)ct * kt + kk) * 1024;
+            for (int n = 0; n < 32; n++) {
+                const int nn = ct * 32 + n;
+                if (nn >= N) continue;
+                const int8_t *row = w + (size_t)nn * K;
+                for (int k = 0; k < 32; k++) {
+                    const int kx = kk * 32 + k;
+                    if (kx < K) tile[(k / 4) * 128 + n * 4 + (k & 3)] = (uint8_t)row[perm ? perm[kx] : kx];
+                }
+            }
+        }
+}
+
+/* fused NCHW im2col: repack the linear's weights and a copy of col_inv in (kh, kw, ic) column order
+ * (reference column (ic, kh, kw)); returns the arena offset of the permuted col_inv */
+uint32_t htp_kern_linear_perm(htp_graph *G, int idx, const float *ci, int IC, int KH, int KW)
+{
+    k3_op *op = &G->g.ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int K = t->K, N = t->N;
+    int *perm = malloc(sizeof(int) * K);
+    for (int kh = 0; kh < KH; kh++)
+        for (int kw = 0; kw < KW; kw++)
+            for (int ic = 0; ic < IC; ic++) perm[(kh * KW + kw) * IC + ic] = (ic * KH + kh) * KW + kw;
+    uint8_t *W = G->arena + t->w;
+    memset(W, 0, (size_t)t->nt * t->kt * 1024);
+    pack_w(op->wp[0], W, N, K, t->kt, t->nt, perm);
+    const uint32_t co = (t->cs + (uint32_t)t->nt * 32 * 8 + 127) & ~127u;
+    float *cp = (float *)(G->arena + co);
+    for (int k = 0; k < K; k++) cp[k] = ci[perm[k]];
+    free(perm);
+    return co;
 }
 
 size_t htp_kern_size(htp_graph *G, int idx)
@@ -433,7 +475,7 @@ size_t htp_kern_size(htp_graph *G, int idx)
     int N;
     if (linear_ok(g, op, &N)) {
         const size_t K = (size_t)P(1), kt = (K + 31) / 32, nt = (((size_t)N + 31) / 32 + 1) & ~(size_t)1;
-        return nt * kt * 1024 + nt * 1024 + nt * 32 * 8 + 4096;
+        return nt * kt * 1024 + nt * 1024 + nt * 32 * 8 + 4096 + K * 4 + 512;   /* + a permuted col_inv (fused im2col) */
     }
     if (quant_ok(g, op)) return 64;
     size_t b;
@@ -468,22 +510,8 @@ int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         t->out0 = htp_off(G, op->out[0]);
         if (op->nout > 1) t->out1 = htp_off(G, op->out[1]);
         if (op->nout > 2) t->out2 = htp_off(G, op->out[2]);
-        /* packed weights [nt][kt][1024]: (k, n) of a 32 x 32 tile at (k/4)*128 + n*4 + k%4 */
-        uint8_t *W = dst;
         const int8_t *w = op->wp[0];
-        for (int ct = 0; ct < nt; ct++)
-            for (int kk = 0; kk < kt; kk++) {
-                uint8_t *tile = W + ((size_t)ct * kt + kk) * 1024;
-                for (int n = 0; n < 32; n++) {
-                    const int nn = ct * 32 + n;
-                    if (nn >= N) continue;
-                    const int8_t *row = w + (size_t)nn * K;
-                    for (int k = 0; k < 32; k++) {
-                        const int kx = kk * 32 + k;
-                        if (kx < K) tile[(k / 4) * 128 + n * 4 + (k & 3)] = (uint8_t)row[kx];
-                    }
-                }
-            }
+        pack_w(w, dst, N, K, kt, nt, NULL);
         t->w = doff;
         size_t o = (size_t)nt * kt * 1024;
         /* bias banks [nt][4][64 words]: {exponent 24 - 8j << 10} x 32, {-128 colsum} x 32 */

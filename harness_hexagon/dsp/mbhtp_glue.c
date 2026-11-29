@@ -678,8 +678,13 @@ static void sdpa_task(void *vc, int w, int nw)
     }
 }
 
+int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base);
 static int sdpa_op(const mbh_op *op, uint8_t *base)
 {
+    if (!op->ip[23]) {                       /* HMX fp16 path (dsp/mbhtp_attn.c) unless the host asked for the HVX one */
+        const int e = mbh_sdpa_hmx(op, base);
+        if (e != AEE_EUNSUPPORTED) return e;
+    }
     const int BH = op->ip[0], S = op->ip[1], D = op->ip[2];
     const int Sp = (S + 63) & ~63, Dp = (D + 63) & ~63;
     if (Dp > 128 || Sp > 2048) return AEE_EUNSUPPORTED;

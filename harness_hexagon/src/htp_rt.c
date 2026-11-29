@@ -249,6 +249,58 @@ void htp_prepare(htp_graph *G)
             G->oi[i].impl = "fused";
             nfused++;
         }
+    /* im2col -> (fused) quantize -> int8 linear: an fp16 im2col whose output is read only by fused quantizes is skipped
+     * (npu = 2); the linears build their rows in VTCM from the im2col's input (MBH_F_I2C, implicit GEMM). NCHW sources
+     * get (kh, kw, ic) columns: weights and col_inv are repacked with the permutation (exact, see dsp/mbhtp_i2c.c). */
+    int ni2c = 0;
+    if (!getenv("HTP_NOFUSE") && !getenv("HTP_NOI2C"))
+        for (int i = 0; i < g->n_ops; i++) {
+            k3_op *im = &g->ops[i];
+            if (im->kind != K_IM2COL || G->oi[i].npu != 1 || g->t[im->out[0]].dtype != DT_F16 || g->t[im->in[0]].dtype != DT_F16) continue;
+            const int T = im->out[0];
+            int ok = 1, nq = 0;
+            for (int o = 0; o < g->n_out; o++) ok &= g->outputs[o] != T;
+            for (int j = 0; j < g->n_ops && ok; j++) {
+                k3_op *c = &g->ops[j];
+                int reads = 0;
+                for (int t = 0; t < c->nin; t++) reads |= c->in[t] == T;
+                if (!reads) continue;
+                if (c->kind != K_QUANTIZE_ROWS_S8 || G->oi[j].npu != 2 || c->in[0] != T) ok = 0;
+                nq++;
+            }
+            if (!ok || !nq) continue;
+            const int64_t *ip = im->ip;
+            const int nhwc = ip[13] == 1, IC = (int)ip[0], KH = (int)ip[5], KW = (int)ip[6];
+            if (KH * (ip[12] == 1 ? 1 : KW) > 64) continue;          /* row chunk table of the DSP row builder */
+            for (int j = 0; j < g->n_ops; j++) {
+                mbh_op *t = &G->tab[j];
+                if (G->oi[j].npu != 1 || t->kind != MBH_LINEAR || !(t->flags & MBH_F_QFUSE) || t->in0 != htp_off(G, T)) continue;
+                t->flags |= MBH_F_I2C;
+                for (int q = 0; q < 14; q++) t->ip[q] = (int32_t)ip[q];
+                t->ip[13] = nhwc;
+                if (!nhwc) {
+                    const float *ci = (const float *)(G->arena + t->in1);
+                    t->in1 = htp_kern_linear_perm(G, j, ci, IC, KH, KW);
+                }
+                t->in0 = htp_off(G, im->in[0]);
+                G->oi[j].impl = "hmx_i32+q8+i2c";
+            }
+            G->tab[i].kind = MBH_NONE;
+            G->oi[i].npu = 2;
+            G->oi[i].impl = "fused";
+            ni2c++;
+        }
+    int nci1 = 0, nqf = 0;
+    for (int j = 0; j < g->n_ops; j++) {
+        mbh_op *t = &G->tab[j];
+        if (G->oi[j].npu != 1 || t->kind != MBH_LINEAR || !(t->flags & MBH_F_QFUSE)) continue;
+        const float *ci = (const float *)(G->arena + t->in1);
+        int one = 1;
+        for (int k = 0; k < t->K && one; k++) one = ci[k] == 1.0f;
+        nqf++;
+        nci1 += one;
+    }
+    if (getenv("HTP_VERBOSE")) printf("HTP_CI1 %s qfused_linears=%d col_inv_all_one=%d\n", G->tag, nqf, nci1);
     G->slot = g_nslot++;
     int e = fastrpc_mmap(CDSP_DOMAIN_ID, G->afd, G->arena, 0, G->asize, FASTRPC_MAP_FD);
     if (e) DIE("fastrpc_mmap failed 0x%x (size %zu)", e, G->asize);
@@ -256,8 +308,8 @@ void htp_prepare(htp_graph *G)
     e = mbhtp_map(H, G->slot, G->afd, (unsigned)G->asize, &va, 1);
     if (e) DIE("mbhtp_map failed 0x%x", e);
     G->nfallback = ncpu;
-    printf("HTP_PREPARE %s ops=%d npu=%d cpu=%d%s%s fused_quant=%d arena_MB=%.1f prep_ms=%.0f\n", G->tag, g->n_ops, nnpu, ncpu,
-           ncpu ? " cpu_kinds=" : "", miss, nfused, G->asize / 1048576.0, htp_now_ms() - t0);
+    printf("HTP_PREPARE %s ops=%d npu=%d cpu=%d%s%s fused_quant=%d fused_i2c=%d arena_MB=%.1f prep_ms=%.0f\n", G->tag, g->n_ops, nnpu, ncpu,
+           ncpu ? " cpu_kinds=" : "", miss, nfused, ni2c, G->asize / 1048576.0, htp_now_ms() - t0);
 }
 
 void htp_set_input(htp_graph *G, int i, const void *src)

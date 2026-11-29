@@ -25,7 +25,7 @@
 #define TILE 2048u
 #define WT8 1024u
 #define BANK 256u
-uint64_t g_lstat[8];
+uint64_t g_lstat[24];   /* 8 i2c stage, 9 i2c rows, 10 quantize only, 11 A-block DMA wait, 12 final out drain */
 int g_ldbg;                           /* debug: bit 0 skip the hard-lane check, bit 1 accurate pass only */                  /* debug counters (qtimer): 0 hmx, 1 join wait, 2 pack, 3 rows needing the scalar path, 4 flagged rows,
                                          5 scalar-fix ticks (summed over threads), 6 epilogue ticks (summed), 7 calls */
 #define PC_MAX 8                      /* column tiles per compute panel (even) */
@@ -393,14 +393,23 @@ int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard_out)
     const int qf = (op->flags & MBH_F_QFUSE) != 0, in16 = (op->flags & MBH_F_IN16) != 0;
     const int Kv = (K + 63) & ~63;
     const uint32_t rstr = qf ? al((uint32_t)Kv, 128) : (uint32_t)Kp;                 /* int8 staging row stride */
-    const uint32_t xstr = qf ? al((uint32_t)Kv * (in16 ? 2 : 4), 128) : 0;           /* float rows (fused quantize) */
+    const int i2c = qf && (op->flags & MBH_F_I2C);
+    const uint32_t xstr = qf ? al((uint32_t)Kv * (in16 ? 2 : 4) + (i2c ? 128 : 0), 128) : 0;   /* float rows (fused quantize) */
     float *civ = NULL;
-    if (qf) { civ = (float *)(V + off); off = al(off + (uint32_t)Kv * 4 + 512, 128); }
+    float *cev = NULL;
+    uint8_t *qvb = NULL;
+    if (qf) {
+        civ = (float *)(V + off); off = al(off + (uint32_t)Kv * 4 + 512, 128);
+        cev = (float *)(V + off); off = al(off + (uint32_t)Kv * 4 + 512, 128);
+        qvb = V + off; off = al(off + MBH_QV_BYTES * MBH_MAXW, 2048);
+    }
     const uint32_t rowb = 1u * Kp + 2u * pc * 128 + 2u * pc * 32 * osz + (add ? (uint32_t)pc * 32 * asz : 0) + 4;
     const uint32_t avail = g_vtcm_size - off - 16384;
     const int Mp = (M + 63) & ~63;
     int MB = Mp > 8192 ? 8192 : Mp;
-    while (MB >= 64 && (uint64_t)MB * rowb + (uint64_t)(MB < M ? MB : M) * (rstr + xstr) + 8 * 2048 > avail) MB -= 64;
+    if (i2c && MB > 4096) MB = 4096;
+    while (MB >= 64 && (uint64_t)MB * rowb + (uint64_t)(MB < M ? MB : M) * (rstr + xstr) + 8 * 2048 + (i2c ? mbh_i2c_scratch(op, MB) : 0) > avail)
+        MB -= 64;
     if (MB < 64) return AEE_ENOMEMORY;
     uint8_t *raw = V + off; off = al(off + (uint32_t)(MB < M ? MB : M) * rstr + 128, 2048);
     uint8_t *xst = NULL;
@@ -415,10 +424,12 @@ int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard_out)
     uint16_t *ab = NULL;
     if (add) { ab = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pc * 32 * asz, 128); }
     float *rs = (float *)(V + off); off = al(off + (uint32_t)MB * 4, 128);
+    uint8_t *i2cs = NULL;
+    if (i2c) { off = al(off, 2048); i2cs = V + off; off += mbh_i2c_scratch(op, MB); }
     if (off > g_vtcm_size) return AEE_ENOMEMORY;
 
     /* ---- constants ---- */
-    if (qf) { memset(civ, 0, (size_t)Kv * 4 + 512); mbh_dma_1d(civ, base + op->in1, (uint32_t)K * 4); }
+    if (qf) { memset(civ, 0, (size_t)Kv * 4 + 512); mbh_dma_wait(mbh_dma_1d(civ, base + op->in1, (uint32_t)K * 4)); mbh_ci_order(civ, cev, Kv, in16); }
     mbh_dma_1d(banks, Bd, (uint32_t)nt * 4 * BANK);
     int last = mbh_dma_1d(cs, csd, (uint32_t)nt * 32 * 8);
     const int npw = (nt + pw - 1) / pw;
@@ -436,10 +447,17 @@ int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard_out)
         const float *rsb;
         if (qf) {                                /* fused quantize: float rows -> int8 staging + row scales (cached) */
             static float rsheap[8192];
-            mbh_dma_wait(mbh_dma_2d(xst, Ad + (size_t)rb * K * (in16 ? 2 : 4), (uint32_t)K * (in16 ? 2 : 4), (uint32_t)rows, xstr,
-                                    (uint32_t)K * (in16 ? 2 : 4)));
             uint64_t tq = mbh_qt();
-            mbh_quant_rows(xst, (int)xstr, civ, (int8_t *)raw, (int)rstr, rsheap, K, rows, in16);
+            if (i2c) {
+                int e = mbh_i2c_rows(op, base, rb, rows, xst, xstr, i2cs, MB);
+                if (e) return e;
+            } else
+                mbh_dma_wait(mbh_dma_2d(xst, Ad + (size_t)rb * K * (in16 ? 2 : 4), (uint32_t)K * (in16 ? 2 : 4), (uint32_t)rows, xstr,
+                                        (uint32_t)K * (in16 ? 2 : 4)));
+            g_lstat[11] += mbh_qt() - tq;
+            const uint64_t tq2 = mbh_qt();
+            mbh_quant_rows(xst, (int)xstr, civ, (int8_t *)raw, (int)rstr, rsheap, K, rows, in16, cev, qvb);
+            g_lstat[10] += mbh_qt() - tq2;
             g_lstat[1] += mbh_qt() - tq;
             rsb = rsheap;
         } else {
@@ -554,7 +572,9 @@ int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard_out)
                                            (uint32_t)e->rows, (uint32_t)splitn[s] * osz, (uint32_t)cw * osz);
             }
         }
+        const uint64_t td = mbh_qt();
         mbh_dma_drain();                         /* staging buffers and A are reused by the next block */
+        g_lstat[12] += mbh_qt() - td;
         out_dma[0] = out_dma[1] = -1;
     }
     mbh_dma_drain();
