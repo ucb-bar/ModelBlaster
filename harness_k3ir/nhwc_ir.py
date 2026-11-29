@@ -31,7 +31,8 @@ sys.path.insert(0, str(HERE.parent / "gpu_eval" / "harness"))
 
 import os
 NCHW_TO_NHWC = os.environ.get("NHWC_TRANSPOSE_IN", "1") == "1"   # NCHW-sourced KxK int8 convs
-EW = {"relu", "add"}                 # elementwise, layout-agnostic (same element count, same layout on all inputs)
+EW = {"relu", "add", "silu", "sigmoid", "tanh", "gelu", "ewise1", "mul"}   # elementwise, layout-agnostic (same element
+# count, same layout on all inputs); silu / sigmoid / tanh / gelu / ewise1 / mul added for the CNN sweep networks (A9)
 
 
 def _base(k: str) -> str:
@@ -155,6 +156,48 @@ def nhwc(g: dict, w: dict) -> tuple[dict, dict, dict]:
             T[y]["shape"] = [sh["OH"] * sh["OW"], sh["C"]]
             rep["maxpool_nhwc"] += 1
             new.append(op)
+            continue
+        # (A9) catn of an NCHW channel concat (lower_cnn's cat{2,3,4}_c1, outer = N = 1, inner = H*W): per-pixel
+        # concat of [H*W, c_i] rows (outer = H*W, inner = 1); NCHW inputs get one transpose
+        if (k == "catn" and any(t in lay for t in ins) and sh.get("outer") == 1
+                and all(lay[t][1] * lay[t][2] == sh["inner"] for t in ins if t in lay)):
+            C0, H, W = lay[next(t for t in ins if t in lay)]
+            cs = [sh[f"c{j}"] for j in range(sh["n_in"])]
+            op["inputs"] = [t if t in lay else to_nhwc(t, c, H, W) for t, c in zip(ins, cs)]
+            sh["outer"], sh["inner"] = H * W, 1
+            y = op["outputs"][0]
+            lay[y] = (sum(cs), H, W)
+            T[y]["shape"] = [H * W, sum(cs)]
+            rep["catn_nhwc"] = rep.get("catn_nhwc", 0) + 1
+            new.append(op)
+            continue
+        # (A9) a channel slice (lower_cnn's chunk2_c1 views: offset and size multiples of H*W) of an NHWC tensor:
+        # strided copy of the channel range out of the [H*W, C] rows
+        if k == "view" and ins[0] in lay:
+            C, H, W = lay[ins[0]]
+            off, n = int(op.get("offset", 0)), int(sh.get("n", 0))
+            if n and off % (H * W) == 0 and n % (H * W) == 0 and off + n <= C * H * W:
+                c0, cn = off // (H * W), n // (H * W)
+                y = op["outputs"][0]
+                new.append({"name": op["name"], "op": "strided_copy", "inputs": [ins[0]], "outputs": [y],
+                            "shape": {"off": c0, "d0": 1, "d1": 1, "d2": 1, "d3": 1, "d4": H * W, "d5": cn,
+                                      "s0": 0, "s1": 0, "s2": 0, "s3": 0, "s4": C, "s5": 1}, "hardware_target": "any"})
+                lay[y] = (cn, H, W)
+                T[y]["shape"] = [H * W, cn]
+                rep["chslice_nhwc"] = rep.get("chslice_nhwc", 0) + 1
+                continue
+        # (A9) nearest upsampling by an integer factor of an NHWC tensor: one strided copy (rows y, a, x, b, c)
+        if (k == "upsample_nearest" and ins[0] in lay and sh.get("N", 1) == 1
+                and sh["OH"] % sh["IH"] == 0 and sh["OW"] % sh["IW"] == 0):
+            C, H, W = lay[ins[0]]
+            sy, sx = sh["OH"] // sh["IH"], sh["OW"] // sh["IW"]
+            y = op["outputs"][0]
+            new.append({"name": op["name"], "op": "strided_copy", "inputs": [ins[0]], "outputs": [y],
+                        "shape": {"off": 0, "d0": 1, "d1": H, "d2": sy, "d3": W, "d4": sx, "d5": C,
+                                  "s0": 0, "s1": W * C, "s2": 0, "s3": C, "s4": 0, "s5": 1}, "hardware_target": "any"})
+            lay[y] = (C, sh["OH"], sh["OW"])
+            T[y]["shape"] = [sh["OH"] * sh["OW"], C]
+            rep["upsample_nhwc"] = rep.get("upsample_nhwc", 0) + 1
             continue
         if k == "cat2_c1" and any(t in lay for t in ins) and sh.get("N", 1) == 1:
             H, W = sh["H"], sh["W"]
