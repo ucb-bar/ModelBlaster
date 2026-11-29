@@ -109,6 +109,15 @@ static void print_prof(aocl_graph *G, int iters)
         printf("PROFOP %s %d %s %s %.4f %.1f %.2f %.0f %.0f\n", G->tag, i, k3_kind_names[G->g.ops[i].kind],
                o->gpu == 1 ? (o->impl ? o->impl : "?") : o->gpu == 2 ? "fused" : "CPU", ms,
                ms > 0 ? o->flops / ms / 1e6 : 0, ms > 0 ? o->bytes / ms / 1e6 : 0, o->flops, o->bytes);
+        if (getenv("AOCL_SHAPES") && o->gpu == 1) {     /* op parameters + launch geometry of every kernel */
+            const k3_op *op = &G->g.ops[i];
+            printf("PROFSHAPE %s %d p=%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld", G->tag, i, (long long)op->ip[0],
+                   (long long)op->ip[1], (long long)op->ip[2], (long long)op->ip[3], (long long)op->ip[4], (long long)op->ip[5],
+                   (long long)op->ip[6], (long long)op->ip[7], (long long)op->ip[8], (long long)op->ip[9], (long long)op->ip[10]);
+            for (int k = 0; k < o->nk; k++)
+                printf(" k%d=%zux%zu/%zux%zu", k, o->gws[k][0], o->gws[k][1], o->lws[k][0], o->lws[k][1]);
+            printf("\n");
+        }
         if (o->gpu == 1 && o->nk > 1) {
             char nm[64];
             for (int k = 0; k < o->nk; k++) {

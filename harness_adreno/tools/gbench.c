@@ -103,7 +103,19 @@ int main(int argc, char **argv)
         mB = clCreateImage(c, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fm, &ds, Bt, &e);
         CK(e);
     }
-    if (strchr(mode, 'A')) {
+    if (strchr(mode, 'G')) {                /* A as an image2d of RGBA-float texels (8 halves), texel (k / 8, m) */
+        cl_image_format fm = {CL_RGBA, CL_FLOAT};
+        cl_image_desc ds = {CL_MEM_OBJECT_IMAGE2D, (size_t)K / 8, (size_t)M, 0, 0, 0, 0, 0, 0, {NULL}};
+        cl_mem ia = clCreateImage(c, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fm, &ds, A, &e);
+        CK(e);
+        mA = ia;
+    } else if (strchr(mode, 'F')) {                /* A as an image1d_buffer of RGBA-float texels (8 halves each) */
+        cl_image_format fm = {CL_RGBA, CL_FLOAT};
+        cl_image_desc ds = {CL_MEM_OBJECT_IMAGE1D_BUFFER, (size_t)M * K / 8, 0, 0, 0, 0, 0, 0, 0, {mA}};
+        cl_mem ia = clCreateImage(c, CL_MEM_READ_ONLY, &fm, &ds, NULL, &e);
+        CK(e);
+        mA = ia;
+    } else if (strchr(mode, 'A')) {
         cl_image_format fm = {CL_RGBA, CL_HALF_FLOAT};
         cl_image_desc ds = {CL_MEM_OBJECT_IMAGE1D_BUFFER, (size_t)M * K / 4, 0, 0, 0, 0, 0, 0, 0, {mA}};
         cl_mem ia = clCreateImage(c, CL_MEM_READ_ONLY, &fm, &ds, NULL, &e);
@@ -162,7 +174,10 @@ int main(int argc, char **argv)
     size_t wgs = 0; cl_ulong pm = 0;
     clGetKernelWorkGroupInfo(k, d, CL_KERNEL_WORK_GROUP_SIZE, sizeof wgs, &wgs, NULL);
     clGetKernelWorkGroupInfo(k, d, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof pm, &pm, NULL);
-    printf("GB wgmax=%zu priv=%llu ", wgs, (unsigned long long)pm);
+    size_t pwm = 0, sgm = 0;
+    clGetKernelWorkGroupInfo(k, d, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, sizeof pwm, &pwm, NULL);
+    clGetKernelSubGroupInfo(k, d, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof l, l, sizeof sgm, &sgm, NULL);
+    printf("GB wgmax=%zu pwm=%zu sg=%zu priv=%llu ", wgs, pwm, sgm, (unsigned long long)pm);
     printf("GB %s %s M=%d N=%d K=%d TM=%d TN=%d L=%zux%zu ms=%.4f GFLOPS=%.1f maxerr=%.2e (ref max %.1f) bad=%d\n", kname, mode, M, N, K, TM,
            TN, LX, LY, t[10], 2.0 * M * N * K / t[10] / 1e6, maxe, maxr, bad);
     return 0;
