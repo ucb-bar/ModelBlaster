@@ -28,6 +28,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mm_tools as mt  # noqa: E402
 
 HW = {"B": "ref_a78", "L": "ref_a55", "H": "qnn_htp_v75", "G": "qnn_gpu_a623"}
+if os.environ.get("VQ_A9"):     # vsros A9: our own kernels on every kind (neon, htp, aocl), not QNN / reference kernels
+    HW = {"B": "neon_a78", "L": "neon_a55", "H": "mb_htp_v75", "G": "mb_aocl_a623"}
 MACH = {"B": "cpu_p", "L": "cpu_e", "H": "htp", "G": "gpu"}
 BASE = {"B": 0, "L": 4, "H": 16, "G": 18}
 TARGET = "qcs8275"
@@ -107,7 +109,7 @@ def profparse(tables, prefix):
 SENTINEL_MS = 1e6   # XPU-RT profile_loader: "unsupported on this hw/topology"
 
 
-def write_gen(P, out, widths=(1, 2, 4)):
+def write_gen(P, out, widths=(1, 2, 3, 4)):
     """Every (hw, topology) XPU-RT may ask for gets a CSV: the measured group times where the (node, kind, width)
     was profiled, the nearest profiled width of the same kind for CPU kinds (the reference kernels are single
     threaded), and the unsupported sentinel where a kind has no implementation of the node (or an accelerator lane
@@ -123,7 +125,7 @@ def write_gen(P, out, widths=(1, 2, 4)):
             byw = byk.get(kind, {})
             for w in widths:
                 ms = byw.get(str(w))
-                if ms is None and byw and kind in "BL":
+                if ms is None and byw and kind in "BL" and not os.environ.get("VQ_A9"):   # A9: unmeasured width = unsupported
                     near = min(byw, key=lambda x: abs(int(x) - w))
                     ms = byw[near]
                 if ms is None:
