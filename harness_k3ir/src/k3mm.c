@@ -45,6 +45,8 @@
  *   model NAME qddpm BE PRIO CTX WIN.bin SCHED.bin TEMB.bin   diffusion student: per step the host DDPM glue of
  *                                                         the k3ir ddpm model around one graph execute (x, temb, cond)
  *   model NAME qseq  BE PRIO CTX[,CTX...] ORDER           latency-only sequence (zero inputs), ORDER = 0,1,2,2,...
+ *   model NAME ort   ONNX INPUT.raw                       ONNX Runtime CPU session, one inference per job (-DXK_ORT;
+ *                                                         vsros_sweep A10: the A7 runtime of the mlp_control rungs)
  * BE = htp | gpu; PRIO = QNN context priority (0 low, 100 normal, 200 high; -1 backend default). On the HTP a
  * higher-priority graph preempts a running lower-priority one (graph yield).
  */
@@ -142,8 +144,8 @@ static inline void rt_breath(void)
 }
 
 /* ---- models --------------------------------------------------------------------------------------- */
-enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH, MT_QRUN, MT_QDDPM, MT_QSEQ };
-enum { U_OP, U_GLUE, U_SYNTH, U_QNN };
+enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH, MT_QRUN, MT_QDDPM, MT_QSEQ, MT_ORT };
+enum { U_OP, U_GLUE, U_SYNTH, U_QNN, U_ORT };
 enum { GL_RUN_IN, GL_DD_INIT, GL_DD_PRE, GL_DD_POST, GL_CH_VIN, GL_CH_PIN, GL_CH_SINIT, GL_CH_SPRE, GL_CH_SPOST, GL_Q_IN };
 typedef struct { uint8_t type, graph; int16_t arg; int32_t op; } mm_unit;
 typedef struct {
@@ -169,6 +171,7 @@ typedef struct {
     _Atomic long synth_bad;
     /* QNN models: graphs (segments), host buffers by tensor name, staged inputs, DDPM pointers */
     int qkind, nq, nbuf, nstage;
+    void *ort;                 /* model NAME ort ONNX INPUT.raw (vsros A10): ONNX Runtime CPU session */
 #ifdef XK_QNN
     xk_qnn_graph *qg[MM_MAXQ];
 #endif
@@ -342,6 +345,18 @@ static void run_qnn(mm_model *m, int gi)
     (void)m; (void)gi;
 #endif
 }
+#ifdef XK_ORT
+#include "xk_ort.h"
+#endif
+static void run_ort(mm_model *m)
+{
+#ifdef XK_ORT
+    if (xk_ort_exec((xk_ort *)m->ort)) { fprintf(stderr, "k3mm: %s ORT run failed\n", m->name); _exit(5); }
+    m->nexec++;
+#else
+    (void)m;
+#endif
+}
 static void run_units(mm_model *m, int kind, int u0, int u1)
 {
     for (int u = u0; u < u1; u++) {
@@ -350,6 +365,7 @@ static void run_units(mm_model *m, int kind, int u0, int u1)
             const uint64_t t0 = k3_now_ns();
             if (x->type == U_OP) k3x_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
             else if (x->type == U_QNN) run_qnn(m, x->graph);
+            else if (x->type == U_ORT) run_ort(m);
             else if (x->type == U_SYNTH) run_synth(m, u);
             else run_glue(m, x->arg, x->op);
             m->optime[kind & 1][u] += k3_now_ns() - t0;
@@ -358,6 +374,7 @@ static void run_units(mm_model *m, int kind, int u0, int u1)
         }
         if (x->type == U_OP) k3x_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
         else if (x->type == U_QNN) run_qnn(m, x->graph);
+        else if (x->type == U_ORT) run_ort(m);
         else if (x->type == U_SYNTH) run_synth(m, u);
         else run_glue(m, x->arg, x->op);
         rt_breath();
@@ -424,7 +441,7 @@ static void load_model(const char *line)
     memset(a, 0, sizeof a);
     int n = sscanf(line, "model %31s %15s %d %d %511s %511s %511s %511s %511s %511s %d", m->name, ty, &m->attn,
                    &m->rowq, a[0], a[1], a[2], a[3], a[4], a[5], &steps);
-    if (n < 6 && !(n >= 2 && ty[0] == 'q')) { fprintf(stderr, "k3mm: bad model line: %s\n", line); exit(2); }
+    if (n < 6 && !(n >= 2 && (ty[0] == 'q' || !strcmp(ty, "ort")))) { fprintf(stderr, "k3mm: bad model line: %s\n", line); exit(2); }
     int64_t sz;
     if (!strcmp(ty, "run")) {
         m->type = MT_RUN;
@@ -528,6 +545,21 @@ static void load_model(const char *line)
         }
 #else
         fprintf(stderr, "k3mm: QNN model %s needs a build with -DXK_QNN\n", m->name);
+        exit(2);
+#endif
+    } else if (!strcmp(ty, "ort")) {
+#ifdef XK_ORT
+        /* model NAME ort ONNX INPUT.raw : one ONNX Runtime CPU inference per job (one unit) */
+        memset(a, 0, sizeof a);
+        if (sscanf(line, "model %31s %15s %511s %511s", m->name, ty, a[0], a[1]) != 4) { fprintf(stderr, "k3mm: bad ort line: %s\n", line); exit(2); }
+        m->type = MT_ORT;
+        m->ng = 0;
+        m->ort = xk_ort_load(a[0], a[1]);
+        if (!m->ort) exit(2);
+        add_unit(m, U_ORT, 0, 0, 0);
+        printf("ORTMODEL %s %s\n", m->name, a[0]);
+#else
+        fprintf(stderr, "k3mm: ORT model %s needs a build with -DXK_ORT\n", m->name);
         exit(2);
 #endif
     } else if (!strcmp(ty, "synth")) {

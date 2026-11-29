@@ -32,9 +32,13 @@ VQFLAGS := -march=armv8.2-a+dotprod+fp16 -DMODELBLASTER_PLATFORM_LINUX -DXK_QNN 
 ventuno: build/k3ir_vq build/xk_probe
 # CPU kinds use the neon-a78 kernels (kern_neon.c, `--backend neon`); VQNEONCC compiles kern_neon.c (board gcc 13).
 VQNEONCC ?= gcc
-build/k3ir_vq: $(SRCS) src/kern_neon.c src/neon_stub.c src/xk_qnn.c src/xk_qnn.h src/k3ir.h
+# ORT_INC / ORT_LIB (vsros A10): ONNX Runtime C API headers and the library (board venv wheel, SONAME libonnxruntime.so.1).
+ORT_INC ?= /home/arduino/vq/vsros/a7/rt/inc_ort
+ORT_LIB ?= /home/arduino/vq/vsros/a7/rt/lib
+build/k3ir_vq: $(SRCS) src/kern_neon.c src/neon_stub.c src/xk_qnn.c src/xk_qnn.h src/xk_ort.c src/xk_ort.h src/k3ir.h
 	mkdir -p build/o_vq && $(VQNEONCC) $(COMMON) $(VQFLAGS) -mcpu=cortex-a78 -c src/kern_neon.c -o build/o_vq/kern_neon.o
-	gcc $(COMMON) $(VQFLAGS) -o $@ $(SRCS) src/neon_stub.c src/xk_qnn.c $(RT)/mb_placement.c build/o_vq/kern_neon.o -lm -lpthread -ldl
+	gcc $(COMMON) $(VQFLAGS) -DXK_ORT -I$(ORT_INC) -o $@ $(SRCS) src/neon_stub.c src/xk_qnn.c src/xk_ort.c $(RT)/mb_placement.c build/o_vq/kern_neon.o \
+	  -L$(ORT_LIB) -l:libonnxruntime.so.1 -Wl,-rpath,$(ORT_LIB) -lm -lpthread -ldl
 build/xk_probe: src/xk_probe.c src/xk_qnn.c src/xk_qnn.h
 	mkdir -p build && gcc -O2 -Wall $(VQFLAGS) -o $@ src/xk_probe.c src/xk_qnn.c -lm -lpthread -ldl
 
