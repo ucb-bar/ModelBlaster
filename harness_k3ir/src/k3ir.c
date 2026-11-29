@@ -682,8 +682,19 @@ static int cmp_i64(const void *a, const void *b)
     int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
     return x < y ? -1 : x > y;
 }
+/* External release driver (vsros-synth, the ROS 2 arm): when set, periodic() runs the warm-up jobs and hands the
+ * job function to the hook, which owns the releases (an rclcpp wall timer on this thread, the pool's worker 0);
+ * the load / pool / prepare path is the driver's own. */
+int (*k3x_periodic_hook)(k3_job_fn fn, void *ctx, const char *name) = 0;
 static int periodic(int argc, char **argv, k3_job_fn fn, void *ctx, const char *name)
 {
+    if (k3x_periodic_hook) {
+        const int w = atoi(argval(argc, argv, "--warm", "2"));
+        for (int i = 0; i < w; i++) fn(ctx);
+        const int r = k3x_periodic_hook(fn, ctx, name);
+        k3_pool_stop();
+        return r;
+    }
     const double P = atof(argval(argc, argv, "--period-ms", "0"));
     const double H = atof(argval(argc, argv, "--hyper-ms", argval(argc, argv, "--period-ms", "0")));
     const double D = atof(argval(argc, argv, "--deadline-ms", argval(argc, argv, "--period-ms", "0")));
@@ -777,7 +788,13 @@ static int cmd_run(int argc, char **argv)
     const int nrec = (int)((size_t)n / in_bytes(&g));
     if (argval(argc, argv, "--period-ms", NULL)) {
         run_job_ctx c = {&g, in};
-        return periodic(argc, argv, run_job, &c, argval(argc, argv, "--name", "run"));
+        const int r = periodic(argc, argv, run_job, &c, argval(argc, argv, "--name", "run"));
+        if (argval(argc, argv, "--out", NULL)) {
+            uint8_t *o = malloc(out_bytes(&g));
+            get_outputs(&g, o);
+            write_file(argval(argc, argv, "--out", NULL), o, out_bytes(&g));
+        }
+        return r;
     }
         if (nrec > 1 && !argval(argc, argv, "--iters", NULL)) {
         /* several records and no --iters (k3-kernopt): each record runs once, the outputs are concatenated;
@@ -951,7 +968,9 @@ static int cmd_chunk(int argc, char **argv)
     const float dt = -1.0f / steps;
     if (argval(argc, argv, "--period-ms", NULL)) {
         chunk_job_ctx c = {&V, &Pg, &S, obs, temb, x, steps, pix, lang, state, noise};
-        return periodic(argc, argv, chunk_job, &c, argval(argc, argv, "--name", "chunk"));
+        const int r = periodic(argc, argv, chunk_job, &c, argval(argc, argv, "--name", "chunk"));
+        if (argval(argc, argv, "--out", NULL)) write_file(argval(argc, argv, "--out", NULL), x, noise);
+        return r;
     }
     uint64_t *tv = calloc((size_t)iters * nobs, 8), *tp = calloc((size_t)iters * nobs, 8),
              *ts = calloc((size_t)iters * nobs * steps, 8), *tc = calloc((size_t)iters * nobs, 8);
@@ -1155,7 +1174,9 @@ static int cmd_ddpm(int argc, char **argv)
     }
     if (argval(argc, argv, "--period-ms", NULL)) {
         ddpm_job_ctx c = {&G, (const float *)win, sch, temb, x, steps, n, nc, ne, ri};
-        return periodic(argc, argv, ddpm_job, &c, argval(argc, argv, "--name", "ddpm"));
+        const int r = periodic(argc, argv, ddpm_job, &c, argval(argc, argv, "--name", "ddpm"));
+        if (argval(argc, argv, "--out", NULL)) write_file(argval(argc, argv, "--out", NULL), x, n * 4);
+        return r;
     }
     uint64_t *ts = calloc((size_t)nw * iters * steps + 1, 8), *ta = calloc((size_t)nw * iters + 1, 8);
     int nts = 0, nta = 0;
