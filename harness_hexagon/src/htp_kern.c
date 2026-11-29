@@ -1,0 +1,729 @@
+/* htp kernel table, host side: which ops the NPU takes, and their packed data (weights in HMX tile layout, bias banks,
+ * per-column scales) placed in the graph arena at prepare. The DSP kernels are in dsp/. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "htp.h"
+
+#define P(i) (op->ip[i])
+
+static int dt(k3_graph *g, int id) { return g->t[id].dtype; }
+
+static float wget(const k3_op *op, int j, int64_t i)       /* weight j element i as fp32 (binary16 widened) */
+{
+    if ((op->ip[K3_IP_WF16] >> j) & 1) {
+        _Float16 h;
+        memcpy(&h, (const uint8_t *)op->wp[j] + 2 * i, 2);
+        return (float)h;
+    }
+    return ((const float *)op->wp[j])[i];
+}
+
+static int linear_ok(k3_graph *g, k3_op *op, int *N)
+{
+    const int kind = op->kind;
+    if (kind != K_LINEAR_DQ_S8 && kind != K_LINEAR3_DQ_S8 && kind != K_LINEAR_DQ_ADD_S8) return 0;
+    *N = kind == K_LINEAR3_DQ_S8 ? (int)(P(2) + P(3) + (op->nout > 2 ? P(4) : 0)) : (int)P(2);
+    if (dt(g, op->in[0]) != DT_I8 || dt(g, op->in[1]) != DT_F32) return 0;
+    for (int j = 0; j < op->nout; j++)
+        if (dt(g, op->out[j]) != DT_F16) return 0;               /* fp32 outputs: every lane would be hard */
+    if (kind == K_LINEAR_DQ_ADD_S8 && dt(g, op->in[2]) != DT_F16) return 0;
+    if (!op->wp[0] || !op->wp[2]) return 0;
+    if ((P(1) + 31) / 32 * 1024 * 4 > (5 << 20)) return 0;     /* two double-buffered 2-tile weight panels must fit VTCM */
+    if (getenv("HTP_LIN_MINM") && P(0) < atoi(getenv("HTP_LIN_MINM"))) return 0;
+    return 1;
+}
+
+static int quant_ok(k3_graph *g, k3_op *op)
+{
+    if (op->kind != K_QUANTIZE_ROWS_S8) return 0;
+    const int xd = dt(g, op->in[0]);
+    if (xd != DT_F16 && xd != DT_F32) return 0;
+    if (dt(g, op->in[1]) != DT_F32 || dt(g, op->out[0]) != DT_I8 || dt(g, op->out[1]) != DT_F32) return 0;
+    return 1;
+}
+
+/* opt-in fp16 HMX linear (HTP_F16HMX=1; bounded error, not the K3 fp16 contract): binary16 x, W, y */
+int htp_f16hmx = -1;
+static int f16hmx(void)
+{
+    if (htp_f16hmx < 0) htp_f16hmx = getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")) ? 1 : 0;
+    return htp_f16hmx;
+}
+static int lin16_ok(k3_graph *g, k3_op *op)
+{
+    if (!f16hmx() || op->kind != K_LINEAR || op->nin != 1 || op->nout != 1) return 0;
+    if (dt(g, op->in[0]) != DT_F16 || dt(g, op->out[0]) != DT_F16 || !op->wp[0]) return 0;
+    if (!((op->ip[K3_IP_WF16] >> 0) & 1) || (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1))) return 0;
+    if (P(1) > 16384 || P(0) < 1) return 0;
+    return 1;
+}
+static size_t lin16_size(k3_op *op)
+{
+    const size_t K = (size_t)P(1), N = (size_t)P(2), kt = (K + 63) / 64 * 2, nt = (N + 63) / 64 * 2;
+    return nt * kt * 2048 + nt * 256 + 4096;
+}
+static void lin16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int M = (int)P(0), K = (int)P(1), N = (int)P(2), kt = (K + 63) / 64 * 2, nt = (N + 63) / 64 * 2;
+    t->kind = MBH_LIN16;
+    t->M = M; t->K = K; t->N = N; t->kt = kt; t->nt = nt; t->nout = 1; t->n0 = N;
+    t->flags = MBH_F_OUT16 | MBH_F_IN16;
+    t->in0 = htp_off(G, op->in[0]);
+    t->out0 = htp_off(G, op->out[0]);
+    /* weight tiles [nt][kt]: element (k, n) at half (k%32/2)*64 + (n%32)*2 + k%2 = W[n][k] */
+    const _Float16 *w = (const _Float16 *)op->wp[0];
+    _Float16 *T = (_Float16 *)dst;
+    memset(dst, 0, (size_t)nt * kt * 2048);
+    for (int n = 0; n < N; n++) {
+        const int ct = n / 32, c = n % 32;
+        for (int k = 0; k < K; k++) {
+            const int kk = k / 32, r = k % 32;
+            T[((size_t)ct * kt + kk) * 1024 + (r / 2) * 64 + c * 2 + (r & 1)] = w[(size_t)n * K + k];
+        }
+    }
+    t->w = doff;
+    const size_t o = (size_t)nt * kt * 2048;
+    uint16_t *B = (uint16_t *)(dst + o);           /* bias blocks [nt][128 halves]: word c = {1.0, b_c}, then 128 zero bytes */
+    memset(B, 0, (size_t)nt * 256);
+    for (int ct = 0; ct < nt; ct++)
+        for (int c = 0; c < 32; c++) {
+            const int n = ct * 32 + c;
+            _Float16 b = (_Float16)0.0f;
+            if (op->wp[1] && n < N) b = (_Float16)wget(op, 1, n);
+            B[(size_t)ct * 128 + 2 * c] = 0x3c00;
+            memcpy(&B[(size_t)ct * 128 + 2 * c + 1], &b, 2);
+        }
+    t->bank = doff + (uint32_t)o;
+    t->ip[18] = getenv("HTP_EPI_SF") ? 1 : 0;
+    t->ip[19] = getenv("HTP_EPI_SERIAL") ? 1 : 0;      /* fp32 instead of binary16 transcendental epilogues (debug) */
+    G->oi[idx].impl = "hmx16_lin";
+    G->oi[idx].macs = (double)M * N * K;
+    G->oi[idx].bytes = (double)M * K * 2 + (double)N * K * 2 + (double)M * N * 2;
+}
+
+/* opt-in fp16 HMX conv2d (HTP_F16HMX=1): NCHW, stride-1 columns, transposed GEMM with a bias row */
+static int conv16_ok(k3_graph *g, k3_op *op)
+{
+    if (!f16hmx() || op->kind != K_CONV2D || op->nin != 1) return 0;
+    const int64_t *q = op->ip;     /* N IC IH IW OC OH OW KH KW SH SW PH PW DH DW G */
+    if (q[0] != 1 || q[15] > 1 || (q[10] != 1 && q[10] != 2) || q[14] != 1) return 0;
+    const int64_t php = q[10] == 2 ? 2 * q[1] * q[2] * ((q[3] + 1) / 2) * 2 + (64 << 10) : 0;   /* phase planes + staging */
+    if (php > (2 << 20)) return 0;
+    if (dt(g, op->in[0]) != DT_F16 || dt(g, op->out[0]) != DT_F16 || !op->wp[0] || !((op->ip[K3_IP_WF16] >> 0) & 1)) return 0;
+    if (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1)) return 0;
+    const int64_t K = q[1] * q[7] * q[8] + 1, Kp = (K + 63) / 64 * 64, oct = (q[4] + 31) / 32;
+    if (Kp > 8192 || oct * 32 * Kp * 2 > (3 << 20) || q[8] > 64) return 0;
+    /* one block of one output row must fit (dsp/mbhtp_f16.c mbh_conv16 VTCM plan) */
+    const int64_t OWq = q[6] + q[8] + 2, Pp = (OWq + 63) / 64 * 64, nsl = q[1] * q[7] * q[10];
+    if (2 * (nsl * OWq * 2 + 2304) + 2 * Pp * Kp * 2 + 4 * Pp * oct * 32 * 2 + oct * 32 * Kp * 2 + php + 65536 > (8 << 20)) return 0;
+    return 1;
+}
+static size_t conv16_size(k3_op *op)
+{
+    const int64_t *q = op->ip;
+    const size_t K = (size_t)(q[1] * q[7] * q[8] + 1), kt = (K + 63) / 64 * 2, oct = (size_t)(q[4] + 31) / 32;
+    size_t b = oct * kt * 2048 + 4096;
+    if (q[7] > 1 && !getenv("HTP_NOCONVK")) {             /* per-kh weight tiles of the kh-offset variant (htp_fuse16.c) */
+        const size_t ktx = (size_t)(q[1] * q[8] + 1 + 31) / 32;
+        b = ((b + 4095) & ~(size_t)4095) + (size_t)q[7] * oct * ktx * 2048 + 4096;
+    }
+    return b;
+}
+static void conv16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int64_t *q = op->ip;
+    const int OC = (int)q[4], K = (int)(q[1] * q[7] * q[8] + 1), kt = (K + 63) / 64 * 2, oct = (OC + 31) / 32;
+    t->kind = MBH_CONV16;
+    for (int i = 0; i < 16; i++) t->ip[i] = (int32_t)q[i];
+    t->M = OC; t->K = K; t->N = (int)(q[5] * q[6]); t->kt = kt; t->nt = oct;
+    t->flags = MBH_F_OUT16 | MBH_F_IN16;
+    t->in0 = htp_off(G, op->in[0]);
+    t->out0 = htp_off(G, op->out[0]);
+    /* W as activation tiles [oct][kt]: element (r = oc, c = k) at half (r%32/2)*64 + (c%32)*2 + r%2; column K-1 = bias */
+    _Float16 *T = (_Float16 *)dst;
+    memset(dst, 0, (size_t)oct * kt * 2048);
+    for (int oc = 0; oc < OC; oc++)
+        for (int k = 0; k < K; k++) {
+            const float v = k < K - 1 ? wget(op, 0, (int64_t)oc * (K - 1) + k) : (op->wp[1] ? wget(op, 1, oc) : 0.0f);
+            const int r = oc % 32, c = k % 32;
+            T[((size_t)(oc / 32) * kt + k / 32) * 1024 + (r / 2) * 64 + c * 2 + (r & 1)] = (_Float16)v;
+        }
+    t->w = doff;
+    G->oi[idx].impl = "hmx16_conv";
+    G->oi[idx].macs = (double)OC * (K - 1) * q[5] * q[6];
+    G->oi[idx].bytes = (double)htp_tbytes(G, op->in[0]) + (double)htp_tbytes(G, op->out[0]);
+}
+
+/* ---------------- glue kinds ---------------- */
+static int is16(k3_graph *g, int id) { return g->t[id].dtype == DT_F16; }
+static int isf(k3_graph *g, int id) { return g->t[id].dtype == DT_F16 || g->t[id].dtype == DT_F32; }
+
+/* elementwise opcode (dsp/mbhtp_glue.c EW_*) of an op over n contiguous elements, -1 if not taken */
+static int ew_code(k3_graph *g, k3_op *op, int *nin)
+{
+    *nin = 1;
+    switch (op->kind) {
+    case K_ADD: *nin = 2; return 0;
+    case K_MUL: *nin = 2; return 2;
+    case K_MUL_SCALAR: return 5;
+    case K_RELU: return 6;
+    case K_SIGMOID: return 7;
+    case K_GELU: return 8;
+    case K_GELU_EXACT: return 9;
+    case K_SILU: return 10;
+    case K_SILU_MUL: *nin = 2; return 11;
+    case K_TANH: return 12;
+    case K_SOFTPLUS: return f16hmx() ? 16 : -1;       /* opt-in variant only (bounded error; the default keeps the CPU) */
+    case K_CAST: return isf(g, op->in[0]) && isf(g, op->out[0]) ? 13 : -1;
+    case K_EWISE1:
+        switch (op->ip[0]) {
+        case 6: return 12; case 7: return 7; case 8: return 6; case 12: return 8; case 13: return 9; case 14: return 10;
+        case 30: return 13;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+/* columns for a dense n-element stream: a divisor of n in [64, 4096] (rows of C), or n itself when small */
+static int dense_cols(int64_t n)
+{
+    for (int c = 4096; c >= 64; c--)
+        if (n % c == 0) return c;
+    return n <= 65536 ? (int)n : 0;
+}
+
+typedef struct { uint32_t so, d_o, rb, nr, ss, ds; } dmae;
+/* UDMA list of a data-movement op (NULL out: count only); -1 if not expressible */
+static int64_t dma_entries(htp_graph *G, k3_op *op, dmae *out)
+{
+    k3_graph *g = &G->g;
+    int64_t n = 0;
+#define EMIT(a, b, c, d, e, f) do { if (out) { dmae t_ = {(uint32_t)(a), (uint32_t)(b), (uint32_t)(c), (uint32_t)(d), (uint32_t)(e), (uint32_t)(f)}; out[n] = t_; } n++; } while (0)
+    if (op->kind == K_STRIDED_COPY) {
+        const int64_t *d = op->ip + 1, *st = op->ip + 7, off = op->ip[0];
+        const size_t es = k3_esz(g->t[op->in[0]].dtype);
+        if (st[5] != 1) return -1;
+        const uint32_t si = htp_off(G, op->in[0]), so = htp_off(G, op->out[0]);
+        int64_t o = 0;
+        for (int64_t i0 = 0; i0 < d[0]; i0++)
+            for (int64_t i1 = 0; i1 < d[1]; i1++)
+                for (int64_t i2 = 0; i2 < d[2]; i2++)
+                    for (int64_t i3 = 0; i3 < d[3]; i3++) {
+                        const int64_t b = off + i0 * st[0] + i1 * st[1] + i2 * st[2] + i3 * st[3];
+                        EMIT(si + b * es, so + o * es, d[5] * es, d[4], st[4] * es, d[5] * es);
+                        o += d[4] * d[5];
+                        if (n > 200000) return -1;
+                    }
+        return n;
+    }
+    if (op->kind == K_CATN) {
+        const int64_t n_in = op->ip[0], outer = op->ip[1], inner = op->ip[2];
+        int64_t ctot = 0;
+        for (int i = 0; i < n_in; i++) ctot += op->ip[3 + i];
+        const size_t es = k3_esz(g->t[op->out[0]].dtype);
+        const uint32_t so = htp_off(G, op->out[0]);
+        for (int i = 0, cpos = 0; i < n_in; cpos += (int)op->ip[3 + i], i++) {
+            const int64_t c = op->ip[3 + i];
+            /* rows = outer, row = c * inner elements: src dense, dst stride ctot * inner */
+            EMIT(htp_off(G, op->in[i]), so + cpos * inner * es, c * inner * es, outer, c * inner * es, ctot * inner * es);
+        }
+        return n;
+    }
+    if (op->kind == K_IM2COL && op->ip[13] == 1) {      /* NHWC: rows (oh, ow), columns (kh, kw, ic) */
+        const int64_t IC = op->ip[0], IH = op->ip[1], IW = op->ip[2], OH = op->ip[3], OW = op->ip[4], KH = op->ip[5],
+                      KW = op->ip[6], SH = op->ip[7], SW = op->ip[8], PH = op->ip[9], PW = op->ip[10], DH = op->ip[11],
+                      DW = op->ip[12], KK = IC * KH * KW;
+        const size_t es = k3_esz(g->t[op->in[0]].dtype);
+        const uint32_t si = htp_off(G, op->in[0]), so = htp_off(G, op->out[0]);
+        for (int64_t oh = 0; oh < OH; oh++)
+            for (int64_t kh = 0; kh < KH; kh++) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                if (ih < 0 || ih >= IH) continue;              /* stays zero (arena zeroed; no other writer) */
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    int64_t ow0 = 0, ow1 = OW;                  /* valid: 0 <= ow*SW - PW + kw*DW < IW */
+                    while (ow0 < OW && ow0 * SW - PW + kw * DW < 0) ow0++;
+                    while (ow1 > ow0 && (ow1 - 1) * SW - PW + kw * DW >= IW) ow1--;
+                    if (ow1 <= ow0) continue;
+                    const int64_t iw0 = ow0 * SW - PW + kw * DW;
+                    EMIT(si + ((ih * IW + iw0) * IC) * es, so + ((oh * OW + ow0) * KK + (kh * KW + kw) * IC) * es, IC * es,
+                         ow1 - ow0, SW * IC * es, KK * es);
+                    if (n > 200000) return -1;
+                }
+            }
+        return n;
+    }
+    return -1;
+#undef EMIT
+}
+
+static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
+{
+    k3_graph *g = &G->g;
+    int nin;
+    *bytes = 64;
+    if (getenv("HTP_NO_GLUE")) return 0;
+    if (ew_code(g, op, &nin) >= 0) {
+        for (int j = 0; j < nin; j++) if (!isf(g, op->in[j])) return 0;
+        if (!isf(g, op->out[0])) return 0;
+        return dense_cols(op->kind == K_EWISE1 ? op->ip[1] : op->ip[0]) > 0;
+    }
+    if (op->kind == K_EWISE2) {
+        const int64_t *d = op->ip + 1, *sa = op->ip + 7, *sb = op->ip + 13;
+        const int opc = (int)op->ip[0];
+        if (!(opc == 0 || opc == 1 || opc == 2 || opc == 4 || opc == 5)) return 0;
+        if (d[0] * d[1] * d[2] * d[3] != 1 || sa[5] != 1 || sb[5] != 1) return 0;
+        if (!isf(g, op->in[0]) || !isf(g, op->in[1]) || !isf(g, op->out[0])) return 0;
+        if (d[4] > 1 && sa[4] == 0 && !(sb[4] != 0 && (opc == 0 || opc == 2 || opc == 4 || opc == 5) && op->fp[0] == 1.0)) return 0;
+        if (d[4] > 1 && sa[4] < d[5] && sa[4] != 0) return 0;      /* overlapping rows */
+        if (d[4] > 1 && sb[4] < d[5] && sb[4] != 0) return 0;
+        if (d[4] == 1 && d[5] > 65536) return dense_cols(d[5]) > 0;    /* one long dense row: re-rowed at prepare */
+        return d[5] <= 65536;
+    }
+    if (op->kind == K_LAYER_NORM || op->kind == K_RMS_NORM) {
+        if (!isf(g, op->in[0]) || !isf(g, op->out[0]) || op->ip[1] > 16384) return 0;
+        *bytes = (size_t)op->ip[1] * 8 + 64;
+        return 1;
+    }
+    if (op->kind == K_CONV_T2D) {
+        const int64_t *q = op->ip;     /* N IC IH IW OC OH OW KH KW SH SW PH PW DH DW G */
+        if (q[0] != 1 || q[15] != 1 || q[7] != q[9] || q[8] != q[10] || q[11] || q[12] || q[13] != 1 || q[14] != 1) return 0;
+        if (q[5] != q[2] * q[7] || q[6] != q[3] * q[8] || !(q[8] == 1 || q[8] == 2 || q[8] == 4)) return 0;
+        if (!is16(g, op->in[0]) || !is16(g, op->out[0]) || q[1] > 4096) return 0;
+        const size_t N = (size_t)q[4] * q[7] * q[8], M = (size_t)q[2] * q[3];
+        *bytes = N * q[1] * 2 + q[4] * 4 + 256 + N * (M + 64) * 2 + (size_t)q[4] * q[5] * q[6] * 2 + 4096;
+        return 1;
+    }
+    if (op->kind == K_MAXPOOL2D)
+        return op->ip[14] == 1 && op->ip[0] == 1 && is16(g, op->in[0]) && is16(g, op->out[0]) && op->ip[1] % 64 == 0;
+    if (op->kind == K_CONV2D) {          /* N IC IH IW OC OH OW KH KW SH SW PH PW DH DW */
+        const int64_t *q = op->ip;
+        if (q[0] != 1 || q[7] != q[9] || q[8] != q[10] || q[11] || q[12] || q[13] != 1 || q[14] != 1) return 0;
+        if (!is16(g, op->in[0]) || !is16(g, op->out[0]) || q[5] * q[9] > q[2] || q[6] * q[10] > q[3]) return 0;
+        const size_t K = (size_t)q[1] * q[7] * q[8], M = (size_t)q[5] * q[6], OC = (size_t)q[4];
+        if (K > 4096 || M > 4096) return 0;
+        const size_t nl = (size_t)q[5] * q[1] * q[7];
+        *bytes = OC * K * 2 + 256 + OC * 4 + 256 + M * K * 2 + 256 + 4 + nl * 24 + 4096;
+        return 1;
+    }
+    if (op->kind == K_ROPE_HALF)
+        return op->ip[2] == 32 && is16(g, op->in[0]) && is16(g, op->in[1]) && is16(g, op->in[2]) && is16(g, op->out[0]) &&
+               op->ip[0] * op->ip[1] * 64 * 2 * 2 < (6 << 20);
+    if (op->kind == K_SOFTMAX) return isf(g, op->in[0]) && isf(g, op->out[0]) && op->ip[1] <= 16384;
+    if (op->kind == K_IM2COL && op->ip[13] == 0) {
+        if (!is16(g, op->in[0]) || op->ip[8] > 2 || op->ip[10] > 64) return 0;
+        return 1;
+    }
+    if (op->kind == K_STRIDED_COPY && op->ip[12] != 1) {   /* element-strided inner dim: a batched transpose? */
+        const int64_t *d = op->ip + 1, *st = op->ip + 7;
+        if (d[0] * d[1] * d[2] == 1 && st[4] == 1 && st[5] >= d[4] && k3_esz(g->t[op->in[0]].dtype) == 2 &&
+            op->ip[0] == 0 && (d[3] == 1 || st[3] >= 0))
+            return 1;
+        return 0;
+    }
+    if (op->kind == K_STRIDED_COPY || op->kind == K_CATN || op->kind == K_IM2COL) {
+        if (op->kind == K_CATN && op->ip[0] > 8) return 0;
+        int64_t n = dma_entries(G, op, NULL);
+        if (n < 0) return 0;
+        *bytes = 4 + (size_t)n * 24 + 64;
+        return 1;
+    }
+    if (op->kind == K_MATMUL || op->kind == K_BMM_STRIDED) {
+        for (int j = 0; j < 2; j++) if (!is16(g, op->in[j])) return 0;
+        if (!is16(g, op->out[0])) return 0;
+        if (op->kind == K_BMM_STRIDED) {
+            const int64_t *p = op->ip;
+            if (p[9] != 1 || p[19] != 1 || !(p[14] == 1 || p[13] == 1)) return 0;
+            if (p[3] > 4096 || p[4] > 4096) return 0;
+            for (int i = 0; i < 20; i++) if (p[i] > 0x7fffffff) return 0;
+        } else if (op->ip[1] > 4096 || op->ip[2] > 4096) return 0;
+        return 1;
+    }
+    if (op->kind == K_SDPA) {
+        for (int j = 0; j < 3; j++) if (!is16(g, op->in[j])) return 0;
+        if (!is16(g, op->out[0]) || op->ip[1] > 2048 || op->ip[2] > 256) return 0;
+        *bytes = (size_t)op->ip[1] * op->ip[1] * 2 + 4096;
+        return 1;
+    }
+    return 0;
+}
+
+static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    mbh_op *t = &G->tab[idx];
+    htp_opinfo *oi = &G->oi[idx];
+    int nin;
+    t->in0 = htp_off(G, op->in[0]);
+    if (op->nin > 1) t->in1 = htp_off(G, op->in[1]);
+    if (op->nin > 2) t->in2 = htp_off(G, op->in[2]);
+    t->out0 = htp_off(G, op->out[0]);
+    if (is16(g, op->in[0])) t->flags |= MBH_F_IN16;
+    if (op->nin > 1 && is16(g, op->in[1])) t->flags |= 1u << 11;
+    if (is16(g, op->out[0])) t->flags |= MBH_F_OUT16;
+    const int opc = ew_code(g, op, &nin);
+    if (opc >= 0) {
+        const int64_t n = op->kind == K_EWISE1 ? op->ip[1] : op->ip[0];
+        const int C = dense_cols(n);
+        t->kind = MBH_EW;
+        t->ip[0] = opc; t->ip[1] = (int)(n / C); t->ip[2] = C; t->ip[3] = C; t->ip[4] = C; t->ip[6] = C; t->ip[7] = nin;
+        t->fp[0] = (float)op->fp[0];
+        oi->impl = "hvx_ew";
+        oi->bytes = (double)n * 2 * (nin + 1);
+        return;
+    }
+    if (op->kind == K_EWISE2) {
+        const int64_t *d = op->ip + 1, *sa = op->ip + 7, *sb = op->ip + 13;
+        const int o = (int)op->ip[0];
+        const float alpha = (float)op->fp[0];
+        int code = o == 0 ? 0 : o == 1 ? 1 : o == 2 ? 2 : o == 4 ? 3 : 4;
+        if ((o == 0 || o == 1) && alpha != 1.0f) code = o == 0 ? 14 : 15;
+        t->kind = MBH_EW;
+        t->ip[0] = code; t->ip[1] = (int)d[4]; t->ip[2] = (int)d[5]; t->ip[3] = (int)sa[4]; t->ip[4] = (int)sb[4];
+        t->ip[6] = (int)d[5]; t->ip[7] = 2;
+        t->fp[0] = alpha;
+        if (d[4] == 1) { t->ip[3] = (int)d[5]; t->ip[4] = (int)d[5]; }
+        if (d[4] == 1 && d[5] > 65536) {                  /* dense: rows of C columns (same elementwise arithmetic) */
+            const int C = dense_cols(d[5]);
+            t->ip[1] = (int)(d[5] / C); t->ip[2] = C; t->ip[3] = C; t->ip[4] = C; t->ip[6] = C;
+        }
+        if (d[4] > 1 && sa[4] == 0) {          /* a broadcast row: swap operands (commutative opcodes only) */
+            uint32_t tmp = t->in0; t->in0 = t->in1; t->in1 = tmp;
+            const uint32_t fa = t->flags & MBH_F_IN16, fb = t->flags & (1u << 11);
+            t->flags = (t->flags & ~(MBH_F_IN16 | (1u << 11))) | (fa ? (1u << 11) : 0) | (fb ? MBH_F_IN16 : 0);
+            t->ip[3] = (int)sb[4]; t->ip[4] = 0;
+        }
+        oi->impl = "hvx_ew2";
+        oi->bytes = (double)d[4] * d[5] * 6;
+        return;
+    }
+    if (op->kind == K_LAYER_NORM || op->kind == K_RMS_NORM) {
+        const int M = (int)op->ip[0], K = (int)op->ip[1];
+        t->kind = MBH_LNORM;
+        t->ip[1] = M; t->ip[2] = K; t->ip[3] = K; t->ip[6] = K; t->ip[7] = 1;
+        t->fp[1] = (float)op->fp[0];
+        if (op->kind == K_RMS_NORM) {
+            /* row_op reads ip[1] as rows; the norm kind flag is in ip[9] */
+        }
+        float *gb = (float *)dst;
+        if (op->kind == K_LAYER_NORM) {
+            t->flags |= MBH_F_BIAS;
+            for (int k = 0; k < K; k++) {
+                gb[k] = op->wp[0] ? wget(op, 0, k) : 1.0f;
+                gb[K + k] = op->wp[1] ? wget(op, 1, k) : 0.0f;
+            }
+            t->ip[8] = (op->wp[0] ? 0 : 1) | (op->wp[1] ? 0 : 2);
+        }
+        t->ip[9] = op->kind == K_RMS_NORM;
+        if (f16hmx() && !getenv("HTP_NONORM4")) t->ip[10] = 4;     /* four rows interleaved (byte-identical) */
+        t->cs = doff;
+        oi->impl = "hvx_norm";
+        oi->bytes = (double)M * K * 4;
+        return;
+    }
+    if (op->kind == K_CONV_T2D) {
+        const int64_t *q = op->ip;
+        const int IC = (int)q[1], OC = (int)q[4], KH = (int)q[7], KW = (int)q[8], N = OC * KH * KW;
+        t->kind = MBH_CONVT;
+        for (int i = 0; i < 16; i++) t->ip[i] = (int32_t)q[i];
+        _Float16 *Wt = (_Float16 *)dst;            /* w [IC][OC][KH][KW] -> Wt [(oc,kh,kw)][ic] */
+        for (int ic = 0; ic < IC; ic++)
+            for (int n = 0; n < N; n++) Wt[(size_t)n * IC + ic] = (_Float16)wget(op, 0, (int64_t)ic * N + n);
+        float *b = (float *)(dst + (size_t)N * IC * 2);
+        if (op->wp[1]) { t->flags |= MBH_F_BIAS; for (int o = 0; o < OC; o++) b[o] = wget(op, 1, o); }
+        t->cs = doff;
+        oi->impl = "hvx_convt";
+        oi->macs = (double)N * IC * q[2] * q[3];
+        return;
+    }
+    if (op->kind == K_MAXPOOL2D) {
+        t->kind = MBH_POOL;
+        for (int i = 0; i < 14; i++) t->ip[i] = (int32_t)op->ip[i];
+        oi->impl = "hvx_maxpool";
+        oi->bytes = (double)htp_tbytes(G, op->in[0]) + htp_tbytes(G, op->out[0]);
+        return;
+    }
+    if (op->kind == K_CONV2D) {
+        const int64_t *q = op->ip;
+        const int IC = (int)q[1], IH = (int)q[2], IW = (int)q[3], OC = (int)q[4], OH = (int)q[5], OW = (int)q[6], KH = (int)q[7],
+                  KW = (int)q[8], SH = (int)q[9], SW = (int)q[10];
+        const int K = IC * KH * KW, M = OH * OW;
+        size_t o = 0;
+        _Float16 *W = (_Float16 *)dst;                       /* weight [OC][IC][KH][KW] = [OC][K] */
+        for (size_t i = 0; i < (size_t)OC * K; i++) W[i] = (_Float16)wget(op, 0, (int64_t)i);
+        o = ((size_t)OC * K * 2 + 255) & ~(size_t)255;
+        const size_t boff = o;
+        float *b = (float *)(dst + o);
+        if (op->wp[1]) for (int c = 0; c < OC; c++) b[c] = wget(op, 1, c);
+        o = (o + (size_t)OC * 4 + 255) & ~(size_t)255;
+        const size_t aoff = o;
+        o = (o + (size_t)M * K * 2 + 255) & ~(size_t)255;
+        const size_t loff = o;
+        uint32_t *L = (uint32_t *)(dst + o);
+        uint32_t n = 0;
+        const uint32_t xi = htp_off(G, op->in[0]), ai = doff + (uint32_t)aoff;
+        for (int oh = 0; oh < OH; oh++)
+            for (int ic = 0; ic < IC; ic++)
+                for (int kh = 0; kh < KH; kh++) {
+                    uint32_t *e = L + 1 + 6 * n++;
+                    e[0] = xi + (uint32_t)(((size_t)ic * IH + (size_t)oh * SH + kh) * IW) * 2;       /* x[ic][oh*SH+kh][0] */
+                    e[1] = ai + (uint32_t)(((size_t)oh * OW * K) + ((size_t)ic * KH + kh) * KW) * 2; /* A[oh*OW][(ic,kh,0)] */
+                    e[2] = (uint32_t)KW * 2; e[3] = (uint32_t)OW; e[4] = (uint32_t)SW * 2; e[5] = (uint32_t)K * 2;
+                }
+        L[0] = n;
+        t->kind = MBH_CONV;
+        t->ip[0] = OC; t->ip[1] = K; t->ip[2] = M; t->ip[3] = 0; t->ip[4] = (int)boff; t->ip[5] = (int)aoff;
+        t->ip[6] = (int)loff; t->ip[7] = op->wp[1] != NULL;
+        t->cs = doff;
+        oi->impl = "udma_im2col+hvx_gemm16";
+        oi->macs = (double)OC * K * M;
+        return;
+    }
+    if (op->kind == K_ROPE_HALF) {
+        t->kind = MBH_ROPE;
+        t->ip[0] = (int)op->ip[0]; t->ip[1] = (int)op->ip[1]; t->ip[2] = (int)op->ip[2];
+        oi->impl = "hvx_rope";
+        oi->bytes = (double)htp_tbytes(G, op->in[0]) * 2;
+        return;
+    }
+    if (op->kind == K_SOFTMAX) {
+        t->kind = MBH_SOFTMAX;
+        t->ip[1] = (int)op->ip[0]; t->ip[2] = (int)op->ip[1]; t->ip[3] = (int)op->ip[1]; t->ip[6] = (int)op->ip[1]; t->ip[7] = 1;
+        oi->impl = "hvx_softmax";
+        oi->bytes = (double)op->ip[0] * op->ip[1] * 4;
+        return;
+    }
+    if (op->kind == K_IM2COL && op->ip[13] == 0) {
+        t->kind = MBH_IM2COL;
+        for (int i = 0; i < 13; i++) t->ip[i] = (int32_t)op->ip[i];
+        oi->impl = "hvx_im2col";
+        oi->bytes = (double)htp_tbytes(G, op->out[0]) * 1.2;
+        return;
+    }
+    if (op->kind == K_STRIDED_COPY && op->ip[12] != 1) {
+        const int64_t *d = op->ip + 1, *st = op->ip + 7;
+        t->kind = MBH_TRANS;
+        t->ip[0] = (int)d[3]; t->ip[1] = (int)d[4]; t->ip[2] = (int)d[5]; t->ip[3] = (int)st[3]; t->ip[4] = (int)st[5];
+        oi->impl = "hvx_transpose";
+        oi->bytes = (double)htp_tbytes(G, op->out[0]) * 2;
+        return;
+    }
+    if (op->kind == K_STRIDED_COPY || op->kind == K_CATN || op->kind == K_IM2COL) {
+        uint32_t *L = (uint32_t *)dst;
+        int64_t n = dma_entries(G, op, (dmae *)(L + 1));
+        L[0] = (uint32_t)n;
+        t->kind = MBH_COPY2D;
+        t->cs = doff;
+        oi->impl = op->kind == K_IM2COL ? "udma_im2col" : "udma_copy";
+        oi->bytes = (double)htp_tbytes(G, op->out[0]) * 2;
+        return;
+    }
+    if (op->kind == K_MATMUL || op->kind == K_BMM_STRIDED) {
+        t->kind = MBH_BMM;
+        t->cs = doff;                                     /* fp16 HMX variant: room for a fused attention's mask tiles */
+        t->ip[21] = getenv("HTP_BMM_HMX") && atoi(getenv("HTP_BMM_HMX")) ? 1 : 0;   /* opt-in HMX fp16 (bounded) */
+        if (op->kind == K_MATMUL) {
+            const int M = (int)op->ip[0], K = (int)op->ip[1], N = (int)op->ip[2];
+            int p[20] = {1, 1, M, K, N, 0, 0, 0, K, 1, 0, 0, 0, N, 1, 0, 0, 0, N, 1};
+            for (int i = 0; i < 20; i++) t->ip[i] = p[i];
+            oi->macs = (double)M * K * N;
+        } else {
+            for (int i = 0; i < 20; i++) t->ip[i] = (int32_t)op->ip[i];
+            oi->macs = (double)op->ip[0] * op->ip[1] * op->ip[2] * op->ip[3] * op->ip[4];
+        }
+        oi->impl = t->ip[21] ? "hmx16_gemm" : "hvx_gemm16";
+        return;
+    }
+    if (op->kind == K_SDPA) {
+        t->kind = MBH_SDPA;
+        t->ip[23] = getenv("HTP_SDPA_HMX") && atoi(getenv("HTP_SDPA_HMX")) ? 0 : 1;   /* opt-in HMX fp16 sdpa (bounded, 8.2e-4 vs 7.5e-4) */
+        t->ip[22] = getenv("HTP_SDPA_NOKC") ? 1 : 0;      /* key centring off (debug) */
+        if (f16hmx()) {                                   /* fp16 HMX variant: pipelined sdpa, binary16 exp */
+            t->ip[23] = 0; t->ip[12] = getenv("HTP_SDPA_NOPIPE") ? 0 : 1; t->ip[13] = getenv("HTP_SDPA_SFEXP") ? 1 : 0;
+        }
+        t->ip[0] = (int)op->ip[0]; t->ip[1] = (int)op->ip[1]; t->ip[2] = (int)op->ip[2];
+        t->cs = doff;
+        oi->impl = t->ip[23] ? "hvx_sdpa" : "hmx16_sdpa";
+        oi->macs = 2.0 * op->ip[0] * op->ip[1] * op->ip[1] * op->ip[2];
+        return;
+    }
+}
+
+/* packed weights [nt][kt][1024]: (k, n) of a 32 x 32 tile at (k/4)*128 + n*4 + k%4; perm (or NULL): packed column k
+ * holds weight column perm[k] */
+static void pack_w(const int8_t *w, uint8_t *W, int N, int K, int kt, int nt, const int *perm)
+{
+    for (int ct = 0; ct < nt; ct++)
+        for (int kk = 0; kk < kt; kk++) {
+            uint8_t *tile = W + ((size_t)ct * kt + kk) * 1024;
+            for (int n = 0; n < 32; n++) {
+                const int nn = ct * 32 + n;
+                if (nn >= N) continue;
+                const int8_t *row = w + (size_t)nn * K;
+                for (int k = 0; k < 32; k++) {
+                    const int kx = kk * 32 + k;
+                    if (kx < K) tile[(k / 4) * 128 + n * 4 + (k & 3)] = (uint8_t)row[perm ? perm[kx] : kx];
+                }
+            }
+        }
+}
+
+/* fused NCHW im2col: repack the linear's weights and a copy of col_inv in (kh, kw, ic) column order
+ * (reference column (ic, kh, kw)); returns the arena offset of the permuted col_inv */
+uint32_t htp_kern_linear_perm(htp_graph *G, int idx, const float *ci, int IC, int KH, int KW)
+{
+    k3_op *op = &G->g.ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int K = t->K, N = t->N;
+    int *perm = malloc(sizeof(int) * K);
+    for (int kh = 0; kh < KH; kh++)
+        for (int kw = 0; kw < KW; kw++)
+            for (int ic = 0; ic < IC; ic++) perm[(kh * KW + kw) * IC + ic] = (ic * KH + kh) * KW + kw;
+    uint8_t *W = G->arena + t->w;
+    memset(W, 0, (size_t)t->nt * t->kt * 1024);
+    pack_w(op->wp[0], W, N, K, t->kt, t->nt, perm);
+    const uint32_t co = (t->cs + (uint32_t)t->nt * 32 * 8 + 127) & ~127u;
+    float *cp = (float *)(G->arena + co);
+    for (int k = 0; k < K; k++) cp[k] = ci[perm[k]];
+    free(perm);
+    return co;
+}
+
+/* bytes of a glue op's own packed data (the start of any extra region reserved after it, rounded to 4096) */
+size_t htp_kern_glue_bytes(htp_graph *G, int idx)
+{
+    size_t b = 0;
+    if (!glue_ok(G, &G->g.ops[idx], &b)) return 0;
+    return (b + 4095) & ~(size_t)4095;
+}
+
+size_t htp_kern_size(htp_graph *G, int idx)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    int N;
+    if (linear_ok(g, op, &N)) {
+        const size_t K = (size_t)P(1), kt = (K + 31) / 32, nt = (((size_t)N + 31) / 32 + 1) & ~(size_t)1;
+        return nt * kt * 1024 + nt * 1024 + nt * 32 * 8 + 4096 + K * 4 + 512;   /* + a permuted col_inv (fused im2col) */
+    }
+    if (quant_ok(g, op)) return 64;
+    if (lin16_ok(g, op)) return lin16_size(op);
+    if (conv16_ok(g, op)) return conv16_size(op);
+    size_t b;
+    if (glue_ok(G, op, &b)) {
+        if (op->kind == K_BMM_STRIDED && f16hmx())             /* mask tiles of a fused attention (htp_rt.c) */
+            b += (size_t)((P(2) + 63) & ~63) * ((P(3) + 63) & ~63) * 2 + 4096;
+        if (op->kind == K_MATMUL && f16hmx())                  /* 2-tap table of a fused resize (src/htp_fuse16.c) */
+            b += (size_t)P(2) * 16 + 256;
+        if (op->kind == K_MATMUL && f16hmx() && G->g.t[op->in[1]].kind == TK_CONST && !getenv("HTP_NOMMW")) {
+            const size_t kt = ((size_t)P(1) + 63) / 64 * 2, nt = ((size_t)P(2) + 63) / 64 * 2;  /* LIN16 tiles (htp_fuse16.c) */
+            b = ((b + 4095) & ~(size_t)4095) + nt * kt * 2048 + nt * 256 + 4096;
+        }
+        if (op->kind == K_CONV_T2D && f16hmx() && !getenv("HTP_NOCONVT16")) {   /* conv16 weight tiles (htp_fuse16.c) */
+            const size_t K = (size_t)P(1) + 1, kt = (K + 63) / 64 * 2, oct = ((size_t)P(4) * P(7) * P(8) + 31) / 32;
+            b = ((b + 4095) & ~(size_t)4095) + oct * kt * 2048 + 4096;
+        }
+        if (op->kind == K_CONV2D && f16hmx() && !getenv("HTP_NOPATCH")) {   /* HMX weight tiles of a patch embedding (htp_fuse16.c) */
+            const size_t K = (size_t)P(1) * P(7) * P(8), kt = (K + 63) / 64 * 2, nt = ((size_t)P(4) + 63) / 64 * 2;
+            b = ((b + 4095) & ~(size_t)4095) + nt * kt * 2048 + nt * 256 + 4096;
+        }
+        return b;
+    }
+    return 0;
+}
+
+int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    mbh_op *t = &G->tab[idx];
+    memset(t, 0, sizeof *t);
+    htp_opinfo *oi = &G->oi[idx];
+    int N;
+    if (linear_ok(g, op, &N)) {
+        const int M = (int)P(0), K = (int)P(1), kt = (K + 31) / 32, nt = ((N + 31) / 32 + 1) & ~1;
+        t->kind = MBH_LINEAR;
+        t->M = M; t->K = K; t->N = N; t->kt = kt; t->nt = nt;
+        t->flags = MBH_F_OUT16;
+        if (op->wp[1]) t->flags |= MBH_F_BIAS;
+        if (op->kind == K_LINEAR_DQ_ADD_S8) { t->flags |= MBH_F_ADD | MBH_F_ADD16; t->in2 = htp_off(G, op->in[2]); }
+        if (op->kind == K_LINEAR3_DQ_S8) {
+            t->nout = op->nout;
+            t->n0 = (int)P(2); t->n1 = (int)P(3); t->n2 = op->nout > 2 ? (int)P(4) : 0;
+        } else {
+            t->nout = 1;
+            t->n0 = N;
+        }
+        t->in0 = htp_off(G, op->in[0]);
+        t->in1 = htp_off(G, op->in[1]);
+        t->out0 = htp_off(G, op->out[0]);
+        if (op->nout > 1) t->out1 = htp_off(G, op->out[1]);
+        if (op->nout > 2) t->out2 = htp_off(G, op->out[2]);
+        const int8_t *w = op->wp[0];
+        pack_w(w, dst, N, K, kt, nt, NULL);
+        t->w = doff;
+        size_t o = (size_t)nt * kt * 1024;
+        /* bias banks [nt][4][64 words]: {exponent 24 - 8j << 10} x 32, {-128 colsum} x 32 */
+        int32_t *B = (int32_t *)(dst + o);
+        for (int ct = 0; ct < nt; ct++)
+            for (int j = 0; j < 4; j++) {
+                int32_t *bk = B + ((size_t)ct * 4 + j) * 64;
+                for (int n = 0; n < 32; n++) {
+                    const int nn = ct * 32 + n;
+                    int32_t cs = 0;
+                    if (nn < N)
+                        for (int k = 0; k < K; k++) cs += w[(size_t)nn * K + k];
+                    bk[n] = (24 - 8 * j) << 10;
+                    bk[32 + n] = -128 * cs;
+                }
+            }
+        t->bank = doff + (uint32_t)o;
+        o += (size_t)nt * 1024;
+        float *cs = (float *)(dst + o);
+        for (int n = 0; n < N; n++) {
+            cs[n] = wget(op, 2, n);
+            cs[(size_t)nt * 32 + n] = op->wp[1] ? wget(op, 1, n) : 0.0f;
+        }
+        t->cs = doff + (uint32_t)o;
+        oi->impl = "hmx_i32";
+        oi->macs = (double)M * N * K;
+        oi->bytes = (double)M * K + (double)N * K + (double)M * N * 2;
+        return 1;
+    }
+    if (quant_ok(g, op)) {
+        t->kind = MBH_QUANT;
+        t->M = (int)P(0);
+        t->K = (int)P(1);
+        t->flags = dt(g, op->in[0]) == DT_F16 ? MBH_F_IN16 : 0;
+        t->in0 = htp_off(G, op->in[0]);
+        t->in1 = htp_off(G, op->in[1]);
+        t->out0 = htp_off(G, op->out[0]);
+        t->out1 = htp_off(G, op->out[1]);
+        oi->impl = "hvx_q8";
+        oi->bytes = (double)P(0) * P(1) * (k3_esz(dt(g, op->in[0])) + 1);
+        return 1;
+    }
+    if (lin16_ok(g, op)) {
+        lin16_prepare(G, idx, dst, doff);
+        return 1;
+    }
+    if (conv16_ok(g, op)) {
+        conv16_prepare(G, idx, dst, doff);
+        return 1;
+    }
+    size_t b;
+    if (glue_ok(G, op, &b)) {
+        glue_prepare(G, idx, dst, doff);
+        return 1;
+    }
+    return 0;
+}

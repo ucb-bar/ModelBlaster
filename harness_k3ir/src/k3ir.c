@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "k3ir.h"
+int k3_frm_once = -1, k3_frm_a100 = 0;
 #include "mb_placement.h"
 
 const char *k3_kind_names[K_NKINDS] = {
@@ -36,6 +37,7 @@ const char *k3_kind_names[K_NKINDS] = {
 int k3_backend = BK_REF;
 int k3_opt_mask = -1;
 static int g_check = 0;
+int k3_check_on;                       /* --check, for kernels that skip writing fused intermediates */
 
 uint64_t k3_host_ns(void)
 {
@@ -153,10 +155,17 @@ int k3_pool_start(const int *cpus, int n)
     return 0;
 }
 
-int k3_pool_size(void) { return tp->nw; }
+/* multi-model walker (k3mm.c): a thread that runs a dispatch of a team (a gang of walker threads on the
+ * dispatch's harts) splits its kernels over that team instead of the classic pools */
+__thread void *k3_cur_team;
+int k3_pool_size(void) { return k3_cur_team ? k3mm_team_size(k3_cur_team) : tp->nw; }
+/* every unit of a k3_parallel(n == pool size, grain 1) call runs on its own worker, concurrently (static split or a
+ * multi-model team): kernels may then synchronise inside the call (the BLIS GEMM's team barriers) */
+int k3_pool_is_static(void) { extern int k3mm_team_static(void); return k3_cur_team ? k3mm_team_static() : tp->mode == 1 || tp->nw == 1; }
 
 void k3_parallel(int64_t n, int64_t grain, k3_range_fn fn, void *ctx)
 {
+    if (k3_cur_team) { k3mm_team_parallel(k3_cur_team, n, grain, fn, ctx); return; }
     k3_pool *P = tp;
     if (n <= 0) return;
     if (grain < 1) grain = 1;
@@ -384,6 +393,12 @@ static void prepare_tag(k3_graph *g, const char *tag)
         k3_attn_report(g, tag);
     }
     if (k3_backend != BK_REF && k3_rowq_mode) printf("ROWQ %s fused=%d\n", tag, k3_rowq_fuse(g));
+#if defined(__aarch64__)
+    { extern int k3_neon_fuse(k3_graph *); if (k3_backend == BK_NEON) printf("NEONFUSE %s fused=%d\n", tag, k3_neon_fuse(g)); }
+#endif
+    if (k3_backend != BK_REF && k3_layout_mode) printf("LAYOUT %s packed_tensors=%d\n", tag, k3_layout_plan(g));
+    { extern int k3_bil, k3_bil_plan(k3_graph *); if (k3_backend != BK_REF && k3_bil) { const int nb = k3_bil_plan(g); if (nb) printf("BIL %s chains=%d\n", tag, nb); } }
+    { extern int k3_dconv, k3_dconv_plan(k3_graph *); if (k3_backend != BK_REF && k3_dconv && !g_check) printf("DCONV %s convs=%d\n", tag, k3_dconv_plan(g)); }
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
 }
 #define prepare(g) prepare_tag(g, #g)
@@ -397,27 +412,71 @@ static int is_s8_kind(int k)
     return k == K_QUANTIZE_ROWS_S8 || k == K_LINEAR_DQ_S8 || k == K_LINEAR3_DQ_S8 || k == K_LINEAR_DQ_ADD_S8;
 }
 
+/* packed IME A layout [m-block of 2 tiles][k-slab][2][tm x tk] (kern_opt.c gemm_run), zero padded */
+size_t k3_lay_bytes(int64_t M, int64_t K, int tm, int tk)
+{
+    const int64_t mb = (M + 2 * tm - 1) / (2 * tm), ks = (K + tk - 1) / tk;
+    return (size_t)(mb * 2 * tm) * (size_t)(ks * tk);
+}
+static inline size_t lay_off(int64_t m, int64_t k, int64_t ks, int tm, int tk)
+{
+    const int64_t mb = m / (2 * tm), i = (m / tm) % 2, r = m % tm, s = k / tk, kk = k % tk;
+    return (size_t)(((mb * ks + s) * 2 + i) * tm * tk + r * tk + kk);
+}
+void k3_lay_unpack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk)
+{
+    const int64_t ks = (K + tk - 1) / tk;
+    for (int64_t m = 0; m < M; m++)
+        for (int64_t k = 0; k < K; k++) dst[m * K + k] = src[lay_off(m, k, ks, tm, tk)];
+}
+void k3_lay_pack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk)
+{
+    const int64_t ks = (K + tk - 1) / tk;
+    memset(dst, 0, k3_lay_bytes(M, K, tm, tk));
+    for (int64_t m = 0; m < M; m++)
+        for (int64_t k = 0; k < K; k++) dst[lay_off(m, k, ks, tm, tk)] = src[m * K + k];
+}
+
 static void check_op(k3_graph *g, k3_op *op, int idx) __attribute__((unused));
 static void check_op(k3_graph *g, k3_op *op, int idx)
 {
     /* re-run the reference kernel into scratch outputs and compare byte for byte */
     void *save[K3_NOUT];
     void *tmp[K3_NOUT];
+    void *in0 = NULL, *in0_save = NULL;
+    /* packed layouts (k3_layout_plan): the reference reads / writes row-major; the packed tensor is unpacked for it
+     * and the producer's packed result is compared after unpacking (every row-major byte checked) */
+    if (op->lay == 2) {                           /* GEMM: ip[1] = K; the whole tensor (rowinv may shorten ip[0]) */
+        k3_tensor *t = &g->t[op->in[0]];
+        in0_save = t->data;
+        in0 = malloc((size_t)t->nelem + 64);
+        k3_lay_unpack(t->data, in0, t->nelem / op->ip[1], op->ip[1], op->lay_tm, op->lay_tk);
+        t->data = in0;
+    }
+    void *packed_un = NULL;
     for (int j = 0; j < op->nout; j++) {
         k3_tensor *t = &g->t[op->out[j]];
         size_t sz = (size_t)t->nelem * k3_esz(t->dtype);
         save[j] = t->data;
         tmp[j] = malloc(sz + 64);
+        if (j == 0 && op->lay == 1) {             /* the packed result as row-major, the reference's starting point */
+            packed_un = malloc(sz + 64);
+            k3_lay_unpack(t->data, packed_un, t->nelem / op->ip[1], op->ip[1], op->lay_tm, op->lay_tk);
+            memcpy(tmp[j], packed_un, sz);
+        } else
+        memcpy(tmp[j], t->data, sz);              /* ops run on a row prefix (rowinv.c) leave the rest as is */
         t->data = tmp[j];
     }
     k3_ref_run(g, op);
+    if (in0) { g->t[op->in[0]].data = in0_save; free(in0); }
     for (int j = 0; j < op->nout; j++) {
         k3_tensor *t = &g->t[op->out[j]];
         size_t sz = (size_t)t->nelem * k3_esz(t->dtype);
         t->data = save[j];
-        if (memcmp(save[j], tmp[j], sz)) {
+        const void *got = j == 0 && packed_un ? packed_un : save[j];
+        if (memcmp(got, tmp[j], sz)) {
             long nb = 0;
-            for (size_t b = 0; b < sz; b++) nb += ((uint8_t *)save[j])[b] != ((uint8_t *)tmp[j])[b];
+            for (size_t b = 0; b < sz; b++) nb += ((const uint8_t *)got)[b] != ((uint8_t *)tmp[j])[b];
             if (g_check_bad < 20)
                 fprintf(stderr, "CHECK_MISMATCH op %d (%s) out %d: %ld bytes differ\n", idx,
                         k3_kind_names[op->kind], j, nb);
@@ -425,6 +484,7 @@ static void check_op(k3_graph *g, k3_op *op, int idx)
         }
         free(tmp[j]);
     }
+    free(packed_un);
 }
 
 static volatile int g_cur_op = -1, g_cur_kind = -1;
@@ -477,7 +537,10 @@ static void run_op_here(k3_graph *g, k3_op *op, int idx)
     else if (op->impl) k3_opt_run(g, op);
     else k3_ref_run(g, op);
     if (g_prof_on) g->prof[idx] += k3_now_ns() - t0;
-    if (g_check && op->impl == 4) check_op(g, &g->ops[op->prep.npad], op->prep.npad);
+    if (g_check && op->impl == 4 && !op->i2fuse) check_op(g, &g->ops[op->prep.npad], op->prep.npad);
+    /* a GEMM that produced its im2col + quantize rows: the quantize is checked once they exist */
+    if (g_check && idx >= 2 && g->ops[idx - 2].impl == 4 && g->ops[idx - 2].i2fuse && g->ops[idx - 2].prep.npad == idx - 1)
+        check_op(g, &g->ops[idx - 1], idx - 1);
     if (g_check && ((op->impl == 1 && is_s8_kind(op->kind)) || (op->impl == 5 && k3_f16_exact_kind(op->kind))))
         check_op(g, op, idx);
 }
@@ -557,6 +620,17 @@ static void print_prof(k3_graph *g, const char *tag, int iters)
     for (int i = 0; i < g->n_ops; i++)
         printf("PROF_OP %s %d %s impl=%d f16=%d us=%.1f\n", tag, i, k3_kind_names[g->ops[i].kind], g->ops[i].impl,
                g->ops[i].f16, g->prof[i] / (double)iters / 1e3);
+    if (getenv("K3_OPINFO"))                   /* k3_kernopt9: operand shapes for the per-op tables */
+        for (int i = 0; i < g->n_ops; i++) {
+            const k3_op *o = &g->ops[i];
+            printf("OPINFO %d %s in", i, k3_kind_names[o->kind]);
+            for (int j = 0; j < o->nin; j++) printf(" %d:%lld", o->in[j], (long long)g->t[o->in[j]].nelem);
+            printf(" out");
+            for (int j = 0; j < o->nout; j++) printf(" %d:%lld", o->out[j], (long long)g->t[o->out[j]].nelem);
+            printf(" ip");
+            for (int j = 0; j < 16; j++) printf(" %lld", (long long)o->ip[j]);
+            printf("\n");
+        }
     printf("PROF_END %s\n", tag);
 }
 
@@ -599,16 +673,91 @@ static void write_file(const char *path, const void *p, size_t n)
     fclose(f);
 }
 
-static void setup(int argc, char **argv)
+static void setup_flags(int argc, char **argv)
 {
     const char *be = argval(argc, argv, "--backend", "ref");
     k3_backend = !strcmp(be, "a100") ? BK_A100 : !strcmp(be, "x100") ? BK_X100 : BK_REF;
+#if defined(__aarch64__)
+    if (!strcmp(be, "neon") || !strcmp(be, "a78") || !strcmp(be, "a55")) k3_backend = BK_NEON;
+    { extern int k3_neon_gemm_cfg, k3_neon_f16math, k3_neon_lut, k3_neon_mc, k3_neon_nc;
+      k3_neon_gemm_cfg = atoi(argval(argc, argv, "--neon-gemm", "0")); k3_neon_f16math = atoi(argval(argc, argv, "--f16-math", "0"));
+      k3_neon_lut = atoi(argval(argc, argv, "--neon-lut", "1")); k3_neon_mc = atoi(argval(argc, argv, "--neon-mc", "0"));
+      k3_neon_nc = atoi(argval(argc, argv, "--neon-nc", "0"));
+      extern int k3_neon_epi32; k3_neon_epi32 = atoi(argval(argc, argv, "--epi-f32", "0"));
+      extern int k3_neon_kc; k3_neon_kc = atoi(argval(argc, argv, "--neon-kc", "2048"));
+      extern int k3_neon_kern; k3_neon_kern = atoi(argval(argc, argv, "--neon-kern", "-1"));
+      extern int k3_neon_fuse_mode; k3_neon_fuse_mode = atoi(argval(argc, argv, "--neon-fuse", "1")); }
+#endif
     k3_opt_mask = (int)strtol(argval(argc, argv, "--opt-mask", "-1"), NULL, 0);
     g_check = argflag(argc, argv, "--check");
+    k3_check_on = g_check;
+    { extern int k3_i2cq_enable; k3_i2cq_enable = atoi(argval(argc, argv, "--fuse-i2cq", "1")); }
+    k3_frm_once = atoi(argval(argc, argv, "--frm-once", "-1"));
+    k3_frm_a100 = atoi(argval(argc, argv, "--frm-a100", "4"));
+#if defined(__riscv)
+    /* frm is RNE outside the asm RMM windows: the kernels' RNE converts use the dynamic mode (k3_kernopt10: no
+     * static-RNE intrinsics, whose GCC mode switching put an frm write, a vector pipeline drain, before every call in
+     * the functions containing them) */
+    { unsigned long fr; __asm__ volatile("frrm %0" : "=r"(fr)); if (fr != 0) { fprintf(stderr, "k3ir: frm %lu != RNE at start-up: set to RNE\n", fr); __asm__ volatile("fsrmi 0" ::: "memory"); } }
+#endif
+    k3_i2gemm = atoi(argval(argc, argv, "--i2gemm", "0"));
+    { extern int k3_i2gemm_r; k3_i2gemm_r = atoi(argval(argc, argv, "--i2gemm-row", "0")); }
+#ifndef K3_NO_IME
+    { extern int k3_vpstore; k3_vpstore = atoi(argval(argc, argv, "--vpstore", "-1")); }
+#endif
+    { extern int k3_tcm; k3_tcm = atoi(argval(argc, argv, "--tcm", "3")); }
+#ifndef K3_NO_IME
+#ifndef K3_NO_IME
+    { extern int k3_i2cs_zip; k3_i2cs_zip = atoi(argval(argc, argv, "--i2cs-zip", "1")); }
+#endif
+#ifndef K3_NO_IME
+    { extern int k3_smvec2; k3_smvec2 = atoi(argval(argc, argv, "--smvec2", "-1")); }
+    { extern int k3_smvec; k3_smvec = atoi(argval(argc, argv, "--smvec", "0")); }
+#endif
+    { extern int k3_relufuse; k3_relufuse = atoi(argval(argc, argv, "--relufuse", "1")); }
+    { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
+    { extern int k3_tseg; k3_tseg = atoi(argval(argc, argv, "--tseg", "-1")); }
+    { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
+    { extern int k3_mr3; k3_mr3 = atoi(argval(argc, argv, "--mr3", "0")); }
+    { extern int k3_tcm_minmb; k3_tcm_minmb = atoi(argval(argc, argv, "--tcm-minmb", "16")); }
+#endif
+    { extern int k3_qgelu; k3_qgelu = atoi(argval(argc, argv, "--qgelu", "1")); }
+    { extern int k3_hlut, k3_hlut_dbg; k3_hlut = atoi(argval(argc, argv, "--hlut", "-1")); k3_hlut_dbg = argflag(argc, argv, "--hlut-dbg"); }
+    { extern int k3_i2cq_px; k3_i2cq_px = atoi(argval(argc, argv, "--i2cq-px", "1")); }
+    { extern int k3_i2px_g; k3_i2px_g = atoi(argval(argc, argv, "--i2px-g", "1")); }
+    { extern int k3_i2px_nc; k3_i2px_nc = atoi(argval(argc, argv, "--i2px-nc", "1")); }
+    { extern int k3_i2px_il; k3_i2px_il = atoi(argval(argc, argv, "--i2px-il", "1")); }
+    { extern int k3_i2px_b; k3_i2px_b = atoi(argval(argc, argv, "--i2px-b", "-1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
     k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
-    k3_skip_epilogue = argflag(argc, argv, "--no-epilogue") ? 1 : atoi(argval(argc, argv, "--epi-mode", "0"));
+    { extern int k3_gemm_order, k3_mc_kb; k3_gemm_order = atoi(argval(argc, argv, "--gemm-order", "-1"));
+      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
+    { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
+    { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
+    { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "-1"));
+      k3_x34_nmin = atoi(argval(argc, argv, "--x34-nmin", "0"));
+      k3_x34_kc = atoi(argval(argc, argv, "--x34-kc", "0"));
+      k3_x34_g = atoi(argval(argc, argv, "--x34-g", "0")); }
+    { extern int k3_x26, k3_x26_kc, k3_x26_split, k3_x26_ord, k3_x26_l1; k3_x26 = atoi(argval(argc, argv, "--x26", "-1"));
+      k3_x26_l1 = atoi(argval(argc, argv, "--x26-l1", "64"));
+      k3_x26_kc = atoi(argval(argc, argv, "--x26-kc", "32")); k3_x26_split = atoi(argval(argc, argv, "--x26-split", "40"));
+      k3_x26_ord = atoi(argval(argc, argv, "--x26-ord", "1")); }
+    { extern int k3_ntl; k3_ntl = atoi(argval(argc, argv, "--ntl", "0")); }
+    { extern int k3_xg, k3_xg_kb; k3_xg = atoi(argval(argc, argv, "--xg", "0"));
+      k3_xg_kb = atoi(argval(argc, argv, "--xg-kb", "40")); }
+    { extern int k3_blis, k3_blis_dbg; extern double k3_blis_f[3];
+      k3_blis = atoi(argval(argc, argv, "--blis", "-1")); k3_blis_dbg = argflag(argc, argv, "--blis-dbg");
+      const char *bf = argval(argc, argv, "--blis-f", NULL);
+      if (bf) sscanf(bf, "%lf,%lf,%lf", &k3_blis_f[0], &k3_blis_f[1], &k3_blis_f[2]);
+      extern int k3_blis_grid[1]; k3_blis_grid[0] = atoi(argval(argc, argv, "--blis-pj", "0"));
+      extern int k3_blis_pf; k3_blis_pf = atoi(argval(argc, argv, "--blis-pf", "1")); }
+    k3_layout_mode = atoi(argval(argc, argv, "--layout", "-1"));  /* -1 auto (k3_kernopt9): 2 on the X100 (im2col-fused quantizes only), off on the A100; 1 every eligible (k3_kernopt3: in-model gain within noise) */
+    { extern int k3_vpack, k3_gload; k3_vpack = atoi(argval(argc, argv, "--vpack", "-1"));
+      k3_gload = atoi(argval(argc, argv, "--gload", "-1")); }
+    { extern int k3_fstore16; k3_fstore16 = atoi(argval(argc, argv, "--fstore16", "-1")); }
+    { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
+    k3_skip_epilogue = argflag(argc, argv, "--no-epilogue") ? 1 : atoi(argval(argc, argv, "--epi-mode", "3"));
     k3_prefetch = argflag(argc, argv, "--prefetch");
     k3_cbozero = !argflag(argc, argv, "--no-cbozero");
     extern int k3_vperm, k3_hg_cfg;
@@ -625,7 +774,30 @@ static void setup(int argc, char **argv)
     { extern int k3_vstore, k3_bpf, k3_mtail; k3_vstore = atoi(argval(argc, argv, "--vstore", "-1"));
       k3_bpf = atoi(argval(argc, argv, "--bpf", "0")); k3_mtail = argflag(argc, argv, "--mtail"); }
     k3_attn_check = argflag(argc, argv, "--attn-check");
+    { extern int k3_attn_h16; k3_attn_h16 = atoi(argval(argc, argv, "--attn-h16", "1")); }
+    { extern int k3_attn_grp; k3_attn_grp = atoi(argval(argc, argv, "--attn-grp", "-1")); }
+    { extern int k3_attn_qkf; k3_attn_qkf = atoi(argval(argc, argv, "--attn-qkf", "-1")); }
+    { extern int k3_attn_pvst; k3_attn_pvst = atoi(argval(argc, argv, "--attn-pvst", "-1")); }
+    { extern int k3_attn_smf; k3_attn_smf = atoi(argval(argc, argv, "--attn-smf", "-1")); }
+    { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
+    { extern int k3_attn_xpd; k3_attn_xpd = atoi(argval(argc, argv, "--attn-xpd", "-1")); }
+    { extern int k3_bil; k3_bil = atoi(argval(argc, argv, "--bil", "-1")); }
+    { extern int k3_attn_x26, k3_attn_xq; k3_attn_x26 = atoi(argval(argc, argv, "--attn-x26", "-1")); { extern int k3_attn_np, k3_attn_xpb; k3_attn_np = atoi(argval(argc, argv, "--attn-np", "0")); k3_attn_xpb = atoi(argval(argc, argv, "--attn-xpb", "-1")); { extern int k3_attn_xpa; k3_attn_xpa = atoi(argval(argc, argv, "--attn-xpa", "-1")); } } k3_attn_xq = atoi(argval(argc, argv, "--attn-xq", "-1")); }
+    { extern int k3_hsmm; k3_hsmm = atoi(argval(argc, argv, "--hsmm", "-1")); }
+    { extern int k3_i2cq_batch; k3_i2cq_batch = atoi(argval(argc, argv, "--i2cq-batch", "-1")); }
+    { extern int k3_t2_parts; k3_t2_parts = atoi(argval(argc, argv, "--t2-parts", "0")); }
+    { extern int k3_t2_ovl; k3_t2_ovl = atoi(argval(argc, argv, "--t2-ovl", "0")); }
+    { extern int k3_dconv, k3_dconv_wkb; k3_dconv = atoi(argval(argc, argv, "--dconv", "0")); k3_dconv_wkb = atoi(argval(argc, argv, "--dconv-wkb", "32")); }
+    { extern int k3_t2_dma; k3_t2_dma = atoi(argval(argc, argv, "--t2-dma", "0")); }
+    { extern int k3_attn_m1lm, k3_attn_m1rb; k3_attn_m1lm = atoi(argval(argc, argv, "--attn-m1lm", "1")); k3_attn_m1rb = atoi(argval(argc, argv, "--attn-m1rb", "0")); }
+    { extern int k3_attn_m1f; k3_attn_m1f = atoi(argval(argc, argv, "--attn-m1f", "-1")); }
     { extern int k3_f16_epi; k3_f16_epi = atoi(argval(argc, argv, "--f16-epi", "1")); }
+}
+
+static void setup(int argc, char **argv)
+{
+    setup_flags(argc, argv);
+    const char *be = argval(argc, argv, "--backend", "ref");
     int cpus[MAXW], n = 0;
     const char *cs = argval(argc, argv, "--cpus", NULL);
     if (cs) n = parse_cpus(cs, cpus);
@@ -644,6 +816,103 @@ static void setup(int argc, char **argv)
            k3_attn_mode);
 }
 
+
+/* ---- periodic release driver (--period-ms): multi-model smoke runs, one process per node.
+ * Releases at epoch + n * hyper + offset_j (CLOCK_REALTIME, so separate processes share one time base);
+ * a job starts at its release or, when the previous job overran, right after it (FIFO, nothing skipped).
+ * --period-ms P [--hyper-ms H (default P)] [--offsets-ms o1,o2,... (default 0)] [--deadline-ms D (default P)]
+ * [--epoch-ns E (default now + 1 s)] [--duration-s T (default 10)] [--warm W (default 2)] [--trace CSV] */
+typedef void (*k3_job_fn)(void *);
+static int64_t rt_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+static int cmp_i64(const void *a, const void *b)
+{
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : x > y;
+}
+static int periodic(int argc, char **argv, k3_job_fn fn, void *ctx, const char *name)
+{
+    const double P = atof(argval(argc, argv, "--period-ms", "0"));
+    const double H = atof(argval(argc, argv, "--hyper-ms", argval(argc, argv, "--period-ms", "0")));
+    const double D = atof(argval(argc, argv, "--deadline-ms", argval(argc, argv, "--period-ms", "0")));
+    const double T = atof(argval(argc, argv, "--duration-s", "10"));
+    const int warm = atoi(argval(argc, argv, "--warm", "2"));
+    double offs[256];
+    int no = 0;
+    {
+        char buf[4096];
+        snprintf(buf, sizeof buf, "%s", argval(argc, argv, "--offsets-ms", "0"));
+        for (char *t = strtok(buf, ","); t && no < 256; t = strtok(NULL, ",")) offs[no++] = atof(t);
+    }
+    if (P <= 0 || H <= 0) { fprintf(stderr, "k3ir: --period-ms/--hyper-ms must be > 0\n"); return 2; }
+    for (int i = 0; i < warm; i++) fn(ctx);
+    int64_t epoch = atoll(argval(argc, argv, "--epoch-ns", "0"));
+    if (!epoch) epoch = rt_now() + 1000000000LL;
+    const int64_t end = epoch + (int64_t)(T * 1e9);
+    int cap = (int)(T * 1000.0 / H + 2) * no + 4, nj = 0;
+    int64_t *rel = malloc(8 * (size_t)cap), *st = malloc(8 * (size_t)cap), *en = malloc(8 * (size_t)cap);
+    for (int64_t n = 0;; n++) {
+        int any = 0;
+        for (int j = 0; j < no && nj < cap; j++) {
+            int64_t r = epoch + (int64_t)((n * H + offs[j]) * 1e6);
+            if (r >= end) continue;
+            rel[nj++] = r;
+            any = 1;
+        }
+        if (!any) break;
+    }
+    qsort(rel, nj, 8, cmp_i64);
+    if (rt_now() > epoch) fprintf(stderr, "k3ir %s: warm-up ended %.1f ms after the epoch\n", name, (rt_now() - epoch) / 1e6);
+    for (int k = 0; k < nj; k++) {
+        int64_t now = rt_now();
+        if (now < rel[k]) {
+            struct timespec ts = {.tv_sec = rel[k] / 1000000000LL, .tv_nsec = rel[k] % 1000000000LL};
+            while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, NULL)) {}
+        }
+        st[k] = rt_now();
+        fn(ctx);
+        en[k] = rt_now();
+    }
+    int miss = 0;
+    int64_t *resp = malloc(8 * (size_t)(nj + 1)), *lag = malloc(8 * (size_t)(nj + 1)), *ex = malloc(8 * (size_t)(nj + 1));
+    for (int k = 0; k < nj; k++) {
+        resp[k] = en[k] - rel[k];
+        lag[k] = st[k] - rel[k];
+        ex[k] = en[k] - st[k];
+        if (resp[k] > (int64_t)(D * 1e6)) miss++;
+    }
+    const char *tr = argval(argc, argv, "--trace", NULL);
+    if (tr) {
+        FILE *f = fopen(tr, "w");
+        if (f) {
+            fprintf(f, "job,release_ns,start_ns,end_ns\n");
+            for (int k = 0; k < nj; k++) fprintf(f, "%d,%lld,%lld,%lld\n", k, (long long)rel[k], (long long)st[k], (long long)en[k]);
+            fclose(f);
+        }
+    }
+    qsort(resp, nj, 8, cmp_i64);
+    qsort(lag, nj, 8, cmp_i64);
+    qsort(ex, nj, 8, cmp_i64);
+    printf("RESULT periodic node=%s jobs=%d misses=%d period_ms=%.3f deadline_ms=%.3f resp_ms_med=%.3f resp_ms_p99=%.3f "
+           "resp_ms_max=%.3f exec_ms_med=%.3f exec_ms_max=%.3f start_lag_ms_med=%.3f start_lag_ms_max=%.3f\n",
+           name, nj, miss, P, D, nj ? resp[nj / 2] / 1e6 : 0, nj ? resp[(int)(0.99 * (nj - 1))] / 1e6 : 0,
+           nj ? resp[nj - 1] / 1e6 : 0, nj ? ex[nj / 2] / 1e6 : 0, nj ? ex[nj - 1] / 1e6 : 0,
+           nj ? lag[nj / 2] / 1e6 : 0, nj ? lag[nj - 1] / 1e6 : 0);
+    k3_pool_stop();
+    return 0;
+}
+typedef struct { k3_graph *g; const uint8_t *in; } run_job_ctx;
+static void run_job(void *c_)
+{
+    run_job_ctx *c = c_;
+    set_inputs(c->g, c->in);
+    run_graph(c->g);
+}
+
 static int cmd_run(int argc, char **argv)
 {
     k3_graph g = {0};
@@ -658,6 +927,10 @@ static int cmd_run(int argc, char **argv)
         return 2;
     }
     const int nrec = (int)((size_t)n / in_bytes(&g));
+    if (argval(argc, argv, "--period-ms", NULL)) {
+        run_job_ctx c = {&g, in};
+        return periodic(argc, argv, run_job, &c, argval(argc, argv, "--name", "run"));
+    }
         if (nrec > 1 && !argval(argc, argv, "--iters", NULL)) {
         /* several records and no --iters (k3-kernopt): each record runs once, the outputs are concatenated;
          * with --iters (k3-fp16): latency on the first record, then the outputs of all */
@@ -688,7 +961,7 @@ static int cmd_run(int argc, char **argv)
         wall[i] = k3_now_ns() - t0;
     }
     if (g_prof_on) print_prof(&g, "graph", iters);
-    { extern void k3_attn_summary(void); k3_attn_summary(); }
+    { extern void k3_attn_summary(void), k3_t2_dma_summary(void); k3_attn_summary(); k3_t2_dma_summary(); }
     uint64_t mn = wall[0], mx = wall[0];
     for (int i = 0; i < iters; i++) { mn = wall[i] < mn ? wall[i] : mn; mx = wall[i] > mx ? wall[i] : mx; }
     printf("RESULT wall_ms_median=%.3f min=%.3f max=%.3f iters=%d check_mismatches=%ld\n",
@@ -719,6 +992,7 @@ static int cmd_feed(int argc, char **argv)
     int64_t n;
     uint8_t *f = read_file(argval(argc, argv, "--feed", NULL), &n);   /* before placement: see read_file */
     setup(argc, argv);
+    k3_layout_mode = 0;                    /* the dump compares row-major tensors */
     prepare(&g);
     void **ref = calloc(g.n_tensors, sizeof(void *));
     int64_t cnt = *(int64_t *)f;
@@ -760,7 +1034,7 @@ static int cmd_feed(int argc, char **argv)
         }
     }
     fclose(d);
-    { extern void k3_attn_summary(void); k3_attn_summary(); }
+    { extern void k3_attn_summary(void), k3_t2_dma_summary(void); k3_attn_summary(); k3_t2_dma_summary(); }
     printf("RESULT feed_ops=%d check_mismatches=%ld\n", g.n_ops, g_check_bad);
     k3_pool_stop();
     return g_check_bad ? 1 : 0;
@@ -769,6 +1043,32 @@ static int cmd_feed(int argc, char **argv)
 /* SmolVLA chunk: vision -> prefix -> steps x flow step, Euler x += dt v (dt = -1/steps), as
  * scripts/smolvla_int8/validate.py e2e. obs.bin: count x [pixels, lang, state, noise] (f32);
  * temb.bin: steps x 720 f32 (the sinusoidal time embedding at t = 1 + s dt). */
+/* one SmolVLA chunk on the first observation (the --period-ms job of chunk) */
+typedef struct { k3_graph *V, *Pg, *S; const uint8_t *r; const float *temb; float *x; int steps;
+                 size_t pix, lang, state, noise; } chunk_job_ctx;
+static void chunk_job(void *c_)
+{
+    chunk_job_ctx *c = c_;
+    k3_graph *V = c->V, *Pg = c->Pg, *S = c->S;
+    memcpy(V->t[V->inputs[0]].data, c->r, c->pix);
+    run_graph(V);
+    memcpy(Pg->t[Pg->inputs[0]].data, V->t[V->outputs[0]].data, tbytes(V, V->outputs[0]));
+    memcpy(Pg->t[Pg->inputs[1]].data, c->r + c->pix, c->lang);
+    memcpy(Pg->t[Pg->inputs[2]].data, c->r + c->pix + c->lang, c->state);
+    run_graph(Pg);
+    memcpy(S->t[S->inputs[0]].data, Pg->t[Pg->outputs[0]].data, tbytes(Pg, Pg->outputs[0]));
+    memcpy(c->x, c->r + c->pix + c->lang + c->state, c->noise);
+    const int nx = (int)(c->noise / 4);
+    const float dt = -1.0f / c->steps;
+    for (int s = 0; s < c->steps; s++) {
+        memcpy(S->t[S->inputs[1]].data, c->x, c->noise);
+        memcpy(S->t[S->inputs[2]].data, c->temb + (size_t)s * (tbytes(S, S->inputs[2]) / 4), tbytes(S, S->inputs[2]));
+        run_graph(S);
+        const float *v = S->t[S->outputs[0]].data;
+        for (int i = 0; i < nx; i++) c->x[i] = c->x[i] + dt * v[i];
+    }
+}
+
 static int cmd_chunk(int argc, char **argv)
 {
     k3_graph V = {0}, Pg = {0}, S = {0};
@@ -802,6 +1102,10 @@ static int cmd_chunk(int argc, char **argv)
     const int nx = (int)(noise / 4);
     float *x = malloc(noise), *acts = malloc(noise * (size_t)nobs);
     const float dt = -1.0f / steps;
+    if (argval(argc, argv, "--period-ms", NULL)) {
+        chunk_job_ctx c = {&V, &Pg, &S, obs, temb, x, steps, pix, lang, state, noise};
+        return periodic(argc, argv, chunk_job, &c, argval(argc, argv, "--name", "chunk"));
+    }
     uint64_t *tv = calloc((size_t)iters * nobs, 8), *tp = calloc((size_t)iters * nobs, 8),
              *ts = calloc((size_t)iters * nobs * steps, 8), *tc = calloc((size_t)iters * nobs, 8);
     int nt = 0, nts = 0;
@@ -845,7 +1149,7 @@ static int cmd_chunk(int argc, char **argv)
         print_prof(&Pg, "prefix", iters);
         print_prof(&S, "step", iters * steps);
     }
-    { extern void k3_attn_summary(void); k3_attn_summary(); }
+    { extern void k3_attn_summary(void), k3_t2_dma_summary(void); k3_attn_summary(); k3_t2_dma_summary(); }
     const double mv = median(tv, nt) / 1e6, mp = median(tp, nt) / 1e6, ms = median(ts, nts) / 1e6,
                  mc = median(tc, nt) / 1e6, mcmin = tc[0] / 1e6, mcmax = tc[nt - 1] / 1e6;
     printf("RESULT chunk nobs=%d iters=%d vision_ms=%.3f prefix_ms=%.3f step_ms=%.3f chunk_ms=%.3f "
@@ -882,6 +1186,115 @@ static int cmd_bench(int argc, char **argv)
     const int M = atoi(argv[2]), K = atoi(argv[3]), N = atoi(argv[4]);
     const int iters = atoi(argval(argc, argv, "--iters", "20"));
     const char *kind = argval(argc, argv, "--kind", "linear_dq_s8");
+    if (!strcmp(kind, "bil")) {          /* k3_kernopt9 --bil check (pure vector): DA-V2's two upsampling geometries + odd sizes */
+        extern long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed);
+        long bad = k3_bil_test(160, 216, 32, 280, 378, 11) + k3_bil_test(80, 108, 64, 160, 216, 12) + k3_bil_test(7, 9, 24, 13, 17, 13) +
+                   k3_bil_test(5, 6, 72, 9, 11, 14);
+        printf("RESULT bench bil cases=4 check_mismatches=%ld\n", bad);
+        return 0;
+    }
+    if (!strcmp(kind, "xpb")) {          /* k3_kernopt9 --attn-xpb check (pure vector): nk 1..16, 3 seeds */
+        extern long k3_attn_xpb_test(int nk, unsigned seed);
+        long bad = 0;
+        for (int n = 1; n <= 16; n++)
+            for (unsigned sd = 1; sd <= 3; sd++) bad += k3_attn_xpb_test(n, sd * 104729u);
+        printf("RESULT bench xpb cases=48 check_mismatches=%ld\n", bad);
+        return 0;
+    }
+    if (!strcmp(kind, "xq")) {           /* k3_kernopt9 --attn-xq check (pure vector): every nrow 1..8, 4 seeds */
+        extern long k3_attn_xq_test(int nrow, unsigned seed);
+        long bad = 0;
+        for (int n = 1; n <= 8; n++)
+            for (unsigned sd = 1; sd <= 4; sd++) bad += k3_attn_xq_test(n, sd * 7919u);
+#ifdef __riscv
+        printf("RESULT bench xq vlenb=%d cases=32 check_mismatches=%ld\n", (int)__riscv_vlenb(), bad);
+#else
+        printf("RESULT bench xq cases=32 check_mismatches=%ld\n", bad);
+#endif
+        return 0;
+    }
+    if (!strcmp(kind, "i2cq")) {         /* fp16 NHWC im2col (KxK = argv[4], IC = argv[3], IH = IW = argv[2]) + quantize_rows_s8,
+                                            fused path vs the reference ops: q8 and row scales compared byte for byte (k3_kernopt8) */
+        const int IH = M, IC = K, KS = N, OH = IH, rows = OH * OH, KK = IC * KS * KS;
+        k3_graph g = {0};
+        g.n_tensors = 7; g.t = calloc(7, sizeof(k3_tensor));
+        const int64_t ne[7] = {(int64_t)IH * IH * IC, (int64_t)rows * KK, KK, (int64_t)rows * KK, rows, (int64_t)rows * KK, rows};
+        const int dts[7] = {DT_F16, DT_F16, DT_F32, DT_I8, DT_F32, DT_I8, DT_F32};
+        for (int i = 0; i < 7; i++) {
+            g.t[i].dtype = dts[i]; g.t[i].nelem = ne[i]; g.t[i].kind = i == 2 ? TK_CONST : TK_BUF;
+            g.t[i].data = aligned_alloc(64, ((size_t)ne[i] * 4 + 127) & ~63ull); memset(g.t[i].data, 0, (size_t)ne[i] * 4);
+        }
+        srand(3);
+        _Float16 *x = g.t[0].data; float *ci = g.t[2].data;
+        for (int64_t i = 0; i < ne[0]; i++) x[i] = (_Float16)((rand() % 4001 - 2000) / (1.0f + rand() % 300));
+        for (int i = 0; i < 64 && i < ne[0]; i++) x[i * 7 % ne[0]] = (_Float16)0.0f;     /* some zero rows' worth */
+        for (int k = 0; k < KK; k++) ci[k] = 0.25f + (rand() % 1000) / 500.0f;
+        if (atoi(argval(argc, argv, "--per", "0")))       /* k3_kernopt10: factors with period IC (the per-pixel i2px path) */
+            for (int k = IC; k < KK; k++) ci[k] = ci[k % IC];
+        { const char *e = argval(argc, argv, "--env", "");    /* k3_kernopt10: NAME=VAL for pk runs (pk passes no environment) */
+          if (*e) { char nm[64]; const char *eq = strchr(e, '='); if (eq && eq - e < 63) { memcpy(nm, e, (size_t)(eq - e)); nm[eq - e] = 0; setenv(nm, eq + 1, 1); } } }
+        g.n_ops = 2; g.ops = calloc(2, sizeof(k3_op));
+        k3_op *im = &g.ops[0], *qo = &g.ops[1];
+        im->kind = K_IM2COL; im->nin = 1; im->nout = 1; im->in[0] = 0; im->out[0] = 1; im->f16 = 1;
+        const int64_t ip[14] = {IC, IH, IH, OH, OH, KS, KS, 1, 1, KS / 2, KS / 2, 1, 1, 1};
+        memcpy(im->ip, ip, sizeof ip);
+        qo->kind = K_QUANTIZE_ROWS_S8; qo->nin = 2; qo->nout = 2; qo->in[0] = 1; qo->in[1] = 2; qo->out[0] = 3; qo->out[1] = 4; qo->f16 = 1;
+        qo->ip[0] = rows; qo->ip[1] = KK;
+        setup(argc, argv);
+        im->impl = k3_f16_prepare(&g, im) ? 5 : 0;
+        qo->impl = k3_f16_prepare(&g, qo) ? 5 : 0;
+        uint64_t *t = calloc(iters, 8);
+        for (int i = -1; i < iters; i++) {
+            uint64_t t0 = k3_now_ns();
+            if (im->impl == 4) k3_rowq_run(&g, im); else { k3_ref_run(&g, im); k3_ref_run(&g, qo); }
+            if (i >= 0) t[i] = k3_now_ns() - t0;
+        }
+        /* reference into tensors 5, 6 */
+        k3_op r1 = *im, r2 = *qo; r2.out[0] = 5; r2.out[1] = 6;
+        k3_ref_run(&g, &r1); k3_ref_run(&g, &r2);
+        long bad = (long)(memcmp(g.t[3].data, g.t[5].data, (size_t)rows * KK) != 0) + (long)(memcmp(g.t[4].data, g.t[6].data, (size_t)rows * 4) != 0);
+        printf("RESULT bench i2cq IH=%d IC=%d K=%d rows=%d impl=%d ms=%.4f check_mismatches=%ld\n", IH, IC, KS, rows, im->impl,
+               median(t, iters) / 1e6, bad);
+        k3_pool_stop();
+        return 0;
+    }
+    if (!strcmp(kind, "matmul_bil")) {   /* fp16 A [M, K] x constant bilinear (align corners) B [K, N] (k3_kernopt8 --hsmm check) */
+        k3_graph g = {0};
+        g.n_tensors = 3;
+        g.t = calloc(3, sizeof(k3_tensor));
+        const int64_t ne[3] = {(int64_t)M * K, (int64_t)K * N, (int64_t)M * N};
+        for (int i = 0; i < 3; i++) {
+            g.t[i].dtype = DT_F16; g.t[i].nelem = ne[i]; g.t[i].kind = i == 1 ? TK_CONST : TK_BUF;
+            g.t[i].data = aligned_alloc(64, ((size_t)ne[i] * 2 + 127) & ~63ull);
+            memset(g.t[i].data, 0, (size_t)ne[i] * 2);
+        }
+        srand(1);
+        _Float16 *a = g.t[0].data, *b = g.t[1].data;
+        for (int64_t i = 0; i < ne[0]; i++) a[i] = (_Float16)((rand() % 2001 - 1000) / 37.0f);
+        a[0] = (_Float16)-0.0f; a[1] = (_Float16)65504.0f; a[2] = (_Float16)-65504.0f; a[3] = (_Float16)6e-8f; a[4] = (_Float16)0.0f;
+        for (int n = 0; n < N; n++) {           /* src = n (K - 1) / (N - 1): taps floor, floor + 1 */
+            const double x = N > 1 ? (double)n * (K - 1) / (N - 1) : 0.0;
+            const int k0 = (int)x; const double f = x - k0;
+            b[(size_t)k0 * N + n] = (_Float16)(1.0 - f);
+            if (k0 + 1 < K && f > 0) b[(size_t)(k0 + 1) * N + n] = (_Float16)f;
+        }
+        k3_op op = {0};
+        op.kind = K_MATMUL; op.nin = 2; op.nout = 1; op.in[0] = 0; op.in[1] = 1; op.out[0] = 2;
+        op.ip[0] = M; op.ip[1] = K; op.ip[2] = N; op.f16 = 1;
+        setup(argc, argv);
+        op.impl = k3_backend == BK_REF ? 0 : (k3_f16_prepare(&g, &op) ? 5 : 0);
+        uint64_t *t = calloc(iters, 8);
+        for (int i = -1; i < iters; i++) {
+            uint64_t t0 = k3_now_ns();
+            if (op.impl == 5) k3_f16_run(&g, &op); else k3_ref_run(&g, &op);
+            if (i >= 0) t[i] = k3_now_ns() - t0;
+        }
+        if (g_check) check_op(&g, &op, 0);
+        printf("RESULT bench matmul_bil M=%d K=%d N=%d impl=%d sparse=%d ms=%.4f check_mismatches=%ld\n", M, K, N, op.impl,
+               op.prep.wpack != NULL, median(t, iters) / 1e6, g_check_bad);
+        k3_pool_stop();
+        return 0;
+    }
     k3_graph g = {0};
     g.n_tensors = 4;
     g.t = calloc(4, sizeof(k3_tensor));
@@ -948,6 +1361,34 @@ static int cmd_bench(int argc, char **argv)
  * schedule. ddpm.bin per window: cond [Tc*Dc], x_init [n], noise [steps][n]; sched.bin: steps x
  * [temb row index, sqrt(1-a_t), sqrt(a_t), c_x0, c_x, sigma] (float64, the python floats of policies.DDPM),
  * temb.bin: rows of the timestep sinusoid. Same fp32 arithmetic order as policies.DDPM.step. */
+/* one denoised action of the diffusion student on the first window (the --period-ms job of ddpm) */
+typedef struct { k3_graph *G; const float *r; const double *sch; const float *temb; float *x; int steps;
+                 size_t n, nc, ne; k3_rowinv *ri; } ddpm_job_ctx;
+static void ddpm_job(void *c_)
+{
+    ddpm_job_ctx *c = c_;
+    k3_graph *G = c->G;
+    const int ix = G->inputs[0], it_ = G->inputs[1], ic = G->inputs[2];
+    memcpy(G->t[ic].data, c->r, c->nc * 4);
+    memcpy(c->x, c->r + c->nc, c->n * 4);
+    for (int s = 0; s < c->steps; s++) {
+        const double *cc = c->sch + s * 6;
+        memcpy(G->t[ix].data, c->x, c->n * 4);
+        memcpy(G->t[it_].data, c->temb + (size_t)cc[0] * c->ne, c->ne * 4);
+        if (c->ri) k3_rowinv_apply(G, c->ri, s > 0);
+        run_graph(G);
+        const float *eps = G->t[G->outputs[0]].data, *nz = c->r + c->nc + c->n + (size_t)s * c->n;
+        for (size_t i = 0; i < c->n; i++) {
+            float x0 = (c->x[i] - (float)cc[1] * eps[i]) / (float)cc[2];
+            x0 = x0 < -1.0f ? -1.0f : (x0 > 1.0f ? 1.0f : x0);
+            float m = (float)cc[3] * x0 + (float)cc[4] * c->x[i];
+            if (cc[5] > 0) m = m + (float)cc[5] * nz[i];
+            c->x[i] = m;
+        }
+    }
+    if (c->ri) k3_rowinv_apply(G, c->ri, 0);
+}
+
 static int cmd_ddpm(int argc, char **argv)
 {
     k3_graph G = {0};
@@ -964,6 +1405,20 @@ static int cmd_ddpm(int argc, char **argv)
     const size_t rec = (nc + n + (size_t)steps * n) * 4;
     const int nw = (int)(nb / rec);
     float *x = malloc(n * 4), *out = malloc(n * 4 * (size_t)nw);
+    /* --ddpm-hoist 1 (default): steps after the first of an action skip the cond-only ops and recompute only
+     * the variant rows of row-wise ops (rowinv.c; byte-identical) */
+    k3_rowinv *ri = NULL;
+    if (atoi(argval(argc, argv, "--ddpm-hoist", "1")) && steps > 1) {
+        const int var[2] = {ix, it_};
+        ri = k3_rowinv_plan(&G, var, 2);
+        int ns, nsh;
+        k3_rowinv_counts(ri, &ns, &nsh);
+        printf("ROWINV ddpm skipped_ops=%d shortened_ops=%d\n", ns, nsh);
+    }
+    if (argval(argc, argv, "--period-ms", NULL)) {
+        ddpm_job_ctx c = {&G, (const float *)win, sch, temb, x, steps, n, nc, ne, ri};
+        return periodic(argc, argv, ddpm_job, &c, argval(argc, argv, "--name", "ddpm"));
+    }
     uint64_t *ts = calloc((size_t)nw * iters * steps + 1, 8), *ta = calloc((size_t)nw * iters + 1, 8);
     int nts = 0, nta = 0;
     const int pon = g_prof_on;
@@ -980,6 +1435,7 @@ static int cmd_ddpm(int argc, char **argv)
                 uint64_t s0 = k3_now_ns();
                 memcpy(G.t[ix].data, x, n * 4);
                 memcpy(G.t[it_].data, temb + (size_t)c[0] * ne, ne * 4);
+                if (ri) k3_rowinv_apply(&G, ri, s > 0);
                 run_graph(&G);
                 ts[nts++] = k3_now_ns() - s0;
                 const float *eps = G.t[G.outputs[0]].data, *nz = r + nc + n + (size_t)s * n;
@@ -992,11 +1448,12 @@ static int cmd_ddpm(int argc, char **argv)
                 }
             }
             ta[nta++] = k3_now_ns() - a0;
+            if (ri) k3_rowinv_apply(&G, ri, 0);
         }
         memcpy(out + (size_t)w * n, x, n * 4);
     }
     if (pon) print_prof(&G, "step", iters * steps);
-    { extern void k3_attn_summary(void); k3_attn_summary(); }
+    { extern void k3_attn_summary(void), k3_t2_dma_summary(void); k3_attn_summary(); k3_t2_dma_summary(); }
     const double mstep = median(ts, nts) / 1e6, mact = median(ta, nta) / 1e6;
     printf("RESULT ddpm windows=%d steps=%d iters=%d step_ms=%.3f action_ms=%.3f check_mismatches=%ld\n", nw, steps, iters, mstep, mact, g_check_bad);
     const char *outp = argval(argc, argv, "--out", NULL);
@@ -1021,6 +1478,24 @@ static void print_mem(void)
     printf("MEM vmhwm_kb=%ld vmrss_kb=%ld\n", hwm, rss);
 }
 
+/* ---- exports for the multi-model walker (k3mm.c) ------------------------------------------------- */
+void k3x_load_graph(k3_graph *g, const char *plan, const char *wb, const char *cb) { load_graph(g, plan, wb, cb); }
+void k3x_prepare(k3_graph *g, const char *tag) { prepare_tag(g, tag); }
+void k3x_run_ops(k3_graph *g, int i0, int i1)
+{
+    for (int i = i0; i < i1; i++) run_op(g, &g->ops[i], i);
+}
+uint64_t k3x_run_op_timed(k3_graph *g, int i)
+{
+    const uint64_t t0 = k3_now_ns();
+    run_op(g, &g->ops[i], i);
+    return k3_now_ns() - t0;
+}
+void k3x_setup_flags(int argc, char **argv) { setup_flags(argc, argv); }
+void *k3x_read_file(const char *path, int64_t *size) { return read_file(path, size); }
+const char *k3x_argval(int argc, char **argv, const char *k, const char *def) { return argval(argc, argv, k, def); }
+int k3x_parse_cpus(const char *s, int *cpus) { return parse_cpus(s, cpus); }
+
 static int dispatch(int argc, char **argv) __attribute__((noinline));
 static int dispatch(int argc, char **argv)
 {
@@ -1029,6 +1504,7 @@ static int dispatch(int argc, char **argv)
     if (!strcmp(argv[1], "chunk")) return cmd_chunk(argc, argv);
     if (!strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
     if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
+    if (!strcmp(argv[1], "mm")) return k3mm_main(argc, argv);
     fprintf(stderr, "k3ir: unknown command %s\n", argv[1]);
     return 2;
 }
@@ -1038,7 +1514,7 @@ static char **g_argv;
 static void *main_thread(void *arg)
 {
     (void)arg;
-    const char *cs = argval(g_argc, g_argv, "--cpus", NULL);
+    const char *cs = strcmp(g_argv[1], "mm") ? argval(g_argc, g_argv, "--cpus", NULL) : NULL;
     int cpus[MAXW];
     if (cs && parse_cpus(cs, cpus) && mb_place_current_thread(cpus[0])) {
         fprintf(stderr, "k3ir: placement on cpu %d failed\n", cpus[0]);
@@ -1052,8 +1528,8 @@ static void *main_thread(void *arg)
 
 int main(int argc, char **argv)
 {
-    if (argc < 5) {
-        fprintf(stderr, "usage: k3ir run|feed|chunk ...\n");
+    if (argc < 3 || (argc < 5 && strcmp(argv[1], "mm"))) {
+        fprintf(stderr, "usage: k3ir run|feed|chunk|ddpm|bench|mm ...\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);

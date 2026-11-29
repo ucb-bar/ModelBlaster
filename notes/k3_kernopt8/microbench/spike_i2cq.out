@@ -1,0 +1,16 @@
+VLEN1024 batch0 RESULT bench i2cq IH=10 IC=32 K=3 rows=100 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 batch0 RESULT bench i2cq IH=12 IC=32 K=1 rows=144 impl=4 ms=0.0104 check_mismatches=0
+VLEN1024 batch0 RESULT bench i2cq IH=7 IC=3 K=3 rows=49 impl=4 ms=0.0063 check_mismatches=0
+VLEN1024 batch0 RESULT bench i2cq IH=9 IC=64 K=3 rows=81 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 batch1 RESULT bench i2cq IH=10 IC=32 K=3 rows=100 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 batch1 RESULT bench i2cq IH=12 IC=32 K=1 rows=144 impl=4 ms=0.0104 check_mismatches=0
+VLEN1024 batch1 RESULT bench i2cq IH=7 IC=3 K=3 rows=49 impl=4 ms=0.0063 check_mismatches=0
+VLEN1024 batch1 RESULT bench i2cq IH=9 IC=64 K=3 rows=81 impl=4 ms=0.0146 check_mismatches=0
+VLEN256 batch0 RESULT bench i2cq IH=10 IC=32 K=3 rows=100 impl=4 ms=0.0208 check_mismatches=0
+VLEN256 batch0 RESULT bench i2cq IH=12 IC=32 K=1 rows=144 impl=4 ms=0.0104 check_mismatches=0
+VLEN256 batch0 RESULT bench i2cq IH=7 IC=3 K=3 rows=49 impl=4 ms=0.0063 check_mismatches=0
+VLEN256 batch0 RESULT bench i2cq IH=9 IC=64 K=3 rows=81 impl=4 ms=0.0271 check_mismatches=0
+VLEN256 batch1 RESULT bench i2cq IH=10 IC=32 K=3 rows=100 impl=4 ms=0.0208 check_mismatches=0
+VLEN256 batch1 RESULT bench i2cq IH=12 IC=32 K=1 rows=144 impl=4 ms=0.0083 check_mismatches=0
+VLEN256 batch1 RESULT bench i2cq IH=7 IC=3 K=3 rows=49 impl=4 ms=0.0063 check_mismatches=0
+VLEN256 batch1 RESULT bench i2cq IH=9 IC=64 K=3 rows=81 impl=4 ms=0.0271 check_mismatches=0
