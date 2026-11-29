@@ -117,8 +117,10 @@ static int conv16_ok(k3_graph *g, k3_op *op)
     if (dt(g, op->in[0]) != DT_F16 || dt(g, op->out[0]) != DT_F16 || !op->wp[0] || !((op->ip[K3_IP_WF16] >> 0) & 1)) return 0;
     if (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1)) return 0;
     const int64_t K = q[1] * q[7] * q[8] + 1, Kp = (K + 63) / 64 * 64, oct = (q[4] + 31) / 32;
-    if (Kp > 4096 || oct * 32 * Kp * 2 > (3 << 20)) return 0;
-    if ((((q[6] + 63) & ~63) * (Kp * 4 + oct * 32 * 4)) + oct * 32 * Kp * 2 + php > (7 << 20)) return 0;
+    if (Kp > 8192 || oct * 32 * Kp * 2 > (3 << 20) || q[8] > 64) return 0;
+    /* one block of one output row must fit (dsp/mbhtp_f16.c mbh_conv16 VTCM plan) */
+    const int64_t OWq = q[6] + q[8] + 2, Pp = (OWq + 63) / 64 * 64, nsl = q[1] * q[7] * q[10];
+    if (2 * (nsl * OWq * 2 + 2304) + 2 * Pp * Kp * 2 + 4 * Pp * oct * 32 * 2 + oct * 32 * Kp * 2 + php + 65536 > (8 << 20)) return 0;
     return 1;
 }
 static size_t conv16_size(k3_op *op)
