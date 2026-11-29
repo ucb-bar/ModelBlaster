@@ -86,9 +86,11 @@ static inline HVX_Vector verf_as28(HVX_Vector x)
 }
 /* elementwise kind of a fused epilogue on fp32 lanes (order-free: hf -> sf pairs -> hf keeps lane order) */
 #define EPI_QGELU 20
+#define EPI_MISH 23                          /* x tanh(softplus(x)), fp32 lanes */
 static float g_epi_c;                        /* EPI_QGELU constant of the running op */
 static inline __attribute__((always_inline)) HVX_Vector epi_act(int act, HVX_Vector a)
 {
+    if (act == EPI_MISH) return Q6_Vsf_vmpy_VsfVsf(a, vtanh(vsoftplus(a)));
     if (act == EPI_QGELU) return Q6_Vsf_vmpy_VsfVsf(a, vsigmoid_fast(Q6_Vsf_vmpy_VsfVsf(a, fsplat(g_epi_c))));
     if (act == EW_SIGMOID) return vsigmoid_fast(a);
     if (act == EW_SILU) return Q6_Vsf_vmpy_VsfVsf(a, vsigmoid_fast(a));

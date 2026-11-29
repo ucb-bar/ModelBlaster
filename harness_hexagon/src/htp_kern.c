@@ -176,6 +176,7 @@ static int ew_code(k3_graph *g, k3_op *op, int *nin)
     case K_SILU: return 10;
     case K_SILU_MUL: *nin = 2; return 11;
     case K_TANH: return 12;
+    case K_SOFTPLUS: return f16hmx() ? 16 : -1;       /* opt-in variant only (bounded error; the default keeps the CPU) */
     case K_CAST: return isf(g, op->in[0]) && isf(g, op->out[0]) ? 13 : -1;
     case K_EWISE1:
         switch (op->ip[0]) {
