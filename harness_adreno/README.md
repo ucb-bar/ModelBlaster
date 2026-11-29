@@ -43,8 +43,8 @@ TAG KIND` runs one measurement (`lat`, `acc`, `prof`, `feed`). Environment: `AOC
 | conv2d (N = 1, IC >= 3) | `nchw2nhwc` + `convh` | implicit GEMM over a zero-bordered NHWC copy (no bounds checks), weights in the gemm8 image layout; `AOCL_CONV=i`: im2col written as an image + gemm8 with roles swapped (output NCHW directly) |
 | bmm_strided (k-contiguous A) | `bmm2` | NT (q k^T: 4 x 4 dot products) / NN (p v: 4 x 8) |
 | sdpa | `bmm2` + scaled `softmax` + `bmm2` | fp32 scores / probabilities in a scratch buffer (the naive one-kernel version: `AOCL_SDPA_NAIVE=1`) |
-| quantize_rows_s8 | `quant` | bit-exact: FP_CONTRACT off, correctly rounded division |
-| linear_dq_s8 / linear3_dq_s8 / linear_dq_add_s8 | `lins8` | `qcom_dot8_acc` (s8 x u8): weights stored as w + 128, corrected by 128 x rowsum(a); dequantisation emulates the reference's double product with error-free fp32 products |
+| quantize_rows_s8 | `quant` | bit-exact: FP_CONTRACT off, correctly rounded division by residual checks (the driver rejects `-cl-fp32-correctly-rounded-divide-sqrt`) |
+| linear_dq_s8 / linear3_dq_s8 / linear_dq_add_s8 | `lins8` | `qcom_dot8_acc` (s8 x u8): weights stored as w + 128, corrected by 128 x rowsum(a); dequantisation emulates the reference's double product with error-free fp32 products; weights in an RGBA-uint32 image, 16 k per step, exact int32 sums to a scratch and a separate `dqepi` kernel (an inline epilogue was 2-8x slower) |
 | softmax, layer_norm, rms_norm | row kernels | one work-group per row, local-memory reductions |
 | elementwise, casts, copies, rope, im2col, maxpool, conv_transpose2d | simple kernels | |
 | anything else | CPU reference | `AOCL_PREPARE ... cpu_kinds=` lists them |
