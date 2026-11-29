@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "htp.h"
+#include "htp_q8.h"
 #include "remote.h"
 #include "rpcmem.h"
 #include "dspqueue.h"
@@ -27,6 +28,19 @@ const char *k3_kind_names[K_NKINDS] = {
     "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
     "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce"};
+
+/* kind names including the opt-in kinds outside the K3 enum (htp_q8.h) */
+const char *htp_kind_name(int kind)
+{
+    if (kind >= 0 && kind < K_NKINDS) return k3_kind_names[kind];
+    return kind == K_Q8 ? "q8" : "?";
+}
+/* CPU reference of one op (the q8 kinds have their own reference in htp_q8.c) */
+void htp_ref_run(htp_graph *G, int i)
+{
+    if (G->g.ops[i].kind == K_Q8) htp_q8_ref(G, i);
+    else k3_ref_run(&G->g, &G->g.ops[i]);
+}
 
 double htp_now_ms(void)
 {
@@ -177,7 +191,7 @@ void htp_prepare(htp_graph *G)
     if (getenv("HTP_PAD_MB")) off += (size_t)atoi(getenv("HTP_PAD_MB")) << 20;    /* debug: large-arena effects */
     size_t *poff = calloc(g->n_ops, sizeof(size_t));
     for (int i = 0; i < g->n_ops; i++) {
-        size_t n = ((g_cpu_kinds >> g->ops[i].kind) & 1) || i >= oplimit ? 0 : htp_kern_size(G, i);
+        size_t n = (g->ops[i].kind < 64 && ((g_cpu_kinds >> g->ops[i].kind) & 1)) || i >= oplimit ? 0 : htp_kern_size(G, i);
         poff[i] = n ? off : 0;
         off = (off + n + 4095) & ~(size_t)4095;
     }
@@ -209,7 +223,7 @@ void htp_prepare(htp_graph *G)
         if (r) nnpu++;
         else {
             ncpu++;
-            const char *kn = k3_kind_names[g->ops[i].kind];
+            const char *kn = htp_kind_name(g->ops[i].kind);
             if (!strstr(miss, kn) && strlen(miss) < 1900) { strcat(miss, kn); strcat(miss, ","); }
         }
     }
@@ -567,7 +581,7 @@ static void wait_one(void)
             if (g_last)
                 for (int k = 0; k < g_last->g.n_ops; k++)
                     if (g_last->ts[2 * k] && !g_last->ts[2 * k + 1])
-                        fprintf(stderr, "htp: op %d (%s) started and did not finish\n", k, k3_kind_names[g_last->g.ops[k].kind]);
+                        fprintf(stderr, "htp: op %d (%s) started and did not finish\n", k, htp_kind_name(g_last->g.ops[k].kind));
             DIE("DSP range timed out after %.0f ms (graph %s, last message seq %u)", lim, g_last ? g_last->tag : "?", g_seq);
         }
     } while (e == AEE_EWOULDBLOCK);
@@ -608,7 +622,7 @@ void htp_enqueue_ops(htp_graph *G, int i0, int i1)
         } else {
             htp_finish();
             double t0 = htp_prof ? htp_now_ms() : 0;
-            if (g->ops[i].kind != K_VIEW) k3_ref_run(g, &g->ops[i]);
+            if (g->ops[i].kind != K_VIEW) htp_ref_run(G, i);
             if (htp_prof) G->prof_ms[i] += htp_now_ms() - t0;
             i++;
         }

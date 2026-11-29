@@ -12,7 +12,7 @@ cp $HEXAGON_SDK_ROOT/incs/{remote.h,dspqueue.h,HAP_farf.h,HAP_debug.h} $HEXAGON_
 cp build/gen/mbhtp.h build/gen/mbhtp_stub.c src/*.c src/*.h build/libmbhtp_skel.so tools/board_build.sh tools/run.sh tools/models.sh tools/bench.sh tools/qairt_ref.sh tools/qairt_ops.sh $S/
 cp ../harness_k3ir/src/kern_ref.c ../harness_k3ir/src/k3ir.h $S/
 SSH="ssh -o BatchMode=yes -p 22624 -i $HOME/.ssh/ventuno_q arduino@127.0.0.1"
-D=/home/arduino/vq/hexagon/mbhtp
+D=${MBHTP_BOARD_DIR:-/home/arduino/vq/hexagon/mbhtp}
 $SSH "mkdir -p $D"
 rsync -a -e "ssh -o BatchMode=yes -p 22624 -i $HOME/.ssh/ventuno_q" $S/ arduino@127.0.0.1:$D/
 $SSH "bash $D/board_build.sh"

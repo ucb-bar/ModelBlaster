@@ -22,6 +22,7 @@ enum {
     MBH_CONVT = 11,        /* conv_transpose2d fp16, kernel == stride (bounded error) */
     MBH_LIN16 = 15,        /* opt-in: fp16 linear on HMX fp16 (+ fused act / addend), bounded error */
     MBH_CONV16 = 16,       /* opt-in: fp16 conv2d NCHW (stride-1 columns) on HMX fp16, bounded error */
+    MBH_Q8 = 40,           /* opt-in plan variant: static W8A8 kinds (dsp/mbhtp_q8.c, src/htp_q8.c); ip[0] = subkind */
     MBH_NKINDS
 };
 

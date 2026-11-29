@@ -13,6 +13,7 @@
 #include "qurt_memory.h"
 #include "dspqueue.h"
 #include "mbhtp_dsp.h"
+#include "mbhtp_q8.h"
 
 uint8_t *g_vtcm;
 uint32_t g_vtcm_size;
@@ -350,6 +351,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
         case MBH_QUANT: rc = mbh_quant(op, base); break;
         case MBH_LIN16: rc = mbh_lin16(op, base); break;
         case MBH_CONV16: rc = mbh_conv16(op, base); break;
+        case MBH_Q8: rc = mbh_q8(op, base); break;                    /* opt-in static W8A8 kinds */
         default: rc = mbh_glue(op, base); break;
         }
         *hard += h;
