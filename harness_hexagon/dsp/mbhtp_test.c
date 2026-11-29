@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include "AEEStdErr.h"
 #include "mbhtp_dsp.h"
+#include "mbhtp_vmath.h"
 
 static inline HVX_Vector ld(const void *p) { return *(const HVX_UVector *)p; }
 static inline void st(void *p, HVX_Vector v) { *(HVX_UVector *)p = v; }
@@ -301,6 +302,71 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         if (m < 64) return AEE_EBADPARM;
         memcpy(dst, g_lstat, m >= 192 ? 192 : (m >= 128 ? 128 : 64));
         memset(g_lstat, 0, 192);
+        break;
+    }
+    case 18: {                   /* HVX fp op throughput, one thread, 8 chains x 4096: st[1] vmpy sf, st[2] vmpy qf32 (qf32 x qf32),
+                                    st[3] vadd qf32, st[4] vmpy hf (IEEE), st[5] vmpy qf16, st[6] vadd hf -- qtimer ticks */
+        if (ns < 7) return AEE_EBADPARM;
+        const int it = 4096;
+        HVX_Vector y = Q6_V_vsplat_R(0x3f800001), yh = Q6_V_vsplat_R(0x3c013c01), v[8];
+        uint64_t t[7];
+        for (int i = 0; i < 8; i++) v[i] = Q6_V_vsplat_R(0x3f800000 + i);
+        t[0] = mbh_qt();
+        for (int k = 0; k < it; k++) { for (int i = 0; i < 8; i++) v[i] = Q6_Vsf_vmpy_VsfVsf(v[i], y); __asm__ volatile("" : "+v"(y)); }
+        t[1] = mbh_qt();
+        for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+        __asm__ volatile("" : "+v"(v[0]));
+        for (int k = 0; k < it; k++) { for (int i = 0; i < 8; i++) v[i] = Q6_Vqf32_vmpy_Vqf32Vqf32(v[i], y); __asm__ volatile("" : "+v"(y)); }
+        t[2] = mbh_qt();
+        for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+        __asm__ volatile("" : "+v"(v[0]));
+        for (int k = 0; k < it; k++) { for (int i = 0; i < 8; i++) v[i] = Q6_Vqf32_vadd_Vqf32Vqf32(v[i], y); __asm__ volatile("" : "+v"(y)); }
+        t[3] = mbh_qt();
+        for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+        __asm__ volatile("" : "+v"(v[0]));
+        for (int i = 0; i < 8; i++) v[i] = Q6_V_vsplat_R(0x3c003c00 + i);
+        for (int k = 0; k < it; k++) { for (int i = 0; i < 8; i++) v[i] = Q6_Vhf_vmpy_VhfVhf(v[i], yh); __asm__ volatile("" : "+v"(yh)); }
+        t[4] = mbh_qt();
+        for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+        __asm__ volatile("" : "+v"(v[0]));
+        for (int k = 0; k < it; k++) { for (int i = 0; i < 8; i++) v[i] = Q6_Vqf16_vmpy_Vqf16Vqf16(v[i], yh); __asm__ volatile("" : "+v"(yh)); }
+        t[5] = mbh_qt();
+        for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+        __asm__ volatile("" : "+v"(v[0]));
+        for (int k = 0; k < it; k++) { for (int i = 0; i < 8; i++) v[i] = Q6_Vhf_vadd_VhfVhf(v[i], yh); __asm__ volatile("" : "+v"(yh)); }
+        t[6] = mbh_qt();
+        for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+        __asm__ volatile("" : "+v"(v[0]));
+        for (int i = 0; i < 6; i++) stt[1 + i] = (int64_t)(t[i + 1] - t[i]);
+        st((uint8_t *)dst, v[0]);
+        if (ns >= 11) {           /* st[7] hexp_neg, st[8] hsigmoid, st[9] vexp_fast (sf), st[10] hgelu: 8 chains x 512 */
+            uint64_t u[5];
+            for (int i = 0; i < 8; i++) v[i] = Q6_Vh_vsplat_R(0xBC00 + 16 * i);      /* -1 .. */
+            u[0] = mbh_qt();
+            for (int k = 0; k < 512; k++) for (int i = 0; i < 8; i++) v[i] = Q6_Vhf_vsub_VhfVhf(hexp_neg(v[i]), Q6_Vh_vsplat_R(0x3C00));
+            u[1] = mbh_qt();
+            for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+            for (int k = 0; k < 512; k++) for (int i = 0; i < 8; i++) v[i] = hsigmoid(v[i]);
+            u[2] = mbh_qt();
+            for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+            for (int i = 0; i < 8; i++) v[i] = Q6_V_vsplat_R(0xBF800000 + i);
+            for (int k = 0; k < 512; k++) for (int i = 0; i < 8; i++) v[i] = Q6_Vsf_vsub_VsfVsf(vexp_fast(v[i]), Q6_V_vsplat_R(0x3f800000));
+            u[3] = mbh_qt();
+            for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+            for (int i = 0; i < 8; i++) v[i] = Q6_Vh_vsplat_R(0x3C00 + 16 * i);
+            for (int k = 0; k < 512; k++) for (int i = 0; i < 8; i++) v[i] = hgelu(v[i]);
+            u[4] = mbh_qt();
+            for (int i = 1; i < 8; i++) v[0] = Q6_V_vxor_VV(v[0], v[i]);
+            st((uint8_t *)dst + 128, v[0]);
+            for (int i = 0; i < 4; i++) stt[7 + i] = (int64_t)(u[i + 1] - u[i]);
+        }
+        break;
+    }
+    case 17: {                   /* fp16 HMX kind counters (read and reset) */
+        extern uint64_t g_f16stat[8];
+        if (m < 64) return AEE_EBADPARM;
+        memcpy(dst, g_f16stat, 64);
+        memset(g_f16stat, 0, 64);
         break;
     }
     default: return AEE_EBADPARM;
