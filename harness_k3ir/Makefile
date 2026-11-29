@@ -30,3 +30,16 @@ build/k3ir_spike: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir
 	  -DK3_NO_IME -c src/$$f.c -o build/o_spike/$$f.o || exit 1; done
 	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DK3_NO_IME \
 	  -o $@ src/k3ir.c src/k3mm.c src/rowinv.c src/kern_opt.c build/o_spike/*.o -lm -lpthread
+
+# AArch64 NEON build for the Arduino VENTUNO Q (QCS8275: 4 Cortex-A78C + 4 Cortex-A55, Armv8.2-A + dotprod + fp16,
+# no i8mm / bf16 / SVE): reference kernels + kern_neon.c, static. ACROSS = aarch64 glibc cross prefix (garden:
+# aarch64-linux-gnu-, gcc 10 with libc.a). NEONCC compiles kern_neon.c (default clang 18 --target aarch64).
+ACROSS  ?= aarch64-linux-gnu-
+ACC     ?= $(ACROSS)gcc-10
+NEONCC  ?= clang --target=aarch64-linux-gnu
+AMARCH  := -march=armv8.2-a+dotprod+fp16
+arm: build/k3ir_arm
+build/k3ir_arm: $(SRCS) src/kern_neon.c src/neon_stub.c src/k3ir.h $(RT)/mb_placement.c
+	mkdir -p build/o_arm && $(NEONCC) $(COMMON) $(AMARCH) -mcpu=cortex-a78 -c src/kern_neon.c -o build/o_arm/kern_neon.o
+	$(ACC) $(COMMON) $(AMARCH) -static -DMODELBLASTER_PLATFORM_LINUX -o $@ $(SRCS) src/neon_stub.c $(RT)/mb_placement.c \
+	  build/o_arm/kern_neon.o -lm -lpthread
