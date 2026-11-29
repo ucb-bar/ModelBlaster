@@ -290,6 +290,47 @@ void htp_prepare(htp_graph *G)
             G->oi[i].impl = "fused";
             ni2c++;
         }
+    /* fp16 HMX linear epilogue fusion (opt-in kind): the only reader of a linear's output is a dense elementwise op
+     * (relu / sigmoid / gelu / gelu_tanh / silu, or an add whose other operand is ready before the linear) */
+    int nep = 0;
+    if (!getenv("HTP_NOFUSE") && !getenv("HTP_NOEPI"))
+        for (int i = 0; i < g->n_ops; i++) {
+            mbh_op *t = &G->tab[i];
+            if (G->oi[i].npu != 1 || (t->kind != MBH_LIN16 && t->kind != MBH_CONV16) || t->ip[16] || (t->flags & MBH_F_ADD)) continue;
+            const int T = g->ops[i].out[0];
+            int ok = 1, nr = 0, j = -1;
+            for (int o = 0; o < g->n_out; o++) ok &= g->outputs[o] != T;
+            for (int a = 0; a < g->n_tensors && ok; a++)        /* a view of the output would be read without us */
+                if (g->t[a].kind == TK_ALIAS && g->t[a].a == T) ok = 0;
+            for (int q = 0; q < g->n_ops && ok; q++)
+                for (int x = 0; x < g->ops[q].nin; x++)
+                    if (g->ops[q].in[x] == T) { nr++; j = q; }
+            if (!ok || nr != 1 || j <= i || G->oi[j].npu != 1) continue;
+            mbh_op *e = &G->tab[j];
+            if (e->kind != MBH_EW || (e->flags & (MBH_F_IN16 | MBH_F_OUT16)) != (MBH_F_IN16 | MBH_F_OUT16)) continue;
+            if ((int64_t)e->ip[1] * e->ip[2] != (int64_t)t->M * t->N || e->ip[3] != e->ip[2] || e->ip[4] != e->ip[2]) continue;
+            const int opc = e->ip[0], nin = e->ip[7];
+            if (nin == 1 && (opc == 6 || opc == 7 || opc == 8 || opc == 9 || opc == 10)) {
+                t->ip[16] = opc;
+            } else if (nin == 2 && opc == 0 && (e->flags & (1u << 11)) && t->kind == MBH_LIN16) {
+                const int X = g->ops[j].in[0] == T ? g->ops[j].in[1] : g->ops[j].in[0];
+                if (X == T) continue;
+                int prod = -1;
+                for (int q = 0; q < g->n_ops; q++)
+                    for (int y = 0; y < g->ops[q].nout; y++)
+                        if (g->ops[q].out[y] == X) prod = q;
+                if (prod >= i) continue;                        /* the addend must exist when the linear runs */
+                t->flags |= MBH_F_ADD | MBH_F_ADD16;
+                t->in2 = htp_off(G, X);
+            } else
+                continue;
+            t->out0 = e->out0;
+            e->kind = MBH_NONE;
+            G->oi[j].npu = 2;
+            G->oi[j].impl = "fused";
+            G->oi[i].impl = t->kind == MBH_CONV16 ? "hmx16_conv+act" : (t->flags & MBH_F_ADD) ? "hmx16_lin+add" : "hmx16_lin+act";
+            nep++;
+        }
     int nci1 = 0, nqf = 0;
     for (int j = 0; j < g->n_ops; j++) {
         mbh_op *t = &G->tab[j];
@@ -308,8 +349,8 @@ void htp_prepare(htp_graph *G)
     e = mbhtp_map(H, G->slot, G->afd, (unsigned)G->asize, &va, 1);
     if (e) DIE("mbhtp_map failed 0x%x", e);
     G->nfallback = ncpu;
-    printf("HTP_PREPARE %s ops=%d npu=%d cpu=%d%s%s fused_quant=%d fused_i2c=%d arena_MB=%.1f prep_ms=%.0f\n", G->tag, g->n_ops, nnpu, ncpu,
-           ncpu ? " cpu_kinds=" : "", miss, nfused, ni2c, G->asize / 1048576.0, htp_now_ms() - t0);
+    printf("HTP_PREPARE %s ops=%d npu=%d cpu=%d%s%s fused_quant=%d fused_i2c=%d fused_epi=%d arena_MB=%.1f prep_ms=%.0f\n", G->tag, g->n_ops, nnpu, ncpu,
+           ncpu ? " cpu_kinds=" : "", miss, nfused, ni2c, nep, G->asize / 1048576.0, htp_now_ms() - t0);
 }
 
 void htp_set_input(htp_graph *G, int i, const void *src)

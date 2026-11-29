@@ -44,6 +44,115 @@ static int quant_ok(k3_graph *g, k3_op *op)
     return 1;
 }
 
+/* opt-in fp16 HMX linear (HTP_F16HMX=1; bounded error, not the K3 fp16 contract): binary16 x, W, y */
+int htp_f16hmx = -1;
+static int f16hmx(void)
+{
+    if (htp_f16hmx < 0) htp_f16hmx = getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")) ? 1 : 0;
+    return htp_f16hmx;
+}
+static int lin16_ok(k3_graph *g, k3_op *op)
+{
+    if (!f16hmx() || op->kind != K_LINEAR || op->nin != 1 || op->nout != 1) return 0;
+    if (dt(g, op->in[0]) != DT_F16 || dt(g, op->out[0]) != DT_F16 || !op->wp[0]) return 0;
+    if (!((op->ip[K3_IP_WF16] >> 0) & 1) || (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1))) return 0;
+    if (P(1) > 4096 || P(0) < 1) return 0;
+    return 1;
+}
+static size_t lin16_size(k3_op *op)
+{
+    const size_t K = (size_t)P(1), N = (size_t)P(2), kt = (K + 63) / 64 * 2, nt = (N + 63) / 64 * 2;
+    return nt * kt * 2048 + nt * 256 + 4096;
+}
+static void lin16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int M = (int)P(0), K = (int)P(1), N = (int)P(2), kt = (K + 63) / 64 * 2, nt = (N + 63) / 64 * 2;
+    t->kind = MBH_LIN16;
+    t->M = M; t->K = K; t->N = N; t->kt = kt; t->nt = nt; t->nout = 1; t->n0 = N;
+    t->flags = MBH_F_OUT16 | MBH_F_IN16;
+    t->in0 = htp_off(G, op->in[0]);
+    t->out0 = htp_off(G, op->out[0]);
+    /* weight tiles [nt][kt]: element (k, n) at half (k%32/2)*64 + (n%32)*2 + k%2 = W[n][k] */
+    const _Float16 *w = (const _Float16 *)op->wp[0];
+    _Float16 *T = (_Float16 *)dst;
+    memset(dst, 0, (size_t)nt * kt * 2048);
+    for (int n = 0; n < N; n++) {
+        const int ct = n / 32, c = n % 32;
+        for (int k = 0; k < K; k++) {
+            const int kk = k / 32, r = k % 32;
+            T[((size_t)ct * kt + kk) * 1024 + (r / 2) * 64 + c * 2 + (r & 1)] = w[(size_t)n * K + k];
+        }
+    }
+    t->w = doff;
+    const size_t o = (size_t)nt * kt * 2048;
+    uint16_t *B = (uint16_t *)(dst + o);           /* bias blocks [nt][128 halves]: word c = {1.0, b_c}, then 128 zero bytes */
+    memset(B, 0, (size_t)nt * 256);
+    for (int ct = 0; ct < nt; ct++)
+        for (int c = 0; c < 32; c++) {
+            const int n = ct * 32 + c;
+            _Float16 b = (_Float16)0.0f;
+            if (op->wp[1] && n < N) b = (_Float16)wget(op, 1, n);
+            B[(size_t)ct * 128 + 2 * c] = 0x3c00;
+            memcpy(&B[(size_t)ct * 128 + 2 * c + 1], &b, 2);
+        }
+    t->bank = doff + (uint32_t)o;
+    G->oi[idx].impl = "hmx16_lin";
+    G->oi[idx].macs = (double)M * N * K;
+    G->oi[idx].bytes = (double)M * K * 2 + (double)N * K * 2 + (double)M * N * 2;
+}
+
+/* opt-in fp16 HMX conv2d (HTP_F16HMX=1): NCHW, stride-1 columns, transposed GEMM with a bias row */
+static int conv16_ok(k3_graph *g, k3_op *op)
+{
+    if (!f16hmx() || op->kind != K_CONV2D || op->nin != 1) return 0;
+    const int64_t *q = op->ip;     /* N IC IH IW OC OH OW KH KW SH SW PH PW DH DW G */
+    if (q[0] != 1 || q[15] > 1 || (q[10] != 1 && q[10] != 2) || q[14] != 1) return 0;
+    const int64_t php = q[10] == 2 ? 2 * q[1] * q[2] * ((q[3] + 1) / 2) * 2 + (64 << 10) : 0;   /* phase planes + staging */
+    if (php > (2 << 20)) return 0;
+    if (dt(g, op->in[0]) != DT_F16 || dt(g, op->out[0]) != DT_F16 || !op->wp[0] || !((op->ip[K3_IP_WF16] >> 0) & 1)) return 0;
+    if (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1)) return 0;
+    const int64_t K = q[1] * q[7] * q[8] + 1, Kp = (K + 63) / 64 * 64, oct = (q[4] + 31) / 32;
+    if (Kp > 4096 || oct * 32 * Kp * 2 > (3 << 20)) return 0;
+    if ((((q[6] + 63) & ~63) * (Kp * 4 + oct * 32 * 4)) + oct * 32 * Kp * 2 + php > (7 << 20)) return 0;
+    return 1;
+}
+static size_t conv16_size(k3_op *op)
+{
+    const int64_t *q = op->ip;
+    const size_t K = (size_t)(q[1] * q[7] * q[8] + 1), kt = (K + 63) / 64 * 2, oct = (size_t)(q[4] + 31) / 32;
+    return oct * kt * 2048 + 4096;
+}
+static void conv16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int64_t *q = op->ip;
+    const int OC = (int)q[4], K = (int)(q[1] * q[7] * q[8] + 1), kt = (K + 63) / 64 * 2, oct = (OC + 31) / 32;
+    t->kind = MBH_CONV16;
+    for (int i = 0; i < 16; i++) t->ip[i] = (int32_t)q[i];
+    t->M = OC; t->K = K; t->N = (int)(q[5] * q[6]); t->kt = kt; t->nt = oct;
+    t->flags = MBH_F_OUT16 | MBH_F_IN16;
+    t->in0 = htp_off(G, op->in[0]);
+    t->out0 = htp_off(G, op->out[0]);
+    /* W as activation tiles [oct][kt]: element (r = oc, c = k) at half (r%32/2)*64 + (c%32)*2 + r%2; column K-1 = bias */
+    _Float16 *T = (_Float16 *)dst;
+    memset(dst, 0, (size_t)oct * kt * 2048);
+    for (int oc = 0; oc < OC; oc++)
+        for (int k = 0; k < K; k++) {
+            const float v = k < K - 1 ? wget(op, 0, (int64_t)oc * (K - 1) + k) : (op->wp[1] ? wget(op, 1, oc) : 0.0f);
+            const int r = oc % 32, c = k % 32;
+            T[((size_t)(oc / 32) * kt + k / 32) * 1024 + (r / 2) * 64 + c * 2 + (r & 1)] = (_Float16)v;
+        }
+    t->w = doff;
+    G->oi[idx].impl = "hmx16_conv";
+    G->oi[idx].macs = (double)OC * (K - 1) * q[5] * q[6];
+    G->oi[idx].bytes = (double)htp_tbytes(G, op->in[0]) + (double)htp_tbytes(G, op->out[0]);
+}
+
 /* ---------------- glue kinds ---------------- */
 static int is16(k3_graph *g, int id) { return g->t[id].dtype == DT_F16; }
 static int isf(k3_graph *g, int id) { return g->t[id].dtype == DT_F16 || g->t[id].dtype == DT_F32; }
@@ -479,6 +588,8 @@ size_t htp_kern_size(htp_graph *G, int idx)
         return nt * kt * 1024 + nt * 1024 + nt * 32 * 8 + 4096 + K * 4 + 512;   /* + a permuted col_inv (fused im2col) */
     }
     if (quant_ok(g, op)) return 64;
+    if (lin16_ok(g, op)) return lin16_size(op);
+    if (conv16_ok(g, op)) return conv16_size(op);
     size_t b;
     if (glue_ok(G, op, &b)) return b;
     return 0;
@@ -553,6 +664,14 @@ int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         t->out1 = htp_off(G, op->out[1]);
         oi->impl = "hvx_q8";
         oi->bytes = (double)P(0) * P(1) * (k3_esz(dt(g, op->in[0])) + 1);
+        return 1;
+    }
+    if (lin16_ok(g, op)) {
+        lin16_prepare(G, idx, dst, doff);
+        return 1;
+    }
+    if (conv16_ok(g, op)) {
+        conv16_prepare(G, idx, dst, doff);
         return 1;
     }
     size_t b;

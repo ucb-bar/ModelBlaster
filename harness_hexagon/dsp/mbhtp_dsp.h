@@ -65,6 +65,8 @@ void mbh_inval(const void *p, uint32_t n);
 /* kernels: return 0 on success; hard = lanes resolved by the exact scalar path */
 int mbh_linear(const mbh_op *op, uint8_t *base, uint32_t *hard);
 int mbh_quant(const mbh_op *op, uint8_t *base);
+int mbh_lin16(const mbh_op *op, uint8_t *base);
+int mbh_conv16(const mbh_op *op, uint8_t *base);
 int mbh_glue(const mbh_op *op, uint8_t *base);
 uint32_t mbh_i2c_scratch(const mbh_op *op, int MB);
 int mbh_i2c_rows(const mbh_op *op, uint8_t *base, int rb, int rows, uint8_t *xst, uint32_t xstr, uint8_t *scr, int MB);

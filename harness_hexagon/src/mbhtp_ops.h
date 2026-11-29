@@ -20,6 +20,8 @@ enum {
     MBH_CONV = 14,         /* conv2d fp16, kernel == stride, no padding (patch embedding) */         /* rope_half fp16, half = 32 */
     MBH_TRANS = 12,        /* batched 2D transpose, 16-bit elements */
     MBH_CONVT = 11,        /* conv_transpose2d fp16, kernel == stride (bounded error) */
+    MBH_LIN16 = 15,        /* opt-in: fp16 linear on HMX fp16 (+ fused act / addend), bounded error */
+    MBH_CONV16 = 16,       /* opt-in: fp16 conv2d NCHW (stride-1 columns) on HMX fp16, bounded error */
     MBH_NKINDS
 };
 
