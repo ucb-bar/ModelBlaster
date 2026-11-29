@@ -1935,7 +1935,11 @@ static void gemm_run(k3_graph *g, k3_op *op)
     }
     /* --x26 -1 (auto): when a worker's packed activations exceed the L1 (--x26-l1 KB, default 64), i.e. when the A stream
      * comes from the shared L2 (board kernopt8 p2: DA-V2 at 8 X100, K 384 (A chunk 27 KB) 3 x 4 faster, K 1536 2 x 6) */
-    if (x34ok && w->bp6 && (k3_x26 > 0 || (k3_x26 < 0 && (size_t)((c.mblk + nw - 1) / nw) * mbb > (size_t)k3_x26_l1 * 1024))) {
+    /* k3_kernopt9: not with one worker when the pair's weights need the K split (board p1, C2 485 x 3072 -> 768 on one X100:
+     * 2 x 6 8.57 vs 3 x 4 8.16 ms; C1 (K 768, no split) 9.47 vs 9.83, and C2 on 4 X100 2.59 vs 2.99 keep 2 x 6): alone on
+     * its L2 the A stream is not the limit and 3 x 4's smaller weight chunks win */
+    const int x26_split1 = nw == 1 && (size_t)c.ks * 12 * TN * TK > (size_t)k3_x26_split * 1024;
+    if (x34ok && w->bp6 && (k3_x26 > 0 || (k3_x26 < 0 && !x26_split1 && (size_t)((c.mblk + nw - 1) / nw) * mbb > (size_t)k3_x26_l1 * 1024))) {
         /* --x26: K split when a pair's weights (K x 48 B) exceed --x26-split KB, chunks of --x26-kc KB of the pair;
          * units of mper m-blocks as --x34 (fewest whose packed chunk fits --mc-kb) */
         const size_t pbb = (size_t)c.ks * 12 * TN * TK;
