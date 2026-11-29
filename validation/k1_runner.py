@@ -129,6 +129,21 @@ def deploy_and_run(host: str, elf: str, remote_root: str, *,
     # MODELBLASTER_LOCAL_FLOCK=<local file>: queue on a local lock first (one board waiter per session).
     _lfl = os.environ.get("MODELBLASTER_LOCAL_FLOCK")
     argv = (["flock", _lfl] if _lfl else []) + ["ssh", *opts, host, cmd]
+    # MODELBLASTER_VQ_LOCK=<path to vq_lock.sh> (VENTUNO Q): the run goes through the board's lock script,
+    # `vq_lock.sh TAG CMD`, which holds the garden queue and the board lock and writes the remote output to
+    # $MODELBLASTER_VQ_LOGDIR/TAG.log (first line LOCK_HELD ...).
+    _vql = os.environ.get("MODELBLASTER_VQ_LOCK")
+    if _vql:
+        import time as _t
+        tag = f"vsros_prof_{name}_{int(_t.time())}"
+        p = subprocess.run([_vql, tag, cmd], capture_output=True, text=True, timeout=timeout)
+        logdir = os.environ.get("MODELBLASTER_VQ_LOGDIR", "/scratch/dima/ventuno/logs")
+        txt = open(os.path.join(logdir, tag + ".log")).read()
+        lines = txt.splitlines(keepends=True)
+        if lines and lines[0].startswith("LOCK_HELD"):
+            print(f"k1: {lines[0].strip()} ({p.stdout.strip()})", file=sys.stderr)
+            lines = lines[1:]
+        return "".join(lines)
     # A retry here would re-RUN the harness, so only the setup steps above
     # retry; the run itself is a single attempt on every board.
     proc = subprocess.run(argv, capture_output=True,

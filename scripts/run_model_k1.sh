@@ -209,7 +209,7 @@ echo "=== 2/5 generate skeleton (platform=linux) ==="
 # here, it dies on the first timed dispatch.
 "${PY}" -m modelblaster.pipeline.generate_skeleton \
     --ir "${GEN}/graph.json" --weights "${GEN}/weights.npz" --io "${GEN}/io.npz" \
-    --out-dir "${GEN}/generated" --backend "${TARGET}" --platform linux
+    --out-dir "${GEN}/generated" --backend "${TARGET}" --platform "${MB_SKEL_PLATFORM:-linux}"
 
 echo "=== 3/5 generate kernels (${TARGET}) ==="
 # KEEP_REFERENCE_OPS pins the named op kinds to their portable reference
@@ -258,6 +258,8 @@ _ai="$("${PY}" "${REPO_ROOT}/pipeline/core_registry.py" \
 # where the curated Zvfh kernels use RVV fp16 intrinsics that GCC 13.2 -- the
 # only riscv64-unknown-linux-gnu compiler installed -- does not have. See the
 # KERNEL_CC comment in harness_linux/Makefile. Unset by default.
+# MB_KERNEL_CFLAGS: explicit kernel flags for a non-RISC-V board (VENTUNO Q).
+[[ -n "${MB_KERNEL_CFLAGS:-}" ]] && KERNEL_CFLAGS="${MB_KERNEL_CFLAGS}"
 make -s -C "${REPO_ROOT}/harness_linux" \
     MODEL_DIR="${GEN}/generated" CROSS="${CROSS}" "${POOL_ARGS[@]}" "${AI_ARGS[@]}" \
     ${MODELBLASTER_KERNEL_CC:+KERNEL_CC="${MODELBLASTER_KERNEL_CC}"} \

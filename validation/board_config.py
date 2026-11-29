@@ -71,6 +71,21 @@ _DEFAULTS: dict[str, BoardConfig] = {
         core_types=(("x100", tuple(range(0, 8))), ("a100", tuple(range(8, 16)))),
         core_backends=(("x100", "rvv_k3"), ("a100", "ime_k3_a100")),
     ),
+    # Arduino VENTUNO Q (QCS8275): 4 Cortex-A78C (CPUs 0-3) + 4 Cortex-A55
+    # (CPUs 4-7), aarch64 Linux. The portable `scalar` kernels, compiled for
+    # armv8.2-a+dotprod+fp16 (GCC autovectorises to NEON). Timing: the
+    # generated model.c is emitted with --platform host (CLOCK_MONOTONIC ns),
+    # so the profile clock is 1000 "MHz" (ns ticks).
+    "vq": BoardConfig(
+        name="vq", host="ventunoq", remote_root="/home/arduino/vq/vsros/mbm",
+        registry="cores/ventuno_q.json",
+        cpu_p_kind="a78", cpu_e_kind="a55", backend="scalar",
+        profile_cpu="ventuno_q",
+        out_root_single="build/vq", out_root_xpurt="build/vq_xpurt",
+        clock_mhz=1000.0, topo_relative_default=True, launch_cpus="",
+        core_types=(("a78", tuple(range(0, 4))), ("a55", tuple(range(4, 8)))),
+        core_backends=(("a78", "scalar"), ("a55", "scalar")),
+    ),
 }
 
 

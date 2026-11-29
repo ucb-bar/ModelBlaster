@@ -1,0 +1,179 @@
+{
+  "system": "ventuno-q-a78c-a55",
+  "description": "Arduino VENTUNO Q (QCS8275): CPUs 0-3 Cortex-A78C, 4-7 Cortex-A55, aarch64 Linux 6.8. Registry for the vsros_sweep port (portable scalar backend).",
+  "default_dispatch_target": "any",
+  "ai_thread_cpus": [],
+  "notes": {
+    "clock": "Linux builds time with CLOCK_MONOTONIC (ns)."
+  },
+  "cores": [
+    {
+      "name": "a78_core0",
+      "kind": "a78",
+      "isa": "armv8.2-a+dotprod+fp16",
+      "backend": "scalar",
+      "harts": [
+        0
+      ],
+      "cluster": 0,
+      "capabilities": [
+        "linear",
+        "conv2d",
+        "linear_s8",
+        "conv2d_s8",
+        "matmul_s8",
+        "relu",
+        "leaky_relu_s8",
+        "elu",
+        "add",
+        "add_s8",
+        "mul",
+        "maxpool2d",
+        "maxpool2d_s8",
+        "avgpool2d_s8",
+        "batchnorm2d",
+        "sigmoid",
+        "silu",
+        "gelu_s8",
+        "softmax_s8",
+        "layernorm_s8",
+        "rmsnorm_s8",
+        "lstm_s8",
+        "sin_s8",
+        "cos_s8",
+        "cat",
+        "upsample_nearest_s8"
+      ],
+      "description": "Cortex-A78C, portable scalar ModelBlaster kernels compiled for NEON (GCC autovectorisation).",
+      "impls": [
+        "scalar"
+      ]
+    },
+    {
+      "name": "a78_core1",
+      "kind": "a78",
+      "isa": "armv8.2-a+dotprod+fp16",
+      "backend": "scalar",
+      "harts": [
+        1
+      ],
+      "cluster": 0,
+      "capabilities_ref": "a78_core0",
+      "impls": [
+        "scalar"
+      ]
+    },
+    {
+      "name": "a78_core2",
+      "kind": "a78",
+      "isa": "armv8.2-a+dotprod+fp16",
+      "backend": "scalar",
+      "harts": [
+        2
+      ],
+      "cluster": 0,
+      "capabilities_ref": "a78_core0",
+      "impls": [
+        "scalar"
+      ]
+    },
+    {
+      "name": "a78_core3",
+      "kind": "a78",
+      "isa": "armv8.2-a+dotprod+fp16",
+      "backend": "scalar",
+      "harts": [
+        3
+      ],
+      "cluster": 0,
+      "capabilities_ref": "a78_core0",
+      "impls": [
+        "scalar"
+      ]
+    },
+    {
+      "name": "a55_core4",
+      "kind": "a55",
+      "isa": "armv8.2-a+dotprod+fp16",
+      "backend": "scalar",
+      "harts": [
+        4
+      ],
+      "cluster": 1,
+      "capabilities": [
+        "linear",
+        "conv2d",
+        "linear_s8",
+        "conv2d_s8",
+        "matmul_s8",
+        "relu",
+        "leaky_relu_s8",
+        "elu",
+        "add",
+        "add_s8",
+        "mul",
+        "maxpool2d",
+        "maxpool2d_s8",
+        "avgpool2d_s8",
+        "batchnorm2d",
+        "sigmoid",
+        "silu",
+        "gelu_s8",
+        "softmax_s8",
+        "layernorm_s8",
+        "rmsnorm_s8",
+        "lstm_s8",
+        "sin_s8",
+        "cos_s8",
+        "cat",
+        "upsample_nearest_s8"
+      ],
+      "description": "Cortex-A55, portable scalar ModelBlaster kernels compiled for NEON (GCC autovectorisation).",
+      "impls": [
+        "scalar"
+      ]
+    },
+    {
+      "name": "a55_core5",
+      "kind": "a55",
+      "isa": "armv8.2-a+dotprod+fp16",
+      "backend": "scalar",
+      "harts": [
+        5
+      ],
+      "cluster": 1,
+      "capabilities_ref": "a55_core4",
+      "impls": [
+        "scalar"
+      ]
+    },
+    {
+      "name": "a55_core6",
+      "kind": "a55",
+      "isa": "armv8.2-a+dotprod+fp16",
+      "backend": "scalar",
+      "harts": [
+        6
+      ],
+      "cluster": 1,
+      "capabilities_ref": "a55_core4",
+      "impls": [
+        "scalar"
+      ]
+    },
+    {
+      "name": "a55_core7",
+      "kind": "a55",
+      "isa": "armv8.2-a+dotprod+fp16",
+      "backend": "scalar",
+      "harts": [
+        7
+      ],
+      "cluster": 1,
+      "capabilities_ref": "a55_core4",
+      "impls": [
+        "scalar"
+      ]
+    }
+  ]
+}
