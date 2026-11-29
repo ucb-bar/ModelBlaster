@@ -38,6 +38,20 @@ build/k3ir_vq: $(SRCS) src/kern_neon.c src/neon_stub.c src/xk_qnn.c src/xk_qnn.h
 build/xk_probe: src/xk_probe.c src/xk_qnn.c src/xk_qnn.h
 	mkdir -p build && gcc -O2 -Wall $(VQFLAGS) -o $@ src/xk_probe.c src/xk_qnn.c -lm -lpthread -ldl
 
+# A9 (vsros sweep): the VENTUNO walker with our own accelerator kinds: NEON CPU kinds B / L (kern_neon.c), htp on the
+# v75 NPU (harness_hexagon host side; DSP skel built on garden, SDK) and aocl on the Adreno 623 (harness_adreno). Built
+# natively on the board from a staged tree: HX = harness_hexagon staging dir (htp sources, qaic stub, SDK headers),
+# AO = harness_adreno dir (build/libaocl.a). No QNN.
+HX ?= ../htp
+AO ?= ../aocl/harness_adreno
+ventuno_a9: build/k3ir_vqa9
+build/k3ir_vqa9: $(SRCS) src/kern_neon.c src/neon_stub.c src/k3ir.h
+	mkdir -p build/o_a9 && gcc $(COMMON) -march=armv8.2-a+dotprod+fp16 -mcpu=cortex-a78 -DMODELBLASTER_PLATFORM_LINUX -c src/kern_neon.c -o build/o_a9/kern_neon.o
+	for f in htp_rt htp_kern mbhtp_stub; do gcc $(COMMON) -Dk3_kind_names=htp_k3_kind_names -I$(HX)/sdkinc -I$(HX) -I src -c $(HX)/$$f.c -o build/o_a9/$$f.o || exit 1; done
+	gcc $(COMMON) -march=armv8.2-a+dotprod+fp16 -DMODELBLASTER_PLATFORM_LINUX -DXK_HTP -DXK_AOCL -I$(HX)/sdkinc -I$(HX) -I$(AO)/src \
+	  -o $@ $(SRCS) src/neon_stub.c $(RT)/mb_placement.c build/o_a9/*.o $(AO)/build/libaocl.a \
+	  -L/home/arduino/vq/syslink -lcdsprpc -lOpenCL -lm -lpthread -ldl
+
 spike: build/k3ir_spike
 build/k3ir_spike: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
 	mkdir -p build/o_spike && for f in kern_ref kern_f16 kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
