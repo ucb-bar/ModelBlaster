@@ -759,7 +759,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_attn_smf; k3_attn_smf = atoi(argval(argc, argv, "--attn-smf", "-1")); }
     { extern int k3_attn_xpp; k3_attn_xpp = atoi(argval(argc, argv, "--attn-xpp", "-1")); }
     { extern int k3_attn_xpd; k3_attn_xpd = atoi(argval(argc, argv, "--attn-xpd", "-1")); }
-    { extern int k3_attn_x26, k3_attn_xq; k3_attn_x26 = atoi(argval(argc, argv, "--attn-x26", "-1")); { extern int k3_attn_np; k3_attn_np = atoi(argval(argc, argv, "--attn-np", "0")); } k3_attn_xq = atoi(argval(argc, argv, "--attn-xq", "-1")); }
+    { extern int k3_attn_x26, k3_attn_xq; k3_attn_x26 = atoi(argval(argc, argv, "--attn-x26", "-1")); { extern int k3_attn_np, k3_attn_xpb; k3_attn_np = atoi(argval(argc, argv, "--attn-np", "0")); k3_attn_xpb = atoi(argval(argc, argv, "--attn-xpb", "-1")); { extern int k3_attn_xpa; k3_attn_xpa = atoi(argval(argc, argv, "--attn-xpa", "-1")); } } k3_attn_xq = atoi(argval(argc, argv, "--attn-xq", "-1")); }
     { extern int k3_hsmm; k3_hsmm = atoi(argval(argc, argv, "--hsmm", "-1")); }
     { extern int k3_i2cq_batch; k3_i2cq_batch = atoi(argval(argc, argv, "--i2cq-batch", "-1")); }
     { extern int k3_t2_parts; k3_t2_parts = atoi(argval(argc, argv, "--t2-parts", "0")); }
@@ -1163,6 +1163,14 @@ static int cmd_bench(int argc, char **argv)
     const int M = atoi(argv[2]), K = atoi(argv[3]), N = atoi(argv[4]);
     const int iters = atoi(argval(argc, argv, "--iters", "20"));
     const char *kind = argval(argc, argv, "--kind", "linear_dq_s8");
+    if (!strcmp(kind, "xpb")) {          /* k3_kernopt9 --attn-xpb check (pure vector): nk 1..16, 3 seeds */
+        extern long k3_attn_xpb_test(int nk, unsigned seed);
+        long bad = 0;
+        for (int n = 1; n <= 16; n++)
+            for (unsigned sd = 1; sd <= 3; sd++) bad += k3_attn_xpb_test(n, sd * 104729u);
+        printf("RESULT bench xpb cases=48 check_mismatches=%ld\n", bad);
+        return 0;
+    }
     if (!strcmp(kind, "xq")) {           /* k3_kernopt9 --attn-xq check (pure vector): every nrow 1..8, 4 seeds */
         extern long k3_attn_xq_test(int nrow, unsigned seed);
         long bad = 0;
