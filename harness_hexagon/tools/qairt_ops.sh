@@ -2,8 +2,9 @@
 # board (under scripts/vq_lock.sh): QAIRT HTP per-op profile (qnn-net-run --profiling_level detailed, burst) of the
 # QAIRT reference builds, for the per-op comparison with the htp kind (gap C446). Output: out/qprof_MODEL/*.csv
 cd /home/arduino/vq; source ./env.sh
-O=/home/arduino/vq/hexagon/mbhtp/out
-for mv in "da2 fp16" "clip fp16" "vipl_mul w8a8h1.25mix"; do
+O=${QOPS_OUT:-/home/arduino/vq/hexagon/mbhtp/out}
+IFS=, read -ra MVS <<< "${QOPS_MODELS:-da2 fp16,clip fp16,vipl_mul w8a8h1.25mix}"   # e.g. QOPS_MODELS="dlm fp16"
+for mv in "${MVS[@]}"; do
   set -- $mv; m=$1; v=$2; cd /home/arduino/vq/models/$m
   L=lat_list.board.txt; [ -f $L ] || L=eval_list.board.txt
   rm -rf $O/qprof_$m; mkdir -p $O/qprof_$m

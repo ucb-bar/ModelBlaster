@@ -329,6 +329,15 @@ static int g_exec_up;
 uint64_t g_acq_ticks;
 
 int g_nospin = 1;                            /* workers sleep between tasks unless init mode bit 9 (spin) is set */
+int g_tron;
+uint32_t g_tr_n, g_tr_op[MBH_TRN];
+uint64_t g_tr[MBH_TRN][8];
+static int g_tsclean = 1;
+/* opt-in (init mode bit 12): after a range the executor and the workers keep polling for the next job for up to
+ * g_execspin_ticks (5 ms) before sleeping, so a step loop's next range starts without a DSP wake-up (measured ~110 us
+ * from the host's dspqueue_write to the range start when every DSP thread sleeps between ranges) */
+static int g_execspin;
+static const uint64_t g_execspin_ticks = 96000;                    /* per-op hang stamps cleaned to DDR; init mode bit 10 (opt-in) turns it off */
 static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1)
 {
     if (m->slot >= MBH_NSLOT || !g_slot_va[m->slot]) return AEE_EBADPARM;
@@ -339,11 +348,21 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     *hard = 0;
     *t0 = mbh_qt();
     if (!g_nospin) mbh_spin(1);
+    const int pf = m->pad ? mbh_pf_begin(tab, m->i0, m->i1, base, m->pad) : 0;
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
+        if (op->kind == MBH_NONE) { if (ts) ts[2 * i] = ts[2 * i + 1] = 0; continue; }   /* fused / CPU op */
+        if (pf) {
+            mbh_pf_pump(i);
+            mbh_fwd_kill(base + op->out0);           /* forwarded copies of what this op overwrites */
+            mbh_fwd_kill(base + op->out1);
+            mbh_fwd_kill(base + op->out2);
+        }
+        if (g_tron && g_tr_n < MBH_TRN) { memset(g_tr[g_tr_n], 0, 64); g_tr_op[g_tr_n] = i | op->kind << 16; }
+        mbh_tr(0);
         uint64_t a = mbh_qt();
         uint32_t h = 0;
-        if (ts) { ts[2 * i] = a; ts[2 * i + 1] = 0; mbh_clean(&ts[2 * i], 16); }     /* hang diagnosis on the host */
+        if (ts) { ts[2 * i] = a; ts[2 * i + 1] = 0; if (g_tsclean) mbh_clean(&ts[2 * i], 16); }     /* hang diagnosis on the host */
         switch (op->kind) {
         case MBH_NONE: break;
         case MBH_LINEAR: rc = mbh_linear(op, base, &h); break;
@@ -353,10 +372,14 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
         default: rc = mbh_glue(op, base); break;
         }
         *hard += h;
+        if (pf) mbh_pf_end_op(i);
+        mbh_tr(7);
+        if (g_tron && g_tr_n < MBH_TRN) g_tr_n++;
         if (ts) { ts[2 * i] = a; ts[2 * i + 1] = mbh_qt(); }
         if (rc) FARF(ERROR, "mbhtp: op %u kind %u failed %d", i, op->kind, rc);
     }
-    mbh_spin(0);
+    if (pf) mbh_pf_end();
+    if (!g_execspin) mbh_spin(0);              /* exec spin: the executor stops the workers when its window ends */
     if (ts) mbh_clean(ts + 2 * m->i0, 16 * (m->i1 - m->i0));
     *t1 = mbh_qt();
     return rc;
@@ -369,15 +392,71 @@ static void vtcm_release(void)
 {
     if (g_rctx) { HAP_compute_res_release(g_rctx); g_rctx = 0; g_vtcm = NULL; }
 }
+/* mailbox (init: probe 24 sets g_mb to slot MBH_MB_SLOT) */
+static volatile uint8_t *g_mb;
+static uint32_t g_mb_last;                     /* last seq run */
+void mbh_mb_set(int on) { g_mb = on && g_slot_va[MBH_MB_SLOT] ? g_slot_va[MBH_MB_SLOT] : NULL; g_mb_last = 0; }
+static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, uint64_t t1)
+{
+    volatile mbh_rsp *r = (volatile mbh_rsp *)(g_mb + MBH_MB_RSP);
+    r->status = (uint32_t)status;
+    r->hard = hard;
+    r->t0 = t0;
+    r->t1 = t1;
+    r->seq = m->seq;
+    mbh_clean((const void *)r, sizeof *r);
+    g_mb_last = m->seq;
+}
+/* a mailbox message not yet run: copy it out (NULL otherwise) */
+static int mb_poll(mbh_msg *out)
+{
+    mbh_inval((const void *)g_mb, 64);
+    const volatile mbh_msg *m = (const volatile mbh_msg *)g_mb;
+    const uint32_t seq = m->seq;
+    if (m->cmd != 2 || (int32_t)(seq - g_mb_last) <= 0) return 0;
+    out->cmd = 2; out->slot = m->slot; out->tab_off = m->tab_off; out->ts_off = m->ts_off; out->i0 = m->i0; out->i1 = m->i1;
+    out->seq = seq; out->pad = m->pad;
+    return 1;
+}
 static void exec_main(void *arg)
 {
     (void)arg;
     qurt_hvx_lock(QURT_HVX_MODE_128B);
     int hl = (g_rctx && !g_share) ? HAP_compute_res_hmx_lock(g_rctx) : -1;
     for (;;) {
+        if (g_execspin) {
+            uint64_t ts0 = mbh_qt();
+            while (g_jhead == g_jtail && mbh_qt() - ts0 < g_execspin_ticks) {
+                mbh_msg mm;
+                if (g_mb && !g_share && mb_poll(&mm)) {          /* mailbox: run it here, answer in the mailbox */
+                    uint32_t hard;
+                    uint64_t t0, t1;
+                    const int st = run_range(&mm, &hard, &t0, &t1);
+                    mb_answer(&mm, st, hard, t0, t1);
+                    ts0 = mbh_qt();
+                    continue;
+                }
+                __asm__ volatile("pause(#8)");
+            }
+            if (g_jhead == g_jtail) mbh_spin(0);
+        }
         qurt_sem_down(&g_jsem);
         job_t *j = &g_jobs[g_jtail % NJOB];
         if (j->kind == 3) { g_jtail++; break; }
+        if (j->kind == 1 && j->m.cmd == 2) {            /* mailbox message by its dspqueue doorbell */
+            if (g_mb && (int32_t)(j->m.seq - g_mb_last) > 0) {
+                if (g_share) {
+                    int e = vtcm_acquire();
+                    int l = e ? -1 : HAP_compute_res_hmx_lock(g_rctx);
+                    j->status = e ? e : run_range(&j->m, &j->hard, &j->t0, &j->t1);
+                    if (l == 0) HAP_compute_res_hmx_unlock(g_rctx);
+                    vtcm_release();
+                } else j->status = run_range(&j->m, &j->hard, &j->t0, &j->t1);
+                mb_answer(&j->m, j->status, j->hard, j->t0, j->t1);
+            }
+            g_jtail++;                                  /* already run from the mailbox: dropped */
+            continue;
+        }
         if (j->kind == 1 && g_share) {
             uint64_t a0 = mbh_qt();
             int e = vtcm_acquire();
@@ -478,6 +557,7 @@ int mbhtp_close(remote_handle64 h)
     if (g_mbh->q) { dspqueue_close(g_mbh->q); g_mbh->q = NULL; }
     exec_stop();
     pool_stop();
+    mbh_pf_stop();
     for (int i = 0; i < MBH_NSLOT; i++)
         if (g_slot_va[i]) { HAP_munmap2(g_slot_va[i], g_slot_size[i]); g_slot_va[i] = NULL; }
     if (g_rctx) { HAP_compute_res_release(g_rctx); g_rctx = 0; g_vtcm = NULL; }
@@ -491,6 +571,9 @@ int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoL
     mbh_ctx *c = g_mbh;
     g_share = (mode >> 8) & 1;
     g_nospin = !((mode >> 9) & 1);
+    g_tsclean = !((mode >> 10) & 1);
+    g_execspin = (mode >> 12) & 1;
+    if ((mode >> 11) & 1) mbh_pf_start();       /* opt-in: cross-op weight prefetch thread */
     int bad = power_set(c, mode & 0xff);
     int e = vtcm_acquire();
     if (e) return e;

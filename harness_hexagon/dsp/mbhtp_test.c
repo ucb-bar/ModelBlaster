@@ -30,6 +30,10 @@ static void cp_task(void *vc, int w, int nw)
             for (int j = 0; j < 8; j++) *(HVX_Vector *)(d + i + 128 * j) = *(const HVX_Vector *)(s + i + tbl[j]);
     }
 }
+static void noop_task(void *vc, int w, int nw) { (void)vc; (void)w; (void)nw; }
+extern void mbh_launch(mbh_task_fn fn, void *ctx, int nw);
+extern void mbh_join(mbh_task_fn fn, void *ctx);
+extern void mbh_spin(int on);
 int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *stt, int ns)
 {
     uint64_t t0 = mbh_qt();
@@ -360,6 +364,71 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
             st((uint8_t *)dst + 128, v[0]);
             for (int i = 0; i < 4; i++) stt[7 + i] = (int64_t)(u[i + 1] - u[i]);
         }
+        break;
+    }
+    case 22: {                   /* fixed costs, 100 reps each (qtimer ticks): st[1] mbh_parallel(noop) spinning, st[2] UDMA 128 B
+                                    DDR -> VTCM + wait, st[3] 8 KB DDR -> VTCM, st[4] 8 KB VTCM -> VTCM, st[5] 8 KB VTCM -> DDR,
+                                    st[6] cache clean 16 B, st[7] launch + join (noop) spinning, st[8] mbh_parallel sleeping */
+        if (ns < 9 || n < 8192 || m < 8192) return AEE_EBADPARM;
+        uint64_t t[9];
+        const int nw = mbh_nworkers();
+        mbh_spin(1);
+        for (int i = 0; i < 10; i++) mbh_parallel(noop_task, NULL, nw);
+        t[0] = mbh_qt();
+        for (int i = 0; i < 100; i++) mbh_parallel(noop_task, NULL, nw);
+        t[1] = mbh_qt();
+        for (int i = 0; i < 100; i++) mbh_dma_wait(mbh_dma_1d(g_vtcm, src, 128));
+        t[2] = mbh_qt();
+        for (int i = 0; i < 100; i++) mbh_dma_wait(mbh_dma_1d(g_vtcm, src, 8192));
+        t[3] = mbh_qt();
+        for (int i = 0; i < 100; i++) mbh_dma_wait(mbh_dma_1d(g_vtcm + 65536, g_vtcm, 8192));
+        t[4] = mbh_qt();
+        for (int i = 0; i < 100; i++) mbh_dma_wait(mbh_dma_1d(dst, g_vtcm, 8192));
+        t[5] = mbh_qt();
+        for (int i = 0; i < 100; i++) mbh_clean(dst + 64 * (i & 15), 16);
+        t[6] = mbh_qt();
+        for (int i = 0; i < 100; i++) { mbh_launch(noop_task, NULL, nw); mbh_join(noop_task, NULL); }
+        t[7] = mbh_qt();
+        mbh_spin(0);
+        for (int i = 0; i < 100; i++) mbh_parallel(noop_task, NULL, nw);
+        t[8] = mbh_qt();
+        for (int i = 1; i < 9; i++) stt[i] = (int64_t)(t[i] - t[i - 1]);
+        break;
+    }
+    case 23: {                   /* trace: src[0] = enable; dst = n | n x {op | kind << 16} | n x 8 stamps (read and reset) */
+        int en = 0;
+        if (n >= 4) memcpy(&en, src, 4);
+        const uint32_t k = g_tr_n;
+        if ((uint32_t)m >= 4 + k * 4 + k * 64) {
+            memcpy(dst, &k, 4);
+            memcpy(dst + 4, g_tr_op, k * 4);
+            memcpy(dst + 4 + k * 4, g_tr, k * 64);
+        }
+        g_tr_n = 0;
+        g_tron = en;
+        break;
+    }
+    case 24: {                   /* mailbox on / off (src[0]); the host mapped it in slot MBH_MB_SLOT */
+        extern void mbh_mb_set(int on);
+        int on = 0;
+        if (n >= 4) memcpy(&on, src, 4);
+        mbh_mb_set(on);
+        break;
+    }
+    case 20: {                   /* cross-op weight prefetch counters (read and reset) */
+        extern uint64_t g_pfstat[8];
+        if (m < 64) return AEE_EBADPARM;
+        memcpy(dst, g_pfstat, 64);
+        memset(g_pfstat, 0, 64);
+        break;
+    }
+    case 21: {                   /* set the prefetch descriptor chunk (bytes, src[0]) */
+        extern uint32_t g_pf_chunk;
+        uint32_t c;
+        if (n < 4) return AEE_EBADPARM;
+        memcpy(&c, src, 4);
+        if (c >= 4096) g_pf_chunk = c & ~127u;
+        if (n >= 8) { extern uint32_t g_pf_cap; memcpy(&c, src + 4, 4); if (c) g_pf_cap = c; }
         break;
     }
     case 17: {                   /* fp16 HMX kind counters (read and reset) */
