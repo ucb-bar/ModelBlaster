@@ -196,12 +196,27 @@ static volatile int g_fnnw;
 static atomic_int g_done;
 static volatile int g_quit;
 
+/* wake-up: a task generation counter; workers spin (pause) on it while a range runs (g_spin, set by run_range) and
+ * sleep on their semaphore otherwise. A launch bumps the generation, then posts the semaphores of sleeping workers
+ * (a worker re-checks the generation after flagging itself sleeping, so no wake-up is lost; a surplus post only
+ * causes one extra re-check). Every worker counts into g_done once per generation; the caller waits for all. */
+static atomic_uint g_gen;
+static atomic_int g_spin;
+static atomic_int g_sleeping[MBH_MAXW];
 static void worker_main(void *arg)
 {
     worker_t *w = arg;
     qurt_hvx_lock(QURT_HVX_MODE_128B);
+    unsigned seen = 0;
     for (;;) {
-        qurt_sem_down(&w->go);
+        for (;;) {
+            const unsigned gnow = atomic_load(&g_gen);
+            if (gnow != seen) { seen = gnow; break; }
+            if (atomic_load(&g_spin)) { __asm__ volatile("pause(#16)"); continue; }
+            atomic_store(&g_sleeping[w->idx], 1);
+            if (atomic_load(&g_gen) == seen && !atomic_load(&g_spin)) qurt_sem_down(&w->go);
+            atomic_store(&g_sleeping[w->idx], 0);
+        }
         if (g_quit) break;
         if (w->idx < g_fnnw) g_fn(g_fnctx, w->idx, g_fnnw);
         atomic_fetch_add(&g_done, 1);
@@ -209,6 +224,13 @@ static void worker_main(void *arg)
     qurt_hvx_unlock();
     atomic_fetch_add(&g_done, 1);
 }
+static void wake_all(void)
+{
+    atomic_fetch_add(&g_gen, 1);
+    for (int i = 1; i < g_nw; i++)
+        if (atomic_load(&g_sleeping[i])) qurt_sem_up(&g_wk[i].go);
+}
+void mbh_spin(int on) { atomic_store(&g_spin, on); }
 int mbh_nworkers(void) { return g_nw; }
 void mbh_parallel(mbh_task_fn fn, void *ctx, int nw)
 {
@@ -218,9 +240,9 @@ void mbh_parallel(mbh_task_fn fn, void *ctx, int nw)
     g_fnctx = ctx;
     g_fnnw = nw;
     atomic_store(&g_done, 0);
-    for (int i = 1; i < nw; i++) qurt_sem_up(&g_wk[i].go);
+    wake_all();
     fn(ctx, 0, nw);
-    while (atomic_load(&g_done) < nw - 1) { }
+    while (atomic_load(&g_done) < g_nw - 1) { }
 }
 /* asynchronous variant: workers 1..nw-1 start fn now; mbh_join runs fn on the executor too (fn must split its work
  * through a shared atomic counter) and waits for the workers */
@@ -234,13 +256,13 @@ void mbh_launch(mbh_task_fn fn, void *ctx, int nw)
     g_fnctx = ctx;
     g_fnnw = nw;
     atomic_store(&g_done, 0);
-    for (int i = 1; i < nw; i++) qurt_sem_up(&g_wk[i].go);
+    wake_all();
 }
 void mbh_join(mbh_task_fn fn, void *ctx)
 {
     const int nw = g_lnw > 1 ? g_lnw : 1;
     fn(ctx, 0, nw);
-    if (nw > 1) while (atomic_load(&g_done) < nw - 1) { }
+    if (nw > 1) while (atomic_load(&g_done) < g_nw - 1) { }
     g_lnw = 0;
 }
 static void pool_start(int n)
@@ -267,7 +289,9 @@ static void pool_start(int n)
 static void pool_stop(void)
 {
     g_quit = 1;
+    atomic_store(&g_spin, 0);
     atomic_store(&g_done, 0);
+    atomic_fetch_add(&g_gen, 1);
     for (int i = 1; i < g_nw; i++) qurt_sem_up(&g_wk[i].go);
     for (int i = 1; i < g_nw; i++) {
         int st;
@@ -304,6 +328,7 @@ static void *g_exec_stack;
 static int g_exec_up;
 uint64_t g_acq_ticks;
 
+int g_nospin;                                /* init mode bit 9: workers sleep between tasks (no spinning) */
 static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1)
 {
     if (m->slot >= MBH_NSLOT || !g_slot_va[m->slot]) return AEE_EBADPARM;
@@ -313,6 +338,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     int rc = 0;
     *hard = 0;
     *t0 = mbh_qt();
+    if (!g_nospin) mbh_spin(1);
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
         uint64_t a = mbh_qt();
@@ -330,6 +356,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
         if (ts) { ts[2 * i] = a; ts[2 * i + 1] = mbh_qt(); }
         if (rc) FARF(ERROR, "mbhtp: op %u kind %u failed %d", i, op->kind, rc);
     }
+    mbh_spin(0);
     if (ts) mbh_clean(ts + 2 * m->i0, 16 * (m->i1 - m->i0));
     *t1 = mbh_qt();
     return rc;
@@ -463,6 +490,7 @@ int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoL
     (void)h;
     mbh_ctx *c = g_mbh;
     g_share = (mode >> 8) & 1;
+    g_nospin = (mode >> 9) & 1;
     int bad = power_set(c, mode & 0xff);
     int e = vtcm_acquire();
     if (e) return e;

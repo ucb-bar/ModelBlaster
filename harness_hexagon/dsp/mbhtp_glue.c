@@ -601,8 +601,13 @@ static void sdpa_task(void *vc, int w, int nw)
 }
 
 int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base);
+int mbh_attn16(const mbh_op *op, uint8_t *base);
 static int sdpa_op(const mbh_op *op, uint8_t *base)
 {
+    if (op->ip[12]) {                        /* opt-in fp16 HMX variant: pipelined general attention */
+        const int e = mbh_attn16(op, base);
+        if (e != AEE_EUNSUPPORTED) return e;
+    }
     if (!op->ip[23]) {                       /* HMX fp16 path (dsp/mbhtp_attn.c) unless the host asked for the HVX one */
         const int e = mbh_sdpa_hmx(op, base);
         if (e != AEE_EUNSUPPORTED) return e;

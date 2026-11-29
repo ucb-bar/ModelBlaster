@@ -290,45 +290,62 @@ void htp_prepare(htp_graph *G)
             G->oi[i].impl = "fused";
             ni2c++;
         }
-    /* opt-in attention fusion (HTP_F16HMX=1): bmm_strided (q k^T, scale folded into q) -> softmax -> bmm_strided (P v)
-     * with private scores / probabilities runs as one HMX fp16 sdpa (dsp/mbhtp_attn.c, strided q / k / v / y) */
+    /* opt-in attention fusion (HTP_F16HMX=1): bmm_strided (q k^T) [-> mul_scalar] [-> ewise2 add of a constant mask
+     * broadcast over heads] -> softmax -> bmm_strided (P v), every intermediate private, runs as one pipelined HMX fp16
+     * attention (dsp/mbhtp_attn.c mbh_attn16; GQA groups as Sq = group x queries) */
     int natt = 0;
     if (!getenv("HTP_NOFUSE") && getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")) && !getenv("HTP_NOATT"))
         for (int a = 0; a < g->n_ops; a++) {
             k3_op *A = &g->ops[a];
             if (A->kind != K_BMM_STRIDED || G->oi[a].npu != 1) continue;
             const int64_t *pa = A->ip;
-            const int64_t H = pa[1], S = pa[2], D = pa[3];
-            if (pa[0] != 1 || pa[4] != S || pa[9] != 1 || pa[13] != 1 || pa[15] != 0 || pa[17] != S * S || pa[18] != S || pa[19] != 1) continue;
-            if (!(D == 16 || D == 64) || S > 1024) continue;
-            int rd[2] = {-1, -1}, nrd = 0;
-            int T1 = A->out[0], b = -1, c = -1;
-            for (int q = 0; q < g->n_ops; q++) for (int x = 0; x < g->ops[q].nin; x++) if (g->ops[q].in[x] == T1) { nrd++; b = q; }
-            if (nrd != 1 || g->ops[b].kind != K_SOFTMAX || G->oi[b].npu != 1 || g->ops[b].ip[0] != H * S || g->ops[b].ip[1] != S) continue;
-            const int T2 = g->ops[b].out[0];
-            int ok = 1;
-            for (int o = 0; o < g->n_out; o++) ok &= g->outputs[o] != T1 && g->outputs[o] != T2;
-            /* readers of T2 or of a zero-offset alias of it */
-            nrd = 0;
-            for (int q = 0; q < g->n_ops && ok; q++)
-                for (int x = 0; x < g->ops[q].nin; x++) {
-                    int t = g->ops[q].in[x];
-                    if (t != T2 && !(g->t[t].kind == TK_ALIAS && g->t[t].a == T2)) continue;
-                    if (t != T2 && g->t[t].b != 0) ok = 0;
-                    nrd++; c = q; rd[0] = x;
+            const int64_t H = pa[1], Sq = pa[2], D = pa[3], Sk = pa[4];
+            if (pa[0] != 1 || pa[9] != 1 || pa[13] != 1 || pa[15] != 0 || pa[17] != Sq * Sk || pa[18] != Sk || pa[19] != 1) continue;
+            if (D > 128 || Sq > 1024 || Sk > 1024) continue;
+            int chain[4], nch = 0, ok = 1, T = A->out[0], mask = -1, sop = -1;
+            float scale = 1.0f;
+            int64_t mrows = 0;
+            for (;;) {                                         /* follow the single private reader */
+                int rdr = -1, nr = 0;
+                for (int o = 0; o < g->n_out; o++) if (g->outputs[o] == T) ok = 0;
+                for (int q = 0; q < g->n_ops; q++)
+                    for (int x = 0; x < g->ops[q].nin; x++) {
+                        const int t = g->ops[q].in[x];
+                        if (t == T || (g->t[t].kind == TK_ALIAS && g->t[t].a == T && g->t[t].b == 0)) { nr++; rdr = q; }
+                        else if (g->t[t].kind == TK_ALIAS && g->t[t].a == T) ok = 0;
+                    }
+                if (!ok || nr != 1 || rdr <= a || G->oi[rdr].npu != 1) { ok = 0; break; }
+                k3_op *R = &g->ops[rdr];
+                if (R->kind == K_MUL_SCALAR && nch == 0 && R->ip[0] == H * Sq * Sk) { scale = (float)R->fp[0]; chain[nch++] = rdr; T = R->out[0]; continue; }
+                if (R->kind == K_EWISE2 && mask < 0 && sop < 0) {
+                    const int64_t *e2 = R->ip, *d = e2 + 1, *sa = e2 + 7, *sb = e2 + 13;
+                    const int m = R->in[1];
+                    if (e2[0] != 0 || R->fp[0] != 1.0 || d[0] * d[1] * d[2] * d[3] != 1 || d[4] * d[5] != H * Sq * Sk || d[5] % Sk ||
+                        sa[5] != 1 || (d[4] > 1 && sa[4] != d[5]) || sb[5] != 1 || (d[4] > 1 && sb[4] != 0) || g->t[m].kind != TK_CONST ||
+                        g->t[m].dtype != DT_F16 || g->t[m].nelem != d[5] || (Sq * Sk) % d[5]) { ok = 0; break; }
+                    mask = m; mrows = d[5] / Sk; chain[nch++] = rdr; T = R->out[0];
+                    continue;
                 }
-            for (int t = 0; t < g->n_tensors && ok; t++)
-                if (g->t[t].kind == TK_ALIAS && g->t[t].a == T2)
-                    for (int o = 0; o < g->n_out; o++) ok &= g->outputs[o] != t;
-            if (!ok || nrd != 1 || rd[0] != 0 || g->ops[c].kind != K_BMM_STRIDED || G->oi[c].npu != 1 || c < b || b < a) continue;
+                if (R->kind == K_SOFTMAX && R->ip[0] == H * Sq && R->ip[1] == Sk) { sop = rdr; chain[nch++] = rdr; T = R->out[0]; continue; }
+                if (R->kind == K_BMM_STRIDED && sop >= 0 && (R->in[0] == T || (g->t[R->in[0]].kind == TK_ALIAS && g->t[R->in[0]].a == T))) {
+                    const int64_t *pc = R->ip;
+                    if (pc[0] != 1 || pc[1] != H || pc[2] != Sq || pc[3] != Sk || pc[4] != D || pc[5] != 0 || pc[7] != Sq * Sk || pc[8] != Sk ||
+                        pc[9] != 1 || pc[14] != 1 || pc[19] != 1) { ok = 0; break; }
+                    chain[nch++] = rdr;
+                    break;
+                }
+                ok = 0;
+                break;
+            }
+            if (!ok || sop < 0 || nch < 2 || g->ops[chain[nch - 1]].kind != K_BMM_STRIDED) continue;
+            const int c = chain[nch - 1];
             const int64_t *pc = g->ops[c].ip;
-            if (pc[0] != 1 || pc[1] != H || pc[2] != S || pc[3] != S || pc[4] != D || pc[5] != 0 || pc[7] != S * S || pc[8] != S ||
-                pc[9] != 1 || pc[14] != 1 || pc[19] != 1)
-                continue;
             mbh_op *t = &G->tab[c];
+            const uint32_t moff = t->cs;                         /* bmm's reserved packed region (mask tiles) */
+            if (mask >= 0 && !moff) continue;
             memset(t, 0, sizeof *t);
             t->kind = MBH_SDPA;
-            t->ip[0] = (int)H; t->ip[1] = (int)S; t->ip[2] = (int)D;
+            t->ip[0] = (int)H; t->ip[1] = (int)Sq; t->ip[2] = (int)D; t->ip[14] = (int)Sk;
             t->in0 = htp_off(G, A->in[0]) + (uint32_t)pa[5] * 2;
             t->in1 = htp_off(G, A->in[1]) + (uint32_t)pa[10] * 2;
             t->in2 = htp_off(G, g->ops[c].in[1]) + (uint32_t)pc[10] * 2;
@@ -337,15 +354,28 @@ void htp_prepare(htp_graph *G)
             t->ip[5] = (int)pa[14]; t->ip[6] = (int)pa[12];      /* k: row b_sn, head b_s1 */
             t->ip[7] = (int)pc[13]; t->ip[8] = (int)pc[12];      /* v: row b_sk, head b_s1 */
             t->ip[9] = (int)pc[18]; t->ip[10] = (int)pc[17];     /* y: row c_sm, head c_s1 */
-            t->ip[11] = 0x3c00;                                  /* scale 1 (folded into q) */
-            t->ip[23] = 0;                                       /* HMX path */
-            t->ip[12] = getenv("HTP_SDPA_NOPIPE") ? 0 : 1;      /* pipelined softmax, normalisation in the pass-3 convert */
-            t->ip[13] = getenv("HTP_SDPA_SFEXP") ? 1 : 0;       /* binary16 exp unless asked for fp32 */
+            { _Float16 hs = (_Float16)scale; uint16_t hb; memcpy(&hb, &hs, 2); t->ip[11] = hb; }
+            t->ip[12] = 1;                                       /* pipelined general kernel (mbh_attn16) */
+            t->ip[13] = getenv("HTP_SDPA_SFEXP") ? 1 : 0;
+            t->ip[23] = 0;
+            if (mask >= 0) {                                     /* mask -> P tile layout [nqt][nkt][16][64 halves] */
+                const int Sqp = (int)((Sq + 63) & ~63), Skp = (int)((Sk + 63) & ~63), nkt = Skp / 32;
+                uint16_t *Mt = (uint16_t *)(G->arena + moff);
+                const uint16_t *Ms = (const uint16_t *)g->t[mask].data;
+                memset(Mt, 0, (size_t)Sqp * Skp * 2);
+                for (int qq = 0; qq < Sq; qq++)
+                    for (int kk = 0; kk < Sk; kk++) {
+                        const int cq = qq / 32, ql = qq % 32, pp = kk / 2;
+                        Mt[((size_t)cq * nkt * 16 + pp) * 64 + ql * 2 + (kk & 1)] = Ms[(qq % mrows) * Sk + kk];
+                    }
+                t->ip[15] = 1;
+                t->cs = moff;
+            }
             t->flags = MBH_F_IN16 | MBH_F_OUT16;
-            G->oi[c].impl = "hmx16_attn";
-            G->oi[c].macs = 2.0 * H * S * S * D;
+            G->oi[c].impl = mask >= 0 ? "hmx16_attn+mask" : "hmx16_attn";
+            G->oi[c].macs = 2.0 * H * Sq * Sk * D;
             G->tab[a].kind = MBH_NONE; G->oi[a].npu = 2; G->oi[a].impl = "fused";
-            G->tab[b].kind = MBH_NONE; G->oi[b].npu = 2; G->oi[b].impl = "fused";
+            for (int x = 0; x < nch - 1; x++) { G->tab[chain[x]].kind = MBH_NONE; G->oi[chain[x]].npu = 2; G->oi[chain[x]].impl = "fused"; }
             natt++;
         }
     if (natt && getenv("HTP_VERBOSE")) printf("HTP_ATTN %s fused=%d\n", G->tag, natt);
@@ -422,6 +452,39 @@ void htp_prepare(htp_graph *G)
             const int js[3] = {j1, j2, j3};
             for (int q = 0; q < 3; q++) { G->tab[js[q]].kind = MBH_NONE; G->oi[js[q]].npu = 2; G->oi[js[q]].impl = "fused"; }
             G->oi[i].impl = "hmx16_lin+qgelu";
+            nep++;
+        }
+    /* swiglu epilogue (opt-in fp16 HMX linear): silu_mul(gate, up) of two linears is fused into the later one, the
+     * earlier one's output read as the addend operand */
+    if (!getenv("HTP_NOFUSE") && !getenv("HTP_NOEPI"))
+        for (int j = 0; j < g->n_ops; j++) {
+            mbh_op *e = &G->tab[j];
+            if (G->oi[j].npu != 1 || g->ops[j].kind != K_SILU_MUL || e->kind != MBH_EW || e->ip[0] != 11 || e->ip[7] != 2) continue;
+            if (e->ip[3] != e->ip[2] || e->ip[4] != e->ip[2] || (e->flags & (MBH_F_IN16 | MBH_F_OUT16 | (1u << 11))) != (MBH_F_IN16 | MBH_F_OUT16 | (1u << 11))) continue;
+            const int T0 = g->ops[j].in[0], T1 = g->ops[j].in[1];
+            int p0 = -1, p1 = -1, ok = T0 != T1;
+            for (int q = 0; q < g->n_ops; q++)
+                for (int y = 0; y < g->ops[q].nout; y++) { if (g->ops[q].out[y] == T0) p0 = q; if (g->ops[q].out[y] == T1) p1 = q; }
+            if (!ok || p0 < 0 || p1 < 0) continue;
+            for (int c = 0; c < 2 && ok; c++) {
+                const int pq = c ? p1 : p0, T = c ? T1 : T0;
+                if (G->oi[pq].npu != 1 || G->tab[pq].kind != MBH_LIN16 || G->tab[pq].ip[16] || (G->tab[pq].flags & MBH_F_ADD)) ok = 0;
+                for (int o = 0; o < g->n_out; o++) ok &= g->outputs[o] != T;
+                for (int a = 0; a < g->n_tensors && ok; a++) if (g->t[a].kind == TK_ALIAS && g->t[a].a == T) ok = 0;
+                int nr = 0;
+                for (int q = 0; q < g->n_ops; q++) for (int x = 0; x < g->ops[q].nin; x++) nr += g->ops[q].in[x] == T;
+                if (nr != 1) ok = 0;
+            }
+            if (!ok) continue;
+            const int f = p0 > p1 ? p0 : p1, other = f == p0 ? T1 : T0;
+            mbh_op *t = &G->tab[f];
+            if ((int64_t)t->M * t->N != (int64_t)e->ip[1] * e->ip[2]) continue;
+            t->ip[16] = f == p0 ? 21 : 22;                      /* EPI_SWA (gate fused) / EPI_SWB (up fused) */
+            t->flags |= MBH_F_ADD | MBH_F_ADD16;
+            t->in2 = htp_off(G, other);
+            t->out0 = e->out0;
+            e->kind = MBH_NONE; G->oi[j].npu = 2; G->oi[j].impl = "fused";
+            G->oi[f].impl = "hmx16_lin+swiglu";
             nep++;
         }
     int nci1 = 0, nqf = 0;

@@ -100,6 +100,22 @@ static void run_graph(htp_graph *G)
     htp_enqueue_ops(G, 0, G->g.n_ops);
     htp_finish();
 }
+/* HTP_LSTAT=1 in ddpm / chunk: kernel counters of one more run of G (inputs as left by the timed loop) */
+static void lstat_one(htp_graph *G)
+{
+    if (!getenv("HTP_LSTAT")) return;
+    uint64_t ls[24], fs[8];
+    int64_t st1[1];
+    htp_probe(9, ls, 0, ls, 192, st1, 1);
+    htp_probe(17, fs, 0, fs, 64, st1, 1);
+    run_graph(G);
+    htp_probe(9, ls, 0, ls, 192, st1, 1);
+    htp_probe(17, fs, 0, fs, 64, st1, 1);
+    printf("LSTAT5 %s f16 us: stage+pack %.1f hmx %.1f epi_join %.1f wwait %.1f calls %llu phase %.1f x5 %.1f x6 %.1f\n", G->tag,
+           fs[0] / 19.2, fs[1] / 19.2, fs[2] / 19.2, fs[3] / 19.2, (unsigned long long)fs[4], fs[5] / 19.2, fs[6] / 19.2, fs[7] / 19.2);
+    printf("LSTAT4 %s sdpa stage+pack %.1f hmx12+max %.1f softmax %.1f pass3+out %.1f\n", G->tag, ls[16] / 19.2, ls[17] / 19.2,
+           ls[18] / 19.2, ls[19] / 19.2);
+}
 
 /* per-op profile: op, kind, impl, GPU ms per run, GFLOP/s, GB/s (from the op's roofline numbers) */
 static void print_prof(htp_graph *G, int iters)
@@ -444,6 +460,7 @@ static int cmd_ddpm(int argc, char **argv)
     if (pon) print_prof(G, steps);
     htp_prof = 0;
     if (pw) { double wv = pwr_stop(); printf("RESULT_POWER idle_W=%.2f run_W=%.2f above_idle_W=%.2f energy_mJ_above_idle_per_action=%.2f\n", g_idle_w, wv, wv - g_idle_w, (wv - g_idle_w) * median(ta, nta)); }
+    lstat_one(G);
     printf("RESULT ddpm windows=%d steps=%d iters=%d step_ms=%.3f step_p99=%.3f action_ms=%.3f action_p99=%.3f cpu_ops=%d\n", nw,
            steps, iters, median(ts, nts), pct(ts, nts, 0.99), median(ta, nta), pct(ta, nta, 0.99), G->nfallback);
     const char *outp = argval(argc, argv, "--out", NULL);
@@ -518,6 +535,7 @@ static int cmd_chunk(int argc, char **argv)
         memcpy(acts + (size_t)o * nx, x, noise);
     }
     if (pw) { double wv = pwr_stop(); printf("RESULT_POWER idle_W=%.2f run_W=%.2f above_idle_W=%.2f energy_mJ_above_idle_per_chunk=%.2f\n", g_idle_w, wv, wv - g_idle_w, (wv - g_idle_w) * median(tc, nt)); }
+    lstat_one(V); lstat_one(Pg); lstat_one(S);
     printf("RESULT chunk nobs=%d iters=%d vision_ms=%.3f prefix_ms=%.3f step_ms=%.3f chunk_ms=%.3f chunk_p99=%.3f cpu_ops=%d\n",
            nobs, iters, median(tv, nt), median(tp, nt), median(ts, nts), median(tc, nt), pct(tc, nt, 0.99),
            V->nfallback + Pg->nfallback + S->nfallback);
@@ -944,7 +962,8 @@ int main(int argc, char **argv)
     }
     htp_prof = argflag(argc, argv, "--prof") || (getenv("HTP_PROF") && atoi(getenv("HTP_PROF")));
     htp_verbose = getenv("HTP_VERBOSE") && atoi(getenv("HTP_VERBOSE"));
-    htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0));
+    htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0) |
+             (getenv("HTP_NOSPIN") ? 0x200 : 0));
     if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);
     if (!strcmp(argv[1], "vprobe")) return cmd_vprobe();
     if (!strcmp(argv[1], "hprobe")) return cmd_hprobe();
