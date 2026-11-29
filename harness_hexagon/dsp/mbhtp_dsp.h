@@ -77,6 +77,23 @@ void mbh_ci_order(const float *ci, float *ce, int Kv, int in16);
 #define MBH_QV_BYTES 131072u
 int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *st, int ns);
 
+/* debug trace (probe 23): per op qtimer stamps, slot 0 = op start, 7 = op end, 1..6 kernel phases */
+#define MBH_TRN 512
+extern int g_tron;
+extern uint32_t g_tr_n, g_tr_op[MBH_TRN];
+extern uint64_t g_tr[MBH_TRN][8];
+static inline void mbh_tr(int k) { if (g_tron && g_tr_n < MBH_TRN) g_tr[g_tr_n][k] = mbh_qt(); }
+
+/* cross-op weight prefetch (mbhtp_pf.c, opt-in fp16 HMX variant) */
+void mbh_pf_start(void);
+void mbh_pf_stop(void);
+int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uint32_t ring_kb);
+void mbh_pf_pump(uint32_t i);
+const uint8_t *mbh_pf_cur(const uint8_t **banks);
+void mbh_pf_wait_cur(void);
+void mbh_pf_end_op(uint32_t i);
+void mbh_pf_end(void);
+
 /* exact scalar arithmetic without double / _Float16 (mbhtp_exact.c): dq = (float)((double)acc * ((double)rs * ws)),
  * f16 conversions with round-to-nearest-even */
 float mbh_dq_exact(int32_t acc, float rs, float ws);
