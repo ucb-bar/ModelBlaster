@@ -332,7 +332,7 @@ static int pass_patch(htp_graph *G)
         t->out0 = out0;
         t->w = woff;
         t->bank = woff + (uint32_t)nt * kt * 2048;
-        t->ip[20] = (int32_t)l_off;
+        t->ip[23] = (int32_t)l_off;
         G->oi[i].impl = "udma_im2col+hmx16_lin";
         G->oi[i].macs = (double)M * K * OC;
         fuse_away(G, c);
@@ -467,7 +467,7 @@ static int pass_linp(htp_graph *G)
         mbh_op *t = &G->tab[i];
         if (G->oi[i].npu != 1 || t->kind != MBH_LIN16) continue;
         if ((size_t)t->nt * t->kt * 2048 > (4u << 20)) continue;
-        t->ip[21] |= 1;
+        t->ip[22] |= 1;
         n++;
     }
     return n;
@@ -481,7 +481,7 @@ static int pass_lnf(htp_graph *G)
     int n = 0;
     for (int i = 0; i < g->n_ops; i++) {
         mbh_op *t = &G->tab[i];
-        if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || t->ip[16] != EPI_LSADD || !(t->ip[21] & 1) || t->N != t->nt * 32 ||
+        if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || t->ip[16] != EPI_LSADD || !(t->ip[22] & 1) || t->N != t->nt * 32 ||
             (t->ip[22] & 0x100))
             continue;
         for (int j = i + 1; j < g->n_ops; j++) {
@@ -489,10 +489,10 @@ static int pass_lnf(htp_graph *G)
             mbh_op *u = &G->tab[j];
             if (L->kind != K_LAYER_NORM || G->oi[j].npu != 1 || u->kind != MBH_LNORM || u->ip[9] || htp_off(G, L->in[0]) != t->out0) continue;
             if (u->ip[1] != t->M || u->ip[2] != t->N || !(u->flags & MBH_F_OUT16) || !(u->flags & MBH_F_IN16) || !(u->flags & MBH_F_BIAS)) continue;
-            t->ip[22] = 0x100 | (u->ip[8] & 3);
-            t->out1 = u->out0;
+            t->ip[22] |= 0x100 | ((u->ip[8] & 3) << 9);
+            t->out2 = u->out0;
             t->in1 = u->cs;
-            t->fp[3] = u->fp[1];
+            t->fp[5] = u->fp[1];
             fuse_away(G, j);
             n++;
             break;

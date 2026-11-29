@@ -36,7 +36,7 @@ enum {
 #define MBH_F_ADD     (1u << 3)   /* linear_dq_add: addend in add */
 #define MBH_F_ADD16   (1u << 4)
 #define MBH_F_QFUSE   (1u << 12)  /* linear: in0 = the quantize op's float input, in1 = its col_inv; rows quantized in VTCM */
-#define MBH_F_PRE     (1u << 14)  /* lin16: run the UDMA list at ip[20] (arena offset) first (patch-embedding im2col) */
+#define MBH_F_PRE     (1u << 5)   /* lin16 (htp-dav2): run the UDMA list at ip[23] (arena offset) first (patch-embedding im2col) */
 #define MBH_F_I2C     (1u << 13)  /* linear (with QFUSE): in0 = the im2col's input (fp16), ip[0..13] = im2col params; rows built in VTCM */
 #define MBH_F_CHECK   (1u << 8)   /* debug: count hard lanes */
 #define MBH_F_V16     (1u << 9)   /* opt-in variant: 16-bit shifted HMX output (not exact; Q222) */
