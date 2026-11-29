@@ -161,7 +161,17 @@ static inline __attribute__((always_inline)) void ew_rows(row_ctx *x, const int 
             const uint8_t *pa = x->xa + (size_t)r * x->Cp * ea;
             const uint8_t *pb = two ? x->xb + (size_t)(x->bbc ? 0 : r) * x->Cp * eb : NULL;
             uint8_t *po = x->xo + (size_t)r * x->Cp * eo;
-            for (int k = 0; k < x->C; k += 64) {
+            int k = 0;
+            for (; k + 128 <= x->C + 64 && k + 64 < x->C; k += 128) {    /* four independent chains per iteration */
+                HVX_Vector a0, a1, a2, a3, b0 = Q6_V_vzero(), b1 = b0, b2 = b0, b3 = b0;
+                ld64(pa + (size_t)k * ea, a16, &a0, &a1);
+                ld64(pa + (size_t)(k + 64) * ea, a16, &a2, &a3);
+                if (two) { ld64(pb + (size_t)k * eb, b16, &b0, &b1); ld64(pb + (size_t)(k + 64) * eb, b16, &b2, &b3); }
+                const HVX_Vector y0 = ew(OPC, a0, b0, cv), y1 = ew(OPC, a1, b1, cv), y2 = ew(OPC, a2, b2, cv), y3 = ew(OPC, a3, b3, cv);
+                st64(po + (size_t)k * eo, o16, y0, y1);
+                st64(po + (size_t)(k + 64) * eo, o16, y2, y3);
+            }
+            for (; k < x->C; k += 64) {
                 HVX_Vector a0, a1, b0 = Q6_V_vzero(), b1 = b0;
                 ld64(pa + (size_t)k * ea, a16, &a0, &a1);
                 if (two) ld64(pb + (size_t)k * eb, b16, &b0, &b1);
@@ -304,8 +314,26 @@ static void softmax_task(void *vc, int w, int nw)
             m = Q6_Vsf_vmax_VsfVsf(m, vtail(a1, C - k - 32, ninf));
         }
         const HVX_Vector mv = fsplat(hmax(m));
-        HVX_Vector s = zero, s2 = zero;
-        for (int k = 0; k < C; k += 64) {
+        HVX_Vector s = zero, s2 = zero, s3 = zero, s4 = zero;
+        int k = 0;
+        for (; k + 64 < C; k += 128) {         /* four independent exp chains per iteration (sum order: see note) */
+            HVX_Vector a0, a1, a2, a3;
+            ld64(pa + (size_t)k * ea, x->a16, &a0, &a1);
+            ld64(pa + (size_t)(k + 64) * ea, x->a16, &a2, &a3);
+            a0 = vexp(Q6_Vsf_vsub_VsfVsf(a0, mv));
+            a1 = vexp(Q6_Vsf_vsub_VsfVsf(a1, mv));
+            a2 = vexp(Q6_Vsf_vsub_VsfVsf(a2, mv));
+            a3 = vexp(Q6_Vsf_vsub_VsfVsf(a3, mv));
+            vst(tmp + k, a0);
+            vst(tmp + k + 32, a1);
+            vst(tmp + k + 64, a2);
+            vst(tmp + k + 96, a3);
+            s = Q6_Vsf_vadd_VsfVsf(s, vtail(a0, C - k, zero));
+            s2 = Q6_Vsf_vadd_VsfVsf(s2, vtail(a1, C - k - 32, zero));
+            s3 = Q6_Vsf_vadd_VsfVsf(s3, vtail(a2, C - k - 64, zero));
+            s4 = Q6_Vsf_vadd_VsfVsf(s4, vtail(a3, C - k - 96, zero));
+        }
+        for (; k < C; k += 64) {
             HVX_Vector a0, a1;
             ld64(pa + (size_t)k * ea, x->a16, &a0, &a1);
             a0 = vexp(Q6_Vsf_vsub_VsfVsf(a0, mv));
@@ -315,7 +343,7 @@ static void softmax_task(void *vc, int w, int nw)
             s = Q6_Vsf_vadd_VsfVsf(s, vtail(a0, C - k, zero));
             s2 = Q6_Vsf_vadd_VsfVsf(s2, vtail(a1, C - k - 32, zero));
         }
-        const float inv = 1.0f / hsum(Q6_Vsf_vadd_VsfVsf(s, s2));
+        const float inv = 1.0f / hsum(Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vadd_VsfVsf(s, s3), Q6_Vsf_vadd_VsfVsf(s2, s4)));
         const HVX_Vector iv = fsplat(inv);
         for (int k = 0; k < C; k += 64)
             st64(po + (size_t)k * eo, x->o16, Q6_Vsf_vmpy_VsfVsf(vld(tmp + k), iv), Q6_Vsf_vmpy_VsfVsf(vld(tmp + k + 32), iv));
@@ -346,29 +374,42 @@ static int row_op(const mbh_op *op, uint8_t *base, mbh_task_fn fn)
     const int bbc = two && sb == 0;
     if (bbc) { xbb = V + off; off = al(off + (uint32_t)Cp * eb, 128); mbh_dma_wait(mbh_dma_1d(xbb, base + op->in1, (uint32_t)C * eb)); }
     if (issm) { xbb = V + off; off = al(off + (uint32_t)Cp * 4 * MBH_MAXW, 128); }
+    /* two buffer sets: the input UDMA of block i + 1 and the output UDMA of block i overlap the HVX work of block i
+     * (descriptors complete in chain order: waiting for in(i + 1) also covers out(i - 1), whose set it reuses) */
     const uint32_t rowb = (uint32_t)Cp * (ea + eo + (two && !bbc ? eb : 0));
-    int RB = (int)((g_vtcm_size - off - 4096) / rowb);
+    int RB = (int)((g_vtcm_size - off - 8192) / (2 * rowb));
     if (RB > R) RB = R;
+    if (RB > 64 && R > RB / 2 && RB > (R + 3) / 4) RB = (R + 3) / 4 > 64 ? (R + 3) / 4 : 64;   /* >= 4 blocks to pipeline */
     if (RB < 1) return AEE_ENOMEMORY;
-    uint8_t *xa = V + off; off = al(off + (uint32_t)RB * Cp * ea, 128);
-    uint8_t *xb = xbb;
-    if (two && !bbc) { xb = V + off; off = al(off + (uint32_t)RB * Cp * eb, 128); }
-    uint8_t *xo = V + off; off = al(off + (uint32_t)RB * Cp * eo, 128);
+    uint8_t *xa2[2], *xb2[2], *xo2[2];
+    for (int j = 0; j < 2; j++) {
+        xa2[j] = V + off; off = al(off + (uint32_t)RB * Cp * ea, 128);
+        xb2[j] = xbb;
+        if (two && !bbc) { xb2[j] = V + off; off = al(off + (uint32_t)RB * Cp * eb, 128); }
+        xo2[j] = V + off; off = al(off + (uint32_t)RB * Cp * eo, 128);
+    }
     const uint8_t *A = base + op->in0, *B = two ? base + op->in1 : NULL;
     uint8_t *O = base + op->out0;
     float cpar = op->fp[0];
-    for (int r0 = 0; r0 < R; r0 += RB) {
-        const int rows = R - r0 < RB ? R - r0 : RB;
-        mbh_dma_2d(xa, A + (size_t)r0 * sa * ea, (uint32_t)C * ea, (uint32_t)rows, (uint32_t)Cp * ea, (uint32_t)sa * ea);
-        int l = -1;
-        if (two && !bbc) l = mbh_dma_2d(xb, B + (size_t)r0 * sb * eb, (uint32_t)C * eb, (uint32_t)rows, (uint32_t)Cp * eb, (uint32_t)sb * eb);
-        mbh_dma_drain();
-        (void)l;
-        row_ctx x = {op, xa, xb, xo, rows, C, Cp, a16, b16, o16, bbc, cpar, op->fp[1], gam, bet};
+    const int nb = (R + RB - 1) / RB;
+    int slot_in[2] = {-1, -1};
+    for (int i = 0; i <= nb; i++) {
+        if (i < nb) {                              /* issue the input of block i */
+            const int r0 = i * RB, rows = R - r0 < RB ? R - r0 : RB, j = i & 1;
+            slot_in[j] = mbh_dma_2d(xa2[j], A + (size_t)r0 * sa * ea, (uint32_t)C * ea, (uint32_t)rows, (uint32_t)Cp * ea, (uint32_t)sa * ea);
+            if (two && !bbc)
+                slot_in[j] = mbh_dma_2d(xb2[j], B + (size_t)r0 * sb * eb, (uint32_t)C * eb, (uint32_t)rows, (uint32_t)Cp * eb, (uint32_t)sb * eb);
+        }
+        if (i == 0) continue;
+        const int bi = i - 1, r0 = bi * RB, rows = R - r0 < RB ? R - r0 : RB, j = bi & 1;
+        mbh_dma_wait(slot_in[j]);
+        row_ctx x = {op, xa2[j], xb2[j], xo2[j], rows, C, Cp, a16, b16, o16, bbc, cpar, op->fp[1], gam, bet};
+        if (issm) x.xb = xbb;
         atomic_store(&x.next, 0);
         mbh_parallel(fn, &x, mbh_nworkers());
-        mbh_dma_wait(mbh_dma_2d(O + (size_t)r0 * so * eo, xo, (uint32_t)C * eo, (uint32_t)rows, (uint32_t)so * eo, (uint32_t)Cp * eo));
+        mbh_dma_2d(O + (size_t)r0 * so * eo, xo2[j], (uint32_t)C * eo, (uint32_t)rows, (uint32_t)so * eo, (uint32_t)Cp * eo);
     }
+    mbh_dma_drain();
     return 0;
 }
 
@@ -396,6 +437,7 @@ static int dma_list(const mbh_op *op, uint8_t *base)
 }
 
 static int bmm_op(const mbh_op *op, uint8_t *base);
+int mbh_gemm_hmx(const uint16_t *A, int lda, const uint16_t *B, int bsk, int bsn, uint16_t *C, int csm, int M, int K, int N, float scale);
 static int sdpa_op(const mbh_op *op, uint8_t *base);
 static int im2col_nchw(const mbh_op *op, uint8_t *base);
 static int maxpool_nhwc(const mbh_op *op, uint8_t *base);
@@ -430,13 +472,13 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
  * DSP cache. */
 static inline void vtrans64(HVX_Vector *v, HVX_Vector *tmp)      /* 64 x 64 binary16 block in v[0..63], in place */
 {
-    for (int round = 0; round < 6; round++) {
+    for (int round = 0; round < 6; round++) {      /* ping-pong (six rounds end in v): no copy-back pass */
+        HVX_Vector *s = (round & 1) ? tmp : v, *d = (round & 1) ? v : tmp;
         for (int i = 0; i < 32; i++) {
-            HVX_VectorPair p = Q6_W_vshuff_VVR(v[i + 32], v[i], -2);
-            tmp[2 * i] = Q6_V_lo_W(p);
-            tmp[2 * i + 1] = Q6_V_hi_W(p);
+            HVX_VectorPair p = Q6_W_vshuff_VVR(s[i + 32], s[i], -2);
+            d[2 * i] = Q6_V_lo_W(p);
+            d[2 * i + 1] = Q6_V_hi_W(p);
         }
-        for (int i = 0; i < 64; i++) v[i] = tmp[i];
     }
 }
 
@@ -571,6 +613,12 @@ static int bmm_op(const mbh_op *op, uint8_t *base)
     const float sc = p[20] ? op->fp[0] : 1.0f;
     for (int x = 0; x < p[0]; x++)
         for (int y = 0; y < p[1]; y++) {
+            if (p[21]) {                         /* opt-in HMX fp16 (dsp/mbhtp_attn.c) */
+                int e = mbh_gemm_hmx(A + p[5] + x * p[6] + y * p[7], p[8], B + p[10] + x * p[11] + y * p[12], p[13], p[14],
+                                     C + p[15] + x * p[16] + y * p[17], p[18], p[2], p[3], p[4], sc);
+                if (e == 0) continue;
+                if (e != AEE_EUNSUPPORTED) return e;
+            }
             int e = gemm1(A + p[5] + x * p[6] + y * p[7], p[8], B + p[10] + x * p[11] + y * p[12], p[13], p[14],
                           C + p[15] + x * p[16] + y * p[17], p[18], p[2], p[3], p[4], sc);
             if (e) return e;

@@ -387,3 +387,79 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
     }
     return 0;
 }
+
+/* ======================= opt-in HMX fp16 GEMM for bmm_strided / matmul (bounded error) =======================
+ * C = scale * A B, binary16 in and out, on HMX (15-bit round-to-odd accumulator, one binary16 rounding at the convert;
+ * the reference accumulates in fp32 in k order: not byte-identical, so only with HTP_BMM_HMX=1). A rows are staged and
+ * packed as activation tiles, B as weight tiles (transposed first when stored [N][K]), output tiles unpacked by vdeal.
+ * Row blocks of MB rows keep the VTCM plan bounded. Returns AEE_EUNSUPPORTED when scale is not exact in binary16. */
+typedef struct { const uint8_t *Ct; uint16_t *Cs; int nct, Np, nrp; atomic_int next; } cu_ctx;
+static void cu_task(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    cu_ctx *u = vc;
+    const int nu = u->nrp * (u->nct / 2);
+    for (;;) {
+        const int k = atomic_fetch_add(&u->next, 8);
+        if (k >= nu) break;
+        const int ke = k + 8 < nu ? k + 8 : nu;
+        for (int t = k; t < ke; t++) {
+            const int cp = t % (u->nct / 2), rp = t / (u->nct / 2), rt = rp / 16, pr = rp % 16;
+            const uint8_t *a = u->Ct + ((size_t)rt * u->nct + 2 * cp) * T16 + pr * 128;
+            HVX_VectorPair d = Q6_W_vdeal_VVR(vld(a + T16), vld(a), -2);
+            vst(u->Cs + (size_t)(2 * rp) * u->Np + cp * 64, Q6_V_lo_W(d));
+            vst(u->Cs + (size_t)(2 * rp + 1) * u->Np + cp * 64, Q6_V_hi_W(d));
+        }
+    }
+}
+int mbh_gemm_hmx(const uint16_t *A, int lda, const uint16_t *B, int bsk, int bsn, uint16_t *C, int csm, int M, int K, int N, float scale)
+{
+    uint16_t hs;
+    { _Float16 h = (_Float16)scale; if ((float)h != scale) return AEE_EUNSUPPORTED; memcpy(&hs, &h, 2); }
+    const int Kp = (K + 63) & ~63, Np = (N + 63) & ~63, kt = Kp / 32, nct = Np / 32;
+    uint8_t *V = g_vtcm;
+    uint32_t off = 0;
+    uint16_t *Bs = (uint16_t *)(V + off); off += al((uint32_t)Kp * Np * 2, 2048);
+    uint16_t *Bt = (uint16_t *)(V + off); off += al((uint32_t)Np * Kp * 2, 2048);
+    uint8_t *Bw = V + off; off += (uint32_t)kt * nct * T16;
+    uint8_t *Bias = V + off; off += 2048;
+    HVX_Vector *tb = (HVX_Vector *)(V + off); off += 128u * 128 * MBH_MAXW;
+    const uint32_t rowb = (uint32_t)Kp * 2 * 2 + (uint32_t)Np * 2 * 2;
+    if (off + 64 * rowb + 4096 > g_vtcm_size) return AEE_ENOMEMORY;
+    int MB = (int)((g_vtcm_size - off - 4096) / rowb) & ~63;
+    const int Mp = (M + 63) & ~63;
+    if (MB > Mp) MB = Mp;
+    if (MB > 2048) MB = 2048;
+    uint16_t *As = (uint16_t *)(V + off); off += al((uint32_t)MB * Kp * 2, 2048);
+    uint8_t *Aa = V + off; off += (uint32_t)MB * Kp * 2;
+    uint8_t *Ct = V + off; off += (uint32_t)MB * Np * 2;
+    uint16_t *Cs = (uint16_t *)(V + off); off += al((uint32_t)MB * Np * 2, 2048);
+    if (off > g_vtcm_size) return AEE_ENOMEMORY;
+    for (int i = 0; i < 64; i++) ((uint16_t *)Bias)[i] = (i & 1) ? 0 : hs;
+    for (int i = 64; i < 128; i++) ((uint16_t *)Bias)[i] = 0;
+    /* B -> weight tiles (rows k, columns n) */
+    for (uint32_t i = 0; i < (uint32_t)Kp * Np * 2; i += 128) vst((uint8_t *)Bs + i, Q6_V_vzero());
+    if (bsn == 1) {
+        mbh_dma_wait(mbh_dma_2d(Bs, B, (uint32_t)N * 2, (uint32_t)K, (uint32_t)Np * 2, (uint32_t)bsk * 2));
+    } else {
+        for (uint32_t i = 0; i < (uint32_t)Np * Kp * 2; i += 128) vst((uint8_t *)Bt + i, Q6_V_vzero());
+        mbh_dma_wait(mbh_dma_2d(Bt, B, (uint32_t)K * 2, (uint32_t)N, (uint32_t)Kp * 2, (uint32_t)bsn * 2));
+        transpose(Bt, Bs, Np, Kp, tb);
+    }
+    pack(Bs, Bw, Kp, Np, 1, kt);
+    for (uint32_t i = 0; i < (uint32_t)MB * Kp * 2; i += 128) vst((uint8_t *)As + i, Q6_V_vzero());
+    for (int m0 = 0; m0 < M; m0 += MB) {
+        const int rows = M - m0 < MB ? M - m0 : MB, rp = (rows + 63) & ~63, nrt = rp / 32;
+        mbh_dma_wait(mbh_dma_2d(As, A + (size_t)m0 * lda, (uint32_t)K * 2, (uint32_t)rows, (uint32_t)Kp * 2, (uint32_t)lda * 2));
+        pack(As, Aa, rp, Kp, 0, kt);
+        hmx_bias(Bias);
+        for (int rt = 0; rt < nrt; rt++)
+            for (int ct = 0; ct < nct; ct++) hmx_tile(Aa + (size_t)rt * kt * T16, Bw + (size_t)ct * kt * T16, kt, Ct + ((size_t)rt * nct + ct) * T16);
+        __asm__ volatile("syncht\n" ::: "memory");
+        cu_ctx u = {Ct, Cs, nct, Np, rp / 2};
+        atomic_store(&u.next, 0);
+        mbh_parallel(cu_task, &u, mbh_nworkers());
+        mbh_dma_wait(mbh_dma_2d(C + (size_t)m0 * csm, Cs, (uint32_t)N * 2, (uint32_t)rows, (uint32_t)csm * 2, (uint32_t)Np * 2));
+    }
+    return 0;
+}
