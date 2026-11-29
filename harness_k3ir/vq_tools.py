@@ -39,8 +39,15 @@ def hart_kind(h):
     return "G" if h == 18 else "H" if h >= 16 else ("L" if h >= 4 else "B")   # HTP lanes 16, 17, 19-23
 
 
+# A12 (vsros): the solver's CPU cores per kind when proxies take cores away, e.g. VQ_A9_CORES="B=0,1,3;L=4,5,6,7"
+CORES = {k: [int(c) for c in v.split(",") if c] for k, v in (x.split("=") for x in os.environ.get("VQ_A9_CORES", "").split(";") if x)}
+
+
 def machine_hart(m):
     k, i = re.match(r"(CPU_P|CPU_E|HTP|GPU)#(\d+)", m).groups()
+    kk = {"CPU_P": "B", "CPU_E": "L"}.get(k)
+    if kk in CORES:
+        return CORES[kk][int(i)]
     if k == "HTP" and int(i) >= 2:
         return 17 + int(i)          # HTP#2.. -> 19..
     return {"CPU_P": 0, "CPU_E": 4, "HTP": 16, "GPU": 18}[k] + int(i)
@@ -85,7 +92,7 @@ def proftables(groups, nodes, widths, epochs, warm, outdir):
                 continue
             gr = groups[mk]["groups"]
             for w in ws:
-                cpus = list(range(BASE[kind], BASE[kind] + w))
+                cpus = CORES[kind][:w] if kind in CORES else list(range(BASE[kind], BASE[kind] + w))
                 ents = mt.chain_entries(node, gr, cpus, root_gate=False)
                 ents[0].preds = [(len(gr) - 1, 1)]
                 name = f"prof_{node}_{kind}{w}"
