@@ -11,7 +11,8 @@ ARM=$1; C=$2; N=$3; LEAD=${LEAD:-10}
 [ -n "$N" ] || exit 2
 cd /root/dima_k3_vsros_a9 || exit 2
 O=out/$N
-rm -rf "out/$N"
+# never delete on the board: a run directory that exists already is refused (every run gets a new name)
+if [ -e "$O" ]; then echo "$N REFUSED: $O exists (choose a new run name; nothing is deleted)"; exit 3; fi
 mkdir -p $O
 R=/root/dima_k3_ros2/ros/root; H=$R/opt/ros/humble
 export LD_LIBRARY_PATH=$H/lib:$H/lib/riscv64-linux-gnu:$R/usr/lib/riscv64-linux-gnu
