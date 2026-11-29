@@ -25,6 +25,14 @@
  *     e ID NODE INST GROUP JOB U0 U1 START_MS DUR_MS REM_MS REL_MS DL_MS ROOT NCPU CPU... NPRED [PRED EOFF]...
  *   lists L, then L x: l HART N ENTRY_ID ...       (per-hart order; an entry appears in the list of each of its
  *                                                   CPUs: the lowest CPU is the master, the others are helpers)
+ * MMTABLE 2 (vsros_sweep A16a, S8 / S8c priority lanes): node lines carry a fifth field LANE (0 = the hart's shared
+ *   walker; > 0 = the node's entries run on CPU hart h's lane walker, one more SCHED_FIFO level than the shared
+ *   walker under --fifo, --lane-boost B). A lane list is written `l 32+h` (h = 0-15, CPU harts only; accelerator
+ *   proxy harts have no lane walker); the A16a tables as deployed on the K3 wrote `l 16+h`, which is still read as
+ *   a lane list when its entries belong to lane nodes. Lane lists hold only width-1 entries of lane nodes (S8c:
+ *   single hart, no gang); cross-walker edges use the same done stamps and futex wakes (waiter mask bit = walker
+ *   slot). Walker slots: 0-23 the harts (16-23 proxy harts), MM_MAXH + h = CPU hart h's lane walker. A version-1
+ *   table runs exactly as before (no lane walkers).
  * Output: OUTPREFIX.<table index>.csv (one row per entry and epoch), OUTPREFIX.<i>.stat0/.stat1 (/proc/stat at the
  * start and end of the measured window), RESULT / MMSTAT lines on stdout.
  *
@@ -77,6 +85,9 @@
 #endif
 
 #define MM_MAXH 24
+#define MM_LANE0 MM_MAXH            /* walker slot of CPU hart 0's S8 lane walker (A16a): slot MM_LANE0 + h */
+#define MM_MAXW (MM_LANE0 + 16)     /* walker slots: harts 0-23, then the 16 CPU harts' lane walkers */
+#define MM_LANE_FILE0 32            /* table list label of hart h's lane list: 32 + h */
 #define MM_MAXQ 16
 enum { KIND_HTP = 2, KIND_GPU = 3 };
 static int g_vq;                    /* --platform vq */
@@ -895,7 +906,7 @@ static void team_close(mm_team *T, uint32_t tok)
 }
 
 /* ---- tables ------------------------------------------------------------------------------------------ */
-typedef struct { char name[32]; int model; double period_ms, deadline_ms; } mm_node;
+typedef struct { char name[32]; int model, lane; double period_ms, deadline_ms; } mm_node;
 typedef struct {
     int id, node, inst, group, job, u0, u1, root, ncpu, npred, team, kind, model;
     int cpus[MM_MAXH];
@@ -910,12 +921,12 @@ typedef struct {
     int epochs, warm, nnodes, njobs, nent, nteams;
     mm_node *nodes;
     mm_entry *ent;
-    mm_item *list[MM_MAXH];
-    int nlist[MM_MAXH];
+    mm_item *list[MM_MAXW];       /* per walker slot (S8: slot MM_LANE0 + h = CPU hart h's lane walker) */
+    int nlist[MM_MAXW];
     mm_team *teams;
     /* run state */
     _Atomic uint32_t *done;      /* done[e] = epoch + 1 */
-    _Atomic uint32_t *wmask;     /* harts waiting on entry e */
+    _Atomic uint64_t *wmask;     /* walker slots waiting on entry e */
     _Atomic uint32_t *drop;      /* drop[job] = epoch + 1 */
     int64_t t0;
 } mm_table;
@@ -944,7 +955,7 @@ static void load_table(mm_table *T, const char *path)
     FILE *f = fmemopen(txt, len + 1, "r");
     char key[64];
     int ver;
-    if (fscanf(f, "%63s %d", key, &ver) != 2 || strcmp(key, "MMTABLE")) die("not a table", path);
+    if (fscanf(f, "%63s %d", key, &ver) != 2 || strcmp(key, "MMTABLE") || ver < 1 || ver > 2) die("not a table", path);
     if (fscanf(f, " hyper_ms %lf epochs %d warm %d dur_s %lf", &T->hyper_ms, &T->epochs, &T->warm, &T->dur_s) != 4)
         die("bad header", path);
     if (fscanf(f, " nodes %d", &T->nnodes) != 1) die("nodes", path);
@@ -954,6 +965,8 @@ static void load_table(mm_table *T, const char *path)
         if (fscanf(f, " node %31s %31s %lf %lf", T->nodes[i].name, mn, &T->nodes[i].period_ms,
                    &T->nodes[i].deadline_ms) != 4)
             die("node line", path);
+        /* MMTABLE 2 (A16a): a fifth field per node, the S8 lane boost (0 = shared walker) */
+        if (ver >= 2 && (fscanf(f, "%d", &T->nodes[i].lane) != 1 || T->nodes[i].lane < 0)) die("node lane", path);
         T->nodes[i].model = model_index_any(mn);
     }
     if (fscanf(f, " jobs %d entries %d", &T->njobs, &T->nent) != 2) die("jobs/entries", path);
@@ -990,21 +1003,35 @@ static void load_table(mm_table *T, const char *path)
     int nl;
     if (fscanf(f, " lists %d", &nl) != 1) die("lists", path);
     for (int i = 0; i < nl; i++) {
-        int h, n;
-        if (fscanf(f, " l %d %d", &h, &n) != 2 || h < 0 || h >= MM_MAXH) die("list line", path);
-        T->list[h] = calloc((size_t)n + 1, sizeof(mm_item));
-        T->nlist[h] = n;
+        int lab, n;
+        if (fscanf(f, " l %d %d", &lab, &n) != 2 || n < 0) die("list line", path);
+        int *ids = calloc((size_t)n + 1, sizeof(int));
+        for (int k = 0; k < n; k++)
+            if (fscanf(f, "%d", &ids[k]) != 1 || ids[k] < 0 || ids[k] >= T->nent) die("list entry", path);
+        /* S8 lane lists (A16a): label 32 + h; in a version-2 table, label 16 + h holding lane-node entries is the
+         * deployed A16a form (proxy-hart lists hold no lane-node entries) */
+        int h = lab, lane = 0;
+        if (lab >= MM_LANE_FILE0 && lab < MM_LANE_FILE0 + 16) { h = lab - MM_LANE_FILE0; lane = 1; }
+        else if (ver >= 2 && lab >= 16 && lab < 32 && n > 0 && T->nodes[T->ent[ids[0]].node].lane) { h = lab - 16; lane = 1; }
+        else if (lab < 0 || lab >= MM_MAXH) die("list line", path);
+        const int slot = lane ? MM_LANE0 + h : h;
+        if (T->list[slot]) die("two lists for one walker", path);
+        T->list[slot] = calloc((size_t)n + 1, sizeof(mm_item));
+        T->nlist[slot] = n;
         for (int k = 0; k < n; k++) {
-            int e;
-            if (fscanf(f, "%d", &e) != 1 || e < 0 || e >= T->nent) die("list entry", path);
-            T->list[h][k].entry = e;
-            T->list[h][k].role = T->ent[e].cpus[0] != h;
+            const int e = ids[k];
+            /* S8c: a lane walker runs only width-1 entries of lane nodes (no gang slices in a lane) */
+            if (lane && (T->ent[e].ncpu != 1 || !T->nodes[T->ent[e].node].lane)) die("lane list entry", path);
+            if (!lane && T->nodes[T->ent[e].node].lane) die("lane node entry in a shared list", path);
+            T->list[slot][k].entry = e;
+            T->list[slot][k].role = T->ent[e].cpus[0] != h;
             int w = -1;
             for (int c = 0; c < T->ent[e].ncpu; c++)
                 if (T->ent[e].cpus[c] == h) w = c;
             if (w < 0) die("hart not in entry", path);
-            T->list[h][k].wid = w;
+            T->list[slot][k].wid = w;
         }
+        free(ids);
     }
     fclose(f);
     free(txt);
@@ -1024,13 +1051,13 @@ static void load_table(mm_table *T, const char *path)
         }
     }
     T->done = calloc((size_t)T->nent, sizeof(uint32_t));
-    T->wmask = calloc((size_t)T->nent, sizeof(uint32_t));
+    T->wmask = calloc((size_t)T->nent, sizeof(uint64_t));
     T->drop = calloc((size_t)T->njobs + 1, sizeof(uint32_t));
 }
 
 /* ---- walker threads ------------------------------------------------------------------------------- */
 typedef struct {
-    int hart;
+    int hart, slot, lane;                     /* slot = hart (shared / proxy walker) or MM_LANE0 + hart (S8 lane) */
     mm_team solo;                             /* width-1 team: the hart's default k3_cur_team */
     _Alignas(64) _Atomic uint32_t wword;      /* own futex word */
     mm_cnt cnt;
@@ -1038,8 +1065,8 @@ typedef struct {
     int nrec, caprec;
     int ok;
 } mm_hart;
-static mm_hart g_h[MM_MAXH];
-static int g_used[MM_MAXH], g_fifo, g_shed;
+static mm_hart g_h[MM_MAXW];
+static int g_used[MM_MAXW], g_fifo, g_shed, g_lane_boost = 1;
 static pthread_barrier_t g_bar;
 static _Atomic uint32_t g_fin;            /* walkers finished with the current table (futex word of main) */
 static _Atomic uint32_t g_t0_word;
@@ -1048,9 +1075,9 @@ static int64_t g_t0_ns;
 static void publish(mm_table *T, int e, uint32_t v)
 {
     atomic_store_explicit(&T->done[e], v, memory_order_seq_cst);
-    uint32_t m = atomic_load_explicit(&T->wmask[e], memory_order_seq_cst);
+    uint64_t m = atomic_load_explicit(&T->wmask[e], memory_order_seq_cst);
     while (m) {
-        const int h = __builtin_ctz(m);
+        const int h = __builtin_ctzll(m);
         m &= m - 1;
         atomic_fetch_add_explicit(&g_h[h].wword, 1, memory_order_seq_cst);
         fx_wake(&g_h[h].wword);
@@ -1064,7 +1091,7 @@ static void wait_done(mm_table *T, mm_hart *me, int e, uint32_t need)
     const int64_t t0 = mm_now();
     while (mm_now() - t0 < g_spin_ns)
         if (atomic_load_explicit(&T->done[e], memory_order_acquire) >= need) { me->cnt.spins_ok++; return; }
-    atomic_fetch_or_explicit(&T->wmask[e], 1u << me->hart, memory_order_seq_cst);
+    atomic_fetch_or_explicit(&T->wmask[e], 1ull << me->slot, memory_order_seq_cst);
     for (;;) {
         const uint32_t w = atomic_load_explicit(&me->wword, memory_order_seq_cst);
         if (atomic_load_explicit(&T->done[e], memory_order_seq_cst) >= need) break;
@@ -1074,7 +1101,7 @@ static void wait_done(mm_table *T, mm_hart *me, int e, uint32_t need)
             if (atomic_load_explicit(&T->done[e], memory_order_seq_cst) >= need) me->cnt.lost_suspect++;
         }
     }
-    atomic_fetch_and_explicit(&T->wmask[e], ~(1u << me->hart), memory_order_seq_cst);
+    atomic_fetch_and_explicit(&T->wmask[e], ~(1ull << me->slot), memory_order_seq_cst);
 }
 
 static void record(mm_hart *me, int e, int ep, int64_t st, int64_t en, int status)
@@ -1088,7 +1115,7 @@ static void record(mm_hart *me, int e, int ep, int64_t st, int64_t en, int statu
 
 static void walk(mm_table *T, mm_hart *me)
 {
-    const int h = me->hart, n = T->nlist[h];
+    const int h = me->slot, n = T->nlist[h];
     const int64_t H = (int64_t)(T->hyper_ms * 1e6);
     const int64_t t0 = T->t0;
     for (int ep = 0; ep < T->epochs; ep++) {
@@ -1152,21 +1179,26 @@ static void walker_body(mm_hart *me)
     me->solo.nw = 1;
     me->solo.harts[0] = me->hart;
     k3_cur_team = &me->solo;      /* never the classic pools (not started in mm mode) */
-    /* prepare: the first used hart of each kind prepares every model for that kind (serialised) */
+    /* prepare: the first used walker of each CPU kind (a hart's shared walker, else its S8 lane walker) prepares
+     * every model for that kind (serialised) */
     {
         const int kind = hart_kind(me->hart);
         int first = -1;
-        for (int c = 0; c < 16 && first < 0; c++)
-            if (g_used[c] && hart_kind(c) == kind) first = c;
-        if (kind < KIND_HTP && first == me->hart)
+        for (int c = 0; c < MM_MAXW && first < 0; c++)
+            if (g_used[c] && (c < 16 || c >= MM_LANE0) && hart_kind(c >= MM_LANE0 ? c - MM_LANE0 : c) == kind) first = c;
+        if (kind < KIND_HTP && first == me->slot)
             for (int i = 0; i < g_nmodels; i++)
                 if (g_models[i].ng) prepare_model(&g_models[i], kind);
     }
     pthread_barrier_wait(&g_bar);           /* prepared */
     if (g_fifo > 0) {   /* after preparation: packing weights is long compute with no blocking call (RLIMIT_RTTIME) */
-        struct sched_param sp = {.sched_priority = g_fifo};
+        /* S8 (A16a): a lane walker runs g_lane_boost levels above its hart's shared walker; it preempts it at a
+         * gate, and every wait of either thread is bounded spin -> futex, so neither can starve the other.
+         * Proxy harts and shared walkers keep g_fifo. */
+        const int prio = g_fifo + (me->lane ? g_lane_boost : 0);
+        struct sched_param sp = {.sched_priority = prio};
         if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp))
-            fprintf(stderr, "k3mm: hart %d: SCHED_FIFO %d refused (%s)\n", me->hart, g_fifo, strerror(errno));
+            fprintf(stderr, "k3mm: hart %d: SCHED_FIFO %d refused (%s)\n", me->hart, prio, strerror(errno));
     }
     for (int t = 0; t < g_ntab; t++) {
         pthread_barrier_wait(&g_bar);       /* main publishes t0 after this */
@@ -1224,7 +1256,7 @@ static void write_trace(mm_table *T, const char *path)
     FILE *f = fopen(path, "w");
     if (!f) { fprintf(stderr, "k3mm: cannot write %s\n", path); return; }
     fprintf(f, "entry,epoch,node,inst,group,job,start_ns,end_ns,cpu,status,t0_ns\n");
-    for (int h = 0; h < MM_MAXH; h++)
+    for (int h = 0; h < MM_MAXW; h++)
         for (int r = 0; r < g_h[h].nrec; r++) {
             const mm_rec *x = &g_h[h].rec[r];
             const mm_entry *e = &T->ent[x->entry];
@@ -1295,7 +1327,14 @@ int k3mm_main(int argc, char **argv)
     /* harts: every CPU of any table, plus the first CPU of each kind any model is prepared for (--kinds) */
     for (int t = 0; t < g_ntab; t++)
         for (int e = 0; e < g_tab[t].nent; e++)
-            for (int c = 0; c < g_tab[t].ent[e].ncpu; c++) g_used[g_tab[t].ent[e].cpus[c]] = 1;
+            for (int c = 0; c < g_tab[t].ent[e].ncpu; c++)
+                if (!g_tab[t].nodes[g_tab[t].ent[e].node].lane) g_used[g_tab[t].ent[e].cpus[c]] = 1;
+    for (int t = 0; t < g_ntab; t++)      /* S8 lane walkers: every lane list of any table */
+        for (int sl = MM_LANE0; sl < MM_MAXW; sl++)
+            if (g_tab[t].nlist[sl] > 0) g_used[sl] = 1;
+    /* the lane boost stays below the watchdog main thread (g_fifo + 10) */
+    g_lane_boost = atoi(k3x_argval(argc, argv, "--lane-boost", "1"));
+    if (g_lane_boost < 1 || g_lane_boost > 9) { fprintf(stderr, "k3mm: --lane-boost must be 1-9\n"); return 2; }
     {
         const char *kinds = k3x_argval(argc, argv, "--kinds", "");
         if (strchr(kinds, 'X')) { int any = 0; for (int c = 0; c < 8; c++) any |= g_used[c]; if (!any) g_used[0] = 1; }
@@ -1305,16 +1344,18 @@ int k3mm_main(int argc, char **argv)
 #if defined(K3_NO_IME) || !defined(__riscv)
     /* host / Spike: no A100 cluster; CPUs >= 8 are logical harts (no placement) */
 #endif
-    for (int c = 0; c < MM_MAXH; c++) g_nwalkers += g_used[c];
+    for (int c = 0; c < MM_MAXW; c++) g_nwalkers += g_used[c];
     if (!g_nwalkers) { fprintf(stderr, "k3mm: no harts\n"); return 2; }
     pthread_barrier_init(&g_bar, NULL, (unsigned)g_nwalkers + 1);
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_t th[MM_MAXH];
-    for (int c = 0; c < MM_MAXH; c++) {
+    pthread_t th[MM_MAXW];
+    for (int c = 0; c < MM_MAXW; c++) {
         if (!g_used[c]) continue;
-        g_h[c].hart = c;
+        g_h[c].hart = c >= MM_LANE0 ? c - MM_LANE0 : c;
+        g_h[c].slot = c;
+        g_h[c].lane = c >= MM_LANE0;
         pthread_create(&th[c], &at, walker_entry, &g_h[c]);
     }
     pthread_barrier_wait(&g_bar);           /* every model prepared */
@@ -1391,7 +1432,7 @@ int k3mm_main(int argc, char **argv)
         snprintf(p, sizeof p, "%s.%d.csv", out, t);
         write_trace(T, p);
         uint64_t nrun = 0, nskip = 0, ndrop = 0, nstop = 0;
-        for (int h = 0; h < MM_MAXH; h++)
+        for (int h = 0; h < MM_MAXW; h++)
             for (int r = 0; r < g_h[h].nrec; r++) {
                 const int s = g_h[h].rec[r].status;
                 nrun += s == 0; nskip += s == 1; ndrop += s == 2; nstop += s == 3;
@@ -1403,11 +1444,11 @@ int k3mm_main(int argc, char **argv)
         for (int i = 0; i < g_nmodels; i++)
             if (g_models[i].type == MT_SYNTH)
                 printf("SYNTH %s bad_items=%ld\n", g_models[i].name, (long)atomic_exchange(&g_models[i].synth_bad, 0));
-        for (int h = 0; h < MM_MAXH; h++) {
+        for (int h = 0; h < MM_MAXW; h++) {
             if (!g_used[h]) continue;
             const mm_cnt *c = &g_h[h].cnt;
-            printf("MMSTAT hart=%d spins_ok=%llu futex_waits=%llu wakes=%llu safety_timeouts=%llu lost_wake_suspects=%llu "
-                   "forks=%llu fork_sleeps=%llu breaths=%llu cpu_ms=%.1f\n", h, (unsigned long long)c->spins_ok,
+            printf("MMSTAT hart=%d lane=%d spins_ok=%llu futex_waits=%llu wakes=%llu safety_timeouts=%llu lost_wake_suspects=%llu "
+                   "forks=%llu fork_sleeps=%llu breaths=%llu cpu_ms=%.1f\n", g_h[h].hart, g_h[h].lane, (unsigned long long)c->spins_ok,
                    (unsigned long long)c->futex_waits, (unsigned long long)c->wakes, (unsigned long long)c->safety_to,
                    (unsigned long long)c->lost_suspect, (unsigned long long)c->forks,
                    (unsigned long long)c->fork_sleeps, (unsigned long long)c->breaths, c->cpu_ms);
@@ -1415,7 +1456,7 @@ int k3mm_main(int argc, char **argv)
             g_h[h].nrec = 0;
         }
     }
-    for (int c = 0; c < MM_MAXH; c++)
+    for (int c = 0; c < MM_MAXW; c++)
         if (g_used[c]) pthread_join(th[c], NULL);
     if (k3x_argval(argc, argv, "--dump", NULL)) {    /* the output of each model's last completed job */
         for (int i = 0; i < g_nmodels; i++) {
