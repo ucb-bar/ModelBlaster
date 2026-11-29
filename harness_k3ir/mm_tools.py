@@ -37,7 +37,7 @@ WIDTHS = (1, 2, 4, 8)
 # ------------------------------------------------------------------------------------------------ tables
 class Entry:
     __slots__ = ("id", "node", "inst", "group", "job", "u0", "u1", "start", "dur", "rem", "rel", "dl", "root",
-                 "cpus", "preds", "key")
+                 "cpus", "preds", "key", "lane")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -84,22 +84,28 @@ def order_entries(ents):
                 raise SystemExit(f"order key violates edge {p}->{e.id}")
 
 
-def write_table(path, hyper_ms, epochs, warm, dur_s, nodes, njobs, ents, comment=""):
-    """nodes: list of (name, model, period_ms, deadline_ms); ents: Entry list with ids 0..M-1."""
+def write_table(path, hyper_ms, epochs, warm, dur_s, nodes, njobs, ents, comment="", lanes=None):
+    """nodes: list of (name, model, period_ms, deadline_ms); ents: Entry list with ids 0..M-1.
+    lanes: {node: boost} (A16a S8 / S8c): MMTABLE 2, those nodes' entries (width 1) go to the lane list 16 + cpu."""
     order_entries(ents)
+    lanes = lanes or {}
     lists = collections.defaultdict(list)
     for e in sorted(ents, key=lambda x: x.key):
+        if e.node in lanes:
+            assert len(e.cpus) == 1, f"lane entry {e.id} of {e.node} has width {len(e.cpus)} (S8c: single hart)"
+            lists[16 + e.cpus[0]].append(e.id)
+            continue
         for c in e.cpus:
             lists[c].append(e.id)
     nidx = {n[0]: i for i, n in enumerate(nodes)}
     with open(path, "w") as f:
-        f.write("MMTABLE 1\n")
+        f.write("MMTABLE 2\n" if lanes else "MMTABLE 1\n")
         for line in comment.splitlines():
             f.write(f"# {line}\n")
         f.write(f"hyper_ms {hyper_ms:.6f} epochs {epochs} warm {warm} dur_s {dur_s:.3f}\n")
         f.write(f"nodes {len(nodes)}\n")
         for n in nodes:
-            f.write(f"node {n[0]} {n[1]} {n[2]:.6f} {n[3]:.6f}\n")
+            f.write(f"node {n[0]} {n[1]} {n[2]:.6f} {n[3]:.6f}" + (f" {int(lanes.get(n[0], 0))}" if lanes else "") + "\n")
         f.write(f"jobs {njobs} entries {len(ents)}\n")
         for e in ents:
             preds = " ".join(f"{p} {o}" for p, o in e.preds)
@@ -121,12 +127,16 @@ def read_table(path):
             toks += line.split()
     it = iter(toks)
     nx = lambda: next(it)
-    assert nx() == "MMTABLE" and nx() == "1"
+    assert nx() == "MMTABLE"
+    ver = int(nx())
+    assert ver in (1, 2)
     nx(); T["hyper_ms"] = float(nx()); nx(); T["epochs"] = int(nx()); nx(); T["warm"] = int(nx()); nx()
     T["dur_s"] = float(nx())
     nx(); nn = int(nx())
     for _ in range(nn):
         nx(); T["nodes"].append((nx(), nx(), float(nx()), float(nx())))
+        if ver >= 2:
+            T.setdefault("lanes", {})[T["nodes"][-1][0]] = int(nx())
     nx(); T["njobs"] = int(nx()); nx(); ne = int(nx())
     for _ in range(ne):
         nx()
