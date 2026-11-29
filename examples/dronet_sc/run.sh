@@ -10,4 +10,7 @@ export MB_DRIFT_ATOL="${MB_DRIFT_ATOL:-2}"
 MODEL_NAME=dronet_sc
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export MODEL_NAME REPO_ROOT
+# vsros_sweep A8/A11 (F1c): 32-sample int8 calibration from the A8 set (sample 0 = the golden anchor)
+export NUM_CALIBRATION="${NUM_CALIBRATION:-32}"
+export MB_CALIB_BANK="${MB_CALIB_BANK:-/scratch2/dima/vsros_sweep/a8_recal/inputs/idsia_64.npz}"
 source "${REPO_ROOT}/examples/_run_lib.sh"
