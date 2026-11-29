@@ -57,6 +57,10 @@ void htp_set_input(htp_graph *G, int i, const void *src);
 void htp_get_output(htp_graph *G, int i, void *dst);
 void htp_enqueue_ops(htp_graph *G, int i0, int i1);
 void htp_finish(void);
+void htp_enqueue_empty(htp_graph *G);
+void htp_early_wakeup(uint32_t us);              /* ovh probe */             /* ovh probe */
+extern uint64_t htp_dsp_ticks;                   /* ovh probe: summed DSP range spans */
+extern long htp_nmsg;
 size_t htp_tbytes(htp_graph *G, int tid);
 double htp_now_ms(void);
 int htp_probe(int which, const void *src, int n, void *dst, int m, int64_t *st, int ns);

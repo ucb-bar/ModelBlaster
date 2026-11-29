@@ -369,13 +369,28 @@ static void vtcm_release(void)
 {
     if (g_rctx) { HAP_compute_res_release(g_rctx); g_rctx = 0; g_vtcm = NULL; }
 }
+/* ovh probe: init mode bit 10 = the executor thread polls for the next job for up to ~1 ms (qtimer 19.2 MHz) before
+ * it sleeps on the semaphore (dispatch-floor experiment; default off = unchanged behaviour) */
+static int g_xspin;
+static int dq_take(void);
+static void exec_wait(void)
+{
+    if (g_xspin) {        /* poll the packet queue itself for up to 2 ms, then sleep on the semaphore */
+        const uint64_t t0 = mbh_qt();
+        while (mbh_qt() - t0 < 38400) {
+            if (qurt_sem_try_down(&g_jsem) == 0) return;
+            if (dq_take() && qurt_sem_try_down(&g_jsem) == 0) return;
+        }
+    }
+    qurt_sem_down(&g_jsem);
+}
 static void exec_main(void *arg)
 {
     (void)arg;
     qurt_hvx_lock(QURT_HVX_MODE_128B);
     int hl = (g_rctx && !g_share) ? HAP_compute_res_hmx_lock(g_rctx) : -1;
     for (;;) {
-        qurt_sem_down(&g_jsem);
+        exec_wait();
         job_t *j = &g_jobs[g_jtail % NJOB];
         if (j->kind == 3) { g_jtail++; break; }
         if (j->kind == 1 && g_share) {
@@ -491,6 +506,7 @@ int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoL
     mbh_ctx *c = g_mbh;
     g_share = (mode >> 8) & 1;
     g_nospin = !((mode >> 9) & 1);
+    g_xspin = (mode >> 10) & 1;
     int bad = power_set(c, mode & 0xff);
     int e = vtcm_acquire();
     if (e) return e;
@@ -532,22 +548,31 @@ int mbhtp_unmap(remote_handle64 h, int slot)
     return 0;
 }
 
-static void dq_packet(dspqueue_t q, int err, void *ctx)
+/* read every pending packet into the job ring (callback thread, or the executor itself in poll mode bit 10) */
+static int dq_take(void)
 {
-    (void)err; (void)ctx;
     mbh_msg m;
     uint32_t flags, len, nb;
     struct dspqueue_buffer bufs[1];
-    while (dspqueue_read_noblock(q, &flags, 1, &nb, bufs, sizeof m, &len, (uint8_t *)&m) == 0) {
-        qurt_mutex_lock(&g_jmx);
+    int got = 0;
+    if (!g_mbh->q) return 0;
+    qurt_mutex_lock(&g_jmx);
+    while (dspqueue_read_noblock(g_mbh->q, &flags, 1, &nb, bufs, sizeof m, &len, (uint8_t *)&m) == 0) {
         job_t *j = job_push();
         memset(j, 0, sizeof *j);
         j->kind = 1;
         j->m = m;
         j->from_dq = 1;
         job_commit();
-        qurt_mutex_unlock(&g_jmx);
+        got++;
     }
+    qurt_mutex_unlock(&g_jmx);
+    return got;
+}
+static void dq_packet(dspqueue_t q, int err, void *ctx)
+{
+    (void)err; (void)ctx; (void)q;
+    dq_take();
 }
 static void dq_error(dspqueue_t q, int err, void *ctx) { (void)q; (void)err; (void)ctx; }
 

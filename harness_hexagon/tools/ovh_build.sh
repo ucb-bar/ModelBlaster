@@ -1,0 +1,6 @@
+#!/bin/bash
+# board: build the ovh probe (htp runtime + xk_qnn) in its own dir; QAIRT headers from the board runtime
+cd "$(dirname "$0")"
+gcc -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wno-unused-function -Isdkinc -I. -I/home/arduino/vq/qairt-2.45/include/QNN -o ovh \
+  ovh_main.c htp_rt.c htp_kern.c kern_ref.c mbhtp_stub.c xk_qnn.c -L/home/arduino/vq/syslink -lcdsprpc -lm -ldl -lpthread 2>&1 | grep -v '^$'
+ls -la ovh | cut -c1-80

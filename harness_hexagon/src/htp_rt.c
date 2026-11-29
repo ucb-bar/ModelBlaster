@@ -176,8 +176,15 @@ void htp_prepare(htp_graph *G)
     off = (off + (size_t)g->cbytes + 4095) & ~(size_t)4095;
     if (getenv("HTP_PAD_MB")) off += (size_t)atoi(getenv("HTP_PAD_MB")) << 20;    /* debug: large-arena effects */
     size_t *poff = calloc(g->n_ops, sizeof(size_t));
+    /* ovh probe: HTP_FORCE_CPU=i,j,...: these ops run on the CPU reference (forced NPU -> CPU -> NPU switches) */
+    char *force = calloc(g->n_ops, 1);
+    if (getenv("HTP_FORCE_CPU")) {
+        char *fs = strdup(getenv("HTP_FORCE_CPU")), *tk, *sv;
+        for (tk = strtok_r(fs, ",", &sv); tk; tk = strtok_r(NULL, ",", &sv)) { int k = atoi(tk); if (k >= 0 && k < g->n_ops) force[k] = 1; }
+        free(fs);
+    }
     for (int i = 0; i < g->n_ops; i++) {
-        size_t n = ((g_cpu_kinds >> g->ops[i].kind) & 1) || i >= oplimit ? 0 : htp_kern_size(G, i);
+        size_t n = ((g_cpu_kinds >> g->ops[i].kind) & 1) || i >= oplimit || force[i] ? 0 : htp_kern_size(G, i);
         poff[i] = n ? off : 0;
         off = (off + n + 4095) & ~(size_t)4095;
     }
@@ -215,6 +222,7 @@ void htp_prepare(htp_graph *G)
     }
     free(toff);
     free(poff);
+    free(force);
     /* quantize -> int8 linear fusion: a quantize whose int8 rows and row scales are read only by NPU linears is
      * skipped (npu = 2); each linear quantizes its own row blocks in VTCM from the quantize's float input */
     int nfused = 0;
@@ -552,6 +560,8 @@ void htp_get_output(htp_graph *G, int i, void *dst)
     memcpy(dst, G->g.t[id].data, htp_tbytes(G, id));
 }
 
+uint64_t htp_dsp_ticks;
+long htp_nmsg;
 static void wait_one(void)
 {
     mbh_rsp r;
@@ -574,6 +584,8 @@ static void wait_one(void)
     if (e) DIE("dspqueue_read failed 0x%x", e);
     if (r.status) DIE("DSP range failed status %d (seq %u)", (int)r.status, r.seq);
     if (g_last) g_last->hard += r.hard;
+    htp_dsp_ticks += r.t1 - r.t0;           /* ovh probe: DSP-side span of every range (qtimer, 19.2 MHz) */
+    htp_nmsg++;
     g_inflight--;
 }
 
@@ -591,6 +603,11 @@ static void send_range(htp_graph *G, int i0, int i1)
     if (e) DIE("dspqueue_write failed 0x%x", e);
     g_inflight++;
 }
+
+/* ovh probe: early wakeup packet to the DSP (dspqueue_write_early_wakeup_noblock) */
+void htp_early_wakeup(uint32_t us) { dspqueue_write_early_wakeup_noblock(Q, us, 0); }
+/* ovh probe: one dspqueue message for an empty range (the dispatch floor of the htp kind) */
+void htp_enqueue_empty(htp_graph *G) { send_range(G, 0, 0); }
 
 void htp_enqueue_ops(htp_graph *G, int i0, int i1)
 {
