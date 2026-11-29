@@ -6,7 +6,9 @@ C=$1; N=$2
 [ -n "$N" ] || exit 2
 cd /root/dima_k3_vsros_a9 || exit 2
 mkdir -p out logs
-rm -f out/"$N".*
+# never delete on the board: existing outputs of this run name are refused (every run gets a new name)
+if compgen -G "out/$N.*" > /dev/null || [ -e "logs/$N.out" ]; then
+  echo "$N REFUSED: out/$N.* or logs/$N.out exists (choose a new run name; nothing is deleted)"; exit 3; fi
 /root/dima_k3_watch/k3_rt_run.sh 120 vsros_a9 -- ${BIN:-./k3ir} mm --models models_$C.txt --tables tabs/x_$C${TSUF}.txt \
   --out out/$N --shed 0 --fifo ${FIFO:-20} --dump out/$N > logs/$N.out 2>&1
 rc=$?
