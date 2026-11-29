@@ -16,6 +16,9 @@ enum {
     MBH_BMM = 8,           /* bmm_strided / matmul fp16 (fp32 accumulation in the reference order) */
     MBH_SDPA = 9,          /* sdpa fp16 (bounded error) */
     MBH_POOL = 10,         /* maxpool2d fp16, channels-last */
+    MBH_ROPE = 13,         /* rope_half fp16, half = 32 */
+    MBH_CONV = 14,         /* conv2d fp16, kernel == stride, no padding (patch embedding) */         /* rope_half fp16, half = 32 */
+    MBH_TRANS = 12,        /* batched 2D transpose, 16-bit elements */
     MBH_CONVT = 11,        /* conv_transpose2d fp16, kernel == stride (bounded error) */
     MBH_NKINDS
 };

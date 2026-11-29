@@ -68,11 +68,14 @@ static inline HVX_Vector vexp(HVX_Vector x)            /* e^x, x clamped to [-87
 }
 static inline HVX_Vector vsigmoid(HVX_Vector x)
 {
+    /* clamp: vrecip's initial guess needs a normal, not huge divisor (sigmoid(-40) = 4e-18, sigmoid(40) = 1) */
+    x = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(x, fsplat(-40.0f)), fsplat(40.0f));
     return vrecip(Q6_Vsf_vadd_VsfVsf(fsplat(1.0f), vexp(Q6_V_vxor_VV(x, Q6_V_vsplat_R(0x80000000)))));
 }
 static inline HVX_Vector vtanh(HVX_Vector x)           /* 1 - 2 / (e^2x + 1); odd-symmetric via |x| */
 {
-    const HVX_Vector sgn = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x80000000)), ax = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7fffffff));
+    const HVX_Vector sgn = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x80000000));
+    const HVX_Vector ax = Q6_Vsf_vmin_VsfVsf(Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7fffffff)), fsplat(10.0f));   /* tanh(10) = 1 in fp32 */
     HVX_Vector e = vexp(Q6_Vsf_vadd_VsfVsf(ax, ax));
     HVX_Vector t = Q6_Vsf_vsub_VsfVsf(fsplat(1.0f), Q6_Vsf_vmpy_VsfVsf(fsplat(2.0f), vrecip(Q6_Vsf_vadd_VsfVsf(e, fsplat(1.0f)))));
     /* small |x|: x - x^3/3 + 2x^5/15 (the formula above cancels) */
@@ -85,7 +88,8 @@ static inline HVX_Vector vtanh(HVX_Vector x)           /* 1 - 2 / (e^2x + 1); od
 }
 static inline HVX_Vector verf(HVX_Vector x)            /* Abramowitz-Stegun 7.1.26 refined: |err| < 1.5e-7 */
 {
-    const HVX_Vector sgn = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x80000000)), ax = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7fffffff));
+    const HVX_Vector sgn = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x80000000));
+    const HVX_Vector ax = Q6_Vsf_vmin_VsfVsf(Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7fffffff)), fsplat(10.0f));   /* erf(10) = 1 */
     HVX_Vector t = vrecip(Q6_Vsf_vadd_VsfVsf(fsplat(1.0f), Q6_Vsf_vmpy_VsfVsf(fsplat(0.3275911f), ax)));
     HVX_Vector p = fsplat(1.061405429f);
     p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p, t), fsplat(-1.453152027f));
@@ -145,27 +149,50 @@ typedef struct {
     atomic_int next;
 } row_ctx;
 
-static void ew_task(void *vc, int w, int nw)
+static inline __attribute__((always_inline)) void ew_rows(row_ctx *x, const int OPC, const int two)
 {
-    (void)w; (void)nw;
-    row_ctx *x = vc;
-    const int opc = x->op->ip[0], two = x->op->ip[7] == 2;
     const HVX_Vector cv = fsplat(x->c);
-    const int ea = x->a16 ? 2 : 4, eb = x->b16 ? 2 : 4, eo = x->o16 ? 2 : 4;
+    const int a16 = x->a16, b16 = x->b16, o16 = x->o16;
+    const int ea = a16 ? 2 : 4, eb = b16 ? 2 : 4, eo = o16 ? 2 : 4;
     for (;;) {
-        const int r0 = atomic_fetch_add(&x->next, 4);
+        const int r0 = atomic_fetch_add(&x->next, 8);
         if (r0 >= x->rows) break;
-        for (int r = r0; r < r0 + 4 && r < x->rows; r++) {
+        for (int r = r0; r < r0 + 8 && r < x->rows; r++) {
             const uint8_t *pa = x->xa + (size_t)r * x->Cp * ea;
             const uint8_t *pb = two ? x->xb + (size_t)(x->bbc ? 0 : r) * x->Cp * eb : NULL;
             uint8_t *po = x->xo + (size_t)r * x->Cp * eo;
             for (int k = 0; k < x->C; k += 64) {
                 HVX_Vector a0, a1, b0 = Q6_V_vzero(), b1 = b0;
-                ld64(pa + (size_t)k * ea, x->a16, &a0, &a1);
-                if (two) ld64(pb + (size_t)k * eb, x->b16, &b0, &b1);
-                st64(po + (size_t)k * eo, x->o16, ew(opc, a0, b0, cv), ew(opc, a1, b1, cv));
+                ld64(pa + (size_t)k * ea, a16, &a0, &a1);
+                if (two) ld64(pb + (size_t)k * eb, b16, &b0, &b1);
+                st64(po + (size_t)k * eo, o16, ew(OPC, a0, b0, cv), ew(OPC, a1, b1, cv));
             }
         }
+    }
+}
+
+/* one specialised loop per opcode (a runtime switch inside the loop kept every case's registers live) */
+static void ew_task(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    row_ctx *x = vc;
+    switch (x->op->ip[0]) {
+    case EW_ADD: ew_rows(x, EW_ADD, 1); break;
+    case EW_SUB: ew_rows(x, EW_SUB, 1); break;
+    case EW_MUL: ew_rows(x, EW_MUL, 1); break;
+    case EW_MAX: ew_rows(x, EW_MAX, 1); break;
+    case EW_MIN: ew_rows(x, EW_MIN, 1); break;
+    case EW_MULS: ew_rows(x, EW_MULS, 0); break;
+    case EW_RELU: ew_rows(x, EW_RELU, 0); break;
+    case EW_SIGMOID: ew_rows(x, EW_SIGMOID, 0); break;
+    case EW_GELU: ew_rows(x, EW_GELU, 0); break;
+    case EW_GELU_TANH: ew_rows(x, EW_GELU_TANH, 0); break;
+    case EW_SILU: ew_rows(x, EW_SILU, 0); break;
+    case EW_SILU_MUL: ew_rows(x, EW_SILU_MUL, 1); break;
+    case EW_TANH: ew_rows(x, EW_TANH, 0); break;
+    case EW_CAST: ew_rows(x, EW_CAST, 0); break;
+    case EW_ADD_ALPHA: ew_rows(x, EW_ADD_ALPHA, 1); break;
+    case EW_SUB_ALPHA: ew_rows(x, EW_SUB_ALPHA, 1); break;
     }
 }
 
@@ -373,6 +400,9 @@ static int sdpa_op(const mbh_op *op, uint8_t *base);
 static int im2col_nchw(const mbh_op *op, uint8_t *base);
 static int maxpool_nhwc(const mbh_op *op, uint8_t *base);
 static int convt_op(const mbh_op *op, uint8_t *base);
+static int trans_op(const mbh_op *op, uint8_t *base);
+static int rope_op(const mbh_op *op, uint8_t *base);
+static int conv_op(const mbh_op *op, uint8_t *base);
 int mbh_glue(const mbh_op *op, uint8_t *base)
 {
     switch (op->kind) {
@@ -385,6 +415,9 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
     case MBH_IM2COL: return im2col_nchw(op, base);
     case MBH_POOL: return maxpool_nhwc(op, base);
     case MBH_CONVT: return convt_op(op, base);
+    case MBH_TRANS: return trans_op(op, base);
+    case MBH_ROPE: return rope_op(op, base);
+    case MBH_CONV: return conv_op(op, base);
     }
     return AEE_EUNSUPPORTED;
 }
@@ -415,6 +448,7 @@ typedef struct {
     uint16_t *Cv;                          /* VTCM staging [M][Np] */
     float scale;                           /* applied to the fp32 sum (sdpa: 1/sqrt(D); 1 = none) */
     atomic_int next;
+    const float *rbias;                    /* per output row fp32 bias added to the sum before the rounding (or NULL) */
 } gemm_ctx;
 
 #define GNB 8                              /* 64-column blocks per pass (16 accumulator vectors) */
@@ -434,10 +468,12 @@ static inline __attribute__((always_inline)) void gemm_row(const gemm_ctx *g, co
         for (int j = 0; j < NB; j++) acc[j] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[j], av, vld(br + 64 * j));
     }
     const HVX_Vector sc = fsplat(g->scale);
+    const HVX_Vector bvv = fsplat(g->rbias ? g->rbias[(a - g->A) / g->lda] : 0.0f);
 #pragma clang loop unroll(full)
     for (int j = 0; j < NB; j++) {
         HVX_Vector lo = Q6_V_lo_W(acc[j]), hi = Q6_V_hi_W(acc[j]);
         if (g->scale != 1.0f) { lo = Q6_Vsf_vmpy_VsfVsf(lo, sc); hi = Q6_Vsf_vmpy_VsfVsf(hi, sc); }
+        if (g->rbias) { lo = Q6_Vsf_vadd_VsfVsf(lo, bvv); hi = Q6_Vsf_vadd_VsfVsf(hi, bvv); }
         vst(cr + 64 * j, Q6_Vhf_vcvt_VsfVsf(lo, hi));      /* lo = even, hi = odd columns: out[2j], out[2j+1] */
     }
 }
@@ -487,6 +523,7 @@ static void trans_task(void *vc, int w, int nw)
 
 /* one GEMM: A (DDR, element stride 1 in k), B (DDR: bsn == 1 -> rows of N with stride bsk; else bsk == 1 -> rows of
  * K with stride bsn, transposed), C (DDR, csn == 1, row stride csm). VTCM: B staging, transpose scratch, C staging. */
+static const float *g_gemm_rbias;          /* row bias for the next gemm1 call (conv2d), DDR, cached */
 static int gemm1(const uint16_t *A, int lda, const uint16_t *B, int bsk, int bsn, uint16_t *C, int csm, int M, int K, int N,
                  float scale)
 {
@@ -516,6 +553,7 @@ static int gemm1(const uint16_t *A, int lda, const uint16_t *B, int bsk, int bsn
     for (int m0 = 0; m0 < M; m0 += MB) {
         const int rows = M - m0 < MB ? M - m0 : MB;
         gemm_ctx g = {A + (size_t)m0 * lda, lda, Bv, rows, K, N, Np, Cv, scale};
+        g.rbias = g_gemm_rbias ? g_gemm_rbias + m0 : NULL;
         atomic_store(&g.next, 0);
         mbh_parallel(gemm_task, &g, mbh_nworkers());
         mbh_dma_wait(mbh_dma_2d(C + (size_t)m0 * csm, Cv, (uint32_t)N * 2, (uint32_t)rows, (uint32_t)csm * 2, (uint32_t)Np * 2));
@@ -909,4 +947,92 @@ static int convt_op(const mbh_op *op, uint8_t *base)
     mbh_clean(Ys, ybytes);
     mbh_dma_wait(mbh_dma_1d(base + op->out0, Ys, ybytes));
     return 0;
+}
+
+/* ======================= batched 2D transpose of 16-bit elements (strided_copy with an element-strided inner dim)
+ * out[b][r][c] = in[b * sb + r + c * sc] for r < R, c < C: per batch and chunk of r, the [C][Rc] input block is staged
+ * by UDMA, transposed by 64 x 64 shuffle blocks, and written out as [Rc][C] rows. Byte-identical. */
+/* ip: B, R, C, sb, sc (elements) */
+static int trans_op(const mbh_op *op, uint8_t *base)
+{
+    const int Bn = op->ip[0], R = op->ip[1], C = op->ip[2], sb = op->ip[3], sc = op->ip[4];
+    const uint16_t *X = (const uint16_t *)(base + op->in0);
+    uint16_t *Y = (uint16_t *)(base + op->out0);
+    const int Cc = C < 1024 ? C : 1024, Ccp = (Cc + 63) & ~63;         /* column chunk */
+    uint8_t *V = g_vtcm;
+    HVX_Vector *tbuf = (HVX_Vector *)V;
+    uint32_t off = al(128u * 128 * MBH_MAXW, 2048);
+    int Rc = (int)((g_vtcm_size - off - 8192) / ((uint32_t)Ccp * 4)) & ~63;
+    if (Rc > 8192) Rc = 8192;
+    if (Rc < 64) return AEE_ENOMEMORY;
+    uint16_t *in = (uint16_t *)(V + off); off = al(off + (uint32_t)Ccp * Rc * 2, 2048);
+    uint16_t *ou = (uint16_t *)(V + off);
+    for (int b = 0; b < Bn; b++)
+        for (int c0 = 0; c0 < C; c0 += Cc) {
+            const int cn = C - c0 < Cc ? C - c0 : Cc, cp = (cn + 63) & ~63;
+            for (int r0 = 0; r0 < R; r0 += Rc) {
+                const int rn = R - r0 < Rc ? R - r0 : Rc, rp = (rn + 63) & ~63;
+                mbh_dma_wait(mbh_dma_2d(in, X + (size_t)b * sb + r0 + (size_t)c0 * sc, (uint32_t)rn * 2, (uint32_t)cn, (uint32_t)rp * 2,
+                                        (uint32_t)sc * 2));
+                tr_ctx t = {tbuf, in, ou, cp, rp, cp, rp};     /* src [cp][rp] -> dst [rp][cp] */
+                atomic_store(&t.next, 0);
+                mbh_parallel(trans_task, &t, mbh_nworkers());
+                mbh_dma_wait(mbh_dma_2d(Y + ((size_t)b * R + r0) * C + c0, ou, (uint32_t)cn * 2, (uint32_t)rn, (uint32_t)C * 2,
+                                        (uint32_t)cp * 2));
+            }
+        }
+    return 0;
+}
+
+/* ======================= rope_half, binary16, half = 32 =======================
+ * y[j] = x[j] c - x[h+j] s, y[h+j] = x[h+j] c + x[j] s with the reference's fp32 products and one rounding each:
+ * byte-identical. ip: R, H, half; in0 x [R][H][2 half], in1 cos [R][half], in2 sin [R][half] */
+static int rope_op(const mbh_op *op, uint8_t *base)
+{
+    const int R = op->ip[0], H = op->ip[1];
+    const uint32_t nx = (uint32_t)R * H * 64 * 2, nc = (uint32_t)R * 32 * 2;
+    if (nx * 2 + nc * 2 + 1024 > g_vtcm_size) return AEE_ENOMEMORY;
+    uint8_t *V = g_vtcm;
+    uint16_t *x = (uint16_t *)V, *y = (uint16_t *)(V + al(nx, 128)), *cs = (uint16_t *)(V + 2 * al(nx, 128)),
+             *sn = (uint16_t *)(V + 2 * al(nx, 128) + al(nc + 128, 128));
+    mbh_dma_1d(x, base + op->in0, nx);
+    mbh_dma_1d(cs, base + op->in1, nc);
+    mbh_dma_wait(mbh_dma_1d(sn, base + op->in2, nc));
+    for (int r = 0; r < R; r++) {
+        HVX_Vector c0, c1, s0, s1;
+        ld64((const uint8_t *)(cs + (size_t)r * 32), 1, &c0, &c1);    /* only lanes 0..31 (c0, s0) are used */
+        ld64((const uint8_t *)(sn + (size_t)r * 32), 1, &s0, &s1);
+        for (int h = 0; h < H; h++) {
+            const size_t o = ((size_t)r * H + h) * 64;
+            HVX_Vector a0, a1;
+            ld64((const uint8_t *)(x + o), 1, &a0, &a1);
+            HVX_Vector y0 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a0, c0), Q6_Vsf_vmpy_VsfVsf(a1, s0));
+            HVX_Vector y1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a1, c0), Q6_Vsf_vmpy_VsfVsf(a0, s0));
+            st64((uint8_t *)(y + o), 1, y0, y1);
+        }
+    }
+    mbh_dma_wait(mbh_dma_1d(base + op->out0, y, nx));
+    return 0;
+}
+
+/* ======================= conv2d, binary16, kernel == stride, no padding, groups 1 (patch embedding) ===============
+ * im2col by a host-built UDMA list (rows (oh, ow), columns (ic, kh, kw)) into the scratch, then C'[oc][pix] =
+ * sum_k W[oc][k] A[pix][k] (fp32 sums in k order, exact binary16 products) + bias[oc], one rounding: the reference's
+ * arithmetic, byte-identical. cs: W [OC][K] binary16 | bias fp32 [OC] | im2col scratch [M][K] | UDMA list.
+ * ip: OC, K, M, w_off, b_off, a_off, l_off (bytes within cs), has_bias */
+static int conv_op(const mbh_op *op, uint8_t *base)
+{
+    const int OC = op->ip[0], K = op->ip[1], M = op->ip[2];
+    uint8_t *cs = base + op->cs;
+    mbh_op l;
+    memset(&l, 0, sizeof l);
+    l.cs = op->cs + (uint32_t)op->ip[6];
+    int e = dma_list(&l, base);
+    if (e) return e;
+    const float *bias = op->ip[7] ? (const float *)(cs + op->ip[4]) : NULL;
+    if (bias) mbh_inval(bias, (uint32_t)OC * 4);
+    g_gemm_rbias = bias;
+    e = gemm1((const uint16_t *)(cs + op->ip[3]), K, (const uint16_t *)(cs + op->ip[5]), 1, K, (uint16_t *)(base + op->out0), M, OC, K, M, 1.0f);
+    g_gemm_rbias = NULL;
+    return e;
 }

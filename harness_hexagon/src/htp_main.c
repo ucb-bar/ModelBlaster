@@ -284,6 +284,17 @@ static int cmd_run(int argc, char **argv)
     double mn = wall[0], mx = wall[0];
     for (int i = 0; i < iters; i++) { mn = wall[i] < mn ? wall[i] : mn; mx = wall[i] > mx ? wall[i] : mx; }
     if (atof(argval(argc, argv, "--period-ms", "0")) > 0) printf("RESULT_PERIODIC period_ms=%s\n", argval(argc, argv, "--period-ms", "0"));
+    if (getenv("HTP_LSTAT")) {
+        uint64_t ls[8];
+        int64_t st1[1];
+        htp_probe(9, ls, 0, ls, 64, st1, 1);
+        set_inputs(G, in);
+        run_graph(G);
+        htp_probe(9, ls, 0, ls, 64, st1, 1);
+        printf("LSTAT us (one run, all linears): hmx %.1f join_wait+fusedq %.1f pack %.1f | flagged_rows %llu scalar_rows %llu epi_us(sum) %.1f calls %llu\n",
+               ls[0] / 19.2, ls[1] / 19.2, ls[2] / 19.2, (unsigned long long)ls[4], (unsigned long long)ls[3], ls[6] / 19.2,
+               (unsigned long long)ls[7]);
+    }
     printf("RESULT wall_ms_median=%.3f p99=%.3f min=%.3f max=%.3f iters=%d cpu_ops=%d\n", median(wall, iters),
            pct(wall, iters, 0.99), mn, mx, iters, G->nfallback);
     const char *outp = argval(argc, argv, "--out", NULL);
