@@ -6,22 +6,14 @@ int k3_blis, k3_blis_dbg;
 double k3_blis_f[3];
 int k3_blis_grid[1];
 int k3_blis_pf;
-int k3_attn_mode;
 int k3_t2_parts, k3_t2_ovl, k3_t2_dma, k3_dconv, k3_dconv_wkb;
 int k3_dconv_plan(k3_graph *g) { (void)g; return 0; }
 void k3_t2_dma_summary(void) {}
-int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
-int k3_attn_fuse(k3_graph *g) { (void)g; return 0; }
-void k3_attn_run(k3_graph *g, k3_op *op) { (void)g; (void)op; }
-void k3_attn_report(k3_graph *g, const char *tag) { (void)g; (void)tag; }
-void k3_attn_verify(k3_graph *g, k3_op *op) { (void)g; (void)op; }
-void k3_attn_summary(void) {}
 int k3_rowq_mode;
 int k3_rowq_fuse(k3_graph *g) { (void)g; return 0; }
 void k3_rowq_run(k3_graph *g, k3_op *op) { (void)g; (void)op; }
 int k3_vstore;
 int k3_bpf, k3_mtail;
-int k3_attn_i8_min;
 int k3_hg_cfg;
 int k3_f16_epi;
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
