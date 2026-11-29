@@ -78,7 +78,14 @@ def contrib(m, sc, z, idx):
     static grid), then one layer at a time back in fp32 (its float weights, its output not rounded)"""
     import torch.nn.functional as F
     qm = Q.Q8Model(m, sc)
-    T = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.float64))
+    T = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32))
+    sub = os.environ.get("Q8_CONTRIB_FRAMES")              # e.g. "0:24:2" (subset of the set's frames, for speed)
+    if sub:
+        a_, b_, c_ = (int(v) for v in sub.split(":"))
+        idx = idx[a_:b_:c_]
+    if os.environ.get("Q8_CONTRIB_NOTRAIL") and "family" in z.files:
+        idx = [i for i in idx if z["family"][i] != "on_trail"][:12]
+    print(json.dumps({"frames": [int(i) for i in idx]}), flush=True)
 
     def wdeq(cv, s_in):
         unit = cv.s_y if cv.mode == "u8" else cv.s_y / 2 ** Q.KV
@@ -123,31 +130,31 @@ def contrib(m, sc, z, idx):
                         x = x if yn in fl else fq(x, sc[yn], 255)
                 feats.append(x)
             cat = torch.cat(feats, 1)
-            g = d.fg(torch.from_numpy(z["goal"][i:i + 1])).double()
+            g = d.fg(torch.from_numpy(z["goal"][i:i + 1])).float()
             cat = torch.cat((cat, g[:, :, None, None].expand(-1, -1, 12, 20)), 1)
-            W1 = d.conv1.weight.detach().double()
+            W1 = d.conv1.weight.detach().float()
             if "dc1" not in fl:
                 cs = np.concatenate([np.full(512, sc["d.l4.1.y"]), np.full(512, sc["s.l4.1.y"])])
                 Wq = qm.c1_Wq.reshape(512, 5, 5, 1024).transpose(0, 3, 1, 2) * qm.c1_sA.astype(np.float64)[:, None, None, None]
                 W1 = torch.cat([T(Wq / cs[None, :, None, None]), W1[:, 1024:]], 1)
-            y = F.relu(F.conv2d(cat, W1, d.conv1.bias.detach().double(), padding=1))
+            y = F.relu(F.conv2d(cat, W1, d.conv1.bias.detach().float(), padding=1))
             y = y if "dc1" in fl else fq(y, sc["dc1"], 65535)
-            W2 = d.conv2.weight.detach().double()
+            W2 = d.conv2.weight.detach().float()
             if "dc2" not in fl:
                 W2 = T(qm.c2_Wq.reshape(256, 3, 3, 512).transpose(0, 3, 1, 2) * (qm.c2_sA.astype(np.float64) / sc["dc1"])[:, None, None, None])
-            y = F.relu(F.conv2d(y, W2, d.conv2.bias.detach().double()))
+            y = F.relu(F.conv2d(y, W2, d.conv2.bias.detach().float()))
             y = y if "dc2" in fl else fq(y, sc["dc2"], 65535)
             y = y.permute(0, 2, 3, 1).reshape(1, -1)                        # NHWC flatten (fc1 columns permuted)
             def lin(nm, x, sin, sout, relu=True):
                 p = qm.fc[nm]
                 lmod = getattr(d, nm)
                 if nm in fl:
-                    Wf = lmod.weight.detach().double()
+                    Wf = lmod.weight.detach().float()
                     if nm == "fc1":
                         Wf = Wf.reshape(1024, 256, 8, 16).permute(0, 2, 3, 1).reshape(1024, -1)
                 else:
                     Wf = T(p["Wq"] * (p["sA"].astype(np.float64) / sc[sin])[:, None])
-                o = F.linear(x, Wf, lmod.bias.detach().double())
+                o = F.linear(x, Wf, lmod.bias.detach().float())
                 if relu:
                     o = F.relu(o)
                     o = o if (nm in fl or sout is None) else fq(o, sc[sout], 65535)
@@ -158,7 +165,7 @@ def contrib(m, sc, z, idx):
             kps.append(kp.numpy().reshape(5, 3))
         kp = np.stack(kps)
         e = np.linalg.norm(kp - z["ref_kp"][idx], axis=-1)
-        return 100 * e.mean(), 100 * e.max(1).max()
+        return float(100 * e.mean()), float(100 * e.max(1).max())
     groups = {"inputs": {"in"}, "stems": {f"{e}.stem" for e in Q.ENC}}
     for li, _, _ in Q.LAYERS:
         for e in Q.ENC:
