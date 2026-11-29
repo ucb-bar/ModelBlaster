@@ -28,6 +28,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mm_tools as mt  # noqa: E402
 
 HW = {"B": "ref_a78", "L": "ref_a55", "H": "qnn_htp_v75", "G": "qnn_gpu_a623"}
+if os.environ.get("VQ_A9"):     # vsros A9: our own kernels on every kind (neon, htp, aocl), not QNN / reference kernels
+    HW = {"B": "neon_a78", "L": "neon_a55", "H": "mb_htp_v75", "G": "mb_aocl_a623"}
 MACH = {"B": "cpu_p", "L": "cpu_e", "H": "htp", "G": "gpu"}
 BASE = {"B": 0, "L": 4, "H": 16, "G": 18}
 TARGET = "qcs8275"
@@ -107,7 +109,7 @@ def profparse(tables, prefix):
 SENTINEL_MS = 1e6   # XPU-RT profile_loader: "unsupported on this hw/topology"
 
 
-def write_gen(P, out, widths=(1, 2, 4)):
+def write_gen(P, out, widths=(1, 2, 3, 4)):
     """Every (hw, topology) XPU-RT may ask for gets a CSV: the measured group times where the (node, kind, width)
     was profiled, the nearest profiled width of the same kind for CPU kinds (the reference kernels are single
     threaded), and the unsupported sentinel where a kind has no implementation of the node (or an accelerator lane
@@ -123,7 +125,7 @@ def write_gen(P, out, widths=(1, 2, 4)):
             byw = byk.get(kind, {})
             for w in widths:
                 ms = byw.get(str(w))
-                if ms is None and byw and kind in "BL":
+                if ms is None and byw and kind in "BL" and not os.environ.get("VQ_A9"):   # A9: unmeasured width = unsupported
                     near = min(byw, key=lambda x: abs(int(x) - w))
                     ms = byw[near]
                 if ms is None:
@@ -188,7 +190,8 @@ def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment=""):
     eid = 0
     for node, inst in sorted(rows, key=lambda x: (known.index(x[0]), x[1])):
         gs = rows[(node, inst)]
-        T, Dl = nets[node]["period"], nets[node]["window_duration"]
+        T = nets[node].get("period") or 0.0          # aperiodic: released at 0, window = the hyperperiod
+        Dl = nets[node].get("window_duration") or (T if T else H)
         jobs[(node, inst)] = len(jobs)
         durs = [float(gs[g]["duration"]) for g in range(len(gs))]
         for g in range(len(gs)):
@@ -206,9 +209,10 @@ def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment=""):
         last[(node, inst)] = eid - 1
     for e in ents:
         if e.group == 0:
-            n = nets[e.node]["num_instances"]
+            n = nets[e.node].get("num_instances") or 1
             e.preds.append((last[(e.node, e.inst - 1)], 0) if e.inst > 0 else (last[(e.node, n - 1)], 1))
-    nl = [(n, nodes[n], nets[n]["period"], nets[n]["window_duration"]) for n in known]
+    nl = [(n, nodes[n], nets[n].get("period") or 0.0, nets[n].get("window_duration") or nets[n].get("period") or H)
+          for n in known]
     mt.write_table(out, H, epochs, warm, 0.0, nl, len(jobs), ents, comment=comment)
     return ents
 

@@ -69,6 +69,12 @@
 #ifdef XK_QNN
 #include "xk_qnn.h"
 #endif
+#ifdef XK_HTP
+#include "htp.h"                    /* harness_hexagon: ModelBlaster kernels on the v75 NPU (htp kind) */
+#endif
+#ifdef XK_AOCL
+#include "xk_aocl.h"                /* harness_adreno: ModelBlaster kernels on the Adreno 623 (aocl kind) */
+#endif
 
 #define MM_MAXH 24
 #define MM_MAXQ 16
@@ -142,9 +148,15 @@ static inline void rt_breath(void)
 }
 
 /* ---- models --------------------------------------------------------------------------------------- */
-enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH, MT_QRUN, MT_QDDPM, MT_QSEQ };
-enum { U_OP, U_GLUE, U_SYNTH, U_QNN };
-enum { GL_RUN_IN, GL_DD_INIT, GL_DD_PRE, GL_DD_POST, GL_CH_VIN, GL_CH_PIN, GL_CH_SINIT, GL_CH_SPRE, GL_CH_SPOST, GL_Q_IN };
+enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH, MT_QRUN, MT_QDDPM, MT_QSEQ, MT_HRUN, MT_GRUN };
+enum { U_OP, U_GLUE, U_SYNTH, U_QNN, U_XOP };
+enum { GL_RUN_IN, GL_DD_INIT, GL_DD_PRE, GL_DD_POST, GL_CH_VIN, GL_CH_PIN, GL_CH_SINIT, GL_CH_SPRE, GL_CH_SPOST, GL_Q_IN,
+       GL_X_IN };
+/* A9 (vsros sweep, 2026-11-29): own-kernel accelerator kinds. `model NAME hrun PLAN_PREFIX INPUT.bin` = the plan on the
+ * htp kind (v75 NPU, harness_hexagon), `model NAME grun PLAN_PREFIX INPUT.bin` = the plan on the aocl kind (Adreno
+ * OpenCL, harness_adreno). Units: the input glue, then one U_XOP per IR op; an entry's contiguous op units are issued as
+ * one range (htp_enqueue_ops + htp_finish: one dspqueue message per run of NPU ops; xk_aocl_exec_ops), so a table may
+ * cut a job at any op boundary of the accelerator plan. The NPU is one device: every htp model goes to one lane. */
 typedef struct { uint8_t type, graph; int16_t arg; int32_t op; } mm_unit;
 typedef struct {
     char name[32];
@@ -179,8 +191,12 @@ typedef struct {
     size_t stage_n[8];
     float *qx, *qt, *qc, *qeps;
     uint64_t nexec;
+    void *xg;                       /* hrun: htp_graph *, grun: xk_aocl_graph * */
+    int xn_in, xn_out;
+    size_t xin_b[8], xout_b[8];
 } mm_model;
 static mm_model g_models[MM_MAXM];
+static int g_htp_share;             /* A9: an htp model shares the NPU lane with a QNN HTP context of the same process */
 static int g_nmodels;
 
 static size_t tb(k3_graph *g, int id) { return (size_t)g->t[id].nelem * k3_esz(g->t[id].dtype); }
@@ -250,6 +266,19 @@ static void run_glue(mm_model *m, int id, int s)
     case GL_Q_IN:
         for (int i = 0; i < m->nstage; i++) memcpy(m->stage_dst[i], m->stage_src[i], m->stage_n[i]);
         break;
+    case GL_X_IN: {
+        const uint8_t *src = m->in;
+        for (int i = 0; i < m->xn_in; i++) {
+#ifdef XK_HTP
+            if (m->type == MT_HRUN) htp_set_input((htp_graph *)m->xg, i, src);
+#endif
+#ifdef XK_AOCL
+            if (m->type == MT_GRUN) xk_aocl_set_input((xk_aocl_graph *)m->xg, i, src);
+#endif
+            src += m->xin_b[i];
+        }
+        break;
+    }
     case GL_DD_PRE: {
         const double *cc = m->sch + s * 6;
         /* steps after the first of a job skip the cond-only ops / shorten row ops (byte-identical, as cmd_ddpm);
@@ -342,8 +371,35 @@ static void run_qnn(mm_model *m, int gi)
     (void)m; (void)gi;
 #endif
 }
+static void run_xops(mm_model *m, int i0, int i1)
+{
+#ifdef XK_HTP
+    if (m->type == MT_HRUN) { htp_enqueue_ops((htp_graph *)m->xg, i0, i1); htp_finish(); }
+#endif
+#ifdef XK_AOCL
+    if (m->type == MT_GRUN) xk_aocl_exec_ops((xk_aocl_graph *)m->xg, i0, i1);
+#endif
+    (void)m; (void)i0; (void)i1;
+    m->nexec++;
+}
 static void run_units(mm_model *m, int kind, int u0, int u1)
 {
+    if (m->type == MT_HRUN || m->type == MT_GRUN) {       /* coalesce contiguous op units into one device range */
+        for (int u = u0; u < u1;) {
+            const uint64_t t0 = g_optime ? k3_now_ns() : 0;
+            int v = u + 1;
+            if (m->u[u].type == U_XOP) {
+                while (v < u1 && m->u[v].type == U_XOP && m->u[v].op == m->u[v - 1].op + 1) v++;
+                run_xops(m, m->u[u].op, m->u[v - 1].op + 1);
+            } else run_glue(m, m->u[u].arg, m->u[u].op);
+            if (g_optime) {           /* a coalesced range is charged to its first unit */
+                m->optime[kind & 1][u] += k3_now_ns() - t0;
+                m->opcount[kind & 1][u]++;
+            }
+            u = v;
+        }
+        return;
+    }
     for (int u = u0; u < u1; u++) {
         const mm_unit *x = &m->u[u];
         if (g_optime) {
@@ -424,7 +480,7 @@ static void load_model(const char *line)
     memset(a, 0, sizeof a);
     int n = sscanf(line, "model %31s %15s %d %d %511s %511s %511s %511s %511s %511s %d", m->name, ty, &m->attn,
                    &m->rowq, a[0], a[1], a[2], a[3], a[4], a[5], &steps);
-    if (n < 6 && !(n >= 2 && ty[0] == 'q')) { fprintf(stderr, "k3mm: bad model line: %s\n", line); exit(2); }
+    if (n < 6 && !(n >= 2 && (ty[0] == 'q' || !strcmp(ty, "hrun") || !strcmp(ty, "grun")))) { fprintf(stderr, "k3mm: bad model line: %s\n", line); exit(2); }
     int64_t sz;
     if (!strcmp(ty, "run")) {
         m->type = MT_RUN;
@@ -530,6 +586,50 @@ static void load_model(const char *line)
         fprintf(stderr, "k3mm: QNN model %s needs a build with -DXK_QNN\n", m->name);
         exit(2);
 #endif
+    } else if (!strcmp(ty, "hrun") || !strcmp(ty, "grun")) {
+        char pp[3][560];
+        snprintf(pp[0], sizeof pp[0], "%s.plan", a[0]); snprintf(pp[1], sizeof pp[1], "%s.wblob", a[0]);
+        snprintf(pp[2], sizeof pp[2], "%s.cblob", a[0]);
+        /* field layout: model NAME hrun PLAN_PREFIX INPUT.bin (no ATTN / ROWQ): re-scan */
+        memset(a, 0, sizeof a);
+        if (sscanf(line, "model %31s %15s %511s %511s", m->name, ty, a[0], a[1]) != 4) { fprintf(stderr, "k3mm: bad line: %s\n", line); exit(2); }
+        snprintf(pp[0], sizeof pp[0], "%s.plan", a[0]); snprintf(pp[1], sizeof pp[1], "%s.wblob", a[0]);
+        snprintf(pp[2], sizeof pp[2], "%s.cblob", a[0]);
+        m->ng = 0;
+        m->in = k3x_read_file(a[1], &sz);
+        int nops = 0;
+        if (ty[0] == 'h') {
+#ifdef XK_HTP
+            static int hinit;
+            /* lane sharing with QNN contexts (REPORT 14.1 / 16: --share = init bit 8, VTCM + HMX acquired per range) when the
+             * models file also loads a QNN HTP context (g_htp_share) */
+            if (!hinit) { htp_init(atoi(getenv("XK_HTP_POWER") ? getenv("XK_HTP_POWER") : "1") | (g_htp_share ? 0x100 : 0)); hinit = 1; }
+            htp_graph *G = htp_load(pp[0], pp[1], pp[2], m->name);
+            htp_prepare(G);
+            m->xg = G; m->type = MT_HRUN; m->qkind = KIND_HTP; nops = G->g.n_ops;
+            m->xn_in = G->g.n_in; m->xn_out = G->g.n_out;
+            for (int i = 0; i < m->xn_in; i++) m->xin_b[i] = htp_tbytes(G, G->g.inputs[i]);
+            for (int i = 0; i < m->xn_out; i++) m->xout_b[i] = htp_tbytes(G, G->g.outputs[i]);
+            printf("HTPMODEL %s ops=%d cpu_fallback_ops=%d\n", m->name, nops, G->nfallback);
+#else
+            fprintf(stderr, "k3mm: hrun model %s needs -DXK_HTP\n", m->name); exit(2);
+#endif
+        } else {
+#ifdef XK_AOCL
+            static int ginit;
+            if (!ginit) { if (xk_aocl_open()) { fprintf(stderr, "k3mm: aocl unavailable\n"); exit(2); } ginit = 1; }
+            xk_aocl_graph *G = xk_aocl_load(pp[0], pp[1], pp[2], m->name);
+            m->xg = G; m->type = MT_GRUN; m->qkind = KIND_GPU; nops = xk_aocl_n_ops(G);
+            m->xn_in = xk_aocl_nio(G, 0); m->xn_out = xk_aocl_nio(G, 1);
+            for (int i = 0; i < m->xn_in; i++) m->xin_b[i] = xk_aocl_io_bytes(G, 0, i);
+            for (int i = 0; i < m->xn_out; i++) m->xout_b[i] = xk_aocl_io_bytes(G, 1, i);
+            printf("AOCLMODEL %s ops=%d cpu_fallback_ops=%d\n", m->name, nops, xk_aocl_cpu_ops(G));
+#else
+            fprintf(stderr, "k3mm: grun model %s needs -DXK_AOCL\n", m->name); exit(2);
+#endif
+        }
+        add_unit(m, U_GLUE, 0, 0, GL_X_IN);
+        for (int i = 0; i < nops; i++) add_unit(m, U_XOP, 0, i, 0);
     } else if (!strcmp(ty, "synth")) {
         m->type = MT_SYNTH;
         m->ng = 0;
@@ -1174,6 +1274,9 @@ int k3mm_main(int argc, char **argv)
         FILE *f = fopen(mf, "r");
         if (!f) die("cannot open", mf);
         char line[4096];
+        while (fgets(line, sizeof line, f))
+            if (!strncmp(line, "model ", 6) && strstr(line, " qrun htp ")) g_htp_share = 1;
+        rewind(f);
         while (fgets(line, sizeof line, f)) {
             if (strncmp(line, "model ", 6)) continue;
             if (g_nmodels == MM_MAXM) die("too many models", mf);
@@ -1235,7 +1338,7 @@ int k3mm_main(int argc, char **argv)
                 const mm_unit *x = &m->u[u];
                 const int iX = x->type == U_OP && m->prepared[0] ? m->g[x->graph][0].ops[x->op].impl : -1;
                 const int iA = x->type == U_OP && m->prepared[1] ? m->g[x->graph][1].ops[x->op].impl : -1;
-                printf("UNIT %s %d %s %d %d %s %d %d %d\n", m->name, u, x->type == U_OP ? "op" : "glue", x->graph,
+                printf("UNIT %s %d %s %d %d %s %d %d %d\n", m->name, u, x->type == U_OP ? "op" : x->type == U_XOP ? "xop" : "glue", x->graph,
                        x->op, x->type == U_OP ? k3_kind_names[m->g[x->graph][0].ops[x->op].kind] : "-", iX, iA,
                        !m->unsafe[u]);
             }
@@ -1330,6 +1433,19 @@ int k3mm_main(int argc, char **argv)
             }
 #endif
             else if (m->type == MT_CHUNK) fwrite(m->x, 1, m->noise, f);
+            else if (m->type == MT_HRUN || m->type == MT_GRUN) {
+                for (int o = 0; o < m->xn_out; o++) {
+                    void *b = malloc(m->xout_b[o]);
+#ifdef XK_HTP
+                    if (m->type == MT_HRUN) htp_get_output((htp_graph *)m->xg, o, b);
+#endif
+#ifdef XK_AOCL
+                    if (m->type == MT_GRUN) xk_aocl_get_output((xk_aocl_graph *)m->xg, o, b);
+#endif
+                    fwrite(b, 1, m->xout_b[o], f);
+                    free(b);
+                }
+            }
             else {
                 k3_graph *G = &m->g[0][0];
                 for (int o = 0; o < G->n_out; o++) fwrite(G->t[G->outputs[o]].data, 1, tb(G, G->outputs[o]), f);
