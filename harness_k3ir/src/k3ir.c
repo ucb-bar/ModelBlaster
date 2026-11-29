@@ -393,6 +393,9 @@ static void prepare_tag(k3_graph *g, const char *tag)
         k3_attn_report(g, tag);
     }
     if (k3_backend != BK_REF && k3_rowq_mode) printf("ROWQ %s fused=%d\n", tag, k3_rowq_fuse(g));
+#if defined(__aarch64__)
+    { extern int k3_neon_fuse(k3_graph *); if (k3_backend == BK_NEON) printf("NEONFUSE %s fused=%d\n", tag, k3_neon_fuse(g)); }
+#endif
     if (k3_backend != BK_REF && k3_layout_mode) printf("LAYOUT %s packed_tensors=%d\n", tag, k3_layout_plan(g));
     { extern int k3_dconv, k3_dconv_plan(k3_graph *); if (k3_backend != BK_REF && k3_dconv && !g_check) printf("DCONV %s convs=%d\n", tag, k3_dconv_plan(g)); }
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
@@ -662,6 +665,14 @@ static void setup_flags(int argc, char **argv)
 {
     const char *be = argval(argc, argv, "--backend", "ref");
     k3_backend = !strcmp(be, "a100") ? BK_A100 : !strcmp(be, "x100") ? BK_X100 : BK_REF;
+#if defined(__aarch64__)
+    if (!strcmp(be, "neon") || !strcmp(be, "a78") || !strcmp(be, "a55")) k3_backend = BK_NEON;
+    { extern int k3_neon_gemm_cfg, k3_neon_f16math, k3_neon_lut, k3_neon_mc, k3_neon_nc;
+      k3_neon_gemm_cfg = atoi(argval(argc, argv, "--neon-gemm", "0")); k3_neon_f16math = atoi(argval(argc, argv, "--f16-math", "0"));
+      k3_neon_lut = atoi(argval(argc, argv, "--neon-lut", "1")); k3_neon_mc = atoi(argval(argc, argv, "--neon-mc", "0"));
+      k3_neon_nc = atoi(argval(argc, argv, "--neon-nc", "0"));
+      extern int k3_neon_fuse_mode; k3_neon_fuse_mode = atoi(argval(argc, argv, "--neon-fuse", "1")); }
+#endif
     k3_opt_mask = (int)strtol(argval(argc, argv, "--opt-mask", "-1"), NULL, 0);
     g_check = argflag(argc, argv, "--check");
     k3_check_on = g_check;
