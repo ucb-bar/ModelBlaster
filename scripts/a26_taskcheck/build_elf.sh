@@ -13,6 +13,8 @@ ZCS_A26=$A26/zcs
 MBW=$ZCS_A26/modelblaster
 export PYTHONPATH=$ZCS_A26
 case $B in *.*) Q=${B#*.};; mlp_control|mlp_control_sd) Q=fp32;; *) Q=int8;; esac
+# mixed int8/fp16 builds: the walker links the network for both backends and the rvv side needs Zvfh (9b9b192a)
+case $B in *.mixed) export MB_RVV_KERNEL_MARCH=rv64gcv_zfh_zvfh;; esac
 TAG=a26_${B//./_}_${C}
 VD=$A26/vfy/$B/$C
 mkdir -p $A26/logs/build $A26/sched $A26/elf
