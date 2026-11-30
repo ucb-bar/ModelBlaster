@@ -228,6 +228,7 @@ int htp_fd_fuse(htp_graph *G)
         t->kind = MBH_FDSTEM; t->flags = MBH_F_OUT16; t->ip[0] = (int)ip[1]; t->ip[1] = (int)ip[2]; t->ip[2] = act;
         t->in0 = htp_off(G, g->ops[cst].in[0]); t->w = w; t->bank = bk; t->out0 = out0;
         t->n0 = getenv("HTP_FD_STEMR") ? atoi(getenv("HTP_FD_STEMR")) : 16;  /* pipelined stem: output rows per band (0: serial) */
+        t->ip[3] = getenv("HTP_FD_STEMTR") ? atoi(getenv("HTP_FD_STEMTR")) : 0;                       /* debug: stem per-step trace (an FDX row) */
         memset(&G->tab[m], 0, sizeof(mbh_op)); G->oi[m].npu = 2; G->oi[m].impl = "fused";
         memset(&G->tab[cst], 0, sizeof(mbh_op)); G->oi[cst].npu = 2; G->oi[cst].impl = "fused";
         G->oi[i].impl = "hmx_fd_stem";
@@ -377,7 +378,9 @@ int htp_fd_fuse(htp_graph *G)
         f->n1 = ksg ? atoi(ksg) : 0;
         f->n2 = ((f->ip[8] == 2 && getenv("HTP_FD_HMXDW") ? atoi(getenv("HTP_FD_HMXDW")) & 15 : 0) << 24) |
                 (getenv("HTP_FD_EPU") ? atoi(getenv("HTP_FD_EPU")) & 255 : 16) | (getenv("HTP_FD_PKU") ? (atoi(getenv("HTP_FD_PKU")) & 255) << 8 : 16 << 8) |
-                (getenv("HTP_FD_KTRIM") ? (atoi(getenv("HTP_FD_KTRIM")) ? 1 << 16 : 0) : 1 << 16);
+                (getenv("HTP_FD_KTRIM") ? (atoi(getenv("HTP_FD_KTRIM")) ? 1 << 16 : 0) : 1 << 16) |
+                (uint32_t)(getenv("HTP_FD_DWR") ? atoi(getenv("HTP_FD_DWR")) & 15 : 0) << 28 |
+                ((getenv("HTP_FD_DF") ? atoi(getenv("HTP_FD_DF")) : 1) ? 1u << 21 : 0);   /* dataflow schedule (n2 bit 21; HTP_FD_DF=0: step loop) */
     }
     /* HMX tile layout between fused kernels (n2 bits 17-20): an encoder FDWP output read only as expand input, residual
      * addend (the reader's output tile-layout too) or skip input (reader bands on 32-pixel boundaries) is written in the
@@ -434,7 +437,24 @@ int htp_fd_fuse(htp_graph *G)
             ntile++;
         }
     }
-    if (getenv("HTP_VERBOSE")) printf("HTP_FD_FUSE %s relu6=%d dwpw=%d head=%d skip=%d expand=%d tiles=%d\n", G->tag, n, nf, nh, nsk, nex, ntile);
+    /* cross-kernel weight prefetch (dsp/mbhtp_fd.c fdwp_op): fp[7] = index delta to the next NPU op when it is a fused
+     * kernel and every op between is fused away (HTP_FD_NOWPF=1: off) */
+    int nwpf = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        mbh_op *f = &G->tab[i];
+        if (G->oi[i].npu != 1 || f->kind != MBH_FDWP) continue;
+        f->fp[7] = 0.0f;
+        if (getenv("HTP_FD_NOWPF") && atoi(getenv("HTP_FD_NOWPF"))) continue;
+        int j = i + 1;
+        while (j < g->n_ops && G->oi[j].npu == 2 && G->tab[j].kind == 0) j++;
+        if (j < g->n_ops && G->oi[j].npu == 1 && G->tab[j].kind == MBH_FDWP) { f->fp[7] = (float)(j - i); nwpf++; }
+    }
+    {                                                  /* debug: unit timeline of FDX kernel HTP_FD_TL (fp[6]) */
+        const int tk = getenv("HTP_FD_TL") ? atoi(getenv("HTP_FD_TL")) : -1;
+        for (int i = 0, k = 0; i < g->n_ops; i++)
+            if (G->oi[i].npu == 1 && G->tab[i].kind == MBH_FDWP) G->tab[i].fp[6] = k++ == tk ? 1.0f : 0.0f;
+    }
+    if (getenv("HTP_VERBOSE")) printf("HTP_FD_FUSE %s relu6=%d dwpw=%d head=%d skip=%d expand=%d tiles=%d wpf=%d\n", G->tag, n, nf, nh, nsk, nex, ntile, nwpf);
     return n;                                          /* relu6 ops left the CPU list */
 }
 
@@ -454,6 +474,13 @@ void htp_fd_lstat(int print)
                i, (int)(x[i][13] & 0xffff), (int)(x[i][13] >> 16), (int)x[i][12], x[i][0] / q, x[i][1] / q, x[i][2] / q, x[i][3] / q,
                x[i][4] / q, x[i][5] / q, x[i][6] / q, x[i][7] / q, x[i][8] / q, x[i][9] / q, x[i][10] / q, x[i][11] / q);
         for (int k = 0; k < 12; k++) s[k] += x[i][k] / q;
+    }
+    if (getenv("HTP_FD_TL")) {                          /* unit timeline of one kernel (dsp fdtl_ev), FDX rows 23.. */
+        const uint64_t *r = &x[23][0];
+        const int ne = (int)r[0] < 9 * 14 - 1 ? (int)r[0] : 9 * 14 - 1;
+        for (int i = 0; i < ne; i++)
+            printf("FDTL %d th %d %.2f %.2f\n", (int)(r[1 + i] >> 56), (int)((r[1 + i] >> 52) & 15), ((r[1 + i] >> 24) & 0xffffff) / 19.2,
+                   (r[1 + i] & 0xffffff) / 19.2);
     }
     printf("FDX sum n %d | tot %.1f setup %.1f exp %.1f (hmx %.1f) pro %.1f band %.1f hmx %.1f join %.1f | wk dw %.1f ep %.1f pk %.1f es %.1f\n", n,
            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]);
