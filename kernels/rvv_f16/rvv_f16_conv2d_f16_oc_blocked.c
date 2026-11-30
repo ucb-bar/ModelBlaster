@@ -113,6 +113,18 @@
  *
  * Numerics
  * ────────
+ * A25 (2026-11-30): the tap loops now run in the REFERENCE's order, ic
+ * outermost, then kh, then kw (they were kh, kw, ic). fp32 addition is not
+ * associative, so the old order rounded differently from the reference and
+ * the golden simulator (both sum ic, kh, kw into one fp32 accumulator
+ * started at the bias), now and then by one fp16 ulp at the store; on the
+ * K1 the yolov8 mixed builds failed the on-board golden check
+ * (max_abs_err 8-11 at the output). Each fp16 x fp16 product is exact in
+ * fp32 (22 significant bits), so vfwmacc's fused multiply-add equals the
+ * reference's separate multiply and add; with the order matched the kernel
+ * is bit-exact (gate: tests/test_rvv_f16_a25_kernels.py). The text below
+ * predates this change where it says (kh, kw, ic).
+ *
  * For any single output pixel, the (kh, kw, ic) summation order into
  * that pixel's fp32 accumulator is byte-identical to the pre-tiling
  * kernel — tiling only changes which OTHER pixels' accumulators are
@@ -226,6 +238,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                             vacc0 = vz; vacc1 = vz; vacc2 = vz; vacc3 = vz;
                         }
 
+                        for (int ic = 0; ic < IC; ic++) {   /* reference order: ic, kh, kw */
                         for (int kh = 0; kh < KH; kh++) {
                             int ih = oh * SH - PH + kh * DH;
                             if (ih < 0 || ih >= IH) continue;
@@ -235,7 +248,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                 if (iw_last < 0 || iw0 >= IW) continue;
                                 int all_in = (iw0 >= 0 && iw_last < IW);
 
-                                for (int ic = 0; ic < IC; ic++) {
+                                {
                                     const _Float16 *in_row = input
                                         + ((size_t)n * IC + ic) * IH * IW
                                         + (size_t)ih * IW;
@@ -281,6 +294,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                 }
                             }
                         }
+                        }
 
                         size_t out_base = ((size_t)n * OC + oc_base) * OH * OW
                                          + (size_t)oh * OW + ow;
@@ -311,6 +325,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                             vacc0 = vz; vacc1 = vz;
                         }
 
+                        for (int ic = 0; ic < IC; ic++) {   /* reference order: ic, kh, kw */
                         for (int kh = 0; kh < KH; kh++) {
                             int ih = oh * SH - PH + kh * DH;
                             if (ih < 0 || ih >= IH) continue;
@@ -320,7 +335,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                 if (iw1 < 0 || iw0 >= IW) continue;
                                 int all_in = (iw0 >= 0 && iw1 < IW);
 
-                                for (int ic = 0; ic < IC; ic++) {
+                                {
                                     const _Float16 *in_row = input
                                         + ((size_t)n * IC + ic) * IH * IW
                                         + (size_t)ih * IW;
@@ -345,6 +360,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                     }
                                 }
                             }
+                        }
                         }
 
                         size_t out_base = ((size_t)n * OC + oc_base) * OH * OW
@@ -374,13 +390,14 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                             vacc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
                         }
 
+                        for (int ic = 0; ic < IC; ic++) {   /* reference order: ic, kh, kw */
                         for (int kh = 0; kh < KH; kh++) {
                             int ih = oh * SH - PH + kh * DH;
                             if (ih < 0 || ih >= IH) continue;
                             for (int kw = 0; kw < KW; kw++) {
                                 int iw = ow * SW - PW + kw * DW;
                                 if (iw < 0 || iw >= IW) continue;
-                                for (int ic = 0; ic < IC; ic++) {
+                                {
                                     _Float16 x = input[((size_t)n * IC + ic) * IH * IW
                                                        + (size_t)ih * IW + iw];
                                     const _Float16 *w_ptr = weight
@@ -392,6 +409,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                         vacc, x, vw, vl);
                                 }
                             }
+                        }
                         }
 
                         size_t out_base = ((size_t)n * OC + oc_base) * OH * OW
