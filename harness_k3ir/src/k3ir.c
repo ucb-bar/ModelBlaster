@@ -758,6 +758,8 @@ static void setup_flags(int argc, char **argv)
     k3_opt_mask = (int)strtol(argval(argc, argv, "--opt-mask", "-1"), NULL, 0);
     g_check = argflag(argc, argv, "--check");
     k3_check_on = g_check;
+    { extern int k3_dw_s2, k3_i2c1; k3_dw_s2 = atoi(argval(argc, argv, "--dw-s2", "0"));   /* Q427 (every build) */
+      k3_i2c1 = atoi(argval(argc, argv, "--i2c1", "0")); }
     { extern int k3_i2cq_enable; k3_i2cq_enable = atoi(argval(argc, argv, "--fuse-i2cq", "1")); }
     k3_frm_once = atoi(argval(argc, argv, "--frm-once", "-1"));
     k3_frm_a100 = atoi(argval(argc, argv, "--frm-a100", "4"));

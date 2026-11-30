@@ -2822,6 +2822,11 @@ static int hdw_ok(k3_op *op)
            (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
 }
 
+int k3_dw_s2 = 0;     /* --dw-s2 0/1/2 (Q427): stride-2 depthwise interior loads, see hdw_pad_range */
+int k3_i2c1 = 0;      /* --i2c1 0/1/2 (Q427): 1 x 1 NCHW im2col as a blocked transpose, see him2col_range */
+static __thread h16 *dws2_p;
+static __thread size_t dws2_n;
+
 /* (A9) padded depthwise (FastDepth's MobileNet, 3 x 3 / 5 x 5, pad 1 / 2): rows take only the in-range kh taps and
  * the interior columns (every kw tap in range) the vector loop below; border columns are scalar, skipping the
  * out-of-range taps exactly as the reference does (no 0 * w terms, so -0 / +0 stay as in the reference): byte-exact */
@@ -2839,9 +2844,36 @@ static void hdw_pad_range(void *vc, int64_t c0, int64_t c1, int wid)
     if (IW - 1 + PW - (KW - 1) * DW < 0) hi = 0;
     if (hi > OW) hi = OW;
     if (lo > hi) lo = hi;
+    /* (Q427) stride-2 interior loads: --dw-s2 0 strided (vlse16), 1 two-field segment load (reads one element
+     * past the last tap: vectors that would leave the row fall back to vlse16), 2 per-channel parity planes.
+     * Same elements, same vfwmacc order: byte-identical. */
+    int s2 = (SW == 2) ? k3_dw_s2 : 0;
+    const int64_t segnum = IW - 2 + PW - (KW - 1) * DW;
+    const int64_t hiseg = segnum < 0 ? 0 : segnum / 2 + 1;                      /* ow < hiseg: tap + 1 in the row */
+    const int64_t PWD = (IW + 1) / 2, phw = IH * PWD;
+    h16 *pp = NULL;
+    if (s2 == 2) {
+        if ((int64_t)dws2_n < 2 * phw) { free(dws2_p); dws2_n = (size_t)(2 * phw); dws2_p = malloc(dws2_n * sizeof(h16)); }
+        pp = dws2_p;
+        if (!pp) { dws2_n = 0; s2 = 0; }
+    }
     for (int64_t ch = c0; ch < c1; ch++) {
         const h16 *wc = W + ch * KH * KW, *xc = x + ch * IH * IW;
         const float bb = bias ? (float)bias[ch] : 0.0f;
+        if (s2 == 2)                                /* split the channel's rows into even / odd columns */
+            for (int64_t r = 0; r < IH; r++) {
+                const h16 *src = xc + r * IW;
+                h16 *ev = pp + r * PWD, *od = pp + phw + r * PWD;
+                const int64_t npair = IW / 2;
+                for (int64_t j = 0; j < npair;) {
+                    size_t v = __riscv_vsetvl_e16m2((size_t)(npair - j));
+                    vfloat16m2x2_t t = __riscv_vlseg2e16_v_f16m2x2(src + 2 * j, v);
+                    __riscv_vse16_v_f16m2(ev + j, __riscv_vget_v_f16m2x2_f16m2(t, 0), v);
+                    __riscv_vse16_v_f16m2(od + j, __riscv_vget_v_f16m2x2_f16m2(t, 1), v);
+                    j += (int64_t)v;
+                }
+                if (IW & 1) ev[npair] = src[IW - 1];
+            }
         for (int64_t oh = 0; oh < OH; oh++) {
             h16 *yr = y + (ch * OH + oh) * OW;
             for (int64_t ow = 0; ow < OW; ow++) {
@@ -2866,8 +2898,17 @@ static void hdw_pad_range(void *vc, int64_t c0, int64_t c1, int wid)
                     if (ih < 0 || ih >= IH) continue;
                     const h16 *xr = xc + ih * IW + ow0 * SW - PW;
                     for (int64_t kw = 0; kw < KW; kw++) {
-                        vfloat16m2_t v = SW == 1 ? __riscv_vle16_v_f16m2(xr + kw * DW, vl)
-                                                 : __riscv_vlse16_v_f16m2(xr + kw * DW, SW * 2, vl);
+                        vfloat16m2_t v;
+                        if (SW == 1) v = __riscv_vle16_v_f16m2(xr + kw * DW, vl);
+                        else if (s2 == 1 && ow0 + (int64_t)vl <= hiseg)
+                            /* (Q427) segment load, field 0 = the even elements: unit-stride access */
+                            v = __riscv_vget_v_f16m2x2_f16m2(__riscv_vlseg2e16_v_f16m2x2(xr + kw * DW, vl), 0);
+                        else if (s2 == 2) {
+                            /* (Q427) parity planes: column iw = 2*ow - PW + kw*DW sits in plane (iw & 1) at iw >> 1 */
+                            const int64_t iw0 = ow0 * 2 - PW + kw * DW;
+                            v = __riscv_vle16_v_f16m2(pp + (iw0 & 1) * phw + ih * PWD + (iw0 >> 1), vl);
+                        } else
+                            v = __riscv_vlse16_v_f16m2(xr + kw * DW, SW * 2, vl);
                         acc = __riscv_vfwmacc_vf_f32m4(acc, wc[kh * KW + kw], v, vl);
                     }
                 }
@@ -2934,6 +2975,38 @@ static void him2col_range(void *vc, int64_t R0, int64_t R1, int wid)
                     else memset(d, 0, (size_t)IC * 2);
                 }
             }
+        }
+        return;
+    }
+    if (k3_i2c1 && KH == 1 && KW == 1 && SH == 1 && SW == 1 && PH == 0 && PW == 0 && OW == IW) {
+        /* (Q427) 1 x 1 / s1 / p0 on an NCHW source: the im2col is the transpose [IC][HW] -> [HW][IC]. The
+         * per-element loop above it gathers IC values one plane (IH*IW elements) apart per output row; here a
+         * block of pixels is loaded unit-stride from each channel plane and stored into the block's rows, which
+         * stay L1-resident (<= 8 KB). --i2c1 1: one strided store per channel; 2: 8 channels per strided
+         * segment store (16-byte segments). Data movement only: byte-identical. */
+        const int64_t HW = IH * IW;
+        int64_t blk = 4096 / IC; if (blk < 1) blk = 1;
+        for (int64_t r0 = R0; r0 < R1;) {
+            int64_t rn = R1 - r0; if (rn > blk) rn = blk;
+            for (int64_t p0 = 0; p0 < rn;) {
+                size_t vl = __riscv_vsetvl_e16m1((size_t)(rn - p0));
+                const uint16_t *xs = x + r0 + p0;
+                uint16_t *d = y + (r0 + p0) * IC;
+                int64_t ic = 0;
+                if (k3_i2c1 == 2)
+                    for (; ic + 8 <= IC; ic += 8) {
+                        vuint16m1x8_t t = __riscv_vcreate_v_u16m1x8(
+                            __riscv_vle16_v_u16m1(xs + (ic + 0) * HW, vl), __riscv_vle16_v_u16m1(xs + (ic + 1) * HW, vl),
+                            __riscv_vle16_v_u16m1(xs + (ic + 2) * HW, vl), __riscv_vle16_v_u16m1(xs + (ic + 3) * HW, vl),
+                            __riscv_vle16_v_u16m1(xs + (ic + 4) * HW, vl), __riscv_vle16_v_u16m1(xs + (ic + 5) * HW, vl),
+                            __riscv_vle16_v_u16m1(xs + (ic + 6) * HW, vl), __riscv_vle16_v_u16m1(xs + (ic + 7) * HW, vl));
+                        __riscv_vssseg8e16_v_u16m1x8(d + ic, (ptrdiff_t)(IC * 2), t, vl);
+                    }
+                for (; ic < IC; ic++)
+                    __riscv_vsse16_v_u16m1(d + ic, (ptrdiff_t)(IC * 2), __riscv_vle16_v_u16m1(xs + ic * HW, vl), vl);
+                p0 += (int64_t)vl;
+            }
+            r0 += rn;
         }
         return;
     }
