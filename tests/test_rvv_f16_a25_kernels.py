@@ -65,9 +65,11 @@ KERNELS = {   # op -> path under kernels/
     "relu_f16": "rvv_f16/rvv_f16_relu_f16_direct.c",
     "cast_i8_to_f16_rvv": "rvv/rvv_cast_i8_to_f16_direct.c",
     "add_s8_int": "rvv/rvv_add_s8_rvv_int_exact.c",
+    "conv2d_s8_pc_ihwoc": "rvv/rvv_conv2d_s8_pc_rvv_vsmul_vnclip_pc.c",
 }
 # Ops whose curated file is tested under another name (same signature).
-ALIAS = {"cast_i8_to_f16_rvv": "cast_i8_to_f16", "add_s8_int": "add_s8"}
+ALIAS = {"cast_i8_to_f16_rvv": "cast_i8_to_f16", "add_s8_int": "add_s8",
+         "conv2d_s8_pc_ihwoc": "conv2d_s8_pc"}
 TESTS = list(KERNELS)
 HAVE_TOOLS = all(os.path.exists(p) for p in (CROSS + "gcc", SPIKE, PK))
 
@@ -186,6 +188,11 @@ class AddS8CopiesIdentical(unittest.TestCase):
         a = open(os.path.join(REPO, "kernels", "rvv_f16", "rvv_f16_add_s8_rvv_f32_rmm.c")).read()
         b = open(os.path.join(REPO, "kernels", "rvv_x60", "rvv_x60_add_s8_rvv_f32_rmm.c")).read()
         self.assertEqual(a, b)
+
+    def test_pc_ihwoc_copy_identical(self):
+        k = os.path.join(REPO, "kernels")
+        self.assertEqual(open(os.path.join(k, "rvv", "rvv_conv2d_s8_pc_rvv_vsmul_vnclip_pc.c")).read(),
+                         open(os.path.join(k, "rvv_f16", "rvv_f16_conv2d_s8_pc_rvv_vsmul_vnclip_pc.c")).read())
 
     def test_int_exact_copies_identical(self):
         k = os.path.join(REPO, "kernels")

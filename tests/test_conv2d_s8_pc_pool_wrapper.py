@@ -71,7 +71,7 @@ class ConvPcPoolWrapper(unittest.TestCase):
     def test_wrapper_matches_serial_for_every_thread_count(self):
         from modelblaster.pipeline.generate_skeleton import _emit_parallel_wrappers
         from modelblaster.pipeline.reference_kernels import KERNEL_SPECS
-        wrap = _emit_parallel_wrappers("t", {"conv2d_s8_pc"}, "rvv_x60")
+        wrap = _emit_parallel_wrappers("t", {"conv2d_s8_pc"}, "scalar")
         self.assertIn("modelblaster_pool_parallelize_1d(pool, parallel_conv2d_s8_pc_fn", wrap)
         wrap = wrap.replace('#include "modelblaster_pool.h"', MOCK_POOL)
         ref = re.sub(r"\bkernel_conv2d_s8_pc\b", "kernel_conv2d_s8_pc_t",
@@ -90,7 +90,7 @@ class ConvPcPoolWrapper(unittest.TestCase):
     def test_non_oihw_backend_gets_no_pool_path(self):
         from modelblaster.pipeline.generate_skeleton import (
             _emit_parallel_wrappers, _conv_weight_layout_for_op)
-        for be in ("gemmini_q31", "ime_k3_a100"):
+        for be in ("gemmini_q31", "ime_k3_a100", "rvv_x60", "rvv"):
             if _conv_weight_layout_for_op("conv2d_s8_pc", be) in (None, "oihw"):
                 continue
             wrap = _emit_parallel_wrappers("t", {"conv2d_s8_pc"}, be)
