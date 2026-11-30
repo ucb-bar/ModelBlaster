@@ -675,6 +675,22 @@ def _emit(networks: list[str], schedule_name: str,
         }}
     }}
     printf("=== MODELBLASTER_OUTPUT_END [{net}] ===\\n");
+    {{
+        /* Full-tensor on-target golden check (after the run window): every output element against the build's
+         * embedded golden; max |out - golden| and the count of differing elements. */
+        const int _osz = MODEL_{umid}_OUTPUT_SIZE;
+        const int _gl = MODEL_{umid}_TEST_OUTPUT_LEN;
+        const int _n = _osz < _gl ? _osz : _gl;
+        double _mx = 0.0; long _nd = 0;
+        for (int i = 0; i < _n; i++) {{
+            double d = (double)out_{mid}[i] - (double)model_{mid}_test_golden[i];
+            if (d < 0) d = -d;
+            if (d > _mx) _mx = d;
+            if (d != 0.0) _nd++;
+        }}
+        printf("=== MODELBLASTER_VERIFY [{net}] === max_abs_err=%.9g mismatches=%ld size=%d golden_len=%d\\n",
+               _mx, _nd, _osz, _gl);
+    }}
     printf("=== MODELBLASTER_PROFILE_BEGIN [{net}] ===\\n");
     printf("backend,dispatch_id,name,op,shape,cycles\\n");
 {per_bs_profile}
