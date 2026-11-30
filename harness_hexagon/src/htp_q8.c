@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "htp.h"
 #include "htp_q8.h"
@@ -263,8 +265,16 @@ static htp_graph *q8a_G;
 static int32_t *q8a_off;                 /* per tensor: hi, or 0 */
 static uint32_t *q8a_res;                /* per op: reserved bytes */
 static uint32_t q8a_bytes;
+static uint32_t q8_tgen;                 /* table generation (round 5, Q8V_PLC): DSP plan caches are keyed on it (mbh_op fp[6]) */
 static void q8_arena_plan(htp_graph *G)
 {
+    {
+        static uint32_t cnt;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        q8_tgen = ((uint32_t)ts.tv_nsec * 2654435761u) ^ ((uint32_t)getpid() << 12) ^ (uint32_t)ts.tv_sec ^ (++cnt * 0x9e3779b9u);
+        if (!q8_tgen) q8_tgen = 1;
+    }
     k3_graph *g = &G->g;
     const int nt = g->n_tensors;
     free(q8a_off);
@@ -385,6 +395,7 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     if (getenv("HTP_Q8X")) t->flags |= (uint32_t)strtoul(getenv("HTP_Q8X"), NULL, 0) << 4;   /* opt-in scheduling options */
     if (getenv("HTP_Q8STAT") && atoi(getenv("HTP_Q8STAT")) == 2) t->flags |= 1u << 31;          /* per-op stage counters */
     if (getenv("HTP_Q8V")) { const uint32_t v = (uint32_t)strtoul(getenv("HTP_Q8V"), NULL, 0); memcpy(&t->fp[7], &v, 4); }   /* vipl3 options (DSP g_q8v) */
+    memcpy(&t->fp[6], &q8_tgen, 4);                             /* table generation (DSP plan-cache key, Q8V_PLC) */
     if (getenv("HTP_Q8DIRONLY") && atoi(getenv("HTP_Q8DIRONLY")) != idx) t->flags |= 4u << 4;   /* debug: direct read on one op */
     /* HTP_Q8V bit 21 (arena plans): a downsample conv (1x1 s2, int16 out, arena output) that directly follows the 3x3 s2
      * conv on the same input runs inside that conv on its centre im2col tap (k-tiles 4 C / 32 ..): the conv's table
