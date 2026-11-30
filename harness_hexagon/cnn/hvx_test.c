@@ -112,6 +112,33 @@ int main(void)
         }
     }
     printf("tr32w done fails=%d\n", fails);
+    /* 5b. byte transpose 32 x 32 in registers */
+    {
+        static uint8_t in[8][128] __attribute__((aligned(128))), out[8][128] __attribute__((aligned(128)));
+        for (int j = 0; j < 8; j++) for (int i = 0; i < 128; i++) in[j][i] = (uint8_t)rnd();
+        HVX_Vector v[8];
+        for (int j = 0; j < 8; j++) v[j] = CV(in[j]);
+        cnn_tr32b(v);
+        for (int j = 0; j < 8; j++) CV(out[j]) = v[j];
+        int bad = 0;
+        for (int r = 0; r < 32; r++) for (int l = 0; l < 32; l++)
+            if (out[l >> 2][(l & 3) * 32 + r] != in[r >> 2][(r & 3) * 32 + l]) bad++;
+        if (bad) { printf("tr32b bad %d\n", bad); fails++; }
+    }
+    printf("tr32b done fails=%d\n", fails);
+    /* 5c. paired pack + unpermute round trip (HMX modeled as: output row T = activation tile row T) */
+    {
+        static uint8_t X[2][128] __attribute__((aligned(128))), A[2][128] __attribute__((aligned(128))), O[2][128] __attribute__((aligned(128))), U[2][128] __attribute__((aligned(128)));
+        for (int j = 0; j < 2; j++) for (int i = 0; i < 128; i++) X[j][i] = (uint8_t)rnd();
+        HVX_Vector a0, a1;
+        cnn_rows2act2(CV(X[0]), CV(X[1]), &a0, &a1);
+        CV(A[0]) = a0; CV(A[1]) = a1;
+        for (int T = 0; T < 8; T++) for (int k = 0; k < 32; k++) O[T / 4][(T % 4) * 32 + k] = A[T / 4][k * 4 + T % 4];
+        cnn_unperm8(CV(O[0]), CV(O[1]), &a0, &a1);
+        CV(U[0]) = a0; CV(U[1]) = a1;
+        if (memcmp(U, X, 256)) { printf("pack2/unperm mismatch\n"); fails++; }
+    }
+    printf("pack2 done fails=%d\n", fails);
     /* 6. lane semantics of the remaining shuffles */
     {
         uint8_t a[256] __attribute__((aligned(128))), o[256] __attribute__((aligned(128)));

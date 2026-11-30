@@ -410,6 +410,7 @@ class Builder:
         self.in_q = V.alloc(3 * (S + 2) * al(S + 2 + 128, 128), 2048)
         oc = [len(r["cm"]) * r["d"]["shape"][2] * r["d"]["shape"][3] * 4 for r in self.recs if r["kind"] == "out"]
         self.out_stage = V.alloc(max(oc + [4096]), 2048)
+        self.tscr = V.alloc(4 * 32768, 2048)                  # per-thread VTCM scratch (transposes)
         V.alloc(65536, 2048)                                 # slack: reads past the last plane stay inside VTCM
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
 
@@ -490,14 +491,14 @@ class Builder:
                     while c + n < C and cm[c + n][0] is pl and cm[c + n][1] == ln + n:
                         n += 1
                     hi = [p for p in self.planes if p.name == pl.name + "hi"][0]
-                    sc = np.zeros(32, np.float32)
-                    sc[:] = pl.s.astype(np.float32)
-                    so = V.put(sc, 128)
-                    items.append([pl.A0, hi.A0, pl.Wp, c, ln, n, so])
+                    items.append([pl.A0, hi.A0, pl.Wp, c, ln, n, pl.s.astype(np.float32)])
                     c += n
                 ws += [len(items)]
+                base_w = len(ws) + 7 * len(items)
+                for k_, it in enumerate(items):
+                    ws += it[:6] + [base_w + 32 * k_]
                 for it in items:
-                    ws += it
+                    ws += list(it[6].view(np.int32))
                 P.op(f"out {d['out']}", SUB_OUT, [], [t], [], i32(*ws))
             elif k == "head":
                 gs = r["gs"]
@@ -536,7 +537,7 @@ class Builder:
         P.op = P_op
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
         plan_id = int(np.random.default_rng(len(V.buf)).integers(1, 2 ** 31 - 1))
-        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf)], bytes(V.buf))
+        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf), self.tscr], bytes(V.buf))
         for a, k in ops:
             P.op(*a, **k)
         if self.dump:

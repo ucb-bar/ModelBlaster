@@ -52,6 +52,21 @@ static inline __attribute__((always_inline)) HVX_Vector cnn_rows2act(HVX_Vector 
     return Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(v));
 }
 
+/* paired variant (one byte shuffle per vector instead of two): two row-major vectors (rows 8p..8p+3, 8p+4..8p+7)
+ * -> two activation-layout vectors whose tile rows are a permutation of the pixel rows inside each 8-row block (tile row
+ * T = 4 R0 + 2 R2 + R1 of pixel row R); the HMX output rows come out in the same order and cnn_unperm8 restores them */
+static inline __attribute__((always_inline)) void cnn_rows2act2(HVX_Vector a, HVX_Vector b, HVX_Vector *o0, HVX_Vector *o1)
+{
+    HVX_VectorPair p = Q6_W_vshuff_VVR(b, a, -1);
+    p = Q6_W_vshuff_VVR(Q6_V_hi_W(p), Q6_V_lo_W(p), -1);
+    *o0 = Q6_V_lo_W(p); *o1 = Q6_V_hi_W(p);
+}
+static inline __attribute__((always_inline)) void cnn_unperm8(HVX_Vector a, HVX_Vector b, HVX_Vector *o0, HVX_Vector *o1)
+{
+    HVX_VectorPair p = Q6_W_vshuff_VVR(b, a, -32);
+    *o0 = Q6_V_lo_W(p); *o1 = Q6_V_hi_W(p);
+}
+
 /* 256-entry byte LUT (tables t0 = entries 0..127, t1 = 128..255 in the vlut32 segment layout of cnn_plan.lut_tables) */
 static inline __attribute__((always_inline)) HVX_Vector cnn_lut(HVX_Vector x, HVX_Vector t0, HVX_Vector t1)
 {
@@ -84,10 +99,10 @@ static inline __attribute__((always_inline)) HVX_Vector cnn_add(HVX_Vector a, HV
 }
 
 /* 32 byte streams x 128 pixels -> 32 vectors of [4 px][32 streams] (byte transpose, 5 rounds of byte shuffles):
- * in[k][p] -> out[p >> 2][(p & 3) * 32 + k]; x is overwritten (scratch) */
-static inline void cnn_tr32x128(HVX_Vector *x, HVX_Vector *out)
+ * in[k][p] -> out[p >> 2][(p & 3) * 32 + k]; x and t are 32-vector buffers (VTCM scratch on the DSP: arrays of this
+ * size on the stack spill to DDR), the result is returned (x or t) */
+static inline HVX_Vector *cnn_tr32x128p(HVX_Vector *x, HVX_Vector *t)
 {
-    HVX_Vector t[32];
     HVX_Vector *a = x, *b = t;
     /* round r inserts stream bit (4 - r) at the bottom of the byte address and pops pixel bit (6 - r) */
     for (int r = 0; r < 5; r++) {
@@ -100,13 +115,18 @@ static inline void cnn_tr32x128(HVX_Vector *x, HVX_Vector *out)
         }
         HVX_Vector *tt = a; a = b; b = tt;
     }
+    return a;
+}
+static inline void cnn_tr32x128(HVX_Vector *x, HVX_Vector *out)
+{
+    HVX_Vector t[32];
+    HVX_Vector *a = cnn_tr32x128p(x, t);
     for (int j = 0; j < 32; j++) out[j] = a[j];
 }
 
-/* 32 x 32 word transpose: in[px][w] (32 vectors of 32 words) -> out[w][px] */
-static inline void cnn_tr32w(HVX_Vector *x, HVX_Vector *out)
+/* 32 x 32 word transpose: in[px][w] (32 vectors of 32 words) -> out[w][px]; buffers as cnn_tr32x128p */
+static inline HVX_Vector *cnn_tr32wp(HVX_Vector *x, HVX_Vector *t)
 {
-    HVX_Vector t[32];
     HVX_Vector *a = x, *b = t;
     for (int r = 0; r < 5; r++) {
         const int h = 16 >> r;
@@ -118,7 +138,28 @@ static inline void cnn_tr32w(HVX_Vector *x, HVX_Vector *out)
         }
         HVX_Vector *tt = a; a = b; b = tt;
     }
+    return a;
+}
+static inline void cnn_tr32w(HVX_Vector *x, HVX_Vector *out)
+{
+    HVX_Vector t[32];
+    HVX_Vector *a = cnn_tr32wp(x, t);
     for (int j = 0; j < 32; j++) out[j] = a[j];
+}
+
+/* 32 x 32 byte transpose in registers: v[j] = rows 4j..4j+3 x 32 lanes ([row][lane]) -> v[j] = lanes 4j..4j+3 x 32 rows
+ * (byte (lane & 3) * 32 + row): three vdeal rounds (each pops lane bit 2 to the vector index and pushes a row bit to
+ * the top of the byte address) + a two-step byte rotation */
+static inline __attribute__((always_inline)) void cnn_tr32b(HVX_Vector *v)
+{
+    for (int h = 1; h <= 4; h <<= 1)
+        for (int j = 0; j < 8; j++) {
+            if (j & h) continue;
+            HVX_VectorPair p = Q6_W_vdeal_VVR(v[j + h], v[j], -4);
+            v[j] = Q6_V_lo_W(p);
+            v[j + h] = Q6_V_hi_W(p);
+        }
+    for (int j = 0; j < 8; j++) v[j] = Q6_Vb_vdeal_Vb(Q6_Vb_vdeal_Vb(v[j]));
 }
 
 #endif

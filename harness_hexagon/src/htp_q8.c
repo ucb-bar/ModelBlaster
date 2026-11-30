@@ -344,7 +344,10 @@ void htp_q8_stat_print(int iters)
     const char *nm[7] = {"dma_in_wait", "pack", "hmx", "assemble_epi", "dma_out_wait", "weights_wait", "conv_calls"};
     printf("Q8STAT per run (ms):");
     for (int i = 0; i < 6; i++) printf(" %s %.3f", nm[i], st[i] / 19200.0 / iters);
-    printf(" %s %.1f\n", nm[6], (double)st[6] / iters);
+    printf(" %s %.1f", nm[6], (double)st[6] / iters);
+    printf(" | st7 %.1f | cnn us: 8 %.1f 9 %.1f 10 %.1f 11 %.1f 12 %.1f 13 %.1f 14 %.1f 15 %.1f\n", (double)st[7] / iters, st[8] / 19.2 / iters, st[9] / 19.2 / iters,
+           st[10] / 19.2 / iters, st[11] / 19.2 / iters, st[12] / 19.2 / iters, st[13] / 19.2 / iters, st[14] / 19.2 / iters,
+           st[15] / 19.2 / iters);      /* cnn kinds (mbhtp_cnn.c): counters 8..15 */
 }
 
 /* q8bw: UDMA DDR -> VTCM read bandwidth with 1 and 2 issuing threads (probe 31) */
