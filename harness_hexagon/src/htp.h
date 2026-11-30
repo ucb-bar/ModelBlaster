@@ -45,6 +45,7 @@ typedef struct htp_graph {
     int nfallback;
     uint32_t wpf_kb;                    /* opt-in cross-op weight prefetch ring (KB, 0: off; sent in mbh_msg.pad) */
     uint64_t hard;                      /* exact-path lanes of the last runs */
+    uint32_t tf_off, tf_size;           /* src/htp_tf.c: arena region for merged linear weights (0: none) */
 } htp_graph;
 
 extern int htp_prof, htp_verbose;
@@ -76,7 +77,8 @@ int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t dst_off);    
 uint32_t htp_off(htp_graph *G, int tid);
 int htp_fuse16(htp_graph *G);
 int htp_fuse_tf(htp_graph *G);
-uint32_t htp_tf_wpf_bits(htp_graph *G);                                                      /* src/htp_tf.c */
+uint32_t htp_tf_wpf_bits(htp_graph *G);
+size_t htp_tf_reserve(htp_graph *G, size_t off);                                                      /* src/htp_tf.c */
 size_t htp_kern_glue_bytes(htp_graph *G, int idx);                                   /* src/htp_fuse16.c (HTP_F16HMX=1) */
 uint32_t htp_kern_linear_perm(htp_graph *G, int idx, const float *ci, int IC, int KH, int KW);                        /* arena offset of a tensor */
 #endif

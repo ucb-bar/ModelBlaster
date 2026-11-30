@@ -146,9 +146,11 @@ static int pass_convnb(htp_graph *G)
     return n;
 }
 
+static int pass_merge(htp_graph *G);
 int htp_fuse_tf(htp_graph *G)
 {
     int na = 0, nl = 0, nw = 0, nx = 0;
+    const int nm = pass_merge(G);
     if (!tf_noenv("HTP_TF_NOLINX")) nx = pass_linx(G);
     if (!tf_noenv("HTP_TF_NOATTF")) na = pass_attf(G);
     if (!tf_noenv("HTP_TF_NOLNFA")) nl = pass_lnfa(G);
@@ -157,7 +159,7 @@ int htp_fuse_tf(htp_graph *G)
     const int nc = pass_convnb(G);
     if (tf_noenv("HTP_TF_NOLN4"))                                /* fused layer norms one row at a time (ln_rows4 off) */
         for (int i = 0; i < G->g.n_ops; i++) if (G->tab[i].kind == MBH_LIN16) G->tab[i].ip[22] |= 0x8000;
-    printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d band=%d convnb=%d\n", G->tag, na, nx, nl, nw, nb, nc);
+    printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d band=%d convnb=%d merge=%d\n", G->tag, na, nx, nl, nw, nb, nc, nm);
     return na + nl;
 }
 
@@ -180,4 +182,80 @@ uint32_t htp_tf_wpf_bits(htp_graph *G)
         n = last + 1;
     }
     return (uint32_t)(n < 0 ? 0 : n > 255 ? 255 : n) << 16;
+}
+
+/* merge (decode-like graphs: every fp16 linear has M <= 64 rows, the cross-op weight prefetch regime): 2-4 consecutive
+ * plain fp16 linears (no epilogue, same input rows, K, M, N = 256 = 8 column tiles each, e.g. q / k / v) become one linear
+ * whose weights / bias banks are the concatenation (copied into a reserved arena region) and whose panel j (one per
+ * sub-linear) is written to sub-linear j's own output tensor (lin16 ip[22] bit 14, ip[0..3] outputs, ip[4] count, ip[5]
+ * tiles each). Every output column is the same HMX sum as before: byte-identical. One staging + pack and one op instead of
+ * 2-4. HTP_TF_NOMERGE=1: off. */
+static int tf_f16(void) { return getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")); }
+size_t htp_tf_reserve(htp_graph *G, size_t off)
+{
+    k3_graph *g = &G->g;
+    G->tf_off = G->tf_size = 0;
+    if (!tf_f16() || tf_noenv("HTP_TF_NOMERGE") || getenv("HTP_NOFUSE")) return off;
+    size_t need = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        const k3_op *op = &g->ops[i];
+        if (op->kind != K_LINEAR || g->t[op->in[0]].dtype != DT_F16) continue;
+        if (op->ip[0] > 64) return off;                       /* not decode-like */
+        const size_t K = (size_t)op->ip[1], N = (size_t)op->ip[2], kt = (K + 63) / 64 * 2, nt = (N + 63) / 64 * 2;
+        need += nt * kt * 2048 + nt * 256 + 4096;
+    }
+    if (!need || need > (64u << 20)) return off;
+    off = (off + 4095) & ~(size_t)4095;
+    G->tf_off = (uint32_t)off;
+    G->tf_size = (uint32_t)need;
+    return off + need;
+}
+static int pass_merge(htp_graph *G)
+{
+    k3_graph *g = &G->g;
+    if (!G->tf_off) return 0;
+    uint32_t used = 0;
+    int n = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        mbh_op *t = &G->tab[i];
+        #define PLAIN(u) ((u)->kind == MBH_LIN16 && (u)->flags == (MBH_F_IN16 | MBH_F_OUT16) && !(u)->ip[16] && !(u)->ip[22] && \
+                          (u)->nt == 8 && (u)->N == 256 && (u)->M <= 64 && !(u)->ip[18] && !(u)->ip[19])
+        if (G->oi[i].npu != 1 || !PLAIN(t)) continue;
+        int grp[4] = {i}, ng = 1;
+        for (int j = i + 1; j < g->n_ops && ng < 4; j++) {
+            if (G->oi[j].npu == 2 && G->tab[j].kind == MBH_NONE) continue;      /* fused op */
+            mbh_op *u = &G->tab[j];
+            if (G->oi[j].npu != 1 || !PLAIN(u) || u->in0 != t->in0 || u->M != t->M || u->K != t->K || u->kt != t->kt) break;
+            int clash = 0;                                        /* no sub-linear reads another's output */
+            for (int x = 0; x < ng; x++) if (G->tab[grp[x]].out0 == u->in0) clash = 1;
+            if (clash) break;
+            grp[ng++] = j;
+        }
+        #undef PLAIN
+        if (ng < 2) continue;
+        const uint32_t wsz = (uint32_t)t->nt * t->kt * 2048, bsz = (uint32_t)t->nt * 256;
+        const uint32_t tot = (uint32_t)ng * (wsz + bsz) + 4096;
+        if (used + tot > G->tf_size) break;
+        const uint32_t woff = G->tf_off + used, boff = woff + (uint32_t)ng * wsz;
+        for (int x = 0; x < ng; x++) {
+            const mbh_op *u = &G->tab[grp[x]];
+            memcpy(G->arena + woff + (size_t)x * wsz, G->arena + u->w, wsz);
+            memcpy(G->arena + boff + (size_t)x * bsz, G->arena + u->bank, bsz);
+        }
+        used = (used + tot + 4095) & ~4095u;
+        mbh_op m = *t;
+        m.N = 256 * ng; m.n0 = m.N; m.nt = 8 * ng; m.w = woff; m.bank = boff;
+        for (int x = 0; x < ng; x++) m.ip[x] = (int32_t)G->tab[grp[x]].out0;
+        m.ip[4] = ng; m.ip[5] = 8;
+        m.ip[22] |= 0x4000;
+        double macs = 0;
+        for (int x = 0; x < ng; x++) macs += G->oi[grp[x]].macs;
+        for (int x = 1; x < ng; x++) { G->tab[grp[x]].kind = MBH_NONE; G->oi[grp[x]].npu = 2; G->oi[grp[x]].impl = "fused"; }
+        *t = m;
+        G->oi[i].impl = ng == 3 ? "hmx16_lin+merge3" : ng == 2 ? "hmx16_lin+merge2" : "hmx16_lin+merge4";
+        G->oi[i].macs = macs;
+        n++;
+        i = grp[ng - 1];
+    }
+    return n;
 }

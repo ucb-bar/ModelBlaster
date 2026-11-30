@@ -379,6 +379,16 @@ static void ep16_lsadd(ep16 *e)
 }
 
 static inline int getenv_noresident(void) { return 0; }
+/* merged linear (htp_tf.c merge): sub-linear j's rows -> its own tensor (arena offset ip[j], N_j = mw * 32), registered for
+ * forwarding when staged in a handoff slot */
+static int mo_out(const mbh_op *op, uint8_t *base, int j, int mw, int rb, int rows, const uint16_t *out, const uint8_t *ho)
+{
+    const uint32_t nj = (uint32_t)mw * 32;
+    uint16_t *Yj = (uint16_t *)(base + (uint32_t)op->ip[j]);
+    const int d = mbh_dma_2d(Yj + (size_t)rb * nj, out, nj * 2, (uint32_t)rows, nj * 2, nj * 2);
+    if (ho) mbh_fwd_put(Yj, nj * 2, (uint32_t)rows, (const uint8_t *)out, nj * 2);
+    return d;
+}
 static int mbh_lin16p(const mbh_op *op, uint8_t *base);
 int mbh_lin16(const mbh_op *op, uint8_t *base)
 {
@@ -391,6 +401,10 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
     if ((nt & 1) || (kt & 1) || Kp < K || nt * 32 < N) return AEE_EBADPARM;
     const int add = (op->flags & MBH_F_ADD) != 0, act = op->ip[16], ln = (op->flags & MBH_F_LN) != 0;
     if (ln && (nt > 16 || (op->N & 63) || M > 64)) return AEE_EBADPARM;     /* one panel = the whole row (host checks) */
+    /* htp-qnn252-tf merged linears (ip[22] bit 14, htp_tf.c merge): mo sub-linears sharing the input, mw column tiles each,
+     * outputs at arena offsets ip[0..mo-1]; one panel per sub-linear, each with its own output staging */
+    const int mo = (op->ip[22] & 0x4000) ? op->ip[4] : 0, mw = op->ip[5];
+    if (mo && (mo > 4 || mw < 2 || (mw & 1) || mo * mw != nt || add || ln || act || M > 64)) return AEE_EBADPARM;
     g_epi_c = op->fp[2];
     g_epi_ch = (uint16_t)op->ip[17];
 
@@ -436,13 +450,14 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
             } else {
                 pw = (int)((384u << 10) / wtile) & ~1;
                 if (pw < 2) pw = 2;
-                if (pw > nt || ln) pw = nt;
+                if (pw > nt || ln || mo) pw = nt;
                 Wb[0] = V + off; off = al(off + (uint32_t)pw * wtile, 2048);
                 Wb[1] = V + off; off = al(off + (uint32_t)pw * wtile, 2048);
             }
         }
         pc = resident || pfW ? 8 : pw;
         if (ln) pc = nt;
+        if (mo) pc = mw;
         if (pc > 16) pc = 16;
         if (pc > nt) pc = nt;
         pc &= ~1;
@@ -462,15 +477,15 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
     uint8_t *Cb[2];
     Cb[0] = V + off; off = al(off + (uint32_t)MB * pcb, 2048);
     Cb[1] = V + off; off = al(off + (uint32_t)MB * pcb, 2048);
-    uint16_t *ob[2], *ab[2] = {NULL, NULL};
+    uint16_t *ob[4], *ab[2] = {NULL, NULL};
     /* one row block: output staging in the range's handoff region, the op returns without waiting for its output */
     const uint32_t hb = al((uint32_t)((M + 31) & ~31) * pcb, 2048);
-    uint8_t *ho = M <= MB ? mbh_handoff((ln ? 4 : 2) * hb) : NULL;
+    const int nob = mo ? mo : 2;
+    uint8_t *ho = M <= MB ? mbh_handoff((ln ? 4 : nob) * hb) : NULL;
     if (ho) {
-        ob[0] = (uint16_t *)ho; ob[1] = (uint16_t *)(ho + hb);
+        for (int j = 0; j < nob; j++) ob[j] = (uint16_t *)(ho + (size_t)j * hb);
     } else {
-        ob[0] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
-        ob[1] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
+        for (int j = 0; j < nob; j++) { ob[j] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048); }
     }
     if (add) {
         ab[0] = (uint16_t *)(V + off); off = al(off + (uint32_t)MB * pcb, 2048);
@@ -583,16 +598,18 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
                     g_f16stat[2] += mbh_qt() - th;
                     const int pb = pending, pcc0 = pcol[pb] * 32, pcwn = pcw[pb];
                     const int ccw = pcc0 + pcwn * 32 <= N ? pcwn * 32 : N - pcc0;
+                    if (mo) odma[pb] = mo_out(op, base, pcol[pb] / mw, mw, rb, rows, ec[pb].out, ho);
+                    else
                     odma[pb] = mbh_dma_2d(Y + (size_t)rb * N + pcc0, ec[pb].out, (uint32_t)ccw * 2, (uint32_t)rows, (uint32_t)N * 2,
                                           (uint32_t)pcwn * 64);
                     if (ln) odma[pb] = mbh_dma_2d(Y2 + (size_t)rb * N + pcc0, ec[pb].lnout, (uint32_t)ccw * 2, (uint32_t)rows, (uint32_t)N * 2,
                                                   (uint32_t)pcwn * 64);
                     pending = -1;
                 }
-                mbh_dma_wait(odma[b]);                     /* out staging b free; also completes the addend DMA */
+                if (!mo) mbh_dma_wait(odma[b]);            /* out staging b free; also completes the addend DMA */
                 if (add) mbh_dma_drain();
                 ep16 *e = &ec[b];
-                e->C = Cb[b]; e->out = ob[b]; e->add = add ? ab[b] : NULL;
+                e->C = Cb[b]; e->out = ob[mo ? jc : b]; e->add = add ? ab[b] : NULL;
                 e->pc = pcn; e->npair = (rows + 1) / 2;            /* pad rows of the last tile are not unpacked */
                 e->act = op->ip[18] && act && act != EPI_LSADD ? act + EPI_SF : act;
                 e->ls = lsv ? (const uint16_t *)lsv + c0 : NULL;
@@ -623,6 +640,12 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
             mbh_tr(4);
             const int pb = pending, pcc0 = pcol[pb] * 32, pcwn = pcw[pb];
             const int ccw = pcc0 + pcwn * 32 <= N ? pcwn * 32 : N - pcc0;
+            if (mo) {
+                odma[pb] = mo_out(op, base, pcol[pb] / mw, mw, rb, rows, ec[pb].out, ho);
+                if (ho) mbh_handoff_done(ho, odma[pb]);
+                if (!ho) mbh_dma_drain();
+                continue;
+            }
             odma[pb] = mbh_dma_2d(Y + (size_t)rb * N + pcc0, ec[pb].out, (uint32_t)ccw * 2, (uint32_t)rows, (uint32_t)N * 2, (uint32_t)pcwn * 64);
             if (ln) odma[pb] = mbh_dma_2d(Y2 + (size_t)rb * N + pcc0, ec[pb].lnout, (uint32_t)ccw * 2, (uint32_t)rows, (uint32_t)N * 2,
                                           (uint32_t)pcwn * 64);

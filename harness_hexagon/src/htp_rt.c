@@ -225,6 +225,7 @@ void htp_prepare(htp_graph *G)
         poff[i] = n ? off : 0;
         off = (off + n + 4095) & ~(size_t)4095;
     }
+    off = htp_tf_reserve(G, off);                         /* src/htp_tf.c: merged linear weights (fp16 HMX variant) */
     G->asize = (off + 65535) & ~(size_t)65535;
     G->arena = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)G->asize);
     if (!G->arena) DIE("rpcmem_alloc(%zu) failed", G->asize);
