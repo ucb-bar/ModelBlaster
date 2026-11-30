@@ -158,11 +158,64 @@ static int pass_convtv(htp_graph *G)
     }
     return n;
 }
+/* rcswap: resize (rszh H taps -> constant-B W matmul) followed by a 1x1 conv with IC = OC, no activation: the conv runs
+ * before the resize, at the low resolution (both linear, bilinear weights sum to 1: the same function, 4x fewer conv pixels
+ * and no 4x-larger tensor round trip; the rounding points move, a numerics change inside the variant's class). The three
+ * table entries are rewritten in place: conv (x -> scratch), rszh (scratch -> its old output), matmul (-> the conv's old
+ * output). Opt-in HTP_TF_RCSWAP=1 (tradeoff: DA-V2 abs-rel 0.0017926 -> 0.0017954, 20.29 -> 19.96 ms). */
+static int tf_reads(htp_graph *G, uint32_t off, int skip)
+{
+    int n = 0;
+    for (int i = 0; i < G->g.n_ops; i++) {
+        const mbh_op *t = &G->tab[i];
+        if (i == skip || G->oi[i].npu != 1 || t->kind == MBH_NONE) continue;
+        if (t->in0 == off || t->in1 == off || t->in2 == off) n++;
+    }
+    return n;
+}
+static int pass_rcswap(htp_graph *G, uint32_t *used)
+{
+    int n = 0;
+    for (int r = 0; r < G->g.n_ops; r++) {
+        mbh_op *R = &G->tab[r];
+        if (G->oi[r].npu != 1 || R->kind != MBH_RSZH) continue;
+        int m = -1, c = -1;
+        for (int j = r + 1; j < G->g.n_ops && m < 0; j++) if (G->oi[j].npu == 1 && G->tab[j].kind != MBH_NONE) m = j;
+        if (m < 0) continue;
+        mbh_op *Mm = &G->tab[m];
+        if (Mm->kind != MBH_LIN16 || Mm->in0 != R->out0 || Mm->ip[16] || (Mm->flags & MBH_F_ADD) || tf_reads(G, R->out0, m)) continue;
+        for (int j = m + 1; j < G->g.n_ops && c < 0; j++) if (G->oi[j].npu == 1 && G->tab[j].kind != MBH_NONE) c = j;
+        if (c < 0) continue;
+        mbh_op *Cv = &G->tab[c];
+        const int C = R->ip[0], H = R->ip[1], W = R->ip[2], OH = R->ip[3], W2 = Mm->N;
+        if (Cv->kind != MBH_CONV16 || Cv->ip[20] || Cv->in0 != Mm->out0 || tf_reads(G, Mm->out0, c)) continue;
+        const int32_t *q = Cv->ip;
+        if (q[1] != C || q[4] != C || q[7] != 1 || q[8] != 1 || q[9] != 1 || q[10] != 1 || q[11] || q[12] || q[2] != OH || q[3] != W2 ||
+            Cv->ip[16] || (Cv->flags & MBH_F_ADD) || Mm->M != C * OH || Mm->K != W) continue;
+        const uint32_t sz = ((uint32_t)C * H * W * 2 + 4095) & ~4095u;
+        if (*used + sz > G->tf_size) break;
+        const uint32_t tmp = G->tf_off + *used;
+        *used += sz;
+        mbh_op cv = *Cv, rz = *R, mm = *Mm;
+        const htp_opinfo oc = G->oi[c], orr = G->oi[r], om = G->oi[m];
+        cv.in0 = R->in0; cv.out0 = tmp; cv.ip[2] = H; cv.ip[3] = W; cv.ip[5] = H; cv.ip[6] = W;
+        rz.in0 = tmp;
+        mm.out0 = Cv->out0;
+        G->tab[r] = cv; G->tab[m] = rz; G->tab[c] = mm;
+        G->oi[r] = oc; G->oi[m] = orr; G->oi[c] = om;
+        G->oi[r].macs = oc.macs * (double)H * W / ((double)OH * W2);
+        G->oi[r].impl = "hmx16_conv(rcswap)";
+        n++;
+    }
+    return n;
+}
 static int pass_merge(htp_graph *G);
+static uint32_t g_tf_used;
 int htp_fuse_tf(htp_graph *G)
 {
     int na = 0, nl = 0, nw = 0, nx = 0;
     const int nm = pass_merge(G);
+    const int nr = (G->tf_off && tf_noenv("HTP_TF_RCSWAP")) ? pass_rcswap(G, &g_tf_used) : 0;
     const int nv = tf_noenv("HTP_TF_NOCONVTV") ? 0 : pass_convtv(G);
     if (!tf_noenv("HTP_TF_NOLINX")) nx = pass_linx(G);
     if (!tf_noenv("HTP_TF_NOATTF")) na = pass_attf(G);
@@ -172,7 +225,7 @@ int htp_fuse_tf(htp_graph *G)
     const int nc = pass_convnb(G);
     if (tf_noenv("HTP_TF_NOLN4"))                                /* fused layer norms one row at a time (ln_rows4 off) */
         for (int i = 0; i < G->g.n_ops; i++) if (G->tab[i].kind == MBH_LIN16) G->tab[i].ip[22] |= 0x8000;
-    printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d band=%d convnb=%d merge=%d convtv=%d\n", G->tag, na, nx, nl, nw, nb, nc, nm, nv);
+    printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d band=%d convnb=%d merge=%d convtv=%d rcswap=%d\n", G->tag, na, nx, nl, nw, nb, nc, nm, nv, nr);
     return na + nl;
 }
 
@@ -220,6 +273,9 @@ size_t htp_tf_reserve(htp_graph *G, size_t off)
         const size_t K = (size_t)op->ip[1], N = (size_t)op->ip[2], kt = (K + 63) / 64 * 2, nt = (N + 63) / 64 * 2;
         need += nt * kt * 2048 + nt * 256 + 4096;
     }
+    int c11 = 0;
+    for (int i = 0; i < g->n_ops; i++) if (g->ops[i].kind == K_CONV2D && g->ops[i].ip[7] == 1 && g->ops[i].ip[8] == 1) c11 = 1;
+    if (c11) need += 4u << 20;                                 /* rcswap scratch (low-resolution conv outputs) */
     if (!need || need > (128u << 20)) return off;
     off = (off + 4095) & ~(size_t)4095;
     G->tf_off = (uint32_t)off;
@@ -232,6 +288,7 @@ static int pass_merge(htp_graph *G)
     if (!G->tf_off) return 0;
     uint32_t used = 0;
     int n = 0;
+    g_tf_used = 0;
     for (int i = 0; i < g->n_ops; i++) {
         mbh_op *t = &G->tab[i];
         /* plain kernel (M <= 64: one panel of 8 tiles per sub-linear) or row-pipelined kernel (ip[22] == 1: whole rows) */
@@ -278,5 +335,6 @@ static int pass_merge(htp_graph *G)
         n++;
         i = grp[ng - 1];
     }
+    g_tf_used = (used + 4095) & ~4095u;
     return n;
 }
