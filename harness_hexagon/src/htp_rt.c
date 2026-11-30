@@ -57,6 +57,13 @@ double htp_now_ms(void)
 
 #define DIE(...) do { fprintf(stderr, "htp: " __VA_ARGS__); fprintf(stderr, "\n"); exit(4); } while (0)
 
+/* r5-stu: mailbox-only dispatch (r4-stu HTP_MBONLY) is the default; HTP_MBONLY=0 = doorbell with every message */
+static int htp_mbonly(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("HTP_MBONLY") ? atoi(getenv("HTP_MBONLY")) != 0 : 1;
+    return v;
+}
 int htp_init(int power_mode)
 {
     /* Q351 (Dima 2026-11-29, adopted): DSP executor polling of the dspqueue (init bit 14) is the default of the htp flow;
@@ -90,10 +97,15 @@ int htp_init(int power_mode)
     if (!e) e = dspqueue_export(Q, &qid);
     if (!e) e = mbhtp_dq_start(H, qid);
     if (e) DIE("dspqueue setup failed 0x%x", e);
-    if (getenv("HTP_STU")) {                                   /* r4-stu: student fast-path flags (probe 42, hex) */
-        uint32_t f = (uint32_t)strtoul(getenv("HTP_STU"), NULL, 16);
+    /* r4-stu: student fast-path flags (probe 42, hex). r5-stu: the fast paths (HTP_STU=7c) and mailbox-only dispatch
+     * (HTP_MBONLY=1) are the defaults (byte-identical; checked on every network, A5); HTP_STU=0 / HTP_MBONLY=0 opt out.
+     * Bit 7 (r5-stu, C586) = the executor publishes its mailbox poll deadline: set only when the host reads it
+     * (mailbox-only on) or HTP_MBDL=1 forces it */
+    {
+        uint32_t f = getenv("HTP_STU") ? (uint32_t)strtoul(getenv("HTP_STU"), NULL, 16) : 0x7cu;
+        if (htp_mbonly() || (getenv("HTP_MBDL") && atoi(getenv("HTP_MBDL")))) f |= 0x80;
         int64_t s1[1];
-        mbhtp_test(H, 42, (const unsigned char *)&f, 4, (unsigned char *)&f, 4, (int64 *)s1, 1);
+        if (f) mbhtp_test(H, 42, (const unsigned char *)&f, 4, (unsigned char *)&f, 4, (int64 *)s1, 1);
     }
     if (getenv("HTP_WPF_CHUNK") || getenv("HTP_WPF_CAP")) {      /* prefetch descriptor chunk / bytes in flight */
         uint32_t c[2] = {getenv("HTP_WPF_CHUNK") ? (uint32_t)atoi(getenv("HTP_WPF_CHUNK")) : 0,
@@ -774,7 +786,10 @@ void htp_finish(void)
 static void send_range(htp_graph *G, int i0, int i1)
 {
     if (g_last != G || (g_mbx && g_inflight)) htp_finish();      /* the mailbox holds one message */
-    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb};
+    /* r5-stu: the student fast paths and mailbox-only dispatch apply to whole-graph ranges only; a partial range (range
+     * splits, per-op ranges, CPU-fallback breaks) carries pad bit 29 (fast paths off on the DSP) and rings the doorbell */
+    const int whole = i0 == 0 && i1 == G->g.n_ops;
+    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb | (whole ? 0u : 0x20000000u)};
     g_last = G;
     if (g_mbx) {
         volatile mbh_msg *x = (volatile mbh_msg *)g_mbx;
@@ -787,10 +802,9 @@ static void send_range(htp_graph *G, int i0, int i1)
      * published deadline MBH_MB_DL is > 200 us ahead; the message store above is ordered before this load). Without
      * the doorbell's DSP-side packet handling the step range is ~50 us shorter on every other step (REPORT r4-stu).
      * Safety net: wait_mbx sends the doorbell after 5 ms without an answer. */
-    static int mbonly = -1;
-    if (mbonly < 0) mbonly = getenv("HTP_MBONLY") && atoi(getenv("HTP_MBONLY"));
+    const int mbonly = htp_mbonly();
     g_mb_skipped = 0;
-    if (mbonly && g_mbx) {
+    if (mbonly && g_mbx && whole) {
         const uint64_t dl = *(volatile uint64_t *)((uint8_t *)g_mbx + MBH_MB_DL), now = htp_last_stamps[0];
         if (now + 3840 < dl) { g_mb_skipped = 1; g_mb_pending = m; htp_last_stamps[1] = now; g_inflight++; return; }
     }

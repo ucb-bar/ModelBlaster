@@ -83,7 +83,6 @@ static void pf_main(void *arg)
     unsigned done = 0;
     for (;;) {
         if (atomic_load(&pf_quit)) break;
-        if (atomic_load_explicit(&pf_own, memory_order_acquire)) { if (!pf_own_step()) qurt_sem_down(&pf_sem); continue; }
         const unsigned h = atomic_load_explicit(&pf_qhead, memory_order_acquire);
         int work = 0;
         /* issue: keep fewer than PF_NDESC descriptors outstanding */
@@ -106,6 +105,9 @@ static void pf_main(void *arg)
             work = 1;
         }
         if (work) continue;
+        /* r5-stu (C586): own mode is looked at only on the idle path (an own-mode range queues no requests), so the
+         * default thread loop is the round-3 one */
+        if (atomic_load_explicit(&pf_own, memory_order_acquire)) { if (!pf_own_step()) qurt_sem_down(&pf_sem); continue; }
         if (done != pf_issued || atomic_load(&pf_active)) { __asm__ volatile("pause(#8)"); continue; }
         qurt_sem_down(&pf_sem);
     }
