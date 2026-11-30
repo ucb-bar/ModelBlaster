@@ -588,6 +588,7 @@ def _emit(networks: list[str], schedule_name: str,
             f"            }}\n"
             f"            uint64_t t_d0_ = (uint64_t)k_cycle_get_64();\n"
             f"            XPURT_LOCK_ENTRY(e_);\n"
+            f"            XPURT_NOTE_CPU(i_, wa->hart);\n"
             f"{bs_select}\n"
             f"            XPURT_UNLOCK_ENTRY(e_);\n"
             f"            uint64_t t_d1_ = (uint64_t)k_cycle_get_64();\n"
@@ -729,6 +730,7 @@ def _emit(networks: list[str], schedule_name: str,
                     .replace("XPURT_LOCK_ENTRY(e_)", "XPURT_LOCK_RUN(e_, run_hart_)")
                     .replace("XPURT_UNLOCK_ENTRY(e_)", "XPURT_UNLOCK_RUN(e_, run_hart_)")
                     .replace("XPURT_STREAM_EVENT(e_, wa->hart,", "XPURT_STREAM_EVENT(e_, run_hart_,")
+                    .replace("XPURT_NOTE_CPU(i_, wa->hart);", "XPURT_NOTE_CPU(i_, run_hart_);")
                     # Pooled work was gated at its release when it was taken; it
                     # must not then wait for its planned start on the core that took it.
                     .replace("XPURT_GATE_WAIT(target_start);",
@@ -852,6 +854,39 @@ def _emit(networks: list[str], schedule_name: str,
     # types from those headers (model_<mid>_dispatch_fn etc.).
     forward_decl_block = "\n".join(forward_decls)
 
+    # A28: xpurt_pool_prepare(e, T) -- before t=0, build the weight copies the
+    # pool paths of composite entry e read at width T (model_<m>_pool_prepare
+    # of the backend that runs it, chosen as the dispatch branch chooses).
+    # Declared weak, so a binary whose skeletons predate it still links; a
+    # composite entry on such a skeleton is refused on Zephyr (-1), where the
+    # pool paths need it. Elsewhere (hosted Linux) it is a no-op.
+    prep_decls: list[str] = []
+    prep_body: list[str] = []
+    for net in networks:
+        mid = _c_ident(net)
+        for bs in all_backends:
+            prep_decls.append(f"extern int model_{mid}_pool_prepare_{bs}(int T) "
+                              f"__attribute__((weak));")
+        arms: list[str] = []
+        for kind, impl, bs in impl_backends:
+            arms.append(f'        if (strcmp(e->core_kind, "{kind}") == 0 && '
+                        f'strcmp(e->impl, "{impl}") == 0) return XPURT_PREP_CALL({mid}, {bs});')
+        for kind, bs in kind_backend_pairs:
+            arms.append(f'        if (strcmp(e->impl, "{kind}") == 0) return XPURT_PREP_CALL({mid}, {bs});')
+        prep_body.append(f'    if (strcmp(e->network, "{net}") == 0) {{\n'
+                         + "\n".join(arms) + "\n        return 0;\n    }")
+    pool_prepare_src = (
+        "\n".join(prep_decls) + "\n"
+        "#if defined(__ZEPHYR__)\n"
+        "#define XPURT_PREP_CALL(mid, bs) \\\n"
+        "    (model_##mid##_pool_prepare_##bs ? model_##mid##_pool_prepare_##bs(T) : -1)\n"
+        "#else\n"
+        "#define XPURT_PREP_CALL(mid, bs) 0\n"
+        "#endif\n"
+        "static __attribute__((unused)) int xpurt_pool_prepare(const xpurt_sched_entry_t *e, int T)\n{\n"
+        "    (void)T;\n"
+        + "\n".join(prep_body) + "\n    return 0;\n}\n#undef XPURT_PREP_CALL\n")
+
     # Hart reservation and composite pools (hart mode). Every entry locks the
     # harts it runs on, in ascending order, around its kernel call: a plain
     # entry its own hart, a composite entry all of its harts. So a composite
@@ -896,6 +931,13 @@ static void xpurt_unlock_entry(const xpurt_sched_entry_t *e)
      * place themselves, so an A100 hart set works the same way. */
     for (int h_ = 0; h_ < XPURT_MAX_HARTS; h_++)
         pthread_mutex_init(&xpurt_hart_lock[h_], NULL);
+#if defined(__ZEPHYR__)
+    /* Pool helpers run at the walker workers' priority: the workers are
+     * created by this thread with PTHREAD_INHERIT_SCHED, so that is this
+     * thread's priority. A lower-priority helper would starve behind a worker
+     * spinning in the k_yield release gate on the same hart (A28). */
+    modelblaster_pool_set_helper_prio(k_thread_priority_get(k_current_get()));
+#endif
     {{
         static void *cpools_[{upper}_N_ENTRIES];
         static const xpurt_sched_entry_t *ckeys_[{upper}_N_ENTRIES];
@@ -922,14 +964,33 @@ static void xpurt_unlock_entry(const xpurt_sched_entry_t *e)
                 cpools_[n_cp_] = (void *)modelblaster_pool_create_on_harts(
                     e_->n_harts, e_->harts);
                 if (cpools_[n_cp_] == NULL) {{
-                    printf("FATAL: composite pool on %d harts (first %d) failed\\n",
-                           e_->n_harts, e_->harts[0]);
+                    printf("FATAL: composite pool on %d harts (first %d) failed rc=%d "
+                           "(EAGAIN=%d: CONFIG_POSIX_THREAD_THREADS_MAX reached)\\n",
+                           e_->n_harts, e_->harts[0], modelblaster_pool_last_error(), EAGAIN);
                     XPURT_FATAL_EXIT();
                     return -1;
                 }}
+                modelblaster_pool_set_irq_guard((modelblaster_pool_t)cpools_[n_cp_], XPURT_IRQ_GUARD);
+                printf("modelblaster_pool[block=%d]: width=%d harts=", n_cp_, e_->n_harts);
+                for (int h_ = 0; h_ < e_->n_harts; h_++)
+                    printf("%s%d", h_ ? "+" : "", e_->harts[h_]);
+                printf(" kind=%s helper_prio=%d irq_guard=%d\\n", e_->core_kind,
+                       modelblaster_pool_helper_prio((modelblaster_pool_t)cpools_[n_cp_]),
+                       XPURT_IRQ_GUARD);
                 ckeys_[n_cp_++] = e_;
             }}
             xpurt_entry_pool[i_] = cpools_[j_];
+            /* Build the weight copies this width reads before t=0 (A28). */
+            int pm_ = xpurt_pool_prepare(e_, e_->n_harts);
+            if (pm_ != 0) {{
+                printf("FATAL: composite entry %d (%s dispatch %d, impl %s, width %d): "
+                       "pool weight prepare failed (%d)%s\\n", i_, e_->network,
+                       e_->dispatch_id, e_->impl, e_->n_harts, pm_,
+                       pm_ < 0 ? ": skeleton has no model_<net>_pool_prepare, regenerate "
+                                 "it with this generate_skeleton" : ": out of memory");
+                XPURT_FATAL_EXIT();
+                return -1;
+            }}
         }}
         printf("xpurt: %d composite pools\\n", n_cp_);
     }}
@@ -967,6 +1028,7 @@ static void xpurt_unlock_entry(const xpurt_sched_entry_t *e)
 
 #define MODELBLASTER_DISABLE_UNMANGLED
 {max_workers_define}
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -994,12 +1056,37 @@ static void xpurt_unlock_entry(const xpurt_sched_entry_t *e)
 #define XPURT_KCALL_EXIT()  do {{ }} while (0)
 #endif
 
-/* Stop on a fatal error. On hosted Linux sys_reboot is a clean exit(0), so a
- * fatal error exits non-zero there; on Zephyr it reboots, as before. */
+/* Stop on a fatal error with a FAILED status. On hosted Linux sys_reboot is a
+ * clean exit(0), so a fatal error exits non-zero there. On Zephyr under FESVR
+ * (spike, FireSim) sys_reboot is an HTIF exit with code 0, which FireSim
+ * reports as "*** PASSED ***" -- so a FATAL line used to end in a PASSED run.
+ * There the walker writes the HTIF exit command itself with code 1 (A28);
+ * without HTIF it reboots, as before. */
 #ifdef MB_PLATFORM_POSIX
 #define XPURT_FATAL_EXIT() do {{ fflush(stdout); exit(2); }} while (0)
+#elif defined(CONFIG_UART_HTIF)
+#include <zephyr/drivers/htif.h>
+static FUNC_NORETURN void xpurt_fatal_exit_(void)
+{{
+    k_mutex_lock(&htif_lock, K_FOREVER);      /* the console line before is flushed */
+    while (tohost != 0) {{
+        if (fromhost != 0) fromhost = 0;
+    }}
+    tohost = ((uint64_t)1 << 1) | 1;          /* HTIF exit, code 1 */
+    for (;;) {{
+    }}
+}}
+#define XPURT_FATAL_EXIT() xpurt_fatal_exit_()
 #else
 #define XPURT_FATAL_EXIT() sys_reboot(SYS_REBOOT_COLD)
+#endif
+
+/* Placement evidence (Zephyr): the CPU each entry's kernel started on, checked
+ * against the worker's pinned hart after the run (one summary line). */
+#if defined(__ZEPHYR__)
+#define XPURT_CPU_NOW() ((int)arch_curr_cpu()->id)
+#else
+#define XPURT_CPU_NOW() (-1)
 #endif
 
 {chr(10).join(inc_lines)}
@@ -1044,9 +1131,17 @@ static struct k_sem completion_sems[{upper}_N_ENTRIES];
  * now. */
 static void *pools[{n_kinds}] = {{ NULL }};
 {pool_harts_decl}
+{pool_prepare_src}
 /* Per-entry intra-op pool: set for composite entries (hart mode), else NULL
  * and the entry uses its kind's pool. */
 static void *xpurt_entry_pool[{upper}_N_ENTRIES];
+/* CPU each entry's kernel started on, and the hart its worker is pinned to
+ * (-2 = not run). Checked after the run: "xpurt: placement check". */
+static short xpurt_cpu_seen[{upper}_N_ENTRIES];
+static short xpurt_cpu_want[{upper}_N_ENTRIES];
+#define XPURT_NOTE_CPU(i, h) do {{ \\
+    if (!warm_) {{ xpurt_cpu_seen[(i)] = (short)XPURT_CPU_NOW(); xpurt_cpu_want[(i)] = (short)(h); }} \\
+}} while (0)
 {hart_lock_decl}
 
 /* mtime baseline for the run, captured immediately before workers spawn.
@@ -1296,6 +1391,11 @@ int main(void)
     union xpurt_attr_slot {{ pthread_attr_t a; char _pad[64]; }};
     static union xpurt_attr_slot attrs[{n_workers_max}];{worker_discovery}{dyn_extra_workers}
 
+    for (int i = 0; i < {upper}_N_ENTRIES; i++) xpurt_cpu_seen[i] = xpurt_cpu_want[i] = -2;
+    /* Weight repacks a pool path does from here on are counted (they belong
+     * before t=0, in model_<m>_pool_prepare). */
+    modelblaster_pool_set_run_window(1);
+
     /* Run baseline for both the trace and the periodic-start-time gate.
      * Captured just before workers spawn so it's the moment "t=0" of the
      * schedule maps to. */
@@ -1303,18 +1403,36 @@ int main(void)
 
     for (int k = 0; k < {loop_bound}; k++) {{
 {spawn_prelude}
-        pthread_attr_init(&attrs[k].a);
+        /* Every step is checked (A28): a worker that is not created, or not
+         * pinned, would make the run measure a different placement. On Zephyr
+         * EAGAIN is CONFIG_POSIX_THREAD_THREADS_MAX, EINVAL a stack the kernel
+         * heap could not give (pthread_attr_init leaves it NULL). */
+        int arc = pthread_attr_init(&attrs[k].a);
+        if (arc != 0) {{
+            printf("FATAL: pthread_attr_init worker[%d] kind=%s hart=%d rc=%d\\n",
+                   k, wargs[k].kind, pinned_hart, arc);
+            XPURT_FATAL_EXIT();
+            return -1;
+        }}
 #if defined(CONFIG_POSIX_THREADS_AFFINITY) && !MB_PLACEMENT_LINUX
         if (pinned_hart >= 0) {{
             cpu_set_t cs;
             CPU_ZERO(&cs);
             CPU_SET(pinned_hart, &cs);
-            pthread_attr_setaffinity_np(&attrs[k].a, sizeof(cs), &cs);
+            int src = pthread_attr_setaffinity_np(&attrs[k].a, sizeof(cs), &cs);
+            if (src != 0) {{
+                printf("FATAL: pthread_attr_setaffinity_np worker[%d] kind=%s hart=%d rc=%d\\n",
+                       k, wargs[k].kind, pinned_hart, src);
+                XPURT_FATAL_EXIT();
+                return -1;
+            }}
         }}
 #endif
         int rc = pthread_create(&tids[k], &attrs[k].a, xpurt_worker, &wargs[k]);
         if (rc != 0) {{
-            printf("FATAL: pthread_create kind=%s rc=%d\\n", kinds[k], rc);
+            printf("FATAL: pthread_create worker[%d] kind=%s hart=%d rc=%d%s\\n",
+                   k, wargs[k].kind, pinned_hart, rc,
+                   rc == EAGAIN ? " (EAGAIN: CONFIG_POSIX_THREAD_THREADS_MAX reached)" : "");
             XPURT_FATAL_EXIT();
             return -1;
         }}
@@ -1341,6 +1459,7 @@ int main(void)
         pthread_join(tids[k], NULL);
         pthread_attr_destroy(&attrs[k].a);
     }}
+    modelblaster_pool_set_run_window(0);
     /* Printed only now: main shares a hart with a worker, and a console print
      * inside the run window holds that hart for the whole HTIF syscall
      * (~10 ms on FireSim), delaying every entry pinned there. */
@@ -1376,6 +1495,41 @@ int main(void)
 #endif
 
 {chr(10).join(print_blocks)}
+
+    /* A28 run checks, after the outputs (so VERIFY is still printed): every
+     * kernel started on its worker's pinned hart, and no pool path repacked
+     * weights inside the run window. Either failing fails the run. */
+    {{
+        int n_run_ = 0, n_bad_ = 0, first_bad_ = -1;
+        for (int i = 0; i < {upper}_N_ENTRIES; i++) {{
+            if (xpurt_cpu_seen[i] == -2) continue;
+            n_run_++;
+            if (xpurt_cpu_seen[i] >= 0 && xpurt_cpu_seen[i] != xpurt_cpu_want[i]) {{
+                n_bad_++;
+                if (first_bad_ < 0) first_bad_ = i;
+            }}
+        }}
+        unsigned late_ = modelblaster_pool_late_packs();
+        printf("xpurt: placement check: kernels=%d cpu_mismatch=%d late_weight_repacks=%u "
+               "main_prio=%d\\n", n_run_, n_bad_, late_,
+#if defined(__ZEPHYR__)
+               k_thread_priority_get(k_current_get())
+#else
+               0
+#endif
+               );
+        if (n_bad_ > 0) {{
+            printf("FATAL: entry %d ran on cpu %d, its worker is pinned to hart %d "
+                   "(%d mismatches)\\n", first_bad_, xpurt_cpu_seen[first_bad_],
+                   xpurt_cpu_want[first_bad_], n_bad_);
+            XPURT_FATAL_EXIT();
+        }}
+        if (late_ > 0) {{
+            printf("FATAL: %u weight repack(s) inside the run window "
+                   "(model_<net>_pool_prepare missed them)\\n", late_);
+            XPURT_FATAL_EXIT();
+        }}
+    }}
 
     for (int k = 0; k < {n_kinds}; k++) {{
         if (pools[k] != NULL) {{
@@ -1701,6 +1855,13 @@ def main() -> None:
                     help="two more trace stamps per entry, as the last two "
                          "trace columns: got_cores (all its harts locked) and "
                          "kernel_end (dispatch returned); see _add_stamps")
+    ap.add_argument("--composite-slots", default=None,
+                    help="comma list of XPU-RT machine labels (e.g. CPU_E) whose "
+                         "cores may form a composite (multi-hart) dispatch. A "
+                         "schedule with a composite target on any other label is "
+                         "refused at generation (A28: FireSim composites are "
+                         "rvv-only; the Gemmini wrappers are serial). Default: "
+                         "no restriction.")
     ap.add_argument("--own-lines", action="store_true",
                     help="each worker visits only its own entries instead of "
                          "reading the whole table; see _add_own_lines")
@@ -1708,6 +1869,16 @@ def main() -> None:
 
     with open(args.schedule) as f:
         sched = json.load(f)
+    if args.composite_slots is not None:
+        allowed = {t.strip() for t in args.composite_slots.split(",") if t.strip()}
+        bad = sorted({str(d.get("hardware_target"))
+                      for d in sched["dispatches"].values()
+                      if "+" in str(d.get("hardware_target", ""))
+                      and any(p.strip().split("#")[0] not in allowed
+                              for p in str(d["hardware_target"]).split("+"))})
+        if bad:
+            raise SystemExit(f"--composite-slots {sorted(allowed)}: the schedule has "
+                             f"composite targets on other cores: {bad[:4]}")
     networks: list[str] = []
     seen: set[str] = set()
     n_instances: dict[str, int] = {}

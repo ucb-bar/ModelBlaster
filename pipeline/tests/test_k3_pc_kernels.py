@@ -70,7 +70,9 @@ def test_pc_conv_never_planned_for_shard_weights(backend):
     # Its dispatch is one plain kernel call that names the full weight; per-shard arrays
     # would drop that array (the build broke at MB_SHARD_FACTOR > 1 before TASK-019).
     assert gs.shard_conv_weights(_pc_conv_ir(4), backend, 4) == {}
-    assert "conv2d_s8_pc" not in gs.shareable_ops()
+    # A28: shareable only on the FireSim Saturn rvv (Zephyr runtime IHWOC split),
+    # never on a K3 backend.
+    assert gs.shareable_op_backends().get("conv2d_s8_pc") == ["V256D128_rvv"]
 
 
 @pytest.mark.parametrize("backend", ["rvv", "rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100"])
