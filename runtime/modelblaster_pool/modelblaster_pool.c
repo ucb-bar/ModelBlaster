@@ -146,6 +146,11 @@ static void *modelblaster_pool_worker_fn(void *arg_)
 	struct modelblaster_pool_worker_arg *wa = (struct modelblaster_pool_worker_arg *)arg_;
 	struct modelblaster_pool_state *p = wa->pool;
 	int wid = wa->wid;
+#if defined(__ZEPHYR__) && defined(CONFIG_RISCV_V_DECOUPLED_LAZY)
+	/* vsros fig510 lazy-V gap (see generate_xpurt_main.py): enable VS for this helper thread before its first slice. */
+	{ unsigned long misa_; __asm__ volatile("csrr %0, misa" : "=r"(misa_));
+	  if (misa_ & (1UL << ('V' - 'A'))) __asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 0, e8, m1, ta, ma\n.option pop" ::: "memory"); }
+#endif
 
 #if MB_PLACEMENT_LINUX
 	/* Place first, then tell the creator how it went. Not via
