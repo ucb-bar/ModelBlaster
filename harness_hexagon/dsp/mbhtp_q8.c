@@ -56,6 +56,7 @@ static uint32_t g_q8v;
 #define Q8V_RAMP (1u << 19)             /* generic convs: small first / last row blocks (shorter fill / drain), same HMX tiles */
 #define Q8V_RAMPRT (1u << 20)           /* RT convs: small first / last row blocks */
 #define Q8V_DSF (1u << 21)
+#define Q8V_RTNX (1u << 23)             /* RT convs: the next RT conv's first phase buffer is DMA'd during this conv's last HMX step */
 #define Q8V_ST2 (1u << 22)              /* host + DSP, RT stem with C = 1: two k-tiles of (kw, 4 kh) instead of 7 of (kw) */              /* host: downsample 1x1 s2 conv fused into the preceding 3x3 s2 conv (centre tap) */
 
 /* row-block schedule of a conv: uniform blocks of R rows, or (ramp) a small first and last block with the middle
@@ -1158,8 +1159,12 @@ static HVX_Vector rt_keepmask(int col)                      /* 0x00 on the 32 by
     return vld(m);
 }
 
+static const mbh_op *g_rtnext;          /* Q8V_RTNX: RT conv whose phase buffer 0 the previous RT conv issued (slot g_rtph) */
+static int g_rtph;
 static int q8_conv_rt(const mbh_op *op, uint8_t *base)
 {
+    const int rtpre = g_rtnext == op;
+    g_rtnext = NULL;
     const uint64_t tE = g_q8cur ? mbh_qt() : 0;
     const int mode = op->ip[1], OH = op->ip[10], OW = op->ip[11], N = op->ip[12], C = op->ip[4], CB = C >> 5, nct = N >> 5;
     const int Tpr = op->N, phin = op->K & 255, phsk = (op->K >> 8) & 255, phout = (op->K >> 16) & 255, outrt = (op->M & 4) != 0;
@@ -1196,7 +1201,16 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
             phd[(bb_) & 1] = mbh_dma_2d(ph_ + (size_t)(kw * CB + cb) * TILE, X + cb * PS + (size_t)oy0_ * RS + (kw - 1) * 32, TILE, \
                                         (uint32_t)(rows_ * Tpr), (uint32_t)NP * TILE, TILE); \
     } while (0)
-    RT_PHASE(0);
+    if (rtpre) phd[0] = g_rtph;
+    else RT_PHASE(0);
+    /* Q8V_RTNX: the next op is an RT conv of the same geometry reading this conv's output: its block-0 phase buffer
+     * (input rows 0 .. R + 1, written by blocks 0, 1 here) goes into PH[0] (free in the last HMX step when nblk is even;
+     * identical VTCM layout) */
+    const mbh_op *nxo = op + 1;
+    if (nxo->kind == MBH_NONE) nxo++;
+    const int rtnx = (g_q8v & Q8V_RTNX) && !(g_q8v & Q8V_RAMPRT) && nblk >= 4 && !(nblk & 1) && R < OH && nxo->kind == MBH_Q8 && nxo->ip[0] == 2 &&
+                     (nxo->M & 1) && nxo->N == Tpr && nxo->ip[10] == OH && nxo->ip[11] == OW && nxo->ip[4] == C && nxo->ip[12] == N &&
+                     nxo->ip[17] == kt && op->n2 && nxo->n0 == op->n2 && (nxo->K & 255) == phout && (op->M & 4);
     if (outrt) for (int cb = 0; cb < nct; cb++) { zfill(Y + cb * PS, RS); zfill(Y + cb * PS + (size_t)(OH + 1) * RS, RS); }
     else q8_zero_border(Y, OH, OW, 1, N);
     const int cL = phout - 1, cR = OW + phout;
@@ -1220,6 +1234,13 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
         if (b < nblk) mbh_dma_wait(phd[b & 1]);
         if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[2] += t - tA; tA = t; }
         if (b + 1 < nblk) RT_PHASE(b + 1);
+        else if (b + 1 == nblk && rtnx) {
+            const uint8_t *Xn = g_q8top - nxo->n0;
+            for (int kw = 0; kw < 3; kw++) for (int cb = 0; cb < CB; cb++)
+                g_rtph = mbh_dma_2d(PH[0] + (size_t)(kw * CB + cb) * TILE, Xn + cb * PS + (size_t)(kw - 1) * 32, TILE,
+                                    (uint32_t)((R + 2) * Tpr), (uint32_t)NP * TILE, TILE);
+            g_rtnext = nxo;
+        }
         if (prows > 0) {
             if (mode >= 2) { ex.otl = otl[pb & 1]; ex.oy0 = prow0; ex.rows = prows; atomic_init(&ex.next, 0); mbh_launch(epi, &ex, nw); }
             else if (g_q8v & Q8V_RTX0) { zx.rows0 = prow0; zx.rows = prows; atomic_init(&zx.next, 0); rt_padcols(&zx, 0, 1); launched = -1; }
