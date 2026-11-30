@@ -362,8 +362,10 @@ static int g_tsclean = 1;
  * from the host's dspqueue_write to the range start when every DSP thread sleeps between ranges) */
 static int g_execspin;
 static const uint64_t g_execspin_ticks = 96000;                    /* per-op hang stamps cleaned to DDR; init mode bit 10 (opt-in) turns it off */
+static volatile uint32_t g_rr_stage;          /* r6-hang (C595): 1 entry, 2 after pf_begin, 3 ops, 4 after pf_end, 0 out */
 static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1)
 {
+    g_rr_stage = 1;
     if (m->slot >= MBH_NSLOT || !g_slot_va[m->slot]) return AEE_EBADPARM;
     uint8_t *base = g_slot_va[m->slot];
     const mbh_op *tab = (const mbh_op *)(base + m->tab_off);
@@ -382,6 +384,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     if (m->pad & 0x20000000u) g_stu_flags &= ~0x7f;
     const int pf = pad ? mbh_pf_begin(tab, m->i0, m->i1, base, pad) : 0;
     if (!pf) { extern void mbh_pf_res_drop(void); mbh_pf_res_drop(); }   /* r4-stu: VTCM not reserved: resident weights die */
+    g_rr_stage = 2;
     const int kill3 = g_stu_flags & 8, tron = g_tron;    /* r5-stu (C586): read once per range */
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
@@ -415,11 +418,14 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
         if (ts) { ts[2 * i] = a; ts[2 * i + 1] = mbh_qt(); }
         if (rc) FARF(ERROR, "mbhtp: op %u kind %u failed %d", i, op->kind, rc);
     }
+    g_rr_stage = 3;
     if (pf) mbh_pf_end();
+    g_rr_stage = 4;
     g_stu_flags = stu_saved;
     if (!g_execspin) mbh_spin(0);              /* exec spin: the executor stops the workers when its window ends */
     if (ts) mbh_clean(ts + 2 * m->i0, 16 * (m->i1 - m->i0));
     *t1 = mbh_qt();
+    g_rr_stage = 0;
     return rc;
 }
 
@@ -434,7 +440,11 @@ static void vtcm_release(void)
 /* ovh probe: init mode bit 14 = the executor thread polls for the next job for up to ~1 ms (qtimer 19.2 MHz) before
  * it sleeps on the semaphore (dispatch-floor experiment; default off = unchanged behaviour) */
 static int g_xspin;
-static int dq_take(void);
+static int dq_take(int who);
+/* r6-hang (C595): dq_take stage per caller (0 executor, 1 packet callback): 1 = waiting for g_jmx, 2 = reading,
+ * 0 = outside (3 = spinning on a full job ring: before the r6 fix only); read by the inline probe 99 */
+static volatile uint32_t g_dq_stage[2], g_dq_n[2];
+static volatile uint32_t g_dq_more, g_dq_drop;   /* r6-hang: packets left in the dspqueue (ring full); doorbells dropped in dq_take */
 /* mailbox (init: probe 24 sets g_mb to slot MBH_MB_SLOT) */
 static volatile uint8_t *g_mb;
 static uint32_t g_mb_last;                     /* last seq run */
@@ -445,6 +455,19 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
 /* wake scheme: pending pre-wake (qtimer time to open the worker window at, its length); set by a cmd 3 packet */
 static uint64_t g_pw_at, g_pw_len;
 static void mb_retract(void);
+/* r6-hang (C595 diagnosis): executor state block in the mailbox page (MBH_MB_ST), written and cleaned at each executor
+ * state change only with g_stu_flags bit 13 (HTP_MBDIAG=1); the counters are kept always */
+static mbh_mbst g_st;
+static void mb_st(uint32_t where, uint32_t seq)
+{
+    extern int g_stu_flags;
+    g_st.where = where;
+    if (seq) g_st.wseq = seq;
+    if (!g_mb || !(g_stu_flags & 0x2000)) return;
+    g_st.mb_last = g_mb_last; g_st.jhead = g_jhead; g_st.jtail = g_jtail; g_st.t = mbh_qt();
+    memcpy((void *)(uintptr_t)(g_mb + MBH_MB_ST), &g_st, sizeof g_st);
+    mbh_clean((const void *)(g_mb + MBH_MB_ST), sizeof g_st);
+}
 static void exec_wait(void)
 {
     for (;;) {
@@ -454,20 +477,24 @@ static void exec_wait(void)
         if (!g_xspin) end = t0;
         if (g_pw_at && g_pw_at + 38400 > end) end = g_pw_at + 38400;      /* keep polling through the release */
         if (g_wake) mb_deadline(end);
+        mb_st(2, 0);
         for (;;) {
             const uint64_t t = mbh_qt();
             if (g_pw_at && t >= g_pw_at) { mbh_wake_window(t + g_pw_len); g_pw_at = 0; }
             if (t >= end) break;
             if (qurt_sem_try_down(&g_jsem) == 0) { mb_retract(); return; }
-            if (dq_take() && qurt_sem_try_down(&g_jsem) == 0) { mb_retract(); return; }
+            if (dq_take(0) && qurt_sem_try_down(&g_jsem) == 0) { mb_retract(); return; }
             mbh_msg mm;
             if (g_wake && g_mb && !g_share && mb_poll(&mm)) {           /* wake scheme + mailbox: run it here */
                 uint32_t hard;
                 uint64_t a, b;
+                g_st.n_mb++; mb_st(7, mm.seq);
                 const int st = run_range(&mm, &hard, &a, &b);
                 mb_answer(&mm, st, hard, a, b);
+                mb_st(11, mm.seq);
                 end = mbh_qt() + 38400;
                 mb_deadline(end);
+                mb_st(2, 0);
             }
         }
     }
@@ -479,16 +506,24 @@ static void exec_wait(void)
         mbh_msg mm;
         if ((g_stu_flags & 0x80) && g_wake && g_mb && !g_share) {
             mb_retract();
+            mb_st(3, 0);
             if (mb_poll(&mm)) {
                 uint32_t hard;
                 uint64_t a, b;
+                g_st.n_mb++; mb_st(8, mm.seq);
                 const int st = run_range(&mm, &hard, &a, &b);
                 mb_answer(&mm, st, hard, a, b);
+                mb_st(11, mm.seq);
                 continue;
             }
         }
     }
+    /* r6-hang (C595): a dq_take that stopped at a full job ring left packets in the dspqueue; take them before sleeping
+     * (a pushed job leaves the semaphore up, so the down below returns at once) */
+    dq_take(0);
+    g_st.n_sleep++; mb_st(4, 0);
     qurt_sem_down(&g_jsem);
+    mb_st(5, 0);
     return;
     }
 }
@@ -520,6 +555,7 @@ static int mb_poll(mbh_msg *out)
     mbh_inval((const void *)g_mb, 64);
     const volatile mbh_msg *m = (const volatile mbh_msg *)g_mb;
     const uint32_t seq = m->seq;
+    g_st.mb_seen = seq;
     if (m->cmd != 2 || (int32_t)(seq - g_mb_last) <= 0) return 0;
     out->cmd = 2; out->slot = m->slot; out->tab_off = m->tab_off; out->ts_off = m->ts_off; out->i0 = m->i0; out->i1 = m->i1;
     out->seq = seq; out->pad = m->pad;
@@ -544,13 +580,16 @@ static void exec_main(void *arg)
         if (g_execspin) {
             uint64_t ts0 = mbh_qt();
             mb_deadline(ts0 + g_execspin_ticks);
+            mb_st(1, 0);
             while (g_jhead == g_jtail && mbh_qt() - ts0 < g_execspin_ticks) {
                 mbh_msg mm;
                 if (g_mb && !g_share && mb_poll(&mm)) {          /* mailbox: run it here, answer in the mailbox */
                     uint32_t hard;
                     uint64_t t0, t1;
+                    g_st.n_mb++; mb_st(6, mm.seq);
                     const int st = run_range(&mm, &hard, &t0, &t1);
                     mb_answer(&mm, st, hard, t0, t1);
+                    mb_st(11, mm.seq);
                     ts0 = mbh_qt();
                     mb_deadline(ts0 + g_execspin_ticks);
                     continue;
@@ -560,12 +599,14 @@ static void exec_main(void *arg)
             if (g_jhead != g_jtail) mb_retract();               /* r5-stu: a job ends the poll window early */
             if (g_jhead == g_jtail) mbh_spin(0);
         }
+        if (g_dq_more) dq_take(0);                       /* r6-hang: refill the job ring from the dspqueue */
         exec_wait();
         job_t *j = &g_jobs[g_jtail % NJOB];
         if (j->kind == 3) { g_jtail++; break; }
         if (j->kind == 1 && j->m.cmd == 3) { exec_prewake(&j->m); g_jtail++; continue; }   /* wake scheme: no response */
         if (j->kind == 1 && j->m.cmd == 2) {            /* mailbox message by its dspqueue doorbell */
             if (g_mb && (int32_t)(j->m.seq - g_mb_last) > 0) {
+                g_st.n_db++; mb_st(9, j->m.seq);
                 if (g_share) {
                     int e = vtcm_acquire();
                     int l = e ? -1 : HAP_compute_res_hmx_lock(g_rctx);
@@ -574,7 +615,8 @@ static void exec_main(void *arg)
                     vtcm_release();
                 } else j->status = run_range(&j->m, &j->hard, &j->t0, &j->t1);
                 mb_answer(&j->m, j->status, j->hard, j->t0, j->t1);
-            }
+                mb_st(11, j->m.seq);
+            } else { g_st.n_drop++; mb_st(10, j->m.seq); }
             g_jtail++;                                  /* already run from the mailbox: dropped */
             continue;
         }
@@ -586,7 +628,7 @@ static void exec_main(void *arg)
             j->status = e ? e : run_range(&j->m, &j->hard, &j->t0, &j->t1);
             if (l == 0) HAP_compute_res_hmx_unlock(g_rctx);
             vtcm_release();
-        } else if (j->kind == 1) j->status = run_range(&j->m, &j->hard, &j->t0, &j->t1);
+        } else if (j->kind == 1) { g_st.n_cmd1++; mb_st(12, j->m.seq); j->status = run_range(&j->m, &j->hard, &j->t0, &j->t1); }
         else if (j->kind == 2) j->status = mbh_test(j->which, j->src, j->n, j->dst, j->mlen, j->st, j->ns);
         if (j->from_dq && g_mbh->q) {
             mbh_rsp r;
@@ -598,6 +640,7 @@ static void exec_main(void *arg)
             r.t1 = j->t1;
             g_jtail++;
             dspqueue_write(g_mbh->q, 0, 0, NULL, sizeof r, (const uint8_t *)&r, 1000000);
+            mb_st(13, r.seq);
         } else {
             g_jtail++;
             qurt_sem_up(&g_jdone);
@@ -646,11 +689,17 @@ static void exec_stop(void)
     g_exec_up = 0;
 }
 
-/* synchronous job from a FastRPC thread */
+/* synchronous job from a FastRPC thread. r6-hang (C595): waits for a free ring slot with g_jmx released (the executor
+ * takes g_jmx in dq_take) */
 static int job_sync(job_t *tmpl)
 {
-    qurt_mutex_lock(&g_jmx);
-    job_t *j = job_push();
+    for (;;) {
+        qurt_mutex_lock(&g_jmx);
+        if (g_jhead - g_jtail < NJOB) break;
+        qurt_mutex_unlock(&g_jmx);
+        qurt_sleep(10);
+    }
+    job_t *j = &g_jobs[g_jhead % NJOB];
     *j = *tmpl;
     j->from_dq = 0;
     job_commit();
@@ -740,17 +789,33 @@ int mbhtp_unmap(remote_handle64 h, int slot)
     return 0;
 }
 
-/* read every pending packet into the job ring (callback thread, or the executor itself in poll mode bit 10) */
-static int dq_take(void)
+/* read pending packets into the job ring (packet callback thread, or the executor itself when it polls).
+ * r6-hang (C595): never waits for ring space while holding g_jmx: it stops at a full ring and leaves the rest in the
+ * dspqueue (g_dq_more; the executor takes them after its next job and before it sleeps). Before r6 it spun in job_push
+ * with g_jmx held: with the executor (the only consumer) itself in dq_take, or waiting for g_jmx in it, that never ended
+ * (C595: per-op ranges with the mailbox left one redundant doorbell per range in the dspqueue; > 16 of them in one
+ * take = deadlock). A mailbox doorbell whose seq already ran from the mailbox is dropped here (the executor drops it
+ * the same way; g_mb_last only grows), so it takes no ring slot. */
+static int dq_take(int who)
 {
     mbh_msg m;
     uint32_t flags, len, nb;
     struct dspqueue_buffer bufs[1];
     int got = 0;
     if (!g_mbh->q) return 0;
+    g_dq_stage[who] = 1;
     qurt_mutex_lock(&g_jmx);
-    while (dspqueue_read_noblock(g_mbh->q, &flags, 1, &nb, bufs, sizeof m, &len, (uint8_t *)&m) == 0) {
-        job_t *j = job_push();
+    g_dq_stage[who] = 2;
+    g_dq_n[who]++;
+    g_dq_more = 0;
+    extern int g_stu_flags;
+    const int old = g_stu_flags & 0x4000;          /* HTP_DQOLD=1 (g_stu_flags bit 14): the pre-r6 take, for the C595 A/B only */
+    for (;;) {
+        if (!old && g_jhead - g_jtail >= NJOB) { g_dq_more = 1; break; }
+        if (dspqueue_read_noblock(g_mbh->q, &flags, 1, &nb, bufs, sizeof m, &len, (uint8_t *)&m) != 0) break;
+        if (!old && m.cmd == 2 && g_mb && (int32_t)(m.seq - *(volatile uint32_t *)&g_mb_last) <= 0) { g_dq_drop++; continue; }
+        if (old) { g_dq_stage[who] = 3; job_push(); g_dq_stage[who] = 2; }
+        job_t *j = &g_jobs[g_jhead % NJOB];
         memset(j, 0, sizeof *j);
         j->kind = 1;
         j->m = m;
@@ -758,13 +823,15 @@ static int dq_take(void)
         job_commit();
         got++;
     }
+    g_st.n_take += got;
     qurt_mutex_unlock(&g_jmx);
+    g_dq_stage[who] = 0;
     return got;
 }
 static void dq_packet(dspqueue_t q, int err, void *ctx)
 {
     (void)err; (void)ctx; (void)q;
-    dq_take();
+    dq_take(1);
 }
 static void dq_error(dspqueue_t q, int err, void *ctx) { (void)q; (void)err; (void)ctx; }
 
@@ -804,6 +871,20 @@ int mbhtp_test(remote_handle64 h, int which, const unsigned char *src, int srcLe
                int64 *stats, int statsLen)
 {
     (void)h;
+    if (which == 99 && dstLen >= 128) {     /* r6-hang (C595): executor / queue state, read inline (not through the executor) */
+        uint32_t w[32];
+        memset(w, 0, sizeof w);
+        memcpy(w, &g_st, sizeof g_st);                       /* words 0-13 */
+        w[2] = g_mb_last; w[3] = g_jhead; w[4] = g_jtail;
+        w[16] = g_dq_stage[0]; w[17] = g_dq_stage[1]; w[18] = g_dq_n[0]; w[19] = g_dq_n[1];
+        w[20] = qurt_sem_get_val(&g_jsem); w[21] = qurt_sem_get_val(&g_jdone);
+        const uint64_t now = mbh_qt();
+        memcpy(&w[22], &now, 8);
+        w[24] = g_jobs[g_jtail % NJOB].kind; w[25] = g_jobs[g_jtail % NJOB].m.cmd; w[26] = g_jobs[g_jtail % NJOB].m.seq;
+        w[27] = g_exec_up; w[28] = g_rr_stage; w[29] = g_dq_more; w[30] = g_dq_drop;
+        memcpy(dst, w, 128);
+        return 0;
+    }
     if (!g_exec_up) return AEE_ENOTINITIALIZED;
     job_t j;
     memset(&j, 0, sizeof j);

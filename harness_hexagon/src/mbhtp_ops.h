@@ -76,5 +76,9 @@ typedef struct { uint32_t seq, status, hard, pad; uint64_t t0, t1; } mbh_rsp;
 /* r4-stu: qtimer time (19.2 MHz, the host's cntvct) until which the executor is committed to polling the mailbox
  * (written by the DSP at each poll window start); with HTP_MBONLY=1 the host skips the dspqueue doorbell before it */
 #define MBH_MB_DL 512
+/* r6-hang (C595 diagnosis, opt-in g_stu_flags bit 13 = HTP_MBDIAG=1): executor state block, written + cleaned by the
+ * DSP at each executor state change; the host prints it when a mailbox wait times out */
+#define MBH_MB_ST 1024
+typedef struct { uint32_t where, wseq, mb_last, jhead, jtail, mb_seen, n_mb, n_db, n_drop, n_cmd1, n_sleep, n_take; uint64_t t; } mbh_mbst;
 
 #endif
