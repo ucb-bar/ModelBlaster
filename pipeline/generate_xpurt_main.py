@@ -331,7 +331,8 @@ def _emit(networks: list[str], schedule_name: str,
           warmup: bool = False,
           placement: bool = False,
           stamps: bool = False,
-          own_lines: bool = False) -> str:
+          own_lines: bool = False,
+          verify_inputs: dict[str, str] | None = None) -> str:
     """Render xpurt_main.c source.
 
     `warmup` / `placement` are hosted-Linux opt-ins (see `_add_warmup` and
@@ -439,6 +440,7 @@ def _emit(networks: list[str], schedule_name: str,
     branch_lines: list[str] = []
     print_blocks: list[str] = []
     wall_decls: list[str] = []
+    bs_select_by_net: dict[str, str] = {}
 
     for net in networks:
         mid = _c_ident(net)
@@ -554,6 +556,7 @@ def _emit(networks: list[str], schedule_name: str,
             "            }"
         )
         bs_select = "\n".join(bs_select_lines)
+        bs_select_by_net[net] = bs_select
 
         branch_lines.append(
             f'        if (e_->network[0] == \'{net[0]}\' && '
@@ -1394,6 +1397,8 @@ int main(void)
         src = _add_stamps(src)
     if own_lines:
         src = _add_own_lines(src)
+    if verify_inputs:
+        src = _add_verify_inputs(src, upper, verify_inputs, bs_select_by_net, all_kinds, all_backends)
     return src
 
 
@@ -1621,6 +1626,169 @@ def _add_own_lines(src: str) -> str:
     return src
 
 
+def _parse_verify_inputs(spec: str) -> dict[str, str]:
+    res: dict[str, str] = {}
+    for tok in filter(None, (t.strip() for t in spec.split(","))):
+        net, eq, d = tok.partition("=")
+        if not (eq and net and d):
+            raise SystemExit(f"--verify-inputs: bad entry {tok!r} (want net=DIR)")
+        res[net.strip()] = os.path.abspath(d.strip())
+    return res
+
+
+def _add_verify_inputs(src: str, upper: str, verify_inputs: dict[str, str],
+                       bs_select_by_net: dict[str, str], all_kinds: list[str],
+                       all_backends: list[str]) -> str:
+    """Multi-input verify pass (PREDECLARE A26 task check), appended after the timed run and every normal print.
+
+    For each network in `verify_inputs` (net -> DIR), DIR holds vfy_inputs.bin (N inputs, each MODEL_<M>_INPUT_SIZE
+    elements of model_<m>_input_t, back to back), vfy_goldens.bin (N host goldens, MODEL_<M>_OUTPUT_SIZE elements of
+    model_<m>_output_t each) and vfy_meta.json ({"n": N, ...}). Both blobs are embedded with .incbin. A thread pinned to
+    the hart of the network's first schedule entry then runs the network once per input: instance-0 entries in table
+    order (a valid execution order for the single-hart serial profiling schedules), each dispatched through the same
+    impl -> backend selection as the walker, so the kernels, backend and hart are exactly the profiled ones. After each
+    input it compares every output element with that input's golden and prints only the differences:
+
+      VB <net> n=<N> in=<IN> out=<OUT>                      once per network
+      V <v> <tok><tok>...                                   up to 32 tokens per line
+      VN <v> <net> nd=<count> np=<printed> mx=<max|d|> sum=<sum of outputs> cyc=<cycles>
+      VE <net>
+
+    A token is the index gap since the previous differing element (lowercase hex; the first gap counts from -1)
+    followed by either a delta letter (integer outputs, |out - golden| <= 9: 'A'..'I' = -1..-9, 'P'..'X' = +1..+9) or
+    'Z<value>;' with the element's own value (%.9g; floats and larger deltas). At most XPURT_VFY_MAXD (default 65536)
+    tokens are printed per input; nd counts all of them, so np < nd marks a truncated input. The host rebuilds the
+    output as golden + diffs and checks it against `sum`."""
+    import json as _json
+    decls: list[str] = []
+    funcs: list[str] = []
+    calls: list[str] = []
+    for net, d in verify_inputs.items():
+        if net not in bs_select_by_net:
+            raise SystemExit(f"--verify-inputs: {net} is not in this schedule ({sorted(bs_select_by_net)})")
+        meta = _json.load(open(os.path.join(d, "vfy_meta.json")))
+        n = int(meta["n"])
+        fin, fgo = os.path.join(d, "vfy_inputs.bin"), os.path.join(d, "vfy_goldens.bin")
+        for f_ in (fin, fgo):
+            if not os.path.isfile(f_):
+                raise SystemExit(f"--verify-inputs: missing {f_}")
+        mid = _c_ident(net)
+        umid = mid.upper()
+        decls.append(f"""
+#ifdef MB_BIGIO_HIGH
+#define XPURT_VFY_SECTION_{umid} ".section .mb_bigio,\\"a\\",@progbits\\n"
+#else
+#define XPURT_VFY_SECTION_{umid} ".section .rodata\\n"
+#endif
+__asm__(XPURT_VFY_SECTION_{umid}
+        ".balign 16\\n.globl xpurt_vfy_in_{mid}\\nxpurt_vfy_in_{mid}:\\n"
+        ".incbin \\"{fin}\\"\\n"
+        ".balign 16\\n.globl xpurt_vfy_gold_{mid}\\nxpurt_vfy_gold_{mid}:\\n"
+        ".incbin \\"{fgo}\\"\\n"
+        ".balign 16\\n.globl xpurt_vfy_end_{mid}\\nxpurt_vfy_end_{mid}:\\n"
+        ".previous\\n");
+extern const model_{mid}_input_t xpurt_vfy_in_{mid}[];
+extern const model_{mid}_output_t xpurt_vfy_gold_{mid}[];
+#define XPURT_VFY_N_{umid} {n}L""")
+        set_inputs = "\n".join(f"        s_{mid}_{k}.input = vin_;" for k in all_kinds)
+        resets = "\n".join(f"        model_{mid}_reset_profile_{bs}();" for bs in all_backends)
+        funcs.append(f"""
+static void xpurt_vfy_{mid}(void)
+{{
+    const long n_in_ = MODEL_{umid}_INPUT_SIZE, n_out_ = MODEL_{umid}_OUTPUT_SIZE;
+    const int is_int_ = ((model_{mid}_output_t)0.5) == 0;
+    printf("VB {net} n=%ld in=%ld out=%ld\\n", XPURT_VFY_N_{umid}, n_in_, n_out_);
+    for (long v_ = 0; v_ < XPURT_VFY_N_{umid}; v_++) {{
+        const model_{mid}_input_t *vin_ = xpurt_vfy_in_{mid} + v_ * n_in_;
+        const model_{mid}_output_t *vg_ = xpurt_vfy_gold_{mid} + v_ * n_out_;
+{set_inputs}
+        memset(out_{mid}, 0, sizeof(out_{mid}));
+{resets}
+        uint64_t c0_ = (uint64_t)k_cycle_get_64();
+        for (int i_ = 0; i_ < {upper}_N_ENTRIES; i_++) {{
+            const xpurt_sched_entry_t *e_ = &{upper}_TABLE[i_];
+            if (e_->instance != 0 || e_->dispatch_id < 0 || strcmp(e_->network, "{net}") != 0) continue;
+{bs_select_by_net[net]}
+        }}
+        uint64_t c1_ = (uint64_t)k_cycle_get_64();
+        long nd_ = 0, np_ = 0, prev_ = -1;
+        int ntok_ = 0;
+        double mx_ = 0.0, sum_ = 0.0;
+        for (long i = 0; i < n_out_; i++) {{
+            double o_ = (double)out_{mid}[i];
+            double d_ = o_ - (double)vg_[i];
+            sum_ += o_;
+            if (d_ == 0.0) continue;          /* NaN compares unequal, so it is printed */
+            double a_ = d_ < 0 ? -d_ : d_;
+            if (a_ > mx_ || a_ != a_) mx_ = a_;
+            nd_++;
+            if (np_ >= XPURT_VFY_MAXD) continue;
+            if (ntok_ == 0) printf("V %ld ", v_);
+            printf("%lx", (unsigned long)(i - prev_));
+            prev_ = i;
+            long di_ = (long)d_;
+            if (is_int_ && (double)di_ == d_ && di_ >= -9 && di_ <= 9) {{
+                putchar(di_ < 0 ? (int)('A' + (-di_ - 1)) : (int)('P' + (di_ - 1)));
+            }} else {{
+                printf("Z%.9g;", o_);
+            }}
+            np_++;
+            if (++ntok_ == 32) {{ putchar('\\n'); ntok_ = 0; }}
+        }}
+        if (ntok_) putchar('\\n');
+        printf("VN %ld {net} nd=%ld np=%ld mx=%.9g sum=%.17g cyc=%llu\\n", v_, nd_, np_, mx_, sum_,
+               (unsigned long long)(c1_ - c0_));
+    }}
+    printf("VE {net}\\n");
+}}""")
+        calls.append(f"""    {{
+        int h_ = -1;
+        for (int i_ = 0; i_ < {upper}_N_ENTRIES; i_++)
+            if (strcmp({upper}_TABLE[i_].network, "{net}") == 0) {{ h_ = {upper}_TABLE[i_].hart; break; }}
+        xpurt_vfy_run(xpurt_vfy_{mid}, h_);
+    }}""")
+    helper = r"""
+#ifndef XPURT_VFY_MAXD
+#define XPURT_VFY_MAXD 65536L
+#endif
+static void *xpurt_vfy_trampoline(void *arg)
+{
+    ((void (*)(void))arg)();
+    return NULL;
+}
+/* Run `fn` on a thread pinned to `hart` (the profiled hart) and wait for it. */
+static void xpurt_vfy_run(void (*fn)(void), int hart)
+{
+    union { pthread_attr_t a; char _pad[64]; } va_;   /* padded as the worker attrs (Zephyr affinity quirk) */
+    pthread_t vt_;
+    pthread_attr_init(&va_.a);
+#if defined(CONFIG_POSIX_THREADS_AFFINITY) && !MB_PLACEMENT_LINUX
+    if (hart >= 0) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(hart, &cs);
+        pthread_attr_setaffinity_np(&va_.a, sizeof(cs), &cs);
+    }
+#endif
+    int rc = pthread_create(&vt_, &va_.a, xpurt_vfy_trampoline, (void *)fn);
+    if (rc != 0) {
+        printf("FATAL: verify thread pthread_create rc=%d\n", rc);
+        XPURT_FATAL_EXIT();
+    }
+    pthread_join(vt_, NULL);
+    pthread_attr_destroy(&va_.a);
+}
+"""
+    block = "\n".join(decls) + "\n" + helper + "\n".join(funcs) + "\n\nint main(void)\n"
+    src = _sub1(src, "\nint main(void)\n", "\n" + block)
+    tail = "    sys_reboot(SYS_REBOOT_COLD);\n    return 0;\n}\n"
+    i = src.rfind(tail)
+    if i < 0:
+        raise RuntimeError("verify: main's tail not found")
+    src = src[:i] + "    /* A26 multi-input verify pass: after every timed-run print. */\n" + "\n".join(calls) + "\n" + src[i:]
+    return src
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--schedule", required=True,
@@ -1701,6 +1869,10 @@ def main() -> None:
                     help="two more trace stamps per entry, as the last two "
                          "trace columns: got_cores (all its harts locked) and "
                          "kernel_end (dispatch returned); see _add_stamps")
+    ap.add_argument("--verify-inputs", default="",
+                    help="comma list net=DIR: after the timed run, run each named network once per input embedded "
+                         "from DIR (vfy_inputs.bin, vfy_goldens.bin, vfy_meta.json) and print only the output elements "
+                         "that differ from that input's golden; see _add_verify_inputs")
     ap.add_argument("--own-lines", action="store_true",
                     help="each worker visits only its own entries instead of "
                          "reading the whole table; see _add_own_lines")
@@ -1797,7 +1969,8 @@ def main() -> None:
                 idle_harts=[sorted(harts_per_kind.get(k, set())) for k in core_kinds],
                 pool_networks=pool_networks or None,
                 warmup=args.warmup, placement=args.placement,
-                stamps=args.stamps, own_lines=args.own_lines)
+                stamps=args.stamps, own_lines=args.own_lines,
+                verify_inputs=_parse_verify_inputs(args.verify_inputs) or None)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
         f.write(src)
