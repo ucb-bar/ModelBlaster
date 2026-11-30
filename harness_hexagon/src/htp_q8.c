@@ -328,6 +328,26 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     if (getenv("HTP_Q8STAT") && atoi(getenv("HTP_Q8STAT")) == 2) t->flags |= 1u << 31;          /* per-op stage counters */
     if (getenv("HTP_Q8V")) { const uint32_t v = (uint32_t)strtoul(getenv("HTP_Q8V"), NULL, 0); memcpy(&t->fp[7], &v, 4); }   /* vipl3 options (DSP g_q8v) */
     if (getenv("HTP_Q8DIRONLY") && atoi(getenv("HTP_Q8DIRONLY")) != idx) t->flags |= 4u << 4;   /* debug: direct read on one op */
+    /* HTP_Q8V bit 21 (arena plans): a downsample conv (1x1 s2, int16 out, arena output) that directly follows the 3x3 s2
+     * conv on the same input runs inside that conv on its centre im2col tap (k-tiles 4 C / 32 ..): the conv's table
+     * entry gets nout = the downsample's kt, in2 / cs = its weights / banks, out2 / kt = its output (DDR offset / arena
+     * hi); the downsample's entry becomes MBH_NONE */
+    if (idx > 0 && q8a_bytes && getenv("HTP_Q8V") && ((strtoul(getenv("HTP_Q8V"), NULL, 0) >> 21) & 1) && IP(0) == Q8_CONV) {
+        const k3_op *pv = &G->g.ops[idx - 1];
+        const int64_t *a = pv->ip, *d = op->ip;
+        mbh_op *pt = &G->tab[idx - 1];
+        if (pv->kind == K_Q8 && pt->kind == MBH_Q8 && a[0] == Q8_CONV && a[1] == 0 && a[6] == 3 && a[7] == 3 && a[8] == 2 && a[9] == 1 &&
+            a[5] == 1 && a[22] != 1 && !(a[24] & 1) && !(pt->M & 1) && d[1] == 1 && d[6] == 1 && d[7] == 1 && d[8] == 2 && d[9] == 0 &&
+            d[5] == 1 && pv->in[0] == op->in[0] && d[2] == a[2] && d[3] == a[3] && d[4] == a[4] && d[10] == a[10] && d[11] == a[11] &&
+            d[12] == a[12] && d[17] == a[4] / 32 && d[13] == 2 * d[12] && d[14] == 0 && d[15] == 0 && (a[4] & 31) == 0 &&
+            op->nout > 0 && op->out[0] >= 0 && q8a_off[op->out[0]]) {
+            pt->nout = (int32_t)d[17]; pt->in2 = t->w; pt->cs = t->bank; pt->out2 = t->out0; pt->kt = q8a_off[op->out[0]];
+            if (pt->nt < t->nt) pt->nt = t->nt;
+            t->kind = MBH_NONE;
+            oi->impl = "fused"; oi->npu = 2;
+            return 1;
+        }
+    }
     static const char *nm[] = {"?", "q8_in", "q8_conv", "q8_pool", "q8_dconv", "q8_fc"};
     oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : IP(0) >= 32 ? "cnn" : "?";      /* >= 32: cnn kinds (mbhtp_cnn.c) */
     switch (IP(0)) {
