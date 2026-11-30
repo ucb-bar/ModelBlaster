@@ -973,13 +973,99 @@ static void ab_unpack_task(void *vc, int w, int nw)
         tr_task(&t, w, 1);
     }
 }
+/* htp-qnn252-tf2 single-pass variant (ip[17] bit 3, mbh_attn16c only): pass 2 runs without the per-query bias (scale only),
+ * so P holds RN16(scale s); the worker takes the per-query maximum m from those tiles (as max_job, + mask) and subtracts it
+ * in binary16 in place, then sm2_one exponentiates. One HMX score pass instead of two; s - m is rounded twice (bounded
+ * class; numerics differ from the two-pass kernel: opt-in). */
+/* sm2_one's binary16-exp branch with x - m_q (binary16) taken inside the loop: the same values as subtracting in place first */
+static void sm2_sp(at_ctx *c, int cq, HVX_Vector mv)
+{
+    const int S = c->S, nkt = c->nkt;
+    const int npv = (S + 1) / 2;
+    uint8_t *Pc = c->P + (size_t)cq * nkt * T16;
+    const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;
+    HVX_Vector s0 = Q6_V_vzero(), s1 = Q6_V_vzero(), s2 = s0, s3 = s0;
+    const HVX_Vector evenmask = Q6_V_vsplat_R(0x0000ffff);
+    int p = 0;
+    for (; p + 4 <= npv; p += 4) {
+        uint8_t *a0 = Pc + (size_t)(p >> 4) * T16 + (p & 15) * 128;
+        HVX_Vector x0 = hsub(vld(a0), mv), x1 = hsub(vld(a0 + 128), mv), x2 = hsub(vld(a0 + 256), mv), x3 = hsub(vld(a0 + 384), mv);
+        if (Mq) {
+            const uint8_t *m = Mq + (size_t)p * 128;
+            x0 = hadd(x0, vld(m)); x1 = hadd(x1, vld(m + 128)); x2 = hadd(x2, vld(m + 256)); x3 = hadd(x3, vld(m + 384));
+        }
+        const HVX_Vector e0 = hexp_neg(x0), e1 = hexp_neg(x1), e2 = hexp_neg(x2);
+        HVX_Vector e3 = hexp_neg(x3);
+        if (2 * (p + 3) + 1 >= S) e3 = Q6_V_vand_VV(e3, evenmask);
+        vst(a0, e0); vst(a0 + 128, e1); vst(a0 + 256, e2); vst(a0 + 384, e3);
+        const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(e0), w1 = Q6_Wsf_vcvt_Vhf(e1), w2 = Q6_Wsf_vcvt_Vhf(e2), w3 = Q6_Wsf_vcvt_Vhf(e3);
+        s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(w0), Q6_V_lo_W(w2)));
+        s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(w0), Q6_V_hi_W(w2)));
+        s2 = Q6_Vsf_vadd_VsfVsf(s2, Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(w1), Q6_V_lo_W(w3)));
+        s3 = Q6_Vsf_vadd_VsfVsf(s3, Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(w1), Q6_V_hi_W(w3)));
+    }
+    for (; p < npv; p++) {
+        uint8_t *a0 = Pc + (size_t)(p / 16) * T16 + (p % 16) * 128;
+        const HVX_Vector x = hsub(vld(a0), mv);
+        HVX_Vector e0 = hexp_neg(Mq ? hadd(x, vld(Mq + (size_t)p * 128)) : x);
+        if (2 * p + 1 >= S) e0 = Q6_V_vand_VV(e0, evenmask);
+        vst(a0, e0);
+        const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(e0);
+        s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_V_lo_W(w0));
+        s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_V_hi_W(w0));
+    }
+    for (int q = npv; q < nkt * 16; q++) vst(Pc + (size_t)(q / 16) * T16 + (q % 16) * 128, Q6_V_vzero());
+    s0 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vadd_VsfVsf(s0, s2), Q6_Vsf_vadd_VsfVsf(s1, s3));
+    const HVX_Vector inv = vrecip(s0);
+    HVX_Vector *bb = (HVX_Vector *)(c->B3s + (size_t)cq * 256);
+    bb[0] = Q6_Vhf_vcvt_VsfVsf(inv, Q6_V_vzero());
+    bb[1] = Q6_V_vzero();
+}
+static void sp_pre(at_ctx *c, int cq)
+{
+    const int S = c->S, nkt = c->nkt, npv = (S + 1) / 2;
+    while (atomic_load(&c->ready) <= cq) { }
+    uint8_t *T = c->P + (size_t)cq * nkt * T16;
+    const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;
+    HVX_Vector m0 = Q6_V_vsplat_R(0xfc00fc00), m1 = m0;
+    int p = 0;
+    for (; p + 2 <= npv - 1; p += 2) {
+        HVX_Vector x0 = vld(T + (size_t)(p / 16) * T16 + (p % 16) * 128), x1 = vld(T + (size_t)((p + 1) / 16) * T16 + ((p + 1) % 16) * 128);
+        if (Mq) { x0 = hadd(x0, vld(Mq + (size_t)p * 128)); x1 = hadd(x1, vld(Mq + (size_t)(p + 1) * 128)); }
+        m0 = Q6_Vhf_vmax_VhfVhf(m0, x0);
+        m1 = Q6_Vhf_vmax_VhfVhf(m1, x1);
+    }
+    for (; p < npv; p++) {
+        HVX_Vector x = vld(T + (size_t)(p / 16) * T16 + (p % 16) * 128);
+        if (Mq) x = hadd(x, vld(Mq + (size_t)p * 128));
+        if (2 * p + 1 >= S) x = Q6_V_vmux_QVV(Q6_Q_vand_VR(Q6_V_vsplat_R(0x0000ffff), -1), x, Q6_V_vsplat_R(0xfc00fc00));
+        m0 = Q6_Vhf_vmax_VhfVhf(m0, x);
+    }
+    const HVX_Vector m = Q6_Vhf_vmax_VhfVhf(m0, m1);
+    const HVX_VectorPair dm = Q6_W_vdeal_VVR(m, m, -2);
+    const HVX_Vector mx = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(dm), Q6_V_hi_W(dm));    /* lane q (< 32): max of query q */
+    const HVX_Vector mv = Q6_V_lo_W(Q6_W_vshuff_VVR(mx, mx, -2));            /* halves (2q, 2q + 1) = m_q */
+    if (c->hexp) { sm2_sp(c, cq, mv); return; }                             /* subtraction inside the exp loop */
+    for (p = 0; p + 4 <= npv; p += 4) {                                     /* four vectors of one tile (p % 4 == 0) */
+        uint8_t *a = T + (size_t)(p >> 4) * T16 + (p & 15) * 128;
+        vst(a, hsub(vld(a), mv)); vst(a + 128, hsub(vld(a + 128), mv)); vst(a + 256, hsub(vld(a + 256), mv)); vst(a + 384, hsub(vld(a + 384), mv));
+    }
+    for (; p < npv; p++) { uint8_t *a = T + (size_t)(p / 16) * T16 + (p % 16) * 128; vst(a, hsub(vld(a), mv)); }
+}
 /* maxima / softmax jobs of all heads: job j < G nqt -> max of (h, cq), else softmax of (h, cq) */
-typedef struct { at_ctx *ac; int G, nqt; uint8_t jh[128], jc[128]; atomic_int next; } sm4_ctx;
+typedef struct { at_ctx *ac; int G, nqt; uint8_t jh[128], jc[128]; atomic_int next; int sp; } sm4_ctx;
 static void sm4_task(void *vc, int w, int nw)
 {
     (void)w; (void)nw;
     sm4_ctx *s = vc;
     const int nt = s->G * s->nqt;
+    if (s->sp)                                                   /* single pass: one job per (head, query tile) */
+        for (;;) {
+            const int t = atomic_fetch_add(&s->next, 1);
+            if (t >= nt) return;
+            sp_pre(&s->ac[s->jh[t]], s->jc[t]);
+            if (!s->ac[s->jh[t]].hexp) sm2_one(&s->ac[s->jh[t]], s->jc[t]);
+        }
     for (;;) {
         const int j = atomic_fetch_add(&s->next, 1);
         if (j >= 2 * nt) break;
@@ -1070,7 +1156,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
         mbh_parallel(ab_prep_task, &A, nw);
         uint64_t t1 = mbh_qt();
         g_astat[0] += t1 - t0;
-        S4.ac = ac; S4.G = g; S4.nqt = nqt;
+        S4.ac = ac; S4.G = g; S4.nqt = nqt; S4.sp = 0;
         for (int h = 0, t = 0; h < g; h++)
             for (int cq = 0; cq < nqt; cq++, t++) { S4.jh[t] = (uint8_t)h; S4.jc[t] = (uint8_t)cq; }
         for (int h = 0; h < g; h++) {
@@ -1139,6 +1225,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
     const int nkt = Skp / 32, nqt = Sqp / 32, kd = Dp / 32, ndt = Dp / 32;
     const int kc = getenv_kc(op) ? 2 * kd : kd;
     const int wt = (op->ip[17] & 2) && Dp == 64;
+    const int sp = (op->ip[17] & 8) != 0;                        /* single-pass scores (opt-in) */
     const uint32_t matq = al((uint32_t)Sqp * Dp * 2, 2048), matk = al((uint32_t)Skp * Dp * 2, 2048);
     ab_lay L;
     uint32_t o = 0;
@@ -1218,7 +1305,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
         const int h1 = h0 + G, g1 = h1 < BH ? (BH - h1 < G ? BH - h1 : G) : 0;
         uint64_t t1 = mbh_qt();
         if (g1) { QKV_IN(h1, g1); inl = last; }                   /* Qs / Ks / Vs are free: prep(g) is done */
-        S4.ac = ac; S4.G = g; S4.nqt = nqt;
+        S4.ac = ac; S4.G = g; S4.nqt = nqt; S4.sp = sp;
         for (int h = 0, t = 0; h < g; h++)
             for (int cq = 0; cq < nqt; cq++, t++) { S4.jh[t] = (uint8_t)h; S4.jc[t] = (uint8_t)cq; }
         for (int h = 0; h < g; h++) {
@@ -1230,7 +1317,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
         mbh_launch(sm4_task, &S4, nw);
         hmx_bias(B1);
         const int kc1 = (op->ip[17] & 1) ? kd : kc;
-        for (int h = 0; h < g; h++) {
+        for (int h = 0; h < g && !sp; h++) {
             uint8_t *hb = A.hb[h];
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
@@ -1242,8 +1329,10 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
         for (int h = 0; h < g; h++) {
             uint8_t *hb = A.hb[h];
             for (int cq = 0; cq < nqt; cq++) {
-                while (!atomic_load(&ac[h].maxdone[cq])) { }
-                hmx_bias(hb + L.B2s + (size_t)cq * 256);
+                if (!sp) {
+                    while (!atomic_load(&ac[h].maxdone[cq])) { }
+                    hmx_bias(hb + L.B2s + (size_t)cq * 256);
+                }
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
                 __asm__ volatile("syncht\n" ::: "memory");
