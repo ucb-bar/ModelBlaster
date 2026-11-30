@@ -301,6 +301,24 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     htp_opinfo *oi = &G->oi[idx];
     memset(t, 0, sizeof *t);
     if (op->ip[30] > 0) memcpy(dst, op->wp[0], (size_t)op->ip[30]);
+    /* HTP_Q8V bit 22: C = 1 stem32 weights [nt][7 kh][32 slots kw] -> [nt][2][32 slots kw * 4 + kh'] (kh = 4 t + kh') for
+     * the two-k-tile RT stem (the device copy only; the CPU reference keeps the plan layout) */
+    if (getenv("HTP_Q8V") && ((strtoul(getenv("HTP_Q8V"), NULL, 0) >> 22) & 1) && op->ip[0] == Q8_CONV && op->ip[22] == 1 &&
+        op->ip[4] == 1 && op->ip[17] == 7 && op->ip[30] > 0) {
+        const int nt = (int)op->ip[12] / 32;
+        const int8_t *src = op->wp[0];
+        int8_t *d = (int8_t *)dst;
+        for (int c = 0; c < nt; c++) {
+            int8_t nw[2][1024];
+            memset(nw, 0, sizeof nw);
+            for (int kh = 0; kh < 7; kh++)
+                for (int kw = 0; kw < 8; kw++)
+                    for (int n = 0; n < 32; n++)
+                        nw[kh >> 2][kw * 128 + n * 4 + (kh & 3)] = src[((size_t)c * 7 + kh) * 1024 + (kw / 4) * 128 + n * 4 + kw % 4];
+            memcpy(d + (size_t)c * 2 * 1024, nw, sizeof nw);
+        }
+        memset(d + (size_t)nt * 2 * 1024, 0, (size_t)nt * 5 * 1024);
+    }
     t->kind = MBH_Q8;
     for (int j = 0; j < 24; j++) t->ip[j] = (int32_t)op->ip[j];
     t->in0 = toff(G, op->nin > 0 ? op->in[0] : -1);

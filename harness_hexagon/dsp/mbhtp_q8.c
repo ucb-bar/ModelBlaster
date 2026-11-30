@@ -55,7 +55,8 @@ static uint32_t g_q8v;
 /* vipl4 options (round 3): bits 19.. */
 #define Q8V_RAMP (1u << 19)             /* generic convs: small first / last row blocks (shorter fill / drain), same HMX tiles */
 #define Q8V_RAMPRT (1u << 20)           /* RT convs: small first / last row blocks */
-#define Q8V_DSF (1u << 21)              /* host: downsample 1x1 s2 conv fused into the preceding 3x3 s2 conv (centre tap) */
+#define Q8V_DSF (1u << 21)
+#define Q8V_ST2 (1u << 22)              /* host + DSP, RT stem with C = 1: two k-tiles of (kw, 4 kh) instead of 7 of (kw) */              /* host: downsample 1x1 s2 conv fused into the preceding 3x3 s2 conv (centre tap) */
 
 /* row-block schedule of a conv: uniform blocks of R rows, or (ramp) a small first and last block with the middle
  * blocks at most R rows, chosen so that the HMX row-tile count does not grow (tiles(rb) = rb * tpr for row-aligned
@@ -845,6 +846,46 @@ static inline __attribute__((always_inline)) void stem_unit(const mbh_op *op, co
     }
 }
 
+/* Q8V_ST2 (C = 1): base j of a block = the 4-row byte interleave of input rows 2 j .. 2 j + 3 (as a C = 4 row: pixel x
+ * holds rows 2j..2j+3 at column x), packed like the C = 4 stem: P[j][g] = 4 pixels x 32 slots (kw * 4 + kh'). Output
+ * row oyr of the block uses k-tile 0 at base oyr (kh 0..3) and k-tile 1 at base oyr + 2 (kh 4..7; kh 7 has zero
+ * weights). */
+static inline __attribute__((always_inline)) void stem_unit2(const cv_blk *b, int rowb, int j, int g0, int Wg)
+{
+    const uint8_t *q = b->slab + (size_t)(2 * j) * rowb + 8 * g0;
+    uint8_t *d = b->tiles + ((size_t)j * Wg + g0) * 128;
+    HVX_Vector U[8];
+    il4(vldu(q), vldu(q + rowb), vldu(q + 2 * rowb), vldu(q + 3 * rowb), U);
+    il4(vldu(q + 128), vldu(q + 128 + rowb), vldu(q + 128 + 2 * rowb), vldu(q + 128 + 3 * rowb), U + 4);
+    for (int a = 0; a < 4; a++) {
+        HVX_Vector o[4];
+        il4(U[a], Q6_V_valign_VVR(U[a + 1], U[a], 8), Q6_V_valign_VVR(U[a + 1], U[a], 16), Q6_V_valign_VVR(U[a + 1], U[a], 24), o);
+        const int g = 4 * a;
+        vst(d + g * 128, o[0]); vst(d + (g + 1) * 128, o[1]); vst(d + (g + 2) * 128, o[2]); vst(d + (g + 3) * 128, o[3]);
+    }
+}
+static void hmx_run_st2(const uint8_t *Pp, const uint8_t *W, const uint8_t *banks, uint8_t *Cout, int nrt, int nct, int Wg)
+{
+    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8);
+    const int tpr = Wg >> 4;
+    for (int c = 0; c < nct; c++) {
+        const uint8_t *w0 = W + (size_t)c * 2 * WT8, *bk = banks + (size_t)c * BANK;
+        for (int r = 0; r < nrt; r++) {
+            const int oyr = r / tpr, j = r - oyr * tpr;
+            const uint8_t *a0 = Pp + ((size_t)oyr * Wg + 16 * j) * 128;
+            __asm__ volatile("mxclracc\n" ::: "memory");
+            __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
+                             ::"r"(a0), "r"(ar), "r"(w0), "r"(wr) : "memory");
+            __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
+                             ::"r"(a0 + (size_t)2 * Wg * 128), "r"(ar), "r"(w0 + WT8), "r"(wr) : "memory");
+            mbh_bias_bank(bk);
+            __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_SAT) : "memory");
+            __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(Cout + ((size_t)r * nct + c) * TILE), "r"(orng) : "memory");
+        }
+    }
+    __asm__ volatile("syncht\n" ::: "memory");
+}
+
 static void hmx_run_st(const uint8_t *Pp, const uint8_t *W, const uint8_t *banks, uint8_t *Cout, int nrt, int nct, int Wg)
 {
     const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8);
@@ -1243,7 +1284,7 @@ typedef struct {
     int npool, lastrow, p0;
     uint8_t *Y;
     uint32_t PS, RS;
-    int phi, POW;
+    int phi, POW, st2;
     atomic_int next;
 } stp_ctx;
 
@@ -1272,7 +1313,8 @@ static void stp_task(void *vc, int w, int nw)
         const int ty = u < x->npk ? 0 : u < x->npk + 2 * x->npool ? 2 : 1;
         if (u < x->npk) {
             const int r = u / x->upr, c = u - r * x->upr;
-            stem_unit(op, &x->pk, r, c * 16, x->gpr);
+            if (x->st2) stem_unit2(&x->pk, op->ip[3] + 6, r, c * 16, x->gpr);
+            else stem_unit(op, &x->pk, r, c * 16, x->gpr);
         } else if (u < x->npk + 2 * x->npool) {
             const int q = u - x->npk, pr = q >> 1, c = q & 1;
             uint8_t *row = x->Y + c * x->PS + (size_t)(x->p0 + pr + 1) * x->RS;
@@ -1355,9 +1397,11 @@ static int q8_stem_rt(const mbh_op *op, uint8_t *base)
     stp_ctx x;
     memset(&x, 0, sizeof x);
     x.op = op; x.upr = gpr >> 4; x.gpr = gpr; x.Y = Y; x.PS = PS; x.RS = RS; x.phi = phi; x.POW = POW;
+    x.st2 = (g_q8v & Q8V_ST2) && C == 1;
+#define SNPK(rb) ((x.st2 ? (rb) + 2 : ((rb) - 1) * 2 + 7) * x.upr)
     /* pack block 0 alone */
     x.pk = (cv_blk){.slab = X, .y0 = 0, .tiles = tiles[0], .oy0 = 0, .Rb = SRB(0), .rows = SRB(0) * OW};
-    x.npk = ((SRB(0) - 1) * 2 + 7) * x.upr;
+    x.npk = SNPK(SRB(0));
     atomic_init(&x.next, 0);
     mbh_parallel(stp_task, &x, nw);
     mbh_dma_wait(ld);
@@ -1368,7 +1412,7 @@ static int q8_stem_rt(const mbh_op *op, uint8_t *base)
         if (b + 1 < nblk) {
             const int oy0 = (b + 1) * R;
             x.pk = (cv_blk){.slab = X + (size_t)(2 * oy0) * rowb, .y0 = 2 * oy0, .tiles = tiles[(b + 1) & 1], .oy0 = oy0, .Rb = SRB(b + 1), .rows = SRB(b + 1) * OW};
-            x.npk = ((SRB(b + 1) - 1) * 2 + 7) * x.upr;
+            x.npk = SNPK(SRB(b + 1));
         }
         if (b >= 1) {
             const int b1 = b - 1;
@@ -1382,7 +1426,8 @@ static int q8_stem_rt(const mbh_op *op, uint8_t *base)
         atomic_init(&x.next, 0);
         if (b < nblk) {
             mbh_launch(stp_task, &x, nw);
-            hmx_run_st(tiles[b & 1], Wv, Bv, otl[b & 1], (SRB(b) * OW + 63) >> 6, nct, OW >> 2);
+            if (x.st2) hmx_run_st2(tiles[b & 1], Wv, Bv, otl[b & 1], (SRB(b) * OW + 63) >> 6, nct, OW >> 2);
+            else hmx_run_st(tiles[b & 1], Wv, Bv, otl[b & 1], (SRB(b) * OW + 63) >> 6, nct, OW >> 2);
             if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[3] += t - tA; tA = t; }
             mbh_join(stp_task, &x);
             if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[5] += t - tA; tA = t; }
@@ -1392,6 +1437,7 @@ static int q8_stem_rt(const mbh_op *op, uint8_t *base)
         }
     }
 #undef SRB
+#undef SNPK
     mbh_dma_drain();
     return 0;
 }
