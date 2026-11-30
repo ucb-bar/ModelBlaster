@@ -73,5 +73,8 @@ typedef struct { uint32_t seq, status, hard, pad; uint64_t t0, t1; } mbh_rsp;
  * runs each seq once, from whichever path sees it first, and answers only in the mailbox (offset 256) */
 #define MBH_MB_SLOT 15
 #define MBH_MB_RSP 256
+/* r4-stu: qtimer time (19.2 MHz, the host's cntvct) until which the executor is committed to polling the mailbox
+ * (written by the DSP at each poll window start); with HTP_MBONLY=1 the host skips the dspqueue doorbell before it */
+#define MBH_MB_DL 512
 
 #endif

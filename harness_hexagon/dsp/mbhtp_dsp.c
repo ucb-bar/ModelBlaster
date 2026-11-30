@@ -374,14 +374,17 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     if (!g_nospin) mbh_spin(1);
     if (g_wake) mbh_wake_window(*t0 + g_wake_ticks);
     const int pf = m->pad ? mbh_pf_begin(tab, m->i0, m->i1, base, m->pad) : 0;
+    if (!pf) { extern void mbh_pf_res_drop(void); mbh_pf_res_drop(); }   /* r4-stu: VTCM not reserved: resident weights die */
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
         if (op->kind == MBH_NONE) { if (ts) ts[2 * i] = ts[2 * i + 1] = 0; continue; }   /* fused / CPU op */
+        if (g_tron && g_tr_n < MBH_TRN) { extern uint64_t g_trpre[]; g_trpre[g_tr_n] = mbh_qt(); }   /* r4-stu trace: before bookkeeping */
         if (pf) {
             mbh_pf_pump(i);
-            mbh_fwd_kill(base + op->out0);           /* forwarded copies of what this op overwrites */
-            mbh_fwd_kill(base + op->out1);
-            mbh_fwd_kill(base + op->out2);
+            if (g_tron && g_tr_n < MBH_TRN) { extern uint64_t g_trpre[]; g_trpre[MBH_TRN + g_tr_n] = mbh_qt(); }   /* r4-stu trace */
+            { extern int g_stu_flags; extern void mbh_fwd_kill3(const void *, const void *, const void *);
+              if (g_stu_flags & 8) mbh_fwd_kill3(base + op->out0, base + op->out1, base + op->out2);   /* r4-stu */
+              else { mbh_fwd_kill(base + op->out0); mbh_fwd_kill(base + op->out1); mbh_fwd_kill(base + op->out2); } }   /* forwarded copies of what this op overwrites */
         }
         if (g_tron && g_tr_n < MBH_TRN) { memset(g_tr[g_tr_n], 0, 64); g_tr_op[g_tr_n] = i | op->kind << 16; }
         mbh_tr(0);
@@ -414,6 +417,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
 /* share mode (init mode bit 8): VTCM + HMX are acquired per range and released after it, so QNN contexts on the same
  * HTP lane can run between ranges (both need the HMX lock and VTCM) */
 static int g_share;
+int mbh_share_mode(void) { return g_share; }                      /* r4-stu */
 static void vtcm_release(void)
 {
     if (g_rctx) { HAP_compute_res_release(g_rctx); g_rctx = 0; g_vtcm = NULL; }
@@ -426,6 +430,7 @@ static int dq_take(void);
 static volatile uint8_t *g_mb;
 static uint32_t g_mb_last;                     /* last seq run */
 static int mb_poll(mbh_msg *out);
+static void mb_deadline(uint64_t d);
 static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, uint64_t t1);
 static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1);
 /* wake scheme: pending pre-wake (qtimer time to open the worker window at, its length); set by a cmd 3 packet */
@@ -437,6 +442,7 @@ static void exec_wait(void)
         uint64_t end = t0 + 38400;
         if (!g_xspin) end = t0;
         if (g_pw_at && g_pw_at + 38400 > end) end = g_pw_at + 38400;      /* keep polling through the release */
+        if (g_wake) mb_deadline(end);
         for (;;) {
             const uint64_t t = mbh_qt();
             if (g_pw_at && t >= g_pw_at) { mbh_wake_window(t + g_pw_len); g_pw_at = 0; }
@@ -450,6 +456,7 @@ static void exec_wait(void)
                 const int st = run_range(&mm, &hard, &a, &b);
                 mb_answer(&mm, st, hard, a, b);
                 end = mbh_qt() + 38400;
+                mb_deadline(end);
             }
         }
     }
@@ -466,6 +473,13 @@ static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, 
     r->seq = m->seq;
     mbh_clean((const void *)r, sizeof *r);
     g_mb_last = m->seq;
+}
+/* r4-stu: publish the end of the executor's mailbox poll window (MBH_MB_DL); it only ever grows */
+static void mb_deadline(uint64_t d)
+{
+    if (!g_mb || g_share) return;
+    *(volatile uint64_t *)(g_mb + MBH_MB_DL) = d;
+    mbh_clean((const void *)(g_mb + MBH_MB_DL), 8);
 }
 /* a mailbox message not yet run: copy it out (NULL otherwise) */
 static int mb_poll(mbh_msg *out)
@@ -496,6 +510,7 @@ static void exec_main(void *arg)
     for (;;) {
         if (g_execspin) {
             uint64_t ts0 = mbh_qt();
+            mb_deadline(ts0 + g_execspin_ticks);
             while (g_jhead == g_jtail && mbh_qt() - ts0 < g_execspin_ticks) {
                 mbh_msg mm;
                 if (g_mb && !g_share && mb_poll(&mm)) {          /* mailbox: run it here, answer in the mailbox */
@@ -504,6 +519,7 @@ static void exec_main(void *arg)
                     const int st = run_range(&mm, &hard, &t0, &t1);
                     mb_answer(&mm, st, hard, t0, t1);
                     ts0 = mbh_qt();
+                    mb_deadline(ts0 + g_execspin_ticks);
                     continue;
                 }
                 __asm__ volatile("pause(#8)");
@@ -676,6 +692,7 @@ int mbhtp_map(remote_handle64 h, int slot, int fd, unsigned int size, int64 *inf
     if (!va || va == (void *)-1) return AEE_EMMAP;
     g_slot_va[slot] = va;
     g_slot_size[slot] = size;
+    { extern unsigned g_res_gen; g_res_gen++; }      /* r4-stu: resident weights are keyed by the map generation */
     if (infoLen > 0) info[0] = (int64)(uintptr_t)va;
     return 0;
 }

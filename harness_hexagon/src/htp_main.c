@@ -471,6 +471,15 @@ static int cmd_ddpm(int argc, char **argv)
     if (getenv("HTP_RSTAT")) { const size_t k = (size_t)nw * iters * steps + 1; rs_dsp = calloc(k, 8); rs_a = calloc(k, 8); rs_b = calloc(k, 8); rs_w = calloc(k, 8); }
     const int pon = htp_prof;
     htp_prof = 0;
+    /* HTP_TRACE_LOOP=s: per-op DSP stamps of timed steps s..s+4 inside the loop (one trace per step; the probe calls
+     * sit between the steps) */
+    const int tl_step = getenv("HTP_TRACE_LOOP") ? atoi(getenv("HTP_TRACE_LOOP")) : -1;
+    const size_t tl_cap = 4 + 512 * 68;
+    uint8_t *tl_buf[5];
+    double tl_us[5];
+    int tl_n = 0;
+    uint8_t *tl_pre[5];
+    for (int k = 0; k < 5; k++) { tl_buf[k] = tl_step >= 0 ? calloc(1, tl_cap) : NULL; tl_pre[k] = tl_step >= 0 ? calloc(1, 4 + 512 * 16) : NULL; }
     const int pw = pwr_enabled();
     if (pw) { pwr_idle(); pwr_start(); }
     for (int w = -1; w < nw; w++) {                    /* w = -1: warm-up on window 0 */
@@ -485,7 +494,10 @@ static int cmd_ddpm(int argc, char **argv)
                 double s0 = htp_now_ms();
                 memcpy(g->t[ix].data, x, n * 4);
                 memcpy(g->t[it_].data, temb + (size_t)c[0] * ne, ne * 4);
+                const int trl = w >= 0 && tl_step >= 0 && nts >= tl_step && nts < tl_step + 5 && tl_n < 5;   /* htp-qnn252-r4-stu: in-loop trace */
+                if (trl) { int en = 1; int64_t s1[1]; htp_probe(23, &en, 4, tl_buf[tl_n], (int)tl_cap, s1, 1); }
                 run_graph(G);
+                if (trl) { int en = 0; int64_t s1[1]; htp_probe(41, &en, 0, tl_pre[tl_n], 4 + 512 * 16, s1, 1); htp_probe(23, &en, 4, tl_buf[tl_n], (int)tl_cap, s1, 1); tl_us[tl_n++] = htp_last_range_us; }
                 htp_get_output(G, 0, eps);
                 if (w >= 0) {
                     ts[nts] = htp_now_ms() - s0;
@@ -507,9 +519,42 @@ static int cmd_ddpm(int argc, char **argv)
     }
     if (pon) print_prof(G, steps);
     htp_prof = 0;
+    for (int r = 0; r < tl_n; r++) {
+        uint32_t k;
+        memcpy(&k, tl_buf[r], 4);
+        const uint32_t *ops = (const uint32_t *)(tl_buf[r] + 4);
+        const uint64_t *t = (const uint64_t *)(tl_buf[r] + 4 + k * 4);
+        printf("TRACEL_RANGE %d dsp_range_us %.1f ops %u\n", r, tl_us[r], k);
+        for (uint32_t i = 0; i < k; i++) {
+            const uint64_t *q = t + 8 * i;
+            uint64_t pre, pmp;
+            memcpy(&pre, tl_pre[r] + 4 + 8 * i, 8);
+            memcpy(&pmp, tl_pre[r] + 4 + 8 * k + 8 * i, 8);
+            printf("TRACEL %d %u kind %u start %.2f pre %.2f pump %.2f", r, ops[i] & 0xffff, ops[i] >> 16, i ? (q[0] - t[0]) / 19.2 : 0.0,
+                   ((int64_t)(pre - q[0])) / 19.2, pmp ? ((int64_t)(pmp - q[0])) / 19.2 : 0.0);
+            for (int j = 1; j < 8; j++) if (q[j]) printf(" t%d %.2f", j, (q[j] - q[0]) / 19.2);
+            printf("\n");
+        }
+    }
     if (pw) { double wv = pwr_stop(); printf("RESULT_POWER idle_W=%.2f run_W=%.2f above_idle_W=%.2f energy_mJ_above_idle_per_action=%.2f\n", g_idle_w, wv, wv - g_idle_w, (wv - g_idle_w) * median(ta, nta)); }
-    if (rs_dsp) printf("RSTAT dsp_range_us %.1f send_to_start_us %.1f end_to_recv_us %.1f host_write_us %.1f (medians over steps)\n",
-                       median(rs_dsp, nts), median(rs_a, nts), median(rs_b, nts), median(rs_w, nts));
+    if (rs_dsp && steps > 0 && steps <= 16) {                /* r4-stu: range median per step index of the action */
+        double *b = calloc((size_t)nts + 1, sizeof(double));
+        printf("RSTAT_STEP");
+        for (int s0 = 0; s0 < steps; s0++) {
+            int nb2 = 0;
+            for (int k = s0; k < nts; k += steps) b[nb2++] = rs_dsp[k];
+            printf(" s%d %.1f", s0, median(b, nb2));
+        }
+        printf("\n");
+        free(b);
+    }
+    if (rs_dsp && getenv("HTP_RSTAT_SEQ")) {                  /* r4-stu: the per-step range series */
+        printf("RSTAT_SEQ");
+        for (int k = 0; k < nts; k++) printf(" %.0f", rs_dsp[k]);
+        printf("\n");
+    }
+    if (rs_dsp) printf("RSTAT dsp_range_us %.1f send_to_start_us %.1f end_to_recv_us %.1f host_write_us %.1f (medians over steps) range_p10 %.1f p90 %.1f\n",
+                       median(rs_dsp, nts), median(rs_a, nts), median(rs_b, nts), median(rs_w, nts), pct(rs_dsp, nts, 0.1), pct(rs_dsp, nts, 0.9));
     lstat_one(G);
     if (getenv("HTP_TRACE")) {             /* one more step with per-op DSP stamps (probe 23) */
         int en = 1;
@@ -517,13 +562,21 @@ static int cmd_ddpm(int argc, char **argv)
         uint8_t *tb = malloc(cap);
         int64_t s1[1];
         htp_probe(23, &en, 4, tb, (int)cap, s1, 1);
-        for (int r = 0; r < 5; r++) {
+        const double tgap = getenv("HTP_TRACE_GAP_US") ? atof(getenv("HTP_TRACE_GAP_US")) / 1000.0 : 0;   /* host gap before each run */
+        const int trn = getenv("HTP_TRACE_N") ? atoi(getenv("HTP_TRACE_N")) : 5;
+        double *trr = calloc((size_t)trn + 1, sizeof(double));
+        for (int r = 0; r < trn; r++) {
+            if (tgap > 0) { const double g0 = htp_now_ms(); while (htp_now_ms() - g0 < tgap) { } }
+            if (getenv("HTP_TRACE_IO")) { htp_get_output(G, 0, eps); memcpy(g->t[ix].data, x, n * 4); memcpy(g->t[it_].data, temb + (size_t)sch[6 * (r % steps)] * ne, ne * 4); }
             const double h0 = htp_now_ms();
             run_graph(G);
             const uint64_t *S = htp_last_stamps;
-            printf("TRACE_RANGE host_us %.1f dsp_range_us %.1f send_to_start_us %.1f end_to_recv_us %.1f\n", (htp_now_ms() - h0) * 1000,
+            trr[r] = htp_last_range_us;
+            if (r < 5) printf("TRACE_RANGE host_us %.1f dsp_range_us %.1f send_to_start_us %.1f end_to_recv_us %.1f\n", (htp_now_ms() - h0) * 1000,
                    htp_last_range_us, ((int64_t)(S[2] - S[0])) / 19.2, ((int64_t)(S[4] - S[3])) / 19.2);
         }
+        printf("TRACE_RANGES n %d median_dsp_range_us %.1f p10 %.1f p90 %.1f\n", trn, median(trr, trn), pct(trr, trn, 0.1), pct(trr, trn, 0.9));
+        free(trr);
         en = 0;
         htp_probe(23, &en, 4, tb, (int)cap, s1, 1);
         uint32_t k;
