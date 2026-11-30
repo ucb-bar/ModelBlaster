@@ -256,6 +256,9 @@ static void mb_cf16_oc_blocked(const _Float16 *input, const _Float16 *weight,
 
 /* ---- end of embedded oc_blocked ---- */
 
+#ifndef MB_CF16_L1W
+#define MB_CF16_L1W 16384   /* bytes of weights per output-channel group (flat 1x1 path) */
+#endif
 #define MB_CF16_MAXT 64   /* taps per output row tile kept in the list (KH*KW <= 64; else generic) */
 
 /* 4-output-channel accumulate of one input vector x (fp16, vl lanes) with weights wt[j*wstr]. */
@@ -286,9 +289,16 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     {
         const long plane = (long)OH * OW;
         const int is_flat = (KH == 1 && KW == 1 && SH == 1 && SW == 1 && PH == 0 && PW == 0);
+#ifdef MB_CF16_FLAT_OB_RULE
         const int use_ob = is_flat
             ? (plane >= 3136 && plane * IC >= 250000 && OC >= 8)
             : !(IC >= 128 || (IC <= 16 && SH == 1 && SW == 1));
+#else
+        /* 1x1/s1/p0 always takes the cache-blocked flat path below (input chunk reused
+         * across an L1-sized output-channel group); see the header. */
+        (void)plane;
+        const int use_ob = is_flat ? 0 : !(IC >= 128 || (IC <= 16 && SH == 1 && SW == 1));
+#endif
         if (use_ob) {
             mb_cf16_oc_blocked(input, weight, bias, output, N, IC, IH, IW, OC,
                                KH, KW, SH, SW, PH, PW, DH, DW);
@@ -306,6 +316,65 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     int t_w[MB_CF16_MAXT], t_lo[MB_CF16_MAXT], t_hi[MB_CF16_MAXT];
     unsigned char t_full[MB_CF16_MAXT];
 
+    if (flat) {
+        /* 1x1 / s1 / p0, cache-blocked: output channels in groups whose weights fit
+         * MB_CF16_L1W bytes; per group, the pixel chunk loop is outside the 4-OC tile loop, so
+         * the chunk's IC input vectors are read from DRAM once per group and then hit cache
+         * for the group's other tiles (the plain order re-streamed every input plane once per
+         * 4-OC tile: 0.3-0.45x oc_blocked on FastDepth's large-plane 1x1s). Per output the
+         * accumulation is still ic = 0..IC-1 in order: bit-exact. */
+        int G = (int)(MB_CF16_L1W / ((size_t)IC * sizeof(_Float16)));
+        G = (G / MB_CF16_OCT) * MB_CF16_OCT;
+        if (G < MB_CF16_OCT) G = MB_CF16_OCT;
+        for (int n = 0; n < N; n++) {
+            const _Float16 *in_n = input + (size_t)n * IC * in_plane;
+            _Float16 *out_n = output + (size_t)n * OC * out_plane;
+            for (int g0 = 0; g0 < OC; g0 += G) {
+                const int g1 = (g0 + G < OC) ? g0 + G : OC;
+                size_t vl;
+                for (size_t p0 = 0; p0 < out_plane; p0 += vl) {
+                    const size_t n_elem = out_plane - p0;
+                    vl = __riscv_vsetvl_e32m4(n_elem);
+                    size_t vlh = __riscv_vsetvl_e16m2(n_elem);
+                    for (int oc0 = g0; oc0 < g1; oc0 += MB_CF16_OCT) {
+                        const int noc = (g1 - oc0) < MB_CF16_OCT ? (g1 - oc0) : MB_CF16_OCT;
+                        const _Float16 *w0 = weight + (size_t)oc0 * wstr;
+                        vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(bias ? (float)bias[oc0] : 0.0f, vl);
+                        vfloat32m4_t a1 = __riscv_vfmv_v_f_f32m4((bias && noc > 1) ? (float)bias[oc0 + 1] : 0.0f, vl);
+                        vfloat32m4_t a2 = __riscv_vfmv_v_f_f32m4((bias && noc > 2) ? (float)bias[oc0 + 2] : 0.0f, vl);
+                        vfloat32m4_t a3 = __riscv_vfmv_v_f_f32m4((bias && noc > 3) ? (float)bias[oc0 + 3] : 0.0f, vl);
+                        const _Float16 *xp = in_n + p0;
+                        if (noc == 4) {
+                            const _Float16 *q0 = w0, *q1 = w0 + wstr, *q2 = w0 + 2 * wstr, *q3 = w0 + 3 * wstr;
+                            const _Float16 *const qe = w0 + IC;
+                            while (q0 < qe) {
+                                vfloat16m2_t x = __riscv_vle16_v_f16m2(xp, vlh);
+                                a0 = __riscv_vfwmacc_vf_f32m4(a0, *q0++, x, vl);
+                                a1 = __riscv_vfwmacc_vf_f32m4(a1, *q1++, x, vl);
+                                a2 = __riscv_vfwmacc_vf_f32m4(a2, *q2++, x, vl);
+                                a3 = __riscv_vfwmacc_vf_f32m4(a3, *q3++, x, vl);
+                                xp += in_plane;
+                            }
+                        } else {
+                            const _Float16 *wp = w0;
+                            for (int ic = 0; ic < IC; ic++) {
+                                vfloat16m2_t x = __riscv_vle16_v_f16m2(xp, vlh);
+                                MB_CF16_ACC4(x, wp, wstr);
+                                xp += in_plane; wp++;
+                            }
+                        }
+                        _Float16 *op = out_n + (size_t)oc0 * out_plane + p0;
+                        __riscv_vse16_v_f16m2(op, __riscv_vfncvt_f_f_w_f16m2(a0, vlh), vlh);
+                        if (noc > 1) __riscv_vse16_v_f16m2(op + out_plane, __riscv_vfncvt_f_f_w_f16m2(a1, vlh), vlh);
+                        if (noc > 2) __riscv_vse16_v_f16m2(op + 2 * out_plane, __riscv_vfncvt_f_f_w_f16m2(a2, vlh), vlh);
+                        if (noc > 3) __riscv_vse16_v_f16m2(op + 3 * out_plane, __riscv_vfncvt_f_f_w_f16m2(a3, vlh), vlh);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (int n = 0; n < N; n++) {
         const _Float16 *in_n = input + (size_t)n * IC * in_plane;
         _Float16 *out_n = output + (size_t)n * OC * out_plane;
@@ -317,45 +386,6 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
             const float b2 = (bias && noc > 2) ? (float)bias[oc0 + 2] : 0.0f;
             const float b3 = (bias && noc > 3) ? (float)bias[oc0 + 3] : 0.0f;
 
-            if (flat) {
-                /* 1x1 / s1 / p0: output pixel p = input pixel p, plane is one contiguous row */
-                size_t vl;
-                for (size_t p0 = 0; p0 < out_plane; p0 += vl) {
-                    const size_t n_elem = out_plane - p0;
-                    vl = __riscv_vsetvl_e32m4(n_elem);
-                    size_t vlh = __riscv_vsetvl_e16m2(n_elem);
-                    vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(b0, vl);
-                    vfloat32m4_t a1 = __riscv_vfmv_v_f_f32m4(b1, vl);
-                    vfloat32m4_t a2 = __riscv_vfmv_v_f_f32m4(b2, vl);
-                    vfloat32m4_t a3 = __riscv_vfmv_v_f_f32m4(b3, vl);
-                    const _Float16 *xp = in_n + p0;
-                    const _Float16 *wp = w0;
-                    if (noc == 4) {
-                        const _Float16 *q0 = w0, *q1 = w0 + wstr, *q2 = w0 + 2 * wstr, *q3 = w0 + 3 * wstr;
-                        const _Float16 *const qe = w0 + IC;
-                        while (q0 < qe) {
-                            vfloat16m2_t x = __riscv_vle16_v_f16m2(xp, vlh);
-                            a0 = __riscv_vfwmacc_vf_f32m4(a0, *q0++, x, vl);
-                            a1 = __riscv_vfwmacc_vf_f32m4(a1, *q1++, x, vl);
-                            a2 = __riscv_vfwmacc_vf_f32m4(a2, *q2++, x, vl);
-                            a3 = __riscv_vfwmacc_vf_f32m4(a3, *q3++, x, vl);
-                            xp += in_plane;
-                        }
-                    } else {
-                        for (int ic = 0; ic < IC; ic++) {
-                            vfloat16m2_t x = __riscv_vle16_v_f16m2(xp, vlh);
-                            MB_CF16_ACC4(x, wp, wstr);
-                            xp += in_plane; wp++;
-                        }
-                    }
-                    _Float16 *op = out_n + (size_t)oc0 * out_plane + p0;
-                    __riscv_vse16_v_f16m2(op, __riscv_vfncvt_f_f_w_f16m2(a0, vlh), vlh);
-                    if (noc > 1) __riscv_vse16_v_f16m2(op + out_plane, __riscv_vfncvt_f_f_w_f16m2(a1, vlh), vlh);
-                    if (noc > 2) __riscv_vse16_v_f16m2(op + 2 * out_plane, __riscv_vfncvt_f_f_w_f16m2(a2, vlh), vlh);
-                    if (noc > 3) __riscv_vse16_v_f16m2(op + 3 * out_plane, __riscv_vfncvt_f_f_w_f16m2(a3, vlh), vlh);
-                }
-                continue;
-            }
 
             for (int oh = 0; oh < OH; oh++) {
                 size_t vl;
