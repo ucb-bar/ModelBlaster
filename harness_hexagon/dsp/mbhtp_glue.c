@@ -694,8 +694,13 @@ static void sdpa_task(void *vc, int w, int nw)
 int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base);
 int mbh_attn16(const mbh_op *op, uint8_t *base);
 int mbh_attn16b(const mbh_op *op, uint8_t *base);
+int mbh_attn_tiny(const mbh_op *op, uint8_t *base);
 static int sdpa_op(const mbh_op *op, uint8_t *base)
 {
+    if (op->ip[12] == 3) {                   /* opt-in fp16 HMX variant, tiny shapes: HVX fp32 (dsp/mbhtp_attn_tiny.c) */
+        const int e = mbh_attn_tiny(op, base);
+        if (e != AEE_EUNSUPPORTED && e != AEE_ENOMEMORY) return e;
+    }
     if (op->ip[12]) {                        /* opt-in fp16 HMX variant: pipelined general attention, heads batched */
         int e = op->ip[16] ? AEE_EUNSUPPORTED : mbh_attn16b(op, base);
         if (e == AEE_EUNSUPPORTED || e == AEE_ENOMEMORY) e = mbh_attn16(op, base);

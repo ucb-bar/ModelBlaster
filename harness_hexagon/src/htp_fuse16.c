@@ -467,6 +467,7 @@ static int pass_linp(htp_graph *G)
         mbh_op *t = &G->tab[i];
         if (G->oi[i].npu != 1 || t->kind != MBH_LIN16) continue;
         if ((size_t)t->nt * t->kt * 2048 > (4u << 20)) continue;
+        if (t->M <= 64) continue;                     /* one row chunk: nothing to pipeline; keeps the htp-student path (prefetch, LN) */
         t->ip[22] |= 1;
         n++;
     }

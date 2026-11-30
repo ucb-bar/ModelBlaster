@@ -43,6 +43,7 @@ typedef struct htp_graph {
     uint8_t *wh;                        /* host copy of the weight blob (CPU fallback) */
     double *prof_ms;                    /* per op accumulated ms under htp_prof */
     int nfallback;
+    uint32_t wpf_kb;                    /* opt-in cross-op weight prefetch ring (KB, 0: off; sent in mbh_msg.pad) */
     uint64_t hard;                      /* exact-path lanes of the last runs */
 } htp_graph;
 
@@ -51,6 +52,8 @@ extern int htp_power_mode;
 
 int htp_init(int power_mode);
 void htp_shutdown(void);
+extern double htp_last_range_us;
+extern uint64_t htp_last_stamps[5];
 htp_graph *htp_load(const char *plan, const char *wb, const char *cb, const char *tag);
 void htp_prepare(htp_graph *G);
 void htp_set_input(htp_graph *G, int i, const void *src);

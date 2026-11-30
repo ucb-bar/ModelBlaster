@@ -627,7 +627,7 @@ int main(int argc, char **argv)
     if (need_htp) {
         int spin = getenv("HTP_SPIN") ? atoi(getenv("HTP_SPIN")) : (getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")));
         htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0) | (spin ? 0x200 : 0) |
-                 (getenv("OVH_XSPIN") && atoi(getenv("OVH_XSPIN")) ? 0x400 : 0));
+                 (getenv("OVH_XSPIN") && atoi(getenv("OVH_XSPIN")) ? 0x4000 : 0));
     }
     if (need_qnn) {
         g_be = xk_qnn_open(argval(argc, argv, "--backend", "libQnnHtp.so"), argval(argc, argv, "--perf", "burst"),
