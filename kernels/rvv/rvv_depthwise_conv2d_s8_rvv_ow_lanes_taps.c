@@ -1,61 +1,34 @@
 /* source: curated */
 /* algorithm: rvv_ow_lanes_taps */
 /* accuracy_class: bit_exact */
-/* origin: hand-written. One vector = a run of OUTPUT COLUMNS of one
- *         (n, c, oh), the same shape as rvv_avgpool2d_s8_rvv_ow_lanes.c.
+/* origin: depthwise_conv2d_s8, NCHW, one vector = a run of OUTPUT COLUMNS of one (n, c, oh),
+ *   accumulating in a VECTOR REGISTER (A27).
  *
- *   BIT-EXACT BY CONSTRUCTION, and for a better reason than the transformer
- *   kernels have. Everything up to the store is INTEGER: `acc += iv * wv` in
- *   int32, then a fixed-point requantize through int64. Integer addition is
- *   associative, so accumulating the taps in a different order -- which is
- *   what this does, one tap across many columns instead of many taps down one
- *   column -- gives the identical sum. There is no rounding mode to match and
- *   no summation order to preserve.
+ *   The previous version of this file kept the per-tile int32 accumulator in a stack scratch and
+ *   did a vle32 / vmacc / vse32 round trip per tap, then requantized through e64m8 (vwmul.vx,
+ *   vadd, vsra, vncvt). It is bit-exact on spike and on the K1 X60 but gives wrong output on the
+ *   FireSim Saturn tile (VLEN 256 / DLEN 128): per-tensor int8 FastDepth max_abs_err 93 on 46893
+ *   of 50176 elements, deterministic, and exact with only this op pinned to the reference
+ *   (FireSim bisect, PREDECLARE A27). Isolation on the FPGA: vluxei_repro_v6.
  *
- *   THE PADDING PROBLEM, AND WHY THIS DOES NOT MASK. For a fixed (kh, kw) the
- *   input row index `ih = oh*SH - PH + kh` is constant, so its bounds check is
- *   scalar and a whole row is skipped or taken. But `iw = ow*SW - PW + kw`
- *   varies per LANE, and the obvious answer -- build a mask per tap -- costs a
- *   comparison chain per tap per tile.
- *
- *   It is not needed. `iw` is monotonic in `ow`, so the columns for which a
- *   tap is in bounds form a CONTIGUOUS RANGE, computable in closed form:
- *
- *       ow >= ceil((PW - kw) / SW)          and    ow <= (IW-1-kw+PW) / SW
- *
- *   So each tap contributes over a sub-range of the tile, and a sub-range is
- *   addressed by moving the pointer and shortening the vector. No mask, no
- *   per-lane compare, and the arithmetic is identical to the reference's
- *   `if (iw < 0 || iw >= IW) continue;`.
- *
- *   THE ACCUMULATOR LIVES IN MEMORY, not a register, and that is what makes
- *   the range trick work. Different taps cover different sub-ranges of the
- *   same tile, so a register accumulator would need the mask this design
- *   exists to avoid. A 32-lane int32 scratch is 128 bytes, L1-resident, and
- *   the extra load/store per tap is far cheaper than a comparison chain.
- *
- *   WHAT IT IS FOR. `depthwise_conv2d_s8` is one of the ops ViNT needs and no
- *   model in this tree currently emits. It is written and verified against the
- *   reference on the board; it has not been exercised by a real model, because
- *   ViNT cannot be built here (its int8 calibration needs the IDSIA stills and
- *   the IsaacLab forest renders, neither of which is present).
- *
- *   VTYPE. Accumulator at e32m4; the int8 source for that element count is
- *   e8m1 and the fixed-point intermediate is e64m8. Every vsetvl is handed the
- *   ELEMENT COUNT, never a previous vsetvl's result.
- */
+ *   This version has neither of those sequences:
+ *     - the accumulator stays in a register across all taps of the tile. A tap whose in-bounds
+ *       column range covers the whole tile is one unmasked (strided for SW > 1) load and a vmacc;
+ *       a partial tap (image edges) uses a lane mask from vid compares, a MASKED load (inactive
+ *       lanes are not accessed, so nothing outside the row is read) and a masked vmacc
+ *       (mask-undisturbed), which leaves out-of-bounds columns untouched -- exactly the
+ *       reference's `if (iw < 0 || iw >= IW) continue`.
+ *     - requantize on the int32 datapath: vsmul.vx (RNU) = (acc*mult + 2^30) >> 31 (multipliers
+ *       are >= 0, so vsmul's only saturation case cannot occur), then vssra.vx (RNU) for
+ *       shift > 0 or vsll.vx for shift <= 0, + output_offset, clamp, narrow. Same arithmetic as
+ *       the reference (vssra computes the rounding add without the reference's int32 overflow,
+ *       which would need prod > INT32_MAX - 2^(shift-1), out of reach for int8 depthwise sums).
+ *   Integer accumulation, so the tap order does not matter. Any N, C, IH, IW, K, S, P, VLEN.
+ *   Gate: tests/test_rvv_f16_a25_kernels.py; FPGA: vluxei_repro_v6 / FastDepth int8 gate. */
 
 #include <stdint.h>
 #include <stddef.h>
 #include <riscv_vector.h>
-
-/* Upper bound on lanes per tile, so the scratch can be a stack array.
- * vsetvlmax_e32m4() is 32 at VLEN=256 and 64 at VLEN=512; 256 covers any
- * plausible part. A stack array, NOT a static one: the thread pool runs one
- * worker per hart in a single address space. */
-#ifndef MB_DW_MAX_LANES
-#define MB_DW_MAX_LANES 256
-#endif
 
 void kernel_depthwise_conv2d_s8(const int8_t *input, const int8_t *weight,
                                 const int32_t *bias, int8_t *output,
@@ -69,109 +42,76 @@ void kernel_depthwise_conv2d_s8(const int8_t *input, const int8_t *weight,
     const int OH = (IH + 2 * PH - KH) / SH + 1;
     const int OW = (IW + 2 * PW - KW) / SW + 1;
     if (OH <= 0 || OW <= 0) return;
-
-    const size_t lanes_max = __riscv_vsetvlmax_e32m4();
-    const int tile_max = (int)(lanes_max > MB_DW_MAX_LANES
-                               ? (size_t)MB_DW_MAX_LANES : lanes_max);
-    int32_t accbuf[MB_DW_MAX_LANES];
+    const ptrdiff_t sstride = (ptrdiff_t)SW;
 
     for (int n = 0; n < N; n++) {
         for (int c = 0; c < C; c++) {
-            const int8_t *plane = input + (size_t)(n * C + c) * IH * IW;
+            const int8_t *plane = input + ((size_t)n * C + c) * IH * IW;
             const int8_t *wc = weight + (size_t)c * KH * KW;
             const int32_t b = bias ? bias[c] : 0;
-            int8_t *oplane = output + (size_t)(n * C + c) * OH * OW;
+            int8_t *oplane = output + ((size_t)n * C + c) * OH * OW;
 
             for (int oh = 0; oh < OH; oh++) {
-                int ow0 = 0;
-                while (ow0 < OW) {
-                    const int t = (OW - ow0) < tile_max ? (OW - ow0) : tile_max;
-
-                    /* Seed with the bias, exactly as the reference does. */
-                    {
-                        size_t vl = __riscv_vsetvl_e32m4((size_t)t);
-                        __riscv_vse32_v_i32m4(accbuf,
-                            __riscv_vmv_v_x_i32m4(b, vl), vl);
-                    }
+                size_t vl;
+                for (int ow0 = 0; ow0 < OW; ow0 += (int)vl) {
+                    const size_t n_elem = (size_t)(OW - ow0);
+                    vl = __riscv_vsetvl_e32m4(n_elem);
+                    size_t vl8 = __riscv_vsetvl_e8m1(n_elem);
+                    const int last = ow0 + (int)vl - 1;
+                    vint32m4_t acc = __riscv_vmv_v_x_i32m4(b, vl);
+                    vuint32m4_t lane = __riscv_vid_v_u32m4(vl);
 
                     for (int kh = 0; kh < KH; kh++) {
                         const int ih = oh * SH - PH + kh;
-                        if (ih < 0 || ih >= IH) continue;   /* scalar per row */
+                        if (ih < 0 || ih >= IH) continue;
                         const int8_t *row = plane + (size_t)ih * IW;
-
                         for (int kw = 0; kw < KW; kw++) {
-                            /* The contiguous range of ow for which this tap is
-                             * in bounds. Closed form, because iw is monotonic
-                             * in ow. */
+                            /* in-bounds output columns: lo <= ow <= hi */
                             const int num_lo = PW - kw;
                             int lo = (num_lo <= 0) ? 0 : (num_lo + SW - 1) / SW;
                             const int num_hi = IW - 1 - kw + PW;
                             if (num_hi < 0) continue;
-                            int hi = num_hi / SW;            /* inclusive */
+                            int hi = num_hi / SW;
                             if (lo < ow0) lo = ow0;
-                            if (hi > ow0 + t - 1) hi = ow0 + t - 1;
+                            if (hi > last) hi = last;
                             if (lo > hi) continue;
-
-                            const int cnt = hi - lo + 1;
-                            const int32_t wv =
-                                (int32_t)wc[kw + kh * KW] + filter_offset;
-                            const int8_t *src = row + (size_t)lo * SW + kw - PW;
-                            int32_t *dst = accbuf + (lo - ow0);
-
-                            int k = 0;
-                            while (k < cnt) {
-                                const size_t n_elem = (size_t)(cnt - k);
-                                size_t vl8 = __riscv_vsetvl_e8m1(n_elem);
+                            const int32_t wv = (int32_t)wc[kh * KW + kw] + filter_offset;
+                            /* lane j reads row[(ow0 + j)*SW + kw - PW] */
+                            const int8_t *base = row + (ptrdiff_t)ow0 * SW + kw - PW;
+                            if (lo == ow0 && hi == last) {
                                 vint8m1_t v8 = (SW == 1)
-                                    ? __riscv_vle8_v_i8m1(src + k, vl8)
-                                    : __riscv_vlse8_v_i8m1(src + (size_t)k * SW,
-                                                           (ptrdiff_t)SW, vl8);
-                                size_t vl = __riscv_vsetvl_e32m4(n_elem);
-                                vint32m4_t iv =
-                                    __riscv_vsext_vf4_i32m4(v8, vl);
+                                    ? __riscv_vle8_v_i8m1(base, vl8)
+                                    : __riscv_vlse8_v_i8m1(base, sstride, vl8);
+                                vint32m4_t iv = __riscv_vsext_vf4_i32m4(v8, vl);
                                 iv = __riscv_vadd_vx_i32m4(iv, input_offset, vl);
-                                vint32m4_t a =
-                                    __riscv_vle32_v_i32m4(dst + k, vl);
-                                a = __riscv_vmacc_vx_i32m4(a, wv, iv, vl);
-                                __riscv_vse32_v_i32m4(dst + k, a, vl);
-                                k += (int)vl8;
+                                acc = __riscv_vmacc_vx_i32m4(acc, wv, iv, vl);
+                            } else {
+                                vbool8_t m = __riscv_vmand_mm_b8(
+                                    __riscv_vmsgeu_vx_u32m4_b8(lane, (uint32_t)(lo - ow0), vl),
+                                    __riscv_vmsleu_vx_u32m4_b8(lane, (uint32_t)(hi - ow0), vl), vl);
+                                vint8m1_t v8 = (SW == 1)
+                                    ? __riscv_vle8_v_i8m1_m(m, base, vl8)
+                                    : __riscv_vlse8_v_i8m1_m(m, base, sstride, vl8);
+                                vint32m4_t iv = __riscv_vsext_vf4_i32m4(v8, vl);
+                                iv = __riscv_vadd_vx_i32m4(iv, input_offset, vl);
+                                acc = __riscv_vmacc_vx_i32m4_mu(m, acc, wv, iv, vl);
                             }
                         }
                     }
 
-                    /* ---- requantize, the reference's fixed-point tail ---- */
-                    {
-                        const size_t vl = __riscv_vsetvl_e32m4((size_t)t);
-                        vint32m4_t acc = __riscv_vle32_v_i32m4(accbuf, vl);
-
-                        /* ((int64)acc * mult + (1<<30)) >> 31 */
-                        vint64m8_t p = __riscv_vwmul_vx_i64m8(
-                            acc, (int32_t)output_multiplier, vl);
-                        p = __riscv_vadd_vx_i64m8(p, (int64_t)1 << 30, vl);
-                        p = __riscv_vsra_vx_i64m8(p, 31, vl);
-                        vint32m4_t prod = __riscv_vncvt_x_x_w_i32m4(p, vl);
-
-                        vint32m4_t v;
-                        if (output_shift > 0) {
-                            const int32_t r = (int32_t)1 << (output_shift - 1);
-                            v = __riscv_vadd_vx_i32m4(prod, r, vl);
-                            v = __riscv_vsra_vx_i32m4(v, (size_t)output_shift, vl);
-                        } else {
-                            v = __riscv_vsll_vx_i32m4(prod, (size_t)(-output_shift), vl);
-                        }
-                        v = __riscv_vadd_vx_i32m4(v, output_offset, vl);
-                        v = __riscv_vmax_vx_i32m4(v, activation_min, vl);
-                        v = __riscv_vmin_vx_i32m4(v, activation_max, vl);
-
-                        size_t vl16 = __riscv_vsetvl_e16m2((size_t)t);
-                        vint16m2_t v16 = __riscv_vncvt_x_x_w_i16m2(v, vl16);
-                        size_t vl8 = __riscv_vsetvl_e8m1((size_t)t);
-                        vint8m1_t v8 = __riscv_vncvt_x_x_w_i8m1(v16, vl8);
-                        __riscv_vse8_v_i8m1(oplane + (size_t)oh * OW + ow0,
-                                            v8, vl8);
-                    }
-
-                    ow0 += t;
+                    vint32m4_t v = __riscv_vsmul_vx_i32m4(acc, output_multiplier,
+                                                          __RISCV_VXRM_RNU, vl);
+                    if (output_shift > 0)
+                        v = __riscv_vssra_vx_i32m4(v, (size_t)output_shift, __RISCV_VXRM_RNU, vl);
+                    else
+                        v = __riscv_vsll_vx_i32m4(v, (size_t)(-output_shift), vl);
+                    v = __riscv_vadd_vx_i32m4(v, output_offset, vl);
+                    v = __riscv_vmax_vx_i32m4(v, activation_min, vl);
+                    v = __riscv_vmin_vx_i32m4(v, activation_max, vl);
+                    size_t vl16 = __riscv_vsetvl_e16m2(n_elem);
+                    vint16m2_t v16 = __riscv_vncvt_x_x_w_i16m2(v, vl16);
+                    vint8m1_t o8 = __riscv_vncvt_x_x_w_i8m1(v16, vl8);
+                    __riscv_vse8_v_i8m1(oplane + (size_t)oh * OW + ow0, o8, vl8);
                 }
             }
         }
