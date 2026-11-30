@@ -138,10 +138,15 @@ static pthread_barrier_t g_warm_b1, g_warm_b2;
 static int g_warm_order[@UPPER@_N_ENTRIES];
 static int g_n_warm;
 static int g_warm_cursor;
+/* k1a27 (C588 follow-up + start-lag fix): warm-pass and release audits, printed and gated. */
+static int g_warm_ran;              /* entries actually executed by the warm pass */
+static int g_rel_n, g_rel_before;   /* workers released / released before run_t0 */
 
 static void xpurt_warm_entry(const xpurt_sched_entry_t *e_)
 {
+    __atomic_fetch_add(&g_warm_ran, 1, __ATOMIC_RELAXED);
 @BRANCHES@
+    __atomic_fetch_sub(&g_warm_ran, 1, __ATOMIC_RELAXED);
     printf("xpurt: WARN warmup: unknown network %s in entry %d\n",
            e_->network, e_->entry_id);
 }
@@ -187,6 +192,12 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
     }
     pthread_barrier_wait(&g_warm_b1);   /* everyone warmed */
     pthread_barrier_wait(&g_warm_b2);   /* main restored state + set run_t0 */
+    {   /* start-lag fix: run_t0 is a release tick in the future; spin to it so every worker starts at t0 */
+        const uint64_t now_ = (uint64_t)k_cycle_get_64();
+        __atomic_fetch_add(&g_rel_n, 1, __ATOMIC_RELAXED);
+        if (now_ < run_t0) __atomic_fetch_add(&g_rel_before, 1, __ATOMIC_RELAXED);
+        while ((uint64_t)k_cycle_get_64() < run_t0) { __asm__ volatile("" ::: "memory"); }
+    }
 '''.replace("@UPPER@", upper)
 
     pre = r'''
@@ -218,7 +229,12 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
         __asm__ volatile("fence rw, rw" ::: "memory");
         printf("xpurt: warmup done %d entries in %.3f ms\n", g_n_warm,
                (double)(warm_t1 - warm_t0) * 1000.0 / (double)XPURT_TICKS_PER_SEC);
-        run_t0 = (uint64_t)k_cycle_get_64();   /* the REAL t=0 */
+        printf("xpurt: warmed before t0: %d of %d entries\n", g_warm_ran, g_n_warm);
+        {   /* release tick: XPURT_RELEASE_US (default 2000) after now, so every worker is awake and spinning at t0 */
+            const char *r_ = getenv("XPURT_RELEASE_US");
+            const long rus_ = (r_ && *r_) ? atol(r_) : 2000L;
+            run_t0 = (uint64_t)k_cycle_get_64() + (uint64_t)rus_ * (uint64_t)XPURT_TICKS_PER_SEC / 1000000ULL;   /* the REAL t=0 */
+        }
         pthread_barrier_wait(&g_warm_b2);
     }
 '''.replace("@RESTORE@", restore)
@@ -1516,6 +1532,7 @@ static int xs_init_locks_only(void)
 
     main_post = r'''    {
         uint64_t t_end_ = (uint64_t)k_cycle_get_64() - run_t0;
+        printf("xpurt: workers released before t0: %d of %d\n", g_rel_before, g_rel_n);
         printf("xpurt: static run_ticks=%llu ticks_per_sec=%llu\n",
                (unsigned long long)t_end_, (unsigned long long)XPURT_TICKS_PER_SEC);
         for (int w = 0; w < g_n_workers; w++) {
