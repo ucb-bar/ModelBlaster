@@ -2,5 +2,5 @@
 # board: build the htp host binary (gcc, libcdsprpc from the stock qcom-fastrpc1 via vq/syslink)
 cd "$(dirname "$0")"
 gcc -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wno-unused-function -Isdkinc -I. -o htp \
-  htp_main.c htp_rt.c htp_kern.c htp_fuse16.c htp_tf.c htp_q8.c kern_ref.c mbhtp_stub.c -L/home/arduino/vq/syslink -lcdsprpc -lm -ldl -lpthread 2>&1 | grep -v '^$'
+  htp_main.c htp_rt.c htp_kern.c htp_fuse16.c htp_tf.c htp_q8.c htp_fd.c kern_ref.c mbhtp_stub.c -L/home/arduino/vq/syslink -lcdsprpc -lm -ldl -lpthread 2>&1 | grep -v '^$'
 ls -la htp | cut -c1-80

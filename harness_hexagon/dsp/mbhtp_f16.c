@@ -120,6 +120,7 @@ static inline __attribute__((always_inline)) HVX_Vector act16(HVX_Vector h, cons
     switch (act) {
     case 0: y = h; break;
     case EW_RELU: y = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(h, Q6_V_vzero()), h, Q6_V_vzero()); break;
+    case 56: y = Q6_Vhf_vmin_VhfVhf(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(h, Q6_V_vzero()), h, Q6_V_vzero()), Q6_Vh_vsplat_R(0x4600)); break;   /* EPI_RELU6 (FastDepth variant, src/htp_fd.c) */
     case EPI_QGELU: y = hmul(h, hsigmoid(hmul(h, Q6_Vh_vsplat_R(g_epi_ch)))); break;
     case EW_SIGMOID: y = hsigmoid(h); break;
     case EW_SILU: y = hmul(h, hsigmoid(h)); break;
@@ -235,6 +236,7 @@ static void ep16_task(void *vc, int w, int nw)
     switch (e->act) {
     case 0: if (ad) ep16_units(e, 0, 1); else ep16_units(e, 0, 0); break;
     case EW_RELU: if (ad) ep16_units(e, EW_RELU, 1); else ep16_units(e, EW_RELU, 0); break;
+    case 56: if (ad) ep16_units(e, 56, 1); else ep16_units(e, 56, 0); break;        /* EPI_RELU6 (src/htp_fd.c) */
     case EW_GELU: ep16_units(e, EW_GELU, 0); break;
     case EW_GELU_TANH: ep16_units(e, EW_GELU_TANH, 0); break;
     case EPI_SWA: ep16_units(e, EPI_SWA, 1); break;

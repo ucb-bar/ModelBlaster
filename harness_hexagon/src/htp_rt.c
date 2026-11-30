@@ -8,6 +8,7 @@
 
 #include "htp.h"
 #include "htp_q8.h"
+#include "htp_fd.h"
 #include "remote.h"
 #include "rpcmem.h"
 #include "dspqueue.h"
@@ -36,12 +37,13 @@ const char *k3_kind_names[K_NKINDS] = {
 const char *htp_kind_name(int kind)
 {
     if (kind >= 0 && kind < K_NKINDS) return k3_kind_names[kind];
-    return kind == K_Q8 ? "q8" : "?";
+    return kind == K_Q8 ? "q8" : kind == K_FD ? "fd_dw" : "?";
 }
 /* CPU reference of one op (the q8 kinds have their own reference in htp_q8.c) */
 void htp_ref_run(htp_graph *G, int i)
 {
     if (G->g.ops[i].kind == K_Q8) htp_q8_ref(G, i);
+    else if (G->g.ops[i].kind == K_FD) htp_fd_ref(G, i);              /* FastDepth NHWC variant (htp_fd.c) */
     else k3_ref_run(&G->g, &G->g.ops[i]);
 }
 
@@ -574,7 +576,8 @@ void htp_prepare(htp_graph *G)
             G->oi[f].impl = "hmx16_lin+swiglu";
             nep++;
         }
-    nep += htp_fuse16(G);                               /* fp16 HMX variant: model-level passes (src/htp_fuse16.c) */
+    nep += htp_fuse16(G);
+    { const int f = htp_fd_fuse(G); nep += f; ncpu -= f; }  /* FastDepth NHWC variant: relu6 epilogue (htp_fd.c) */                               /* fp16 HMX variant: model-level passes (src/htp_fuse16.c) */
     /* layer norm into the fp16 HMX linear's epilogue (opt-in kind): a linear with a fused residual add whose output
      * T (M <= 64 rows of N <= 512, N % 64 == 0: one epilogue panel holds whole rows) is the input of a layer_norm
      * over the same rows also writes the norm's output (out1); the norm op is skipped. Same arithmetic as the HVX norm
