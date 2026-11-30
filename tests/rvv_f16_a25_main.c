@@ -329,23 +329,28 @@ int main(int argc, char **argv) {
     }
     /* ---- existing fp16 kernels the mixed builds run ---- */
     {
-        static _Float16 x[1 << 17], wt[1 << 17], bs[2048], o1[1 << 17], o2[1 << 17];
+        static _Float16 x[1 << 19], wt[1 << 17], bs[2048], o1[1 << 19], o2[1 << 19];
         int cs[][11] = {  /* IC IH IW OC KH KW SH SW PH PW D */
+            {80, 56, 56, 16, 1, 1, 1, 1, 0, 0, 1},   /* ow_vec selects oc_blocked (large-plane 1x1) */
+            {80, 12, 12, 80, 3, 3, 1, 1, 1, 1, 1},   /* ow_vec selects oc_blocked (3x3, IC 80) */
+            {16, 32, 32, 32, 3, 3, 2, 2, 1, 1, 1},   /* ow_vec selects oc_blocked (3x3 s2, IC 16) */
+            {32, 64, 64, 1, 1, 1, 1, 1, 0, 0, 1},    /* stays ow_vec (OC 1) */
             {3, 32, 32, 16, 3, 3, 2, 2, 1, 1, 1}, {64, 14, 14, 64, 3, 3, 1, 1, 1, 1, 1},
             {128, 7, 7, 80, 1, 1, 1, 1, 0, 0, 1}, {32, 28, 28, 64, 3, 3, 2, 2, 1, 1, 1},
             {256, 7, 7, 64, 3, 3, 1, 1, 1, 1, 1}, {16, 13, 17, 33, 5, 5, 1, 1, 2, 2, 1},
             {8, 12, 12, 9, 3, 3, 1, 1, 2, 2, 2},
         };
         begin();
-        for (int k = 0; k < 7 + 50; k++) {
+        int ncs = (int)(sizeof cs / sizeof cs[0]);
+        for (int k = 0; k < ncs + 50; k++) {
             int s[11];
-            if (k < 7) memcpy(s, cs[k], sizeof s);
+            if (k < ncs) memcpy(s, cs[k], sizeof s);
             else { s[0] = 1 + rnd() % 64; s[1] = 1 + rnd() % 16; s[2] = 1 + rnd() % 16; s[3] = 1 + rnd() % 100;
                    s[4] = 1 + 2 * (rnd() % 2); s[5] = s[4]; s[6] = 1 + rnd() % 2; s[7] = s[6]; s[8] = s[4] / 2; s[9] = s[8]; s[10] = 1; }
             int IC = s[0], IH = s[1], IW = s[2], OC = s[3], KH = s[4], KW = s[5], D = s[10];
             int OH = (IH + 2 * s[8] - D * (KH - 1) - 1) / s[6] + 1, OW = (IW + 2 * s[9] - D * (KW - 1) - 1) / s[7] + 1;
             if (OH <= 0 || OW <= 0) continue;
-            if ((long)IC * IH * IW > (1 << 17) || (long)OC * IC * KH * KW > (1 << 17) || (long)OC * OH * OW > (1 << 17)) continue;
+            if ((long)IC * IH * IW > (1 << 19) || (long)OC * IC * KH * KW > (1 << 17) || (long)OC * OH * OW > (1 << 19)) continue;
             for (int i = 0; i < IC * IH * IW; i++) x[i] = (_Float16)(((int)(rnd() % 4001) - 2000) / 997.0f);
             for (int i = 0; i < OC * IC * KH * KW; i++) wt[i] = (_Float16)(((int)(rnd() % 4001) - 2000) / 3001.0f);
             for (int i = 0; i < OC; i++) bs[i] = (_Float16)(((int)(rnd() % 4001) - 2000) / 1999.0f);
