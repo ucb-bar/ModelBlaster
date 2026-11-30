@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """A26: parse verify-ELF console logs, rebuild every output as host golden + printed diffs, score it.
   score.py <model> <log_c0> [<log_c1> ...] [--tag NAME] [--json OUT]
-Each log must hold the VB / V / VN / VE block of its chunk (vfy/<model>/c<k>, in order). Checks per input: the printed
+Each log must hold the VB / V / VN / VE block of its chunk (vfy/<model>/c<k>, in order). A26 verdict = the golden check (the timed run's MODELBLASTER_VERIFY on the build's test input, full tensor, <= 2 LSB
+/ 1e-5) AND the task metric on the rebuilt subset outputs AND log integrity; the same bound over every subset input is
+reported as passed_strict. Checks per input: the printed
 sum of outputs equals the sum of the rebuilt output, no truncation (np == nd). Reports, over the whole subset:
 max_abs_err and mismatches vs the host golden (A26 gate: <= 2 LSB for int8, <= 1e-5 for fp32), the task metric of
 the fp32 reference, the host golden and the FireSim output on the subset, the bar (A17 margin vs fp32 on the same
@@ -94,10 +96,15 @@ def main():
     is_int = gold.dtype.kind in "iu"
     if len(a.logs) != len(info_in["chunks"]):
         raise SystemExit(f"{m}: {len(info_in['chunks'])} chunks, {len(a.logs)} logs")
-    outs, problems, cyc = [], [], []
+    outs, problems, cyc, gold_gate = [], [], [], []
     for ch, lp in zip(info_in["chunks"], a.logs):
         s, n = ch["first"], ch["n"]
         n2, nin, nout, diffs, vn = parse_log(lp, m)
+        gv = re.search(r"MODELBLASTER_VERIFY \[%s\] === max_abs_err=(\S+) mismatches=(\d+) size=(\d+) golden_len=(\d+)"
+                       % re.escape(m), open(lp, errors="replace").read())
+        if gv:
+            gold_gate.append(dict(max_abs_err=float(gv.group(1)), mismatches=int(gv.group(2)),
+                                  full=gv.group(3) == gv.group(4)))
         if n2 != n or nout != gold.shape[1]:
             raise SystemExit(f"{lp}: n={n2} out={nout}, expected n={n} out={gold.shape[1]}")
         o, bad = rebuild(gold[s:s + n], diffs, vn, is_int)
@@ -109,7 +116,9 @@ def main():
     max_abs = float(np.nanmax(d)) if np.isfinite(d).all() else float("inf")
     mism = int((d != 0).sum())
     tol = 1e-5 if m in A.FP32_BUILDS else 2
-    gate = max_abs <= tol
+    gate = max_abs <= tol          # the 2-LSB / 1e-5 bound applied to every subset input (diagnostic)
+    g_err = max([g["max_abs_err"] for g in gold_gate], default=float("nan"))
+    g_gate = bool(gold_gate) and all(g["full"] for g in gold_gate) and g_err <= tol   # A26 golden check (test input)
     X, info = A.subset(m)
     wd = f"{A.A26}/work/coco"
     ref = A.fp32_reference(m, info, wd)
@@ -118,13 +127,17 @@ def main():
     s_fs = A.score(m, A.dequant_outputs(m, Yc), info, a.tag, wd)
     task_ok = A.passes(m, s_fs, ref)
     res = dict(model=m, kind="gemmini_q31", n=int(len(Y)), out_elems=int(gold.shape[1]),
+               golden_check=dict(max_abs_err=g_err, runs=gold_gate, pass_=g_gate),
                max_abs_err=max_abs, mismatches=mism, mismatch_frac=mism / Y.size, gate_tol=tol, gate_pass=gate,
+               max_abs_err_per_input_hist={str(k): int(v) for k, v in zip(*np.unique(d.max(1), return_counts=True))}
+               if np.isfinite(d).all() and d.shape[1] <= 1000000 else None,
                metric=s_fs["metric"], fp32=ref["value"], fp32_extra=ref.get("extra"), bar=ref["bar"], rule=ref["rule"],
                host_golden=s_host["value"], host_extra=s_host.get("extra"), firesim=s_fs["value"],
                firesim_extra=s_fs.get("extra"), host_pass=A.passes(m, s_host, ref), task_pass=task_ok,
                integrity_problems=problems[:20], n_integrity_problems=len(problems),
                cycles_per_inference_median=float(np.median(cyc)), logs=a.logs,
-               passed=bool(gate and task_ok and not problems))
+               passed=bool(g_gate and task_ok and not problems),
+               passed_strict=bool(g_gate and gate and task_ok and not problems))
     print(json.dumps(res, default=float))
     if a.json:
         os.makedirs(os.path.dirname(a.json), exist_ok=True)

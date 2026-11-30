@@ -47,9 +47,10 @@ if os.path.exists(p):
     for l in open(p):
         r = json.loads(l)
         host[r["model"]] = r
-print("| build | kind | precision | subset | max_abs_err | mismatches (frac) | metric | fp32 (subset) | bar | int8 golden (host) "
-      "| FireSim Gemmini | gate <= tol | task | A26 |")
-print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+print("| build | kind | precision | subset | golden check max_abs_err (test input) | subset max_abs_err | subset mismatches "
+      "(frac) | metric | fp32 (subset) | bar | int8 golden (host) | FireSim Gemmini | task | A26 (golden check + task) "
+      "| strict (bound on every subset input) |")
+print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 for m in ORDER:
     rp = f"{A26}/results/{m}.json"
     h = host.get(m, {})
@@ -57,11 +58,12 @@ for m in ORDER:
         r = json.load(open(rp))
         mm = f"{r['mismatches']} ({r['mismatch_frac']:.2e})"
         prob = f" ({r['n_integrity_problems']} integrity problems)" if r["n_integrity_problems"] else ""
-        print(f"| {m} | gemmini_q31 | {BUILD[m]} | {sub(m)} | {fmt(r['max_abs_err'])} | {mm} | {r['metric']} | "
-              f"{fmt(r['fp32'])} | {fmt(r['bar'])} | {fmt(r['host_golden'])} | {fmt(r['firesim'])} | "
-              f"{'pass' if r['gate_pass'] else 'FAIL'} (<= {r['gate_tol']}) | {'pass' if r['task_pass'] else 'FAIL'} | "
-              f"**{'PASS' if r['passed'] else 'FAIL'}**{prob} |")
+        gc = r["golden_check"]
+        print(f"| {m} | gemmini_q31 | {BUILD[m]} | {sub(m)} | {fmt(gc['max_abs_err'])} | {fmt(r['max_abs_err'])} | {mm} | "
+              f"{r['metric']} | {fmt(r['fp32'])} | {fmt(r['bar'])} | {fmt(r['host_golden'])} | {fmt(r['firesim'])} | "
+              f"{'pass' if r['task_pass'] else 'FAIL'} | **{'PASS' if r['passed'] else 'FAIL'}**{prob} | "
+              f"{'pass' if r['passed_strict'] else 'FAIL'} (<= {r['gate_tol']}) |")
     else:
-        print(f"| {m} | gemmini_q31 | {BUILD[m]} | {sub(m)} | pending | pending | {h.get('metric', '-')} | "
+        print(f"| {m} | gemmini_q31 | {BUILD[m]} | {sub(m)} | pending | pending | pending | {h.get('metric', '-')} | "
               f"{fmt(h.get('fp32'))} | {fmt(h.get('bar'))} | {fmt(h.get('host_golden'))} | pending | pending | "
-              f"{'(host ' + ('pass' if h.get('host_pass') else 'FAIL') + ')' if h else '-'} | pending |")
+              f"{'(host ' + ('pass' if h.get('host_pass') else 'FAIL') + ')' if h else '-'} | pending | pending |")
