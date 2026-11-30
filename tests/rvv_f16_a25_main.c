@@ -34,6 +34,10 @@ void kernel_conv2d_s8_pc_ihwoc(const int8_t *, const int8_t *, const int32_t *, 
                                int, int, int, int, int, int, int, int, int, const int32_t *, const int32_t *, int, int);
 DECL(depthwise_conv2d_s8, (const int8_t *, const int8_t *, const int32_t *, int8_t *, int, int, int, int,
                            int, int, int, int, int, int, int, int, int, int, int, int, int))
+void kernel_conv2d_f16_ow(const _Float16 *, const _Float16 *, const _Float16 *, _Float16 *, int, int, int, int, int,
+                          int, int, int, int, int, int, int, int);
+void kernel_depthwise_conv2d_f16_ow(const _Float16 *, const _Float16 *, const _Float16 *, _Float16 *, int, int, int, int,
+                                    int, int, int, int, int, int, int);
 DECL(relu6_s8, (const int8_t *, int8_t *, int, int))
 DECL(maxpool2d_f16, (const _Float16 *, _Float16 *, int, int, int, int, int, int, int, int, int, int, int, int))
 
@@ -349,6 +353,8 @@ int main(int argc, char **argv) {
             kernel_conv2d_f16(x, wt, bb_, o1, 1, IC, IH, IW, OC, KH, KW, s[6], s[7], s[8], s[9], D, D);
             ref_kernel_conv2d_f16(x, wt, bb_, o2, 1, IC, IH, IW, OC, KH, KW, s[6], s[7], s[8], s[9], D, D);
             cmp16(o1, o2, (size_t)OC * OH * OW);
+            kernel_conv2d_f16_ow(x, wt, bb_, o1, 1, IC, IH, IW, OC, KH, KW, s[6], s[7], s[8], s[9], D, D);
+            cmp16(o1, o2, (size_t)OC * OH * OW);
         }
         end("conv2d_f16");
         begin();
@@ -364,6 +370,8 @@ int main(int argc, char **argv) {
             const _Float16 *bb_ = (k & 3) == 3 ? NULL : bs;
             kernel_depthwise_conv2d_f16(x, wt, bb_, o1, 1, C, IH, IW, C, K, K, S, S, P, P);
             ref_kernel_depthwise_conv2d_f16(x, wt, bb_, o2, 1, C, IH, IW, C, K, K, S, S, P, P);
+            cmp16(o1, o2, (size_t)C * OH * OW);
+            kernel_depthwise_conv2d_f16_ow(x, wt, bb_, o1, 1, C, IH, IW, C, K, K, S, S, P, P);
             cmp16(o1, o2, (size_t)C * OH * OW);
         }
         end("depthwise_conv2d_f16");

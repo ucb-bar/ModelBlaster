@@ -6137,6 +6137,17 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     ],
     argtypes_factory=_conv2d_f16_argtypes,
     algorithms=[
+        # K1 fp16 task: vectorised over output pixels (1x1/s1/p0 as one flat plane), 4 output
+        # channels per input load, fp32 register accumulators, taps in the reference's (ic, kh, kw)
+        # order -> bit-exact. Replaces oc_blocked's strided weight gathers / output scatters.
+        AlgorithmCandidate(
+            name="ow_vec",
+            target_affinity=("rvv_f16",),
+            description=("conv2d_f16 vectorised over output pixels; OCT output channels per "
+                         "input load; masked edge taps; bit-exact (ic, kh, kw) order."),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         AlgorithmCandidate(
             name="oc_blocked",
             target_affinity=("rvv_f16",),
@@ -6531,6 +6542,17 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     ],
     argtypes_factory=_depthwise_conv2d_f16_argtypes,
     algorithms=[
+        # K1 fp16 task: vectorised over output columns of one (n, c, oh), fp32 register
+        # accumulator, one unit-stride load + one vfwmacc.vf per tap, masked edge taps;
+        # bit-exact (kh, kw) order. Replaces oc_vec's plane-stride gathers.
+        AlgorithmCandidate(
+            name="ow_vec",
+            target_affinity=("rvv_f16",),
+            description=("depthwise_conv2d_f16 vectorised over output columns; masked edge "
+                         "taps; bit-exact (kh, kw) order."),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         AlgorithmCandidate(
             name="oc_vec",
             target_affinity=("rvv_f16",),
