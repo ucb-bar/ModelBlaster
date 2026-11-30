@@ -143,7 +143,9 @@ static inline __attribute__((always_inline)) void fd_unit(const fdw_ctx *c, int 
                 for (int i = 0; i < 4; i++) a[i] = FMA(a[i], v[kw + i * S], wk);
             }
         }
-        for (int i = 0; x + i < XE; i++) fd_st1(&so, r * OW + x + i, cv, fd_act(a[i], ACT));
+        fd_st1(&so, r * OW + x, cv, fd_act(a[0], ACT));               /* constant indices: a[] stays in registers */
+        if (x + 1 < XE) fd_st1(&so, r * OW + x + 1, cv, fd_act(a[1], ACT));
+        if (x + 2 < XE) fd_st1(&so, r * OW + x + 2, cv, fd_act(a[2], ACT));
         x = XE;
     }
     if (so.tiles && !so.odd)                            /* tiles: OW even, pairs */
@@ -226,6 +228,36 @@ static inline __attribute__((always_inline)) void fd_unit_up(const fdw_ctx *c, i
  * (each input row is loaded once for both rows), 4 pixels per step, the 9 weights in registers; the last step of a row
  * overcomputes (reads past the row end stay in VTCM, only valid pixels are stored). Per output element the products and
  * the sum order (bias, then kh 0..2, kw 0..2) are fd_unit's (separate vmpy / vadd). R2 = 0: row r only. */
+static inline __attribute__((always_inline)) void fd_r2_acc(const uint8_t *const *rp, const HVX_Vector *ws, HVX_Vector b, uint32_t ps, int x,
+                                                             const int R2, HVX_Vector *A, HVX_Vector *Cc)
+{
+    HVX_Vector a0 = b, a1 = b, a2 = b, a3 = b, c0 = b, c1 = b, c2 = b, c3 = b;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 3 + R2; i++) {
+        const uint8_t *p = rp[i] + (size_t)x * ps;
+        const HVX_Vector v0 = vld(p), v1 = vld(p + ps), v2 = vld(p + 2 * ps), v3 = vld(p + 3 * ps), v4 = vld(p + 4 * ps),
+                         v5 = vld(p + 5 * ps);
+        if (i <= 2) {
+            const HVX_Vector k0 = ws[3 * i], k1 = ws[3 * i + 1], k2 = ws[3 * i + 2];
+            a0 = hadd(a0, hmul(v0, k0)); a1 = hadd(a1, hmul(v1, k0)); a2 = hadd(a2, hmul(v2, k0)); a3 = hadd(a3, hmul(v3, k0));
+            a0 = hadd(a0, hmul(v1, k1)); a1 = hadd(a1, hmul(v2, k1)); a2 = hadd(a2, hmul(v3, k1)); a3 = hadd(a3, hmul(v4, k1));
+            a0 = hadd(a0, hmul(v2, k2)); a1 = hadd(a1, hmul(v3, k2)); a2 = hadd(a2, hmul(v4, k2)); a3 = hadd(a3, hmul(v5, k2));
+        }
+        if (R2 && i >= 1) {
+            const HVX_Vector k0 = ws[3 * i - 3], k1 = ws[3 * i - 2], k2 = ws[3 * i - 1];
+            c0 = hadd(c0, hmul(v0, k0)); c1 = hadd(c1, hmul(v1, k0)); c2 = hadd(c2, hmul(v2, k0)); c3 = hadd(c3, hmul(v3, k0));
+            c0 = hadd(c0, hmul(v1, k1)); c1 = hadd(c1, hmul(v2, k1)); c2 = hadd(c2, hmul(v3, k1)); c3 = hadd(c3, hmul(v4, k1));
+            c0 = hadd(c0, hmul(v2, k2)); c1 = hadd(c1, hmul(v3, k2)); c2 = hadd(c2, hmul(v4, k2)); c3 = hadd(c3, hmul(v5, k2));
+        }
+    }
+    A[0] = a0; A[1] = a1; A[2] = a2; A[3] = a3;
+    if (R2) { Cc[0] = c0; Cc[1] = c1; Cc[2] = c2; Cc[3] = c3; }
+}
+/* K 3, S 1, tile outputs: output rows r and r + 1 of one 64-channel vector in one pass over input rows oy - P .. oy + 2
+ * (each input row is loaded once for both rows), 4 pixels per step; the last 1-3 pixels of a row as one overcomputed step
+ * (reads past the row end stay in VTCM, only valid pixels are stored; full steps have no branch, so the accumulators
+ * stay in registers). Per output element the products and the sum order (bias, then kh 0..2, kw 0..2) are fd_unit's
+ * (separate vmpy / vadd). R2 = 0: row r only. */
 static inline __attribute__((always_inline)) void fd_unit_r2(const fdw_ctx *c, int r, int cv, int x0, int x1, const int ACT, const int R2)
 {
     const fd_sto so = {c->tiles, c->kt, c->odd, c->ps};
@@ -235,45 +267,35 @@ static inline __attribute__((always_inline)) void fd_unit_r2(const fdw_ctx *c, i
 #pragma clang loop unroll(full)
     for (int i = 0; i < 3 + R2; i++) rp[i] = fd_row(c, oy - c->P + i) + (size_t)cv * 128;
     const HVX_Vector *ws = (const HVX_Vector *)(c->wv + (size_t)cv * c->nwv * 128);
-    const HVX_Vector *bp = (const HVX_Vector *)(c->bv + (size_t)cv * 128);
-    for (int x = x0; x < x1; x += 4) {
-        const HVX_Vector b = *bp;
-        HVX_Vector a0 = b, a1 = b, a2 = b, a3 = b, c0 = b, c1 = b, c2 = b, c3 = b;
-#pragma clang loop unroll(full)
-        for (int i = 0; i < 3 + R2; i++) {
-            const uint8_t *p = rp[i] + (size_t)x * ps;
-            const HVX_Vector v0 = vld(p), v1 = vld(p + ps), v2 = vld(p + 2 * ps), v3 = vld(p + 3 * ps), v4 = vld(p + 4 * ps),
-                             v5 = vld(p + 5 * ps);
-            if (i <= 2) {
-                const HVX_Vector k0 = ws[3 * i], k1 = ws[3 * i + 1], k2 = ws[3 * i + 2];
-                a0 = hadd(a0, hmul(v0, k0)); a1 = hadd(a1, hmul(v1, k0)); a2 = hadd(a2, hmul(v2, k0)); a3 = hadd(a3, hmul(v3, k0));
-                a0 = hadd(a0, hmul(v1, k1)); a1 = hadd(a1, hmul(v2, k1)); a2 = hadd(a2, hmul(v3, k1)); a3 = hadd(a3, hmul(v4, k1));
-                a0 = hadd(a0, hmul(v2, k2)); a1 = hadd(a1, hmul(v3, k2)); a2 = hadd(a2, hmul(v4, k2)); a3 = hadd(a3, hmul(v5, k2));
-            }
-            if (R2 && i >= 1) {
-                const HVX_Vector k0 = ws[3 * i - 3], k1 = ws[3 * i - 2], k2 = ws[3 * i - 1];
-                c0 = hadd(c0, hmul(v0, k0)); c1 = hadd(c1, hmul(v1, k0)); c2 = hadd(c2, hmul(v2, k0)); c3 = hadd(c3, hmul(v3, k0));
-                c0 = hadd(c0, hmul(v1, k1)); c1 = hadd(c1, hmul(v2, k1)); c2 = hadd(c2, hmul(v3, k1)); c3 = hadd(c3, hmul(v4, k1));
-                c0 = hadd(c0, hmul(v2, k2)); c1 = hadd(c1, hmul(v3, k2)); c2 = hadd(c2, hmul(v4, k2)); c3 = hadd(c3, hmul(v5, k2));
-            }
-        }
-        const int n = x1 - x;
-        a0 = fd_act(a0, ACT); a1 = fd_act(a1, ACT); a2 = fd_act(a2, ACT); a3 = fd_act(a3, ACT);
+    const HVX_Vector b = vld(c->bv + (size_t)cv * 128);
+    int x = x0;
+    for (; x + 4 <= x1; x += 4) {
+        HVX_Vector A[4], Cc[4];
+        fd_r2_acc(rp, ws, b, ps, x, R2, A, Cc);
         const int q = r * OW + x;
-        if (n >= 4) { fd_st2t(&so, q, cv, a0, a1); fd_st2t(&so, q + 2, cv, a2, a3); }
+        fd_st2t(&so, q, cv, fd_act(A[0], ACT), fd_act(A[1], ACT));
+        fd_st2t(&so, q + 2, cv, fd_act(A[2], ACT), fd_act(A[3], ACT));
+        if (R2) {
+            fd_st2t(&so, q + OW, cv, fd_act(Cc[0], ACT), fd_act(Cc[1], ACT));
+            fd_st2t(&so, q + OW + 2, cv, fd_act(Cc[2], ACT), fd_act(Cc[3], ACT));
+        }
+    }
+    if (x < x1) {
+        HVX_Vector A[4], Cc[4];
+        fd_r2_acc(rp, ws, b, ps, x, R2, A, Cc);
+        const int n = x1 - x, q = r * OW + x;
+        if (!so.odd && n == 2) fd_st2t(&so, q, cv, fd_act(A[0], ACT), fd_act(A[1], ACT));
         else {
-            fd_st1(&so, q, cv, a0);
-            if (n > 1) fd_st1(&so, q + 1, cv, a1);
-            if (n > 2) fd_st1(&so, q + 2, cv, a2);
+            fd_st1(&so, q, cv, fd_act(A[0], ACT));
+            if (n > 1) fd_st1(&so, q + 1, cv, fd_act(A[1], ACT));
+            if (n > 2) fd_st1(&so, q + 2, cv, fd_act(A[2], ACT));
         }
         if (R2) {
-            c0 = fd_act(c0, ACT); c1 = fd_act(c1, ACT); c2 = fd_act(c2, ACT); c3 = fd_act(c3, ACT);
-            const int q2 = q + OW;
-            if (n >= 4) { fd_st2t(&so, q2, cv, c0, c1); fd_st2t(&so, q2 + 2, cv, c2, c3); }
+            if (!so.odd && n == 2) fd_st2t(&so, q + OW, cv, fd_act(Cc[0], ACT), fd_act(Cc[1], ACT));
             else {
-                fd_st1(&so, q2, cv, c0);
-                if (n > 1) fd_st1(&so, q2 + 1, cv, c1);
-                if (n > 2) fd_st1(&so, q2 + 2, cv, c2);
+                fd_st1(&so, q + OW, cv, fd_act(Cc[0], ACT));
+                if (n > 1) fd_st1(&so, q + OW + 1, cv, fd_act(Cc[1], ACT));
+                if (n > 2) fd_st1(&so, q + OW + 2, cv, fd_act(Cc[2], ACT));
             }
         }
     }
@@ -619,16 +641,27 @@ static inline __attribute__((always_inline)) void fdep_tiles(fdep_ctx *e, int k,
     uint8_t *const OUT = e->out;
     const int ke = k + g_fdu_ep < np ? k + g_fdu_ep : np;
     const HVX_Vector z = Q6_V_vzero();
-    for (int q = k; q < ke; q++) {
+    /* runs of pairs inside one tile row of both C and the output: the addresses step by one vector (no per-pair
+     * address arithmetic; same values to the same places) */
+    for (int q = k; q < ke;) {
         const int gp = gp0 + q;
+        int n = ke - q;
+        if (n > 16 - (gp & 15)) n = 16 - (gp & 15);
+        if (n > 16 - (q & 15)) n = 16 - (q & 15);
         const size_t go = ((size_t)((gp >> 4) - r0) * ntk) * T16 + (gp & 15) * 128;
         const uint8_t *c = C + (size_t)(q >> 4) * nt * T16 + (q & 15) * 128;
         for (int ct = 0; ct < ntc; ct++) {
-            HVX_Vector y = fdep_act(vld(c + (size_t)ct * T16), ACT);
-            if (ADD) y = hadd(y, vld(AD + go + (size_t)ct * T16));
-            vst(OUT + go + (size_t)ct * T16, y);
+            const uint8_t *cc = c + (size_t)ct * T16, *aa = ADD ? AD + go + (size_t)ct * T16 : NULL;
+            uint8_t *oo = OUT + go + (size_t)ct * T16;
+            for (int i = 0; i < n; i++) {
+                HVX_Vector y = fdep_act(vld(cc + 128 * i), ACT);
+                if (ADD) y = hadd(y, vld(aa + 128 * i));
+                vst(oo + 128 * i, y);
+            }
         }
-        for (int ct = ntc; ct < ntk; ct++) vst(OUT + go + (size_t)ct * T16, z);
+        for (int ct = ntc; ct < ntk; ct++)
+            for (int i = 0; i < n; i++) vst(OUT + go + (size_t)ct * T16 + 128 * i, z);
+        q += n;
     }
 }
 static void fdeph_grp(fdep_ctx *e, int gi);
@@ -724,13 +757,22 @@ static inline __attribute__((always_inline)) void fdes_rows(const fdes_ctx *e, i
     const uint8_t *const C = e->C;
     uint8_t *const SL = e->slots;
     int p = p0 + 2 * k, row = p / IW, col = p - row * IW;
+    /* the slot pixel and the C tile vector advance incrementally (no per-pair multiplies; same addresses) */
+    uint8_t *o = SL + (size_t)row * sb + (size_t)(PP + col) * ps;
+    const uint32_t rowjump = sb - (uint32_t)IW * ps;
+    const uint8_t *cr = C + (size_t)(k >> 4) * nt * T16 + (k & 15) * 128;
+    const size_t crow = (size_t)nt * T16 - 16 * 128;
     for (int rp = k; rp < ke; rp++) {
-        const uint8_t *c = C + (size_t)(rp >> 4) * nt * T16 + (rp & 15) * 128;
-        uint8_t *o0 = SL + (size_t)row * sb + (size_t)(PP + col) * ps;
-        if (++col == IW) { col = 0; row++; }
-        uint8_t *o1 = SL + (size_t)row * sb + (size_t)(PP + col) * ps;
+        const uint8_t *c = cr;
+        cr += 128;
+        if ((rp & 15) == 15) cr += crow;
+        uint8_t *o0 = o;
+        o += ps;
+        if (++col == IW) { col = 0; o += rowjump; }
+        uint8_t *o1 = o;
         const int last = p0 + 2 * rp + 1 >= pend;                 /* odd pixel count: no second pixel */
-        if (++col == IW) { col = 0; row++; }
+        o += ps;
+        if (++col == IW) { col = 0; o += rowjump; }
         for (int cp = 0; cp < ncp; cp++, c += 2 * T16) {
             const HVX_VectorPair d = Q6_W_vdeal_VVR(vld(c + T16), vld(c), -2);
             vst(o0 + cp * 128, fdep_act(Q6_V_lo_W(d), ACT));
@@ -1167,7 +1209,15 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     for (uint32_t i = 0; i < sbytes; i += 128) vst(zrow + i, z);
     /* slots: pad pixels zero; lanes past C zero too when the DMA writes only C lanes (the expand epilogue writes all Cp
      * lanes of every pixel, the old full zeroing of the expand slots is not needed) */
-    if (C != Cp && !ex) {
+    if (cpt && !(op->ip[10] & 4)) {                               /* compact rows (K 3, P 1): only the two pad pixels of each slot are
+                                                                    * read and never DMA'd (the stores of pixel 0 precede its DMA);
+                                                                    * HTP_FD_DBG bit 4: whole slots as before */
+        for (int s = 0; s < NS; s++) {
+            uint8_t *sp = slots + (size_t)s * sbytes;
+            *(HVX_UVector *)sp = z;
+            *(HVX_UVector *)(sp + (size_t)(P + IW) * ips) = z;
+        }
+    } else if (C != Cp && !ex) {
         for (uint32_t i = 0; i < (uint32_t)NS * sbytes; i += 128) vst(slots + i, z);
     } else if (P) {
         for (int s = 0; s < NS; s++) {
@@ -1248,13 +1298,13 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
                     for (uint32_t i = 0; i < T16; i += 128) vst(ce[j] + ((size_t)rt * nte + ct) * T16 + i, z);
     /* two pixels per vector (C 32, opt-out HTP_FD_DBG bit 256): k-tile 1 of both tile buffers zero once */
     const int p2 = cpt && C == 32 && S == 1 && !(OW & 1) && op->ip[11] && !(op->ip[10] & 256);
-    if (p2)
+    if (p2 && (!ktrim || (op->ip[10] & 4)))                       /* k-tile 1 is read only without the K trim */
         for (int j = 0; j < 2; j++)
             for (uint32_t rt = 0; rt < MBp / 32; rt++)
                 for (uint32_t i = 0; i < T16; i += 128) vst(tiles[j] + (rt * 2 + 1) * T16 + i, z);
     const int hwr = up && op->ip[11] && (op->ip[10] & 2048);    /* HTP_FD_DBG bit 2048: weights in registers (measured slower) */
     /* K 3 / S 1, full-vector slots, separate products: the two-row kernel (HTP_FD_DBG bit 16 opts out) */
-    const int r2k = !p2 && !hwr && !cpt && !up && K == 3 && S == 1 && OW <= 16 && op->ip[11] && !(op->ip[10] & 16) && !hk2;
+    const int r2k = !p2 && !hwr && !cpt && !up && K == 3 && S == 1 && (OW <= 16 || (op->ip[10] & 65536)) && op->ip[11] && !(op->ip[10] & 16) && !hk2;
     const fdu_fn ufn = r2k ? g_fd_units_r[0][act] : p2 ? g_fd_units_p2[act] : hwr ? g_fd_units_h[act] : cpt ? g_fd_units_c[S == 2][act] : g_fd_units[op->ip[11] ? 0 : 1][up ? 4 : (K == 5) * 2 + (S == 2)][act];
     const int nw = mbh_nworkers();
     const int xw = up ? OW / 2 : OW;
