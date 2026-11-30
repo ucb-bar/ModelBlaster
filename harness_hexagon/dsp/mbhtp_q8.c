@@ -43,7 +43,8 @@ static int g_pfw[16], g_pfbk;
 static uint32_t g_q8v;
 #define Q8V_EPI 1u                      /* RT mode-2 epilogue: branch-free, software-pipelined row-tile loop (N = 64) */
 #define Q8V_OUTF 2u                     /* generic conv residual epilogue fused with the int16 tile reassembly */
-#define Q8V_FCPF 16u                    /* the dconv before an FC streams the FC's first two weight chunks (side DMA queue) */
+#define Q8V_STAL 64u                    /* stem32 pack: the 4 shifted windows of a unit from 2 / 5 loads + valign */
+#define Q8V_ALGN 32u                    /* encoder im2col / phase packs: aligned loads when every address is 128-aligned */
 #define Q8V_DCAL 8u                     /* dconv im2col: aligned loads when every address is 128-aligned */
 #define Q8V_DCLS 4u                     /* dconv goal epilogue: border classes from a per-row table (no division per row) */
 /* VTCM activation arena (host plan, src/htp_q8.c): op->nt = arena bytes at the top of VTCM, n0 / n1 / n2 = offset + 1
@@ -413,11 +414,13 @@ static inline __attribute__((always_inline)) void phase_unit(const mbh_op *op, c
             vst(d + 4 * pl, u[0]); vst(d + 5 * pl, u[1]);
             continue;
         }
+        const int A = (g_q8v & Q8V_ALGN) && !(((uintptr_t)px | (uint32_t)C) & 127);
         for (int kw = 0; kw < 3; kw++) {
             const uint8_t *q = px + (size_t)kw * C;
             for (int j = 0; j < C; j += 128) {
                 HVX_Vector o[4];
-                il4(vldu(q + j), vldu(q + C + j), vldu(q + 2 * C + j), vldu(q + 3 * C + j), o);
+                if (A) il4(vld(q + j), vld(q + C + j), vld(q + 2 * C + j), vld(q + 3 * C + j), o);
+                else il4(vldu(q + j), vldu(q + C + j), vldu(q + 2 * C + j), vldu(q + 3 * C + j), o);
                 uint8_t *dd = d + (size_t)(kw * CB + (j >> 5)) * pl;
                 vst(dd, o[0]); vst(dd + pl, o[1]); vst(dd + 2 * pl, o[2]); vst(dd + 3 * pl, o[3]);
             }
@@ -473,8 +476,20 @@ static void hmx_run_ph(const uint8_t *B, const uint8_t *W, const uint8_t *banks,
 }
 
 /* pack 8 groups (32 rows) of output row (oy) starting at group g0: fast path for C % 32 == 0 */
+static inline __attribute__((always_inline)) void pack_fast_body(const mbh_op *op, const cv_blk *b, int r, int g0, int g1, const int A);
 static inline __attribute__((always_inline)) void pack_fast_unit(const mbh_op *op, const cv_blk *b, int r, int g0, int g1)
 {
+    /* Q8V_ALGN: aligned loads when the unit's first row pointer, the row pitch and the pixel step are 128-aligned
+     * (unaligned VTCM loads cost about 2.8x: dconv im2col 110 -> 39 us) */
+    const int IW = op->ip[3], C = op->ip[4], pin = op->ip[5], S = op->ip[8], P = op->ip[9];
+    const int rowb = (IW + 2 * pin) * C, oy = b->oy0 + r;
+    const uint8_t *p0 = b->slab + (size_t)(oy * S - P + pin - b->y0) * rowb + (size_t)(4 * g0 * S - P + pin) * C;
+    if ((g_q8v & Q8V_ALGN) && !(((uintptr_t)p0 | (uint32_t)rowb | (uint32_t)(S * C) | (uint32_t)(4 * S * C)) & 127)) pack_fast_body(op, b, r, g0, g1, 1);
+    else pack_fast_body(op, b, r, g0, g1, 0);
+}
+static inline __attribute__((always_inline)) void pack_fast_body(const mbh_op *op, const cv_blk *b, int r, int g0, int g1, const int A)
+{
+#define LDA(p) (A ? vld(p) : vldu(p))
     const int IW = op->ip[3], C = op->ip[4], pin = op->ip[5], KH = op->ip[6], KW = op->ip[7], S = op->ip[8], P = op->ip[9];
     const int OW = op->ip[11], kt = op->ip[17], IWp = IW + 2 * pin, L = KW * C, rowb = IWp * C, gs = 4 * S * C, rs = S * C;
     const int oy = b->oy0 + r;
@@ -490,27 +505,28 @@ static inline __attribute__((always_inline)) void pack_fast_unit(const mbh_op *o
             int j = 0;
             for (; j + 256 <= L; j += 256) {                    /* two independent interleaves per step */
                 HVX_Vector o[4], u[4];
-                il4(vldu(q + j), vldu(q + rs + j), vldu(q + 2 * rs + j), vldu(q + 3 * rs + j), o);
-                il4(vldu(q + j + 128), vldu(q + rs + j + 128), vldu(q + 2 * rs + j + 128), vldu(q + 3 * rs + j + 128), u);
+                il4(LDA(q + j), LDA(q + rs + j), LDA(q + 2 * rs + j), LDA(q + 3 * rs + j), o);
+                il4(LDA(q + j + 128), LDA(q + rs + j + 128), LDA(q + 2 * rs + j + 128), LDA(q + 3 * rs + j + 128), u);
                 uint8_t *tt = t + (size_t)(j >> 5) * TILE;
                 vst(tt, o[0]); vst(tt + TILE, o[1]); vst(tt + 2 * TILE, o[2]); vst(tt + 3 * TILE, o[3]);
                 vst(tt + 4 * TILE, u[0]); vst(tt + 5 * TILE, u[1]); vst(tt + 6 * TILE, u[2]); vst(tt + 7 * TILE, u[3]);
             }
             if (j + 128 <= L) {
                 HVX_Vector o[4];
-                il4(vldu(q + j), vldu(q + rs + j), vldu(q + 2 * rs + j), vldu(q + 3 * rs + j), o);
+                il4(LDA(q + j), LDA(q + rs + j), LDA(q + 2 * rs + j), LDA(q + 3 * rs + j), o);
                 uint8_t *tt = t + (size_t)(j >> 5) * TILE;
                 vst(tt, o[0]); vst(tt + TILE, o[1]); vst(tt + 2 * TILE, o[2]); vst(tt + 3 * TILE, o[3]);
                 j += 128;
             }
             if (j < L) {                                        /* 64-byte tail (C = 64 runs) */
                 HVX_Vector o[4];
-                il4(vldu(q + j), vldu(q + rs + j), vldu(q + 2 * rs + j), vldu(q + 3 * rs + j), o);
+                il4(LDA(q + j), LDA(q + rs + j), LDA(q + 2 * rs + j), LDA(q + 3 * rs + j), o);
                 uint8_t *tt = t + (size_t)(j >> 5) * TILE;
                 vst(tt, o[0]); vst(tt + TILE, o[1]);
             }
         }
     }
+#undef LDA
 }
 
 /* generic pack (stem, small C): the 4 rows of a group are assembled in per-worker staging from KH runs of KW*C bytes
@@ -713,6 +729,28 @@ static inline __attribute__((always_inline)) void stem_unit(const mbh_op *op, co
     const int IW = op->ip[3], C = op->ip[4], rowb = (IW + 6) * C;
     const uint8_t *row = b->slab + (size_t)yy * rowb;
     uint8_t *d = b->tiles + ((size_t)yy * Wg + g0) * 128;
+    if (g_q8v & Q8V_STAL) {             /* the unit's windows from 2 (C = 1) or 5 (C = 4) loads + valign */
+        if (C == 1) {
+            const uint8_t *q0 = row + 8 * g0;
+            const HVX_Vector U0 = vldu(q0), U1 = vldu(q0 + 128);
+            for (int g = 0; g < 4; g++) {
+                HVX_Vector o[4];
+                il4(Q6_V_valign_VVR(U1, U0, 8 * g), Q6_V_valign_VVR(U1, U0, 8 * g + 2), Q6_V_valign_VVR(U1, U0, 8 * g + 4), Q6_V_valign_VVR(U1, U0, 8 * g + 6), o);
+                vst(d + g * 128, o[0]); vst(d + (g + 4) * 128, o[1]); vst(d + (g + 8) * 128, o[2]); vst(d + (g + 12) * 128, o[3]);
+            }
+        } else {
+            const uint8_t *q0 = row + 32 * g0;
+            HVX_Vector U[5];
+            for (int i = 0; i < 5; i++) U[i] = vldu(q0 + 128 * i);
+            for (int a = 0; a < 4; a++) {
+                HVX_Vector o[4];
+                il4(U[a], Q6_V_valign_VVR(U[a + 1], U[a], 8), Q6_V_valign_VVR(U[a + 1], U[a], 16), Q6_V_valign_VVR(U[a + 1], U[a], 24), o);
+                const int g = 4 * a;
+                vst(d + g * 128, o[0]); vst(d + (g + 1) * 128, o[1]); vst(d + (g + 2) * 128, o[2]); vst(d + (g + 3) * 128, o[3]);
+            }
+        }
+        return;
+    }
     if (C == 1) {
         for (int g = 0; g < 4; g++) {
             const uint8_t *q = row + 8 * (g0 + g);
@@ -1139,9 +1177,12 @@ static void stp_task(void *vc, int w, int nw)
     stp_ctx *x = vc;
     const mbh_op *op = x->op;
     const int ncopy = x->prvdst ? 10 : 0, tot = x->npk + 2 * x->npool + ncopy;
+    uint64_t tu[3] = {0, 0, 0};
     for (;;) {
         const int u = atomic_fetch_add(&x->next, 1);
         if (u >= tot) break;
+        const uint64_t tq = g_q8cur ? mbh_qt() : 0;
+        const int ty = u < x->npk ? 0 : u < x->npk + 2 * x->npool ? 2 : 1;
         if (u < x->npk) {
             const int r = u / x->upr, c = u - r * x->upr;
             stem_unit(op, &x->pk, r, c * 16, x->gpr);
@@ -1165,7 +1206,9 @@ static void stp_task(void *vc, int w, int nw)
             uint8_t *d0 = x->prvdst + (size_t)t * TILE;
             for (int i = 0; i < 16; i++) vst(d0 + i * 128, vld(s0 + i * 128));
         }
+        if (g_q8cur) tu[ty] += mbh_qt() - tq;
     }
+    if (g_q8cur) for (int i = 0; i < 3; i++) if (tu[i]) __atomic_fetch_add(&g_q8cur[9 + i], tu[i], __ATOMIC_RELAXED);
 }
 
 static int q8_stem_rt(const mbh_op *op, uint8_t *base)
@@ -1693,52 +1736,6 @@ static int q8_in(const mbh_op *op, uint8_t *base)
     return 0;
 }
 
-/* ---- Q8V_FCPF: side DMA chain issued by worker 1 on its own UDMA queue (the executor's in-order chain and its
- * drains are not held up by it); completion is polled on the descriptors' done bits. Used by the dconv right before an
- * FC to stream the FC's first two weight chunks into the FC's chunk buffers (top of VTCM) during the dconv. ---- */
-static mbh_dma2d g_sd[8] __attribute__((aligned(64)));
-static mbh_dma2d g_sddum __attribute__((aligned(64)));
-static int g_sdn;                                  /* descriptors of the current side chain */
-typedef struct { uint8_t *dst[2]; const uint8_t *src[2]; uint32_t n[2]; } sd_job;
-static void sd_task(void *vc, int w, int nw)
-{
-    (void)nw;
-    if (w != 1) return;
-    sd_job *j = vc;
-    memset(&g_sddum, 0, sizeof g_sddum);
-    g_sddum.done = 1;
-    mbh_dma2d *tail = &g_sddum;
-    for (int i = 0; i < 2 && i < 8; i++) {
-        mbh_dma2d *x = &g_sd[i];
-        memset(x, 0, sizeof *x);
-        x->desc_size = 1; x->desc_type = 9; x->src_bypass = 1; x->dst_bypass = 1;
-        x->src = (uint32_t)(uintptr_t)j->src[i]; x->dst = (uint32_t)(uintptr_t)j->dst[i];
-        x->row_size = j->n[i]; x->nrows_lo = 1; x->src_stride = j->n[i]; x->dst_stride = j->n[i];
-        __asm__ volatile(" release(%0):at" ::"r"(x));
-        __asm__ volatile(" dmlink(%0, %1)" ::"r"(tail), "r"(x));
-        tail = x;
-    }
-}
-static void sd_wait(int i)                          /* descriptor i of the side chain done */
-{
-    if (i >= g_sdn) return;
-    while (!((volatile mbh_dma2d *)&g_sd[i])->done) __asm__ volatile("pause(#8)");
-}
-static const mbh_op *g_fcpf;                        /* FC whose first chunks are streaming (into g_fcpf_dst) */
-static uint8_t *g_fcpf_dst;
-/* FC chunk geometry (shared by q8_fc and the prefetching dconv) */
-static inline void fc_geom(const mbh_op *op, uint32_t *bw, int *nbk, int *nb)
-{
-    const int K = op->ip[1], Np = op->ip[3];
-    *nb = Np >> 5;
-    *bw = (uint32_t)K * 32;
-    int k = (int)((2u << 20) / *bw);
-    if (k < 1) k = 1;
-    if (k > 8) k = 8;
-    if (k > *nb) k = *nb;
-    *nbk = k;
-}
-
 /* ======================= Q8_DCONV: decoder conv, exact int32 accumulators + binary32 epilogue ======================= */
 typedef struct {
     const mbh_op *op;
@@ -1911,25 +1908,6 @@ static int q8_dconv(const mbh_op *op, uint8_t *base)
     Wb[0] = V + off; off = al(off + wct, 2048);
     Wb[1] = V + off; off = al(off + wct, 2048);
     if (off > g_vtcm_size) return 0x70000025;
-    {
-        const mbh_op *nx = op + 1;
-        if ((g_q8v & Q8V_FCPF) && g_fcpf == NULL && nx->kind == MBH_Q8 && nx->ip[0] == 5 && mbh_nworkers() >= 2) {
-            uint32_t fbw; int fnbk, fnb;
-            fc_geom(nx, &fbw, &fnbk, &fnb);
-            const uint32_t cb = al((uint32_t)fnbk * fbw, 2048);
-            const int nchk = fnb > fnbk ? 2 : 1;
-            if (off + 2 * cb <= g_vtcm_size) {
-                uint8_t *d0 = V + g_vtcm_size - 2 * cb;
-                sd_job j = {.dst = {d0, d0 + cb}, .src = {base + nx->w, base + nx->w + cb}, .n = {(uint32_t)fnbk * fbw, 0}};
-                if (nchk == 2) { const int n1 = fnb - fnbk < fnbk ? fnb - fnbk : fnbk; j.n[1] = (uint32_t)n1 * fbw; j.src[1] = base + nx->w + (size_t)fnbk * fbw; }
-                g_sdn = j.n[1] ? 2 : 1;
-                if (!j.n[1]) { j.n[1] = j.n[0]; j.src[1] = j.src[0]; j.dst[1] = j.dst[0]; }   /* harmless repeat */
-                mbh_launch(sd_task, &j, 2);
-                mbh_join(sd_task, &j);
-                g_fcpf = nx; g_fcpf_dst = d0;
-            }
-        }
-    }
     /* inputs first: an arena-resident input may lie anywhere above xin (the host reserves nothing for this op), so it
      * is copied before any other VTCM buffer is written */
     int ld = -1;
@@ -2037,16 +2015,8 @@ static int q8_fc(const mbh_op *op, uint8_t *base)
     if (nbk > 8) nbk = 8;
     if (nbk > nb) nbk = nb;
     uint8_t *Wb[2];
-    const int pf = g_fcpf == op;                                 /* first chunks streamed by the previous dconv */
-    g_fcpf = NULL;
-    if (pf) {
-        const uint32_t cb = al((uint32_t)nbk * bw, 2048);
-        Wb[0] = V + g_vtcm_size - 2 * cb; Wb[1] = Wb[0] + cb;
-        if (Wb[0] != g_fcpf_dst || off > (uint32_t)(Wb[0] - V)) { sd_wait(0); sd_wait(1); return 0x70000028; }
-    } else {
-        Wb[0] = V + off; off = al(off + (uint32_t)nbk * bw, 2048);
-        Wb[1] = V + off; off = al(off + (uint32_t)nbk * bw, 2048);
-    }
+    Wb[0] = V + off; off = al(off + (uint32_t)nbk * bw, 2048);
+    Wb[1] = V + off; off = al(off + (uint32_t)nbk * bw, 2048);
     if (off > g_vtcm_size || K % 4) return 0x70000026;
     const uint32_t *xl = (const uint32_t *)(base + op->in0), *xh = (const uint32_t *)(base + op->in1);
     mbh_inval(xl, (uint32_t)K);
@@ -2055,7 +2025,7 @@ static int q8_fc(const mbh_op *op, uint8_t *base)
     mbh_dma_1d(xv + al((uint32_t)K, 128), base + op->in1, (uint32_t)K);
     int ld = mbh_dma_1d(cs, base + op->cs, (uint32_t)Np * 12);
     const int nch = (nb + nbk - 1) / nbk;
-    int wl = pf ? -1 : mbh_dma_1d(Wb[0], base + op->w, (uint32_t)(nbk < nb ? nbk : nb) * bw);
+    int wl = mbh_dma_1d(Wb[0], base + op->w, (uint32_t)(nbk < nb ? nbk : nb) * bw);
     mbh_dma_wait(ld);
     int32_t sx[2];                       /* sum of the activation bytes per plane */
     for (int p = 0; p < 2; p++) {
@@ -2075,8 +2045,7 @@ static int q8_fc(const mbh_op *op, uint8_t *base)
     for (int ch = 0; ch < nch; ch++) {
         const int b0 = ch * nbk, nbc = nb - b0 < nbk ? nb - b0 : nbk;
         mbh_dma_wait(wl);
-        if (pf && ch < 2) sd_wait(ch);
-        if (ch + 1 < nch && !(pf && ch == 0)) {
+        if (ch + 1 < nch) {
             const int b1 = b0 + nbk, n1 = nb - b1 < nbk ? nb - b1 : nbk;
             wl = mbh_dma_1d(Wb[(ch + 1) & 1], base + op->w + (size_t)b1 * bw, (uint32_t)n1 * bw);
         }
