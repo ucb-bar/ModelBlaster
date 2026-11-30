@@ -56,7 +56,8 @@ static uint32_t g_q8v;
 #define Q8V_RAMP (1u << 19)             /* generic convs: small first / last row blocks (shorter fill / drain), same HMX tiles */
 #define Q8V_RAMPRT (1u << 20)           /* RT convs: small first / last row blocks */
 #define Q8V_DSF (1u << 21)
-#define Q8V_FRT (1u << 24)              /* host + DSP: flat RT planes (row pitch P = 64 m + 32 px, tiles across rows), layer 2 on RT */
+#define Q8V_FRT (1u << 24)              /* host + DSP: flat RT planes (row pitch P = 64 m + 32 px, tiles across rows), layer 2 on RT; mbh_op M bit 5: fused ds output as HMX tiles in place, bit 6: mode-3 skip is such tiles */
+#define Q8V_STD (1u << 25)              /* RT stem (C = 4): packed tiles column-tile-major, the 7 kh tiles of an output tile in one :deep */
 #define Q8V_RTNX (1u << 23)             /* RT convs: the next RT conv's first phase buffer is DMA'd during this conv's last HMX step */
 #define Q8V_ST2 (1u << 22)              /* host + DSP, RT stem with C = 1: two k-tiles of (kw, 4 kh) instead of 7 of (kw) */              /* host: downsample 1x1 s2 conv fused into the preceding 3x3 s2 conv (centre tap) */
 
@@ -804,11 +805,12 @@ static void hmx_run_ds(const uint8_t *A, int kt, int k0, int dk, const uint8_t *
  * the 32-byte windows starting at input pixel 8g + 2i. One interleave serves 4 groups (its 4 output vectors are the
  * windows 32, 64, 96 bytes further on: groups g + 4j for C = 1, g + j for C = 4). HMX reads P directly (row tiles are
  * 16 groups of one output row: OW % 64 == 0). */
+static int g_ststr;                     /* Q8V_STD: tile stride of a column tile of the stem pack buffer (0: row-major [yy][g]) */
 static inline __attribute__((always_inline)) void stem_unit(const mbh_op *op, const cv_blk *b, int yy, int g0, int Wg)
 {
     const int IW = op->ip[3], C = op->ip[4], rowb = (IW + 6) * C;
     const uint8_t *row = b->slab + (size_t)yy * rowb;
-    uint8_t *d = b->tiles + ((size_t)yy * Wg + g0) * 128;
+    uint8_t *d = g_ststr ? b->tiles + ((size_t)(g0 >> 4) * g_ststr + yy) * TILE + (g0 & 15) * 128 : b->tiles + ((size_t)yy * Wg + g0) * 128;
     if (g_q8v & Q8V_STAL) {             /* the unit's windows from 2 (C = 1) or 5 (C = 4) loads + valign */
         if (C == 1) {
             const uint8_t *q0 = row + 8 * g0;
@@ -897,11 +899,16 @@ static void hmx_run_st(const uint8_t *Pp, const uint8_t *W, const uint8_t *banks
         const uint8_t *w0 = W + (size_t)c * 7 * WT8, *bk = banks + (size_t)c * BANK;
         for (int r = 0; r < nrt; r++) {
             const int oyr = r / tpr, j = r - oyr * tpr;
-            const uint8_t *a0 = Pp + ((size_t)(2 * oyr) * Wg + 16 * j) * 128;
             __asm__ volatile("mxclracc\n" ::: "memory");
+            if (g_ststr) {                  /* Q8V_STD: the 7 kh tiles are consecutive */
+                __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
+                                 ::"r"(Pp + ((size_t)j * g_ststr + 2 * oyr) * TILE), "r"(7u * TILE - 1), "r"(w0), "r"(mbh_wt_range(7 * WT8)) : "memory");
+            } else {
+            const uint8_t *a0 = Pp + ((size_t)(2 * oyr) * Wg + 16 * j) * 128;
             for (int kh = 0; kh < 7; kh++)
                 __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
                                  ::"r"(a0 + (size_t)kh * Wg * 128), "r"(ar), "r"(w0 + kh * WT8), "r"(wr) : "memory");
+            }
             mbh_bias_bank(bk);
             __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_SAT) : "memory");
             __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(Cout + ((size_t)r * nct + c) * TILE), "r"(orng) : "memory");
@@ -974,19 +981,7 @@ static void cv_task(void *vc, int w, int nw)
                     if (x->tpr) out_group(op, x, G, r * x->tpr + (gg >> 4), gg & 15);
                     else out_group(op, x, G, G >> 4, G & 15);
                 }
-            if (x->dsY && (op->M & 32)) {      /* fused downsample, Q8V_FRT: int16 flat RT planes (64-byte pixels) */
-                const int nct = op->ip[12] >> 5;
-                for (int gg = gg0; gg < gg1; gg++) {
-                    const int G = r * gpr + gg;
-                    const uint8_t *t0 = x->dso + (size_t)(G >> 4) * nct * 2 * TILE + (G & 15) * 128;
-                    uint8_t *d = x->dsY + 2 * ((size_t)(x->ooy0 + r + 1) * x->rtRS + (size_t)(4 * gg + x->rtphi) * 32);
-                    for (int c = 0; c < nct; c++) {
-                        const uint8_t *tc = t0 + (size_t)c * 2 * TILE;
-                        const HVX_VectorPair P = Q6_W_vshuff_VVR(vld(tc + TILE), vld(tc), -1);
-                        vst(d + (size_t)c * 2 * x->rtPS, Q6_V_lo_W(P)); vst(d + (size_t)c * 2 * x->rtPS + 128, Q6_V_hi_W(P));
-                    }
-                }
-            } else if (x->dsY) {               /* fused downsample: int16 tiles -> its NHWC rows (raster tiles) */
+            if (x->dsY) {                      /* fused downsample: int16 tiles -> its NHWC rows (raster tiles) */
                 const int N = op->ip[12];
                 for (int gg = gg0; gg < gg1; gg++) {
                     const int G = r * gpr + gg;
@@ -1214,9 +1209,11 @@ static inline __attribute__((always_inline)) void frt_tile(const frt_ctx *x, int
             const uint8_t *tc = tb + (size_t)c * 2 * TILE + v * 128;
             const HVX_VectorPair Pp = Q6_W_vshuff_VVR(vld(tc + TILE), vld(tc), -1);
             HVX_Vector s0, s1;
-            if (mode == 3) {
-                const uint8_t *sk = x->Sk + (size_t)c * 2 * PS + px * 64;
-                s0 = vld(sk); s1 = vld(sk + 128);
+            if (mode == 3) {                /* int16 skip = the fused downsample's HMX tiles, dense raster [tile][ct][lo, hi] */
+                const int mm = y * OW + xx;
+                const uint8_t *sk = x->Sk + ((size_t)(mm >> 6) * nct + c) * 2 * TILE + ((mm & 63) >> 2) * 128;
+                const HVX_VectorPair S = Q6_W_vshuff_VVR(vld(sk + TILE), vld(sk), -1);
+                s0 = Q6_V_lo_W(S); s1 = Q6_V_hi_W(S);
             } else {
                 const HVX_VectorPair xw = Q6_W_vshuff_VVR(z, vld(x->Sk + (size_t)c * PS + px * 32), -1);
                 s0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(xw), pre), RR);
@@ -1267,6 +1264,7 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
     if (!op->n0) return 0x70000011; if (mode >= 2 && !op->n1) return 0x70000012; if (!op->n2) return 0x70000013;
     if (kt != 9 * CB || (nct != 2 && nct != 4)) return 0x70000014;
     if ((P & 63) != 32 || phi != 32 || phin != phi || (mode >= 2 && phsk != phi) || P < OW + 2 || (OW & 3)) return 0x70000015;
+    if (mode == 3 && !(op->M & 64)) return 0x70000016;           /* the int16 skip must be fused-downsample tiles */
     g_pfop = NULL;
     const uint8_t *X = q8a(base, op->in0, op->n0), *Sk = q8a(base, op->in1, op->n1);
     uint8_t *Y = q8a(base, op->out0, op->n2);
@@ -1626,6 +1624,7 @@ static int q8_stem_rt(const mbh_op *op, uint8_t *base)
     uint8_t *Wv = V + off; off = al(off + wb, 2048);
     uint8_t *Bv = V + off; off = al(off + bb, 2048);
     const int nrowm = (R - 1) * 2 + 7, nrt = R * OW / 64;
+    g_ststr = (g_q8v & Q8V_STD) && C == 4 && !(OW & 63) ? nrowm : 0;
     const uint32_t abuf = (uint32_t)nrowm * (OW >> 2) * 128 + 8192, otb = (uint32_t)nrt * nct * TILE, prb = 5u * nct * TILE;
     uint8_t *tiles[2], *otl[2], *prv[2];
     for (int i = 0; i < 2; i++) { tiles[i] = V + off; off = al(off + abuf, 2048); }
@@ -1682,6 +1681,7 @@ static int q8_stem_rt(const mbh_op *op, uint8_t *base)
 #undef SRB
 #undef SNPK
     mbh_dma_drain();
+    g_ststr = 0;
     return 0;
 }
 
@@ -1689,6 +1689,7 @@ static int q8_conv(const mbh_op *op, uint8_t *base)
 {
     if (op->M & 1) return q8_conv_rt(op, base);
     if ((op->M & 8) && (g_q8x & 0x80)) return q8_stem_rt(op, base);
+    g_ststr = 0;
     const uint64_t tq0 = g_q8cur ? mbh_qt() : 0;
     const int mode = op->ip[1], IW = op->ip[3], C = op->ip[4], pin = op->ip[5], KH = op->ip[6], S = op->ip[8], P = op->ip[9];
     const int OH = op->ip[10], OW = op->ip[11], N = op->ip[12], opitch = op->ip[13], ocoff = op->ip[14], opad = op->ip[15];
@@ -1813,6 +1814,7 @@ q8_replan:
     }
     const uint16_t *BO, *BR;            /* row blocks: first row, rows (Q8V_RAMP: small first / last block) */
     const int nblk = q8_blocks(op, (g_q8v & Q8V_RAMP) && !fpool && !st32, OH, OW, ph ? tpr : 0, R, &BO, &BR);
+    if (dsk && (op->M & 32)) for (int b = 0; b < nblk; b++) if ((BO[b] * OW) & 63) return 0x7000000c;   /* ds tiles in place: blocks on tiles */
     if (g_q8cur) g_q8cur[14] += mbh_qt() - tq0;
     g_q8stat[6]++;
     if (g_q8cur) g_q8cur[7] = (uint64_t)nblk;
@@ -1923,7 +1925,7 @@ q8_replan:
             cx.skd = skdir ? Sk : NULL;
             cx.yd = ydir ? Y : NULL;
             cx.rtY = gen_rt ? Y : NULL; cx.rtPS = grt_PS; cx.rtRS = grt_RS; cx.rtphi = grt_phi;
-            cx.dso = dsot[b0 & 1]; cx.dsY = dsk ? g_q8top - op->kt : NULL;
+            cx.dso = dsot[b0 & 1]; cx.dsY = dsk && !(op->M & 32) ? g_q8top - op->kt : NULL;   /* M bit 5: HMX writes the ds tiles in place */
             cx.ooy0 = BO[b0];
             cx.orows = Rb * OW;
             cx.nout = Rb * cx.oupr;
@@ -1937,7 +1939,8 @@ q8_replan:
             if (st32) hmx_run_st(tiles[b & 1], Wv, Bv, otl[b & 1], nrt, nct, OW >> 2);
             else if (ph) hmx_run_ph(tiles[b & 1], Wv, Bv, nbank, otl[b & 1], nrt, nct, C >> 5, Wgp, PL, np);
             else hmx_run(tiles[b & 1], Wv, Bv, nbank, otl[b & 1], nrt, nct, 0, nct, kt, np);
-            if (dsk) hmx_run_ds(tiles[b & 1], kt, 4 * dsk, dsk, dsW, dsB, dsot[b & 1], nrt, nct);
+            if (dsk) hmx_run_ds(tiles[b & 1], kt, 4 * dsk, dsk, dsW, dsB,
+                                (op->M & 32) ? g_q8top - op->kt + (size_t)((BO[b] * OW) >> 6) * nct * 2 * TILE : dsot[b & 1], nrt, nct);
             uint64_t td = mbh_qt();
             g_wslot = NULL;
             g_q8stat[2] += td - tc;

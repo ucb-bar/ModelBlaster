@@ -144,6 +144,7 @@ static int32_t *q8rt_phi;                /* per tensor: column offset phi of an 
 static uint32_t *q8rt_op;                /* per op: M (1 RT conv, 2 skip RT, 4 output RT, 8 stem writes RT), K = phi_in |
                                           * phi_sk << 8 | phi_out << 16, N = Tpr; packed as M | K << 4 in a table below */
 static int32_t *q8rt_K, *q8rt_N;
+static uint8_t *q8dst;                   /* per tensor: fused-downsample output stored as its HMX tiles (Q8V_FRT) */
 #define Q8RT_PHI0 4
 /* HTP_Q8V bit 24 (Q8V_FRT, round 4): flat RT planes for RT tensors whose row pitch P (W + 2 rounded up to 32) is an odd
  * multiple of 32 px: the plane is one pixel stream, pixel (y, x) at (y + 1) P + 32 + x, HMX tiles run across rows
@@ -176,6 +177,7 @@ static void q8_rt_plan(htp_graph *G, const int *prod, const int *last)
     const int nt = g->n_tensors, no = g->n_ops;
     free(q8rt_bytes); free(q8rt_phi); free(q8rt_op); free(q8rt_K); free(q8rt_N);
     q8rt_bytes = calloc((size_t)nt, sizeof *q8rt_bytes); q8rt_phi = calloc((size_t)nt, sizeof *q8rt_phi);
+    free(q8dst); q8dst = calloc((size_t)nt, 1);
     q8rt_op = calloc((size_t)no, sizeof *q8rt_op); q8rt_K = calloc((size_t)no, sizeof *q8rt_K); q8rt_N = calloc((size_t)no, sizeof *q8rt_N);
     if (!((strtoul(getenv("HTP_Q8X"), NULL, 0) >> 6) & 1)) return;
     (void)last;
@@ -331,6 +333,7 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             t->M = (int32_t)q8rt_op[idx]; t->K = q8rt_K[idx]; t->N = q8rt_N[idx];
             if (getenv("HTP_Q8ARENA_DUMP")) printf("Q8RT op %d M %d K %x N %d n0 %d n1 %d n2 %d nt %d\n", idx, t->M, t->K, t->N, t->n0, t->n1, t->n2, t->nt);
         }
+        if (q8dst && (t->M & 1) && op->nin > 1 && op->in[1] >= 0 && q8dst[op->in[1]]) t->M |= 64;   /* mode-3 skip = ds tiles */
     }
     /* HTP_Q8V bit 22: C = 1 stem32 weights [nt][7 kh][32 slots kw] -> [nt][2][32 slots kw * 4 + kh'] (kh = 4 t + kh') for
      * the two-k-tile RT stem (RT stem only; the device copy only; the CPU reference keeps the plan layout) */
@@ -372,7 +375,7 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             pt->nout = (int32_t)d[17]; pt->in2 = t->w; pt->cs = t->bank; pt->out2 = t->out0; pt->kt = q8a_off[op->out[0]];
             if ((t->M & 16) && (t->N & 0x10000)) {       /* Q8V_FRT: the downsample output is int16 flat RT planes */
                 if (!(pt->M & 16) || pt->N != t->N || pt->K != t->K) { fprintf(stderr, "htp: q8 FRT ds geometry mismatch at op %d\n", idx); exit(5); }
-                pt->M |= 32;
+                pt->M |= 32; q8dst[op->out[0]] = 1;
             }
             if (pt->nt < t->nt) pt->nt = t->nt;
             t->kind = MBH_NONE;
