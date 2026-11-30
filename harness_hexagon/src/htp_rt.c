@@ -67,7 +67,8 @@ int htp_init(int power_mode)
      * default 100, after their last task and after each range start; mode bits 16-27 carry HTP_WAKE_US) and turns the
      * early wakeup of htp_wait_release into a pre-wake packet that also wakes the workers HTP_WAKE_LEAD_US (50) before
      * the release */
-    if (getenv("HTP_WAKE") && atoi(getenv("HTP_WAKE"))) {
+    /* Dima 2026-11-30 (Q273 / Q377 decided): the wake scheme is the default of our VENTUNO runtime; HTP_WAKE=0 opts out */
+    if (!(getenv("HTP_WAKE") && !atoi(getenv("HTP_WAKE")))) {
         const int us = getenv("HTP_WAKE_US") ? atoi(getenv("HTP_WAKE_US")) : 0;
         power_mode |= 0x8000 | (us > 0 && us < 4096 ? us << 16 : 0);
     }

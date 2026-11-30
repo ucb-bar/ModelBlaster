@@ -749,6 +749,14 @@ static int htp_f16_opt(const char *name)
     if (getenv(name)) return atoi(getenv(name)) != 0;
     return getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX"));
 }
+/* the wake scheme's companions (mailbox dispatch, no per-op stamp clean): on by default with the wake default
+ * (Dima 2026-11-30), off with HTP_WAKE=0 unless the fp16 variant turns them on; NAME=0/1 overrides */
+static int htp_wake_opt(const char *name)
+{
+    if (getenv(name)) return atoi(getenv(name)) != 0;
+    if (!(getenv("HTP_WAKE") && !atoi(getenv("HTP_WAKE")))) return 1;
+    return htp_f16_opt(name);
+}
 static int cmd_lprobe(void)            /* fixed costs (probe 22), microseconds per call */
 {
     uint8_t *a = calloc(1, 65536), *o = calloc(1, 65536);
@@ -1079,8 +1087,8 @@ int main(int argc, char **argv)
     htp_prof = argflag(argc, argv, "--prof") || (getenv("HTP_PROF") && atoi(getenv("HTP_PROF")));
     htp_verbose = getenv("HTP_VERBOSE") && atoi(getenv("HTP_VERBOSE"));
     htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0) |
-             (htp_spin_wanted() ? 0x200 : 0) | (htp_f16_opt("HTP_FASTTS") ? 0x400 : 0) | (htp_f16_opt("HTP_WPF") ? 0x800 : 0) |
-             (htp_f16_opt("HTP_EXECSPIN") ? 0x1000 : 0) | (htp_f16_opt("HTP_MBOX") ? 0x2000 : 0) |
+             (htp_spin_wanted() ? 0x200 : 0) | (htp_wake_opt("HTP_FASTTS") ? 0x400 : 0) | (htp_f16_opt("HTP_WPF") ? 0x800 : 0) |
+             (htp_f16_opt("HTP_EXECSPIN") ? 0x1000 : 0) | (htp_wake_opt("HTP_MBOX") ? 0x2000 : 0) |
              0);   /* executor polling (bit 14): default in htp_init (Q351), HTP_XSPIN=0 opts out */
     if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);
     if (!strcmp(argv[1], "vprobe")) return cmd_vprobe();
