@@ -4730,6 +4730,32 @@ void kernel_add_s8(const int8_t *a, const int8_t *b, int8_t *output, int n,
         # gemmini-affined, so on an RVV target the curated probe had no
         # (op, algorithm) pair to look for and every residual add ran
         # the scalar reference inside a build labelled rvv_x60.
+        # A25 (2026-11-30). The float/RMM design described under rvv_frm_rmm
+        # below, installed only in the backend-own directories kernels/rvv_x60/
+        # and kernels/rvv_f16/ (probed before a backend's aliases), and listed
+        # before rvv_frm_rmm, so rvv_x60 (K1) and rvv_f16 (FireSim Saturn) pick
+        # it ahead of kernels/rvv/rvv_add_s8_rvv_frm_rmm.c. That
+        # file no longer holds the float kernel: it was replaced by an integer
+        # Q(S) rescale for cores without a scalar F unit, which is
+        # numeric_drift and failed the K1 on-board golden check (yolov8_nano_sf
+        # add_5: one element off by 1 LSB, max_abs_err=8 at the output). The
+        # integer file stays for rvv / rvv_k3* / ime_x60 and the integer-only
+        # cores. Kernels: kernels/{rvv_x60,rvv_f16}/<backend>_add_s8_rvv_f32_rmm.c
+        # (identical); gate: tests/test_rvv_f16_a25_kernels.py.
+        AlgorithmCandidate(
+            name="rvv_f32_rmm",
+            target_affinity=("rvv_x60", "rvv_f16"),
+            description=(
+                "The reference's fp32 chain on the vector unit, separately "
+                "rounded (vfmul, vfmul, vfadd, vfdiv under RNE; no vfmacc, no "
+                "reciprocal), then roundf as vfcvt.x.f with static rounding "
+                "mode RMM (ties away from zero) via the _rm intrinsic, clamp, "
+                "narrow. Bit-exact against the reference built with "
+                "-ffp-contract=off and against the C-float golden."
+            ),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         # Kernel: kernels/rvv/rvv_add_s8_rvv_frm_rmm.c
         AlgorithmCandidate(
             name="rvv_frm_rmm",
