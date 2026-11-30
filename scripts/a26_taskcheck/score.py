@@ -104,6 +104,7 @@ def main():
     ap.add_argument("logs", nargs="+")
     ap.add_argument("--tag", default="firesim")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--chunks", default="", help="interim: score only these chunks (e.g. c0,c3); logs in that order")
     a = ap.parse_args()
     m = a.model
     vd = f"{A.A26}/vfy/{m}"
@@ -111,19 +112,22 @@ def main():
     host = np.load(f"{vd}/host.npz")
     gold = host["gold"]
     is_int = gold.dtype.kind in "iu"
-    if len(a.logs) != len(info_in["chunks"]):
-        raise SystemExit(f"{m}: {len(info_in['chunks'])} chunks, {len(a.logs)} logs")
-    outs, problems, cyc, gold_gate, gold_gate_exact = [], [], [], [], []
-    for ch, lp in zip(info_in["chunks"], a.logs):
+    chunks = info_in["chunks"]
+    if a.chunks:                      # partial (interim) scoring of the listed chunks only
+        chunks = [c for c in chunks if f"c{chunks.index(c)}" in a.chunks.split(",")]
+    if len(a.logs) != len(chunks):
+        raise SystemExit(f"{m}: {len(chunks)} chunks, {len(a.logs)} logs")
+    outs, problems, cyc, gold_gate, gold_gate_exact, rows = [], [], [], [], [], []
+    for ch, lp in zip(chunks, a.logs):
         s, n = ch["first"], ch["n"]
-        n2, nin, nout, diffs, vn, gpass = parse_log(lp, m)
+        n2, nin, nout, diffs, vn, gpass = parse_log(lp, A.netof(m))   # the ELF prints the network name
         if gpass is not None:
             tg = np.fromfile(f"{A.gen_dir(m)}/gemmini_q31/test_golden.bin", gold.dtype)[None]
             go, gbad = rebuild(tg, {0: gpass[0]}, {0: gpass[1]}, is_int)
             gold_gate_exact.append(dict(err=elem_err(go.astype(gold.dtype)[0], tg[0], gold.dtype),
                                         mismatches=int(gpass[1]["nd"]), problems=gbad))
         gv = re.search(r"MODELBLASTER_VERIFY \[%s\] === max_abs_err=(\S+) mismatches=(\d+) size=(\d+) golden_len=(\d+)"
-                       % re.escape(m), open(lp, errors="replace").read())
+                       % re.escape(A.netof(m)), open(lp, errors="replace").read())
         if gv:
             gold_gate.append(dict(max_abs_err=float(gv.group(1)), mismatches=int(gv.group(2)),
                                   full=gv.group(3) == gv.group(4)))
@@ -131,9 +135,12 @@ def main():
             raise SystemExit(f"{lp}: n={n2} out={nout}, expected n={n} out={gold.shape[1]}")
         o, bad = rebuild(gold[s:s + n], diffs, vn, is_int)
         outs.append(o)
+        rows += list(range(s, s + n))
         problems += [(s + v, why) for v, why in bad]
         cyc += [vn[v]["cyc"] for v in range(n)]
     Y = np.concatenate(outs)
+    N_all = len(gold)
+    gold = gold[rows]
     d = np.abs(Y - gold.astype(np.float64))
     max_abs = (elem_err(Y.astype(gold.dtype), gold, gold.dtype) if gold.dtype == np.float16 else
                float(np.nanmax(d))) if np.isfinite(d).all() else float("inf")
@@ -146,13 +153,16 @@ def main():
         g_err = max(g["err"] for g in gold_gate_exact)
         g_gate = g_err <= tol and not any(g["problems"] for g in gold_gate_exact)
     X, info = A.subset(m)
+    if len(rows) != N_all:            # partial scoring: restrict per-sample info to the scored rows
+        info = {k: (np.asarray(v)[rows] if hasattr(v, "__len__") and not isinstance(v, (str, dict))
+                    and len(v) == N_all else v) for k, v in info.items()}
     wd = f"{A.A26}/work/coco"
     ref = A.fp32_reference(m, info, wd)
     s_host = A.score(m, A.dequant_outputs(m, gold), info, "host", wd)
     Yc = Y.astype(gold.dtype)
     s_fs = A.score(m, A.dequant_outputs(m, Yc), info, a.tag, wd)
     task_ok = A.passes(m, s_fs, ref)
-    res = dict(model=m, kind="gemmini_q31", n=int(len(Y)), out_elems=int(gold.shape[1]),
+    res = dict(model=m, kind="gemmini_q31", n=int(len(Y)), partial=(len(rows) != N_all), rows_scored=len(rows), out_elems=int(gold.shape[1]),
                golden_check=dict(max_abs_err=g_err, runs=gold_gate, exact=gold_gate_exact, pass_=g_gate),
                max_abs_err=max_abs, mismatches=mism, mismatch_frac=mism / Y.size, gate_tol=tol, gate_pass=gate,
                max_abs_err_per_input_hist={str(k): int(v) for k, v in zip(*np.unique(d.max(1), return_counts=True))}
