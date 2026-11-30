@@ -1,0 +1,9 @@
+# md5 size of the round-5 build's outputs (htp-qnn252 db1e7ece = ventuno-htp base) on the round-5 plans and inputs
+683569dfed4454f8ef55f8078bf8a324 clip 495616
+64054fedce94a9a118e51600ffd61d5f da2 5503680
+afb4007698caba9629cd15caebbe0c80 dlm 49152
+26b2b94e41e38f54de708ca478fcb3f1 fd_val 131260416
+3bf4483b6219eb56376b5a30c6b9996f vipl_acc 1536
+12c257338d3ce464b06b075a2c314f39 vipl_accx 4096
+eb44564d537717f8cfb4bf929585adb1 yolo 2419200
+44e67bc7effb7ff5abece0375ae21d00 dronet 64

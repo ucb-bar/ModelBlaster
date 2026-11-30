@@ -7,9 +7,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cnn_ir import build_ir
 from cnn_q import QModel
 
-A = "/scratch2/dima/vsros_sweep/a9_ventuno"
-ONNX = "/scratch2/dima/vsros_sweep/a7_riscv/onnx"
-OUT = "/scratch2/dima/ventuno_qnn252/cnn/sim"
+A = os.environ.get("MBB_CNN_DATA", "/scratch2/dima/vsros_sweep/a9_ventuno")      # cal banks a15/, eval sets a17/, yolo_eval/
+ONNX = os.environ.get("MBB_CNN_ONNX", "/scratch2/dima/vsros_sweep/a7_riscv/onnx")
+OUT = os.environ.get("MBB_CNN_SIM", "/scratch2/dima/ventuno_qnn252/cnn/sim")
 torch.set_num_threads(16)
 
 
