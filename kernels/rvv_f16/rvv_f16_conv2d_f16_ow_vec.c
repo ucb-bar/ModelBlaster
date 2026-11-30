@@ -278,11 +278,12 @@ static void mb_cf16_oc_blocked(const _Float16 *input, const _Float16 *weight,
         if (noc > 3) a3 = __riscv_vfwmacc_vf_f32m4_mu((M), a3, (WT)[3 * (WSTR)], (X), vl); \
     } while (0)
 
-/* Flat 1x1/s1/p0 tiles (K1 board bench, gemm1x1 round 2 "w6_pf4"): T output channels share each
- * input vector; prefetch.r of the input row 4 planes ahead hides the in-order X60's load-use
- * latency (the plain loop stalled on every ic: 1.6 GMAC/s against a 10.6 GMAC/s FMA peak).
- * 6-wide main tiles, 4-wide remainder tiles. Per output: acc = bias, ic = 0..IC-1 in order. */
-static inline __attribute__((always_inline)) void mb_cf16_flat_t6(const _Float16*in,const _Float16*weight,const _Float16*bias,_Float16*out,int IC,size_t P,size_t p0,size_t vl,size_t vlh,int oc0,int noc){
+/* Flat 1x1/s1/p0 (K1 board bench gemm1x1 round 3, cold and warm: "c6_pf4_32k"): output channels in
+ * groups whose weights fit 32 KB; per group the pixel-chunk loop is outside the OC tile loop, so a
+ * chunk's IC input vectors come from DRAM once per group. 6-wide OC tiles (4-wide and 1-wide
+ * remainders) share each input vector; prefetch.r of the input row 4 planes ahead hides the in-order
+ * X60's load-use latency. Per output: acc = bias, ic = 0..IC-1 in order: bit-exact. */
+static inline __attribute__((always_inline)) void mb_cf16_flat_t(const _Float16*in,const _Float16*weight,const _Float16*bias,_Float16*out,int IC,size_t P,size_t p0,size_t vl,size_t vlh,int oc0,int noc){
  const int c0=oc0+(0<noc?0:noc-1); vfloat32m4_t a0=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c0]:0.0f,vl); const _Float16*q0=weight+(size_t)c0*IC;
  const int c1=oc0+(1<noc?1:noc-1); vfloat32m4_t a1=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c1]:0.0f,vl); const _Float16*q1=weight+(size_t)c1*IC;
  const int c2=oc0+(2<noc?2:noc-1); vfloat32m4_t a2=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c2]:0.0f,vl); const _Float16*q2=weight+(size_t)c2*IC;
@@ -312,6 +313,21 @@ static inline __attribute__((always_inline)) void mb_cf16_flat_t4(const _Float16
  if(2<noc) __riscv_vse16_v_f16m2(op+(size_t)2*P,__riscv_vfncvt_f_f_w_f16m2(a2,vlh),vlh);
  if(3<noc) __riscv_vse16_v_f16m2(op+(size_t)3*P,__riscv_vfncvt_f_f_w_f16m2(a3,vlh),vlh);
 }
+static inline __attribute__((always_inline)) void mb_cf16_flat_t1(const _Float16*in,const _Float16*weight,const _Float16*bias,_Float16*out,int IC,size_t P,size_t p0,size_t vl,size_t vlh,int oc0,int noc){
+ const int c0=oc0+(0<noc?0:noc-1); vfloat32m4_t a0=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c0]:0.0f,vl); const _Float16*q0=weight+(size_t)c0*IC;
+ const _Float16*xp=in+p0; int ic=0;
+ for(;ic<IC;ic++){ if(ic+0+4<IC) __builtin_prefetch(xp+(size_t)(4+0)*P,0,3); vfloat16m2_t x=__riscv_vle16_v_f16m2(xp,vlh); a0=__riscv_vfwmacc_vf_f32m4(a0,q0[ic+0],x,vl); xp+=P; }
+ _Float16*op=out+(size_t)oc0*P+p0;
+ if(0<noc) __riscv_vse16_v_f16m2(op+(size_t)0*P,__riscv_vfncvt_f_f_w_f16m2(a0,vlh),vlh);
+}
+static void mb_cf16_flat1x1(const _Float16*in,const _Float16*weight,const _Float16*bias,_Float16*out,int IC,int OC,int plane){
+ const size_t P=(size_t)plane; int G=(int)(32768/((size_t)IC*2)); G=(G/6)*6; if(G<6)G=6;
+ for(int g0=0;g0<OC;g0+=G){ const int g1=g0+G<OC?g0+G:OC; size_t vl;
+  for(size_t p0=0;p0<P;p0+=vl){ vl=__riscv_vsetvl_e32m4(P-p0); size_t vlh=__riscv_vsetvl_e16m2(P-p0); int oc0=g0;
+   for(;oc0+6<=g1;oc0+=6) mb_cf16_flat_t(in,weight,bias,out,IC,P,p0,vl,vlh,oc0,6);
+   for(;oc0+1<g1;oc0+=4) mb_cf16_flat_t4(in,weight,bias,out,IC,P,p0,vl,vlh,oc0,g1-oc0<4?g1-oc0:4);
+   if(oc0<g1) mb_cf16_flat_t1(in,weight,bias,out,IC,P,p0,vl,vlh,oc0,1);
+ }}}
 
 /* Packed rows for "same" stride-1 KxK layers (OH = IH, OW = IW, 2*OW <= VLMAX e32m8): R = VLMAX/OW
  * whole output rows per e32m8 vector, 2 output channels per tile, one unit-stride load of R*OW
@@ -531,30 +547,11 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
         /* 1x1 / s1 / p0, cache-blocked: output channels in groups whose weights fit
          * MB_CF16_L1W bytes; per group, the pixel chunk loop is outside the OC tile loop, so
          * the chunk's IC input vectors are read from DRAM once per group and then hit cache
-         * for the group's other tiles. Tiles are 6 channels wide (4 for the remainder) with a
-         * prefetch 4 input planes ahead (mb_cf16_flat_t6/t4). Per output the accumulation is
+         * for the group's other tiles (mb_cf16_flat1x1). Per output the accumulation is
          * still ic = 0..IC-1 in order: bit-exact. */
-        int G = (int)(MB_CF16_L1W / ((size_t)IC * sizeof(_Float16)));
-        G = (G / 6) * 6;
-        if (G < 6) G = 6;
-        for (int n = 0; n < N; n++) {
-            const _Float16 *in_n = input + (size_t)n * IC * in_plane;
-            _Float16 *out_n = output + (size_t)n * OC * out_plane;
-            for (int g0 = 0; g0 < OC; g0 += G) {
-                const int g1 = (g0 + G < OC) ? g0 + G : OC;
-                size_t vl;
-                for (size_t p0 = 0; p0 < out_plane; p0 += vl) {
-                    vl = __riscv_vsetvl_e32m4(out_plane - p0);
-                    const size_t vlh = __riscv_vsetvl_e16m2(out_plane - p0);
-                    int oc0 = g0;
-                    for (; oc0 + 6 <= g1; oc0 += 6)
-                        mb_cf16_flat_t6(in_n, weight, bias, out_n, IC, out_plane, p0, vl, vlh, oc0, 6);
-                    for (; oc0 < g1; oc0 += 4)
-                        mb_cf16_flat_t4(in_n, weight, bias, out_n, IC, out_plane, p0, vl, vlh, oc0,
-                                        g1 - oc0 < 4 ? g1 - oc0 : 4);
-                }
-            }
-        }
+        for (int n = 0; n < N; n++)
+            mb_cf16_flat1x1(input + (size_t)n * IC * in_plane, weight, bias,
+                            output + (size_t)n * OC * out_plane, IC, OC, (int)out_plane);
         return;
     }
 
