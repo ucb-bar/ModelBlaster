@@ -105,6 +105,7 @@ struct modelblaster_pool_state {
 	int n_active_slices;    /* may be < n_workers if range < n_workers */
 	int irq_guard;          /* Zephyr: lock IRQs per slice, master polls */
 	int helper_prio;        /* Zephyr: priority every helper runs at */
+	unsigned helper_slices; /* slices helpers have run (evidence of width > 1) */
 	int harts[MODELBLASTER_POOL_MAX_WORKERS];
 
 	/* Per-helper state. Index 0 is unused (= master); index w in
@@ -210,6 +211,7 @@ static void *modelblaster_pool_worker_fn(void *arg_)
 #if MB_POOL_ZEPHYR
 			if (p->irq_guard) arch_irq_unlock(key_);
 #endif
+			__atomic_fetch_add(&p->helper_slices, 1u, __ATOMIC_RELAXED);
 		}
 
 		k_sem_give(&p->done[wid]);
@@ -627,6 +629,11 @@ void modelblaster_pool_set_irq_guard(modelblaster_pool_t pool, int on)
 	if (pool != NULL) {
 		pool->irq_guard = MB_POOL_ZEPHYR ? (on != 0) : 0;
 	}
+}
+
+unsigned modelblaster_pool_helper_slices(modelblaster_pool_t pool)
+{
+	return pool ? __atomic_load_n(&pool->helper_slices, __ATOMIC_RELAXED) : 0u;
 }
 
 int modelblaster_pool_helper_prio(modelblaster_pool_t pool)
