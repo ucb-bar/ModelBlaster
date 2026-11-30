@@ -223,6 +223,9 @@ echo "=== 3/5 generate kernels (${TARGET}) ==="
 KEEPREF_ARGS=()
 [[ -n "${KEEP_REFERENCE_OPS:-}" ]] && \
     KEEPREF_ARGS+=(--keep-reference-ops "${KEEP_REFERENCE_OPS}")
+# PIN_ALGORITHMS="op=alg[,op=alg]" pins generate_kernels algorithms (e.g. conv2d_s8=ime_vmadot_tiled for the A31
+# ime variant on ime_x60).
+if [[ -n "${PIN_ALGORITHMS:-}" ]]; then IFS=, read -ra _pins <<< "${PIN_ALGORITHMS}"; for _p in "${_pins[@]}"; do KEEPREF_ARGS+=(--pin-algorithm "${_p}"); done; fi
 
 "${PY}" -m modelblaster.pipeline.generate_kernels \
     --ir "${GEN}/graph.json" --out-dir "${GEN}/generated" \
