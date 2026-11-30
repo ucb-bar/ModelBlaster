@@ -90,6 +90,11 @@ int htp_init(int power_mode)
     if (!e) e = dspqueue_export(Q, &qid);
     if (!e) e = mbhtp_dq_start(H, qid);
     if (e) DIE("dspqueue setup failed 0x%x", e);
+    if (getenv("HTP_STU")) {                                   /* r4-stu: student fast-path flags (probe 40, hex) */
+        uint32_t f = (uint32_t)strtoul(getenv("HTP_STU"), NULL, 16);
+        int64_t s1[1];
+        mbhtp_test(H, 40, (const unsigned char *)&f, 4, (unsigned char *)&f, 4, (int64 *)s1, 1);
+    }
     if (getenv("HTP_WPF_CHUNK") || getenv("HTP_WPF_CAP")) {      /* prefetch descriptor chunk / bytes in flight */
         uint32_t c[2] = {getenv("HTP_WPF_CHUNK") ? (uint32_t)atoi(getenv("HTP_WPF_CHUNK")) : 0,
                          getenv("HTP_WPF_CAP") ? (uint32_t)atoi(getenv("HTP_WPF_CAP")) : 0};
@@ -763,7 +768,9 @@ void htp_finish(void)
 static void send_range(htp_graph *G, int i0, int i1)
 {
     if (g_last != G || (g_mbx && g_inflight)) htp_finish();      /* the mailbox holds one message */
-    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb};
+    static int nots = -1;                                  /* r4-stu: HTP_NOTS=1 = no per-op DSP stamps outside --prof */
+    if (nots < 0) nots = getenv("HTP_NOTS") && atoi(getenv("HTP_NOTS"));
+    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, nots && !htp_prof ? 0u : G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb};
     g_last = G;
     if (g_mbx) {
         volatile mbh_msg *x = (volatile mbh_msg *)g_mbx;

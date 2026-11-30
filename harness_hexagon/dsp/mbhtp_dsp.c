@@ -235,7 +235,7 @@ static void worker_main(void *arg)
         for (;;) {
             const unsigned gnow = atomic_load(&g_gen);
             if (gnow != seen) { seen = gnow; break; }
-            if (atomic_load(&g_spin) || wake_spinning(mydl)) { __asm__ volatile("pause(#16)"); continue; }
+            if (atomic_load(&g_spin) || wake_spinning(mydl)) { extern int g_stu_flags; if (g_stu_flags & 1) __asm__ volatile("pause(#255)"); else __asm__ volatile("pause(#16)"); continue; }
             atomic_store(&g_sleeping[w->idx], 1);
             if (atomic_load(&g_gen) == seen && !atomic_load(&g_spin) && !wake_spinning(0)) qurt_sem_down(&w->go);
             atomic_store(&g_sleeping[w->idx], 0);
@@ -371,17 +371,20 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     int rc = 0;
     *hard = 0;
     *t0 = mbh_qt();
+    { extern void mbh_stu_prio(void); mbh_stu_prio(); }   /* r4-stu experiment (flag bit 18) */
     if (!g_nospin) mbh_spin(1);
     if (g_wake) mbh_wake_window(*t0 + g_wake_ticks);
     const int pf = m->pad ? mbh_pf_begin(tab, m->i0, m->i1, base, m->pad) : 0;
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
         if (op->kind == MBH_NONE) { if (ts) ts[2 * i] = ts[2 * i + 1] = 0; continue; }   /* fused / CPU op */
+        if (g_tron && g_tr_n < MBH_TRN) { extern uint64_t g_trpre[]; g_trpre[g_tr_n] = mbh_qt(); }   /* r4-stu trace: before bookkeeping */
         if (pf) {
             mbh_pf_pump(i);
-            mbh_fwd_kill(base + op->out0);           /* forwarded copies of what this op overwrites */
-            mbh_fwd_kill(base + op->out1);
-            mbh_fwd_kill(base + op->out2);
+            if (g_tron && g_tr_n < MBH_TRN) { extern uint64_t g_trpre[]; g_trpre[MBH_TRN + g_tr_n] = mbh_qt(); }   /* r4-stu trace */
+            { extern int g_stu_flags; extern void mbh_fwd_kill3(const void *, const void *, const void *);
+              if (g_stu_flags & 8) mbh_fwd_kill3(base + op->out0, base + op->out1, base + op->out2);   /* r4-stu */
+              else { mbh_fwd_kill(base + op->out0); mbh_fwd_kill(base + op->out1); mbh_fwd_kill(base + op->out2); } }   /* forwarded copies of what this op overwrites */
         }
         if (g_tron && g_tr_n < MBH_TRN) { memset(g_tr[g_tr_n], 0, 64); g_tr_op[g_tr_n] = i | op->kind << 16; }
         mbh_tr(0);

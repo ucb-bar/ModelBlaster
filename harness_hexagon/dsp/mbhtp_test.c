@@ -400,6 +400,7 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         for (int i = 1; i < 9; i++) stt[i] = (int64_t)(t[i] - t[i - 1]);
         break;
     }
+    case 40: case 41: { extern int mbh_stu_probe(int, const uint8_t *, int, uint8_t *, int, int64_t *, int); return mbh_stu_probe(which, src, n, dst, m, stt, ns); }   /* r4-stu */
     case 23: {                   /* trace: src[0] = enable; dst = n | n x {op | kind << 16} | n x 8 stamps (read and reset) */
         int en = 0;
         if (n >= 4) memcpy(&en, src, 4);

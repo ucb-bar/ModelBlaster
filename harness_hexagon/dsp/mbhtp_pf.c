@@ -75,12 +75,15 @@ static inline int pf_desc_done(unsigned i)
     __asm__ volatile(" %0 = dmpoll" : "=r"(r) : : "memory");
     return x->done;
 }
+static int pf_own_step(void);               /* r4-stu own mode (below): one iteration of the thread-side pump */
+static atomic_int pf_own;                  /* r4-stu: the range runs in own mode */
 static void pf_main(void *arg)
 {
     (void)arg;
     unsigned done = 0;
     for (;;) {
         if (atomic_load(&pf_quit)) break;
+        if (atomic_load_explicit(&pf_own, memory_order_acquire)) { if (!pf_own_step()) qurt_sem_down(&pf_sem); continue; }
         const unsigned h = atomic_load_explicit(&pf_qhead, memory_order_acquire);
         int work = 0;
         /* issue: keep fewer than PF_NDESC descriptors outstanding */
@@ -103,7 +106,7 @@ static void pf_main(void *arg)
             work = 1;
         }
         if (work) continue;
-        if (done != pf_issued || atomic_load(&pf_active)) { __asm__ volatile("pause(#8)"); continue; }
+        if (done != pf_issued || atomic_load(&pf_active)) { extern int g_stu_flags; if (g_stu_flags & 4) __asm__ volatile("pause(#255)"); else if (g_stu_flags & 2) __asm__ volatile("pause(#64)"); else __asm__ volatile("pause(#8)"); continue; }
         qurt_sem_down(&pf_sem);
     }
 }
@@ -186,6 +189,13 @@ void mbh_fwd_kill(const void *ddr)
     for (int i = 0; i < pf_fn; i++)
         if (pf_f[i].ddr == ddr) { pf_f[i] = pf_f[--pf_fn]; i--; }
 }
+/* r4-stu: the three kills of run_range in one pass (same entries removed, same order of the survivors as three passes:
+ * the swap-with-last removal order differs, which only permutes the table; lookups match by address) */
+void mbh_fwd_kill3(const void *a, const void *b, const void *c)
+{
+    for (int i = 0; i < pf_fn; i++)
+        if (pf_f[i].ddr == a || pf_f[i].ddr == b || pf_f[i].ddr == c) { pf_f[i] = pf_f[--pf_fn]; i--; }
+}
 void mbh_fwd_put(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v, uint32_t vstr)
 {
     if (!pf_ho || !g_fwd_on || v < pf_ho || v >= pf_ho + PF_HO) return;
@@ -223,6 +233,134 @@ static inline uint32_t pf_al(uint32_t x, uint32_t a) { return (x + a - 1) & ~(a 
 static inline uint32_t pf_bank_bytes(const mbh_op *op) { return pf_al((uint32_t)op->nt * 256, 4096); }
 static inline uint32_t pf_size(const mbh_op *op) { return pf_bank_bytes(op) + (uint32_t)op->nt * op->kt * 2048u; }
 
+/* ---- r4-stu own mode (g_stu_flags bit 3, HTP_STU=8): the prefetch thread runs the pump ----
+ * The executor-side pump (scan of the coming ops, ring allocation, request queue: 0.1-1.4 us per op, ~24 us per student
+ * step on the executor's critical path) moves to the prefetch thread, which issues the descriptors itself. The
+ * executor publishes the op it is at (o_xop) and the ring bytes / entries it has freed (o_rd, o_et); the thread
+ * publishes entries pushed (o_eh), entries complete (o_ed) and the next op it has not decided yet (o_scan). Entries
+ * are pushed in op order; at a WPF linear the executor waits until the thread has decided that op (o_scan > i), so an
+ * entry is never pushed for an op the executor has passed. Same ring, cap, chunking and skip rule as the executor
+ * pump, so the same ops are prefetched (weights are copies: outputs are unchanged). */
+static int pf_om;                          /* executor: own mode on for this range */
+static atomic_uint o_xop, o_rd, o_et, o_eh, o_ed, o_scan, o_gen, o_ack;
+static unsigned o_tgen;                    /* thread: generation it has initialised */
+static uint32_t o_cur, o_wr;               /* thread: cursor, ring bytes allocated */
+static unsigned o_teh, o_ted;              /* thread: entries pushed / complete */
+static unsigned o_first[PF_NENT];          /* thread: first descriptor of each entry */
+static int o_started;
+static unsigned o_xet;                     /* executor: entries freed */
+static inline int g_stu_own(void) { extern int g_stu_flags; return (g_stu_flags >> 3) & 1; }
+static void pf_own_begin(void)
+{
+    pf_om = 1;
+    atomic_store(&pf_active, 1);
+    o_xet = 0;
+    atomic_store_explicit(&o_xop, pf_cursor, memory_order_relaxed);
+    atomic_store_explicit(&o_rd, 0, memory_order_relaxed);
+    atomic_store_explicit(&o_et, 0, memory_order_relaxed);
+    atomic_store_explicit(&o_eh, 0, memory_order_relaxed);
+    atomic_store_explicit(&o_ed, 0, memory_order_relaxed);
+    atomic_store_explicit(&o_scan, pf_cursor, memory_order_relaxed);
+    atomic_fetch_add_explicit(&o_gen, 1, memory_order_release);
+    atomic_store_explicit(&pf_own, 1, memory_order_release);
+    qurt_sem_up(&pf_sem);
+}
+/* one thread iteration; returns 0 when the thread may sleep (own mode ended and acknowledged) */
+static int pf_own_step(void)
+{
+    const unsigned gen = atomic_load_explicit(&o_gen, memory_order_acquire);
+    if (gen != o_tgen) {                                   /* new range */
+        o_tgen = gen;
+        o_cur = pf_skip > pf_cursor ? pf_skip : pf_cursor;
+        o_wr = 0; o_teh = o_ted = 0; o_started = 0;
+    }
+    if (!atomic_load_explicit(&pf_active, memory_order_acquire) && atomic_load_explicit(&o_ack, memory_order_relaxed) != gen) {
+        /* the executor ended the range: every entry is complete (it waited); acknowledge and stop */
+        atomic_store_explicit(&o_ack, gen, memory_order_release);
+        atomic_store_explicit(&pf_own, 0, memory_order_release);
+        return 0;
+    }
+    int work = 0;
+    while (o_ted != o_teh && pf_desc_done(pf_e[o_ted % PF_NENT].req)) {
+        o_ted++;
+        atomic_store_explicit(&o_ed, o_ted, memory_order_release);
+        work = 1;
+    }
+    if (!o_started) {
+        if (atomic_load_explicit(&o_xop, memory_order_relaxed) < pf_skip) { __asm__ volatile("pause(#8)"); return 1; }
+        o_started = 1;
+    }
+    const uint32_t scan0 = o_cur;
+    while (o_cur < pf_i1) {
+        const mbh_op *op = &pf_tab[o_cur];
+        if (op->kind != MBH_LIN16 || !(op->flags & MBH_F_WPF)) { o_cur++; continue; }
+        if (o_teh - atomic_load_explicit(&o_et, memory_order_acquire) >= PF_NENT) break;
+        const uint32_t sz = pf_size(op);
+        if (o_ted != o_teh && o_wr - pf_e[o_ted % PF_NENT].start + sz > g_pf_cap) break;   /* enough in flight */
+        if (sz > pf_rs / 2) { o_cur++; continue; }
+        uint32_t w = o_wr;
+        const uint32_t pos = w % pf_rs;
+        if (pos + sz > pf_rs) w += pf_rs - pos;
+        if (w + sz - atomic_load_explicit(&o_rd, memory_order_acquire) > pf_rs) break;      /* ring full: later */
+        const uint32_t bb = pf_bank_bytes(op), wb = (uint32_t)op->nt * op->kt * 2048u, nb = (uint32_t)op->nt * 256;
+        const unsigned nd = 1 + (wb + g_pf_chunk - 1) / g_pf_chunk + (nb > g_pf_chunk);
+        if (o_ted != o_teh && pf_dpush + nd - o_first[o_ted % PF_NENT] >= PF_NDESC) break;
+        const uint32_t off = w % pf_rs;
+        const unsigned first = pf_dpush;
+        unsigned last = 0;
+        for (uint32_t o = 0; o < nb; o += g_pf_chunk)
+            last = (unsigned)pf_dma((uint32_t)(uintptr_t)(pf_ring + off + o), (uint32_t)(uintptr_t)(pf_base + op->bank + o), nb - o < g_pf_chunk ? nb - o : g_pf_chunk);
+        for (uint32_t o = 0; o < wb; o += g_pf_chunk)
+            last = (unsigned)pf_dma((uint32_t)(uintptr_t)(pf_ring + off + bb + o), (uint32_t)(uintptr_t)(pf_base + op->w + o), wb - o < g_pf_chunk ? wb - o : g_pf_chunk);
+        o_first[o_teh % PF_NENT] = first;
+        pf_e[o_teh % PF_NENT] = (pf_ent){o_cur, off, w + sz, last, o_wr};
+        o_teh++;
+        o_wr = w + sz;
+        g_pfstat[2] += sz;
+        o_cur++;
+        atomic_store_explicit(&o_eh, o_teh, memory_order_release);
+        work = 1;
+    }
+    if (o_cur != scan0) { atomic_store_explicit(&o_scan, o_cur, memory_order_release); work = 1; }
+    if (!work) { extern int g_stu_flags; if (g_stu_flags & 4) __asm__ volatile("pause(#255)"); else if (g_stu_flags & 2) __asm__ volatile("pause(#64)"); else __asm__ volatile("pause(#8)"); }
+    return 1;
+}
+static void pf_own_pump(uint32_t i)
+{
+    atomic_store_explicit(&o_xop, i, memory_order_relaxed);
+    pf_cur = -1;
+    if (i < pf_skip) return;
+    const mbh_op *op = &pf_tab[i];
+    if (op->kind != MBH_LIN16 || !(op->flags & MBH_F_WPF)) return;
+    while (atomic_load_explicit(&o_scan, memory_order_acquire) <= i) __asm__ volatile("pause(#4)");
+    const unsigned eh = atomic_load_explicit(&o_eh, memory_order_acquire);
+    if (eh != o_xet && pf_e[o_xet % PF_NENT].op == i) pf_cur = (int)(o_xet % PF_NENT);
+}
+static void pf_own_wait(void)
+{
+    uint64_t t0 = mbh_qt();
+    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - o_xet) <= 0) __asm__ volatile("pause(#4)");
+    g_pfstat[0] += mbh_qt() - t0;
+}
+static void pf_own_end_op(void)
+{
+    if (pf_cur >= 0) {
+        atomic_store_explicit(&o_rd, pf_e[pf_cur].end, memory_order_release);
+        o_xet++;
+        atomic_store_explicit(&o_et, o_xet, memory_order_release);
+    }
+    pf_cur = -1;
+}
+static void pf_own_end(void)
+{
+    /* every pushed entry was used by its linear (which waited for it); wait for the thread to see the end */
+    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - atomic_load_explicit(&o_eh, memory_order_acquire)) < 0) __asm__ volatile("pause(#4)");
+    const unsigned gen = atomic_load_explicit(&o_gen, memory_order_relaxed);
+    atomic_store_explicit(&pf_active, 0, memory_order_release);
+    while (atomic_load_explicit(&o_ack, memory_order_acquire) != gen) __asm__ volatile("pause(#4)");
+    pf_om = 0;
+}
+
 int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uint32_t ring_kb)
 {
     pf_rs = 0;
@@ -249,6 +387,7 @@ int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uin
     pf_wr = pf_rd = 0;
     pf_eh = pf_et = pf_ec = 0;
     pf_cur = -1;
+    if (g_stu_own()) { pf_own_begin(); return 1; }        /* r4-stu: the prefetch thread runs the pump */
     atomic_store(&pf_active, 1);
     qurt_sem_up(&pf_sem);
     return 1;
@@ -256,6 +395,7 @@ int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uin
 void mbh_pf_pump(uint32_t i)
 {
     if (!pf_rs) return;
+    if (pf_om) { pf_own_pump(i); return; }
     if (i < pf_skip) { pf_cur = -1; return; }
     if (pf_cursor < i) pf_cursor = i;
     const unsigned dn = atomic_load_explicit(&pf_done, memory_order_acquire);
@@ -300,6 +440,7 @@ const uint8_t *mbh_pf_cur(const uint8_t **banks)
 void mbh_pf_wait_cur(void)
 {
     if (pf_cur < 0) return;
+    if (pf_om) { pf_own_wait(); return; }
     const unsigned req = pf_e[pf_cur].req;
     uint64_t t0 = mbh_qt();
     while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - req) < 0) __asm__ volatile("pause(#4)");
@@ -308,6 +449,7 @@ void mbh_pf_wait_cur(void)
 void mbh_pf_end_op(uint32_t i)
 {
     if (!pf_rs) return;
+    if (pf_om) { pf_own_end_op(); return; }
     if (pf_eh != pf_et && pf_e[pf_et % PF_NENT].op == i) {
         pf_rd = pf_e[pf_et % PF_NENT].end;
         pf_et++;
@@ -317,10 +459,13 @@ void mbh_pf_end_op(uint32_t i)
 void mbh_pf_end(void)
 {
     if (!pf_rs) return;
+    if (pf_om) pf_own_end();
+    else {
     const unsigned q = atomic_load(&pf_qhead);
     while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - q) < 0) __asm__ volatile("pause(#4)");
-    mbh_dma_drain();                                       /* outputs left in flight by handoff kernels */
     atomic_store(&pf_active, 0);
+    }
+    mbh_dma_drain();                                       /* outputs left in flight by handoff kernels */
     g_vtcm_size = pf_vtcm_saved;
     pf_ho = NULL;
     pf_fn = 0;
