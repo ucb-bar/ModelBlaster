@@ -161,7 +161,12 @@ RVV_X60 = Backend(
         # compile at all, so the kernel silently falls back to scalar. Adding
         # extensions cannot change codegen for the int8/fp32 kernels that do not
         # mention _Float16.
-        "-march=rv64gcv_zvl256b_zfh_zvfh",
+        # zicbop: the X60 implements Zicbop (K1 board benches execute prefetch.r and
+        # gain from it). Without it GCC compiles __builtin_prefetch to nothing, which
+        # silently dropped every prefetch of the fp16 conv kernels in-model (a3816afe's
+        # board binary has 0 prefetch.r). prefetch.r is an ORI-x0 hint, and no other
+        # curated kernel calls __builtin_prefetch, so nothing else changes.
+        "-march=rv64gcv_zvl256b_zfh_zvfh_zicbop",
         "-mabi=lp64d",
         "-DMODELBLASTER_RVV_IHWOC_WEIGHTS=1",
         # Where mb_rvv_vxrm_compat.h lives. Same <repo_root> placeholder
