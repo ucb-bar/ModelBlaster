@@ -4,7 +4,8 @@
  * model.
  *
  * Interface for a runtime (XPU-RT NPU kernel kind, the same shape as the aocl GPU kind):
- *   htp_init(power_mode)                unsigned PD, libmbhtp_skel.so, HAP power vote (0: DCVS default, 1: burst),
+ *   htp_init(power_mode)                unsigned PD, libmbhtp_skel.so, HAP power vote (0: DCVS default, 1: burst;
+ *                                       bit 8: share VTCM / HMX per range, bit 9: workers spin while a range runs),
  *                                       VTCM + HMX acquired, dspqueue created and exported, HVX workers started
  *   htp_load(plan, wblob, cblob, tag)   plan read; tensors laid out
  *   htp_prepare(g)                      per op: NPU kernel or CPU fallback; one rpcmem arena per graph (tensors,
@@ -42,6 +43,7 @@ typedef struct htp_graph {
     uint8_t *wh;                        /* host copy of the weight blob (CPU fallback) */
     double *prof_ms;                    /* per op accumulated ms under htp_prof */
     int nfallback;
+    uint32_t wpf_kb;                    /* opt-in cross-op weight prefetch ring (KB, 0: off; sent in mbh_msg.pad) */
     uint64_t hard;                      /* exact-path lanes of the last runs */
 } htp_graph;
 
@@ -50,6 +52,8 @@ extern int htp_power_mode;
 
 int htp_init(int power_mode);
 void htp_shutdown(void);
+extern double htp_last_range_us;
+extern uint64_t htp_last_stamps[5];
 htp_graph *htp_load(const char *plan, const char *wb, const char *cb, const char *tag);
 void htp_prepare(htp_graph *G);
 void htp_set_input(htp_graph *G, int i, const void *src);
@@ -64,5 +68,7 @@ int htp_probe(int which, const void *src, int n, void *dst, int m, int64_t *st, 
 size_t htp_kern_size(htp_graph *G, int idx);                    /* arena bytes of the op's packed data (0: no NPU) */
 int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t dst_off);    /* fills G->tab[idx]; 1 = taken */
 uint32_t htp_off(htp_graph *G, int tid);
+int htp_fuse16(htp_graph *G);
+size_t htp_kern_glue_bytes(htp_graph *G, int idx);                                   /* src/htp_fuse16.c (HTP_F16HMX=1) */
 uint32_t htp_kern_linear_perm(htp_graph *G, int idx, const float *ci, int IC, int KH, int KW);                        /* arena offset of a tensor */
 #endif

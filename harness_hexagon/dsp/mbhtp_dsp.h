@@ -68,6 +68,7 @@ int mbh_quant(const mbh_op *op, uint8_t *base);
 int mbh_lin16(const mbh_op *op, uint8_t *base);
 int mbh_conv16(const mbh_op *op, uint8_t *base);
 int mbh_glue(const mbh_op *op, uint8_t *base);
+int mbh_f16x(const mbh_op *op, uint8_t *base);            /* kinds 32..47 (dsp/mbhtp_f16x.c) */
 uint32_t mbh_i2c_scratch(const mbh_op *op, int MB);
 int mbh_i2c_rows(const mbh_op *op, uint8_t *base, int rb, int rows, uint8_t *xst, uint32_t xstr, uint8_t *scr, int MB);
 void mbh_quant_rows(const uint8_t *x, int xs, const float *ci, int8_t *q, int qs, float *rs, int K, int rows, int in16,
@@ -76,6 +77,29 @@ void mbh_qscale(HVX_Vector a, HVX_Vector *s_out, HVX_Vector *inv_out, HVX_Vector
 void mbh_ci_order(const float *ci, float *ce, int Kv, int in16);
 #define MBH_QV_BYTES 131072u
 int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *st, int ns);
+
+/* debug trace (probe 23): per op qtimer stamps, slot 0 = op start, 7 = op end, 1..6 kernel phases */
+#define MBH_TRN 512
+extern int g_tron;
+extern uint32_t g_tr_n, g_tr_op[MBH_TRN];
+extern uint64_t g_tr[MBH_TRN][8];
+static inline void mbh_tr(int k) { if (g_tron && g_tr_n < MBH_TRN) g_tr[g_tr_n][k] = mbh_qt(); }
+
+/* cross-op weight prefetch (mbhtp_pf.c, opt-in fp16 HMX variant) */
+void mbh_pf_start(void);
+void mbh_pf_stop(void);
+int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uint32_t ring_kb);
+void mbh_pf_pump(uint32_t i);
+const uint8_t *mbh_pf_cur(const uint8_t **banks);
+void mbh_pf_wait_cur(void);
+void mbh_pf_end_op(uint32_t i);
+void mbh_pf_end(void);
+uint8_t *mbh_handoff(uint32_t bytes);
+void mbh_handoff_done(const uint8_t *slot, int dma);
+void mbh_fwd_kill(const void *ddr);
+void mbh_fwd_pin(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v, uint32_t vstr);
+void mbh_fwd_put(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v, uint32_t vstr);
+const uint8_t *mbh_fwd_get(const void *ddr, uint32_t rowb, uint32_t rows, uint32_t *vstr);
 
 /* exact scalar arithmetic without double / _Float16 (mbhtp_exact.c): dq = (float)((double)acc * ((double)rs * ws)),
  * f16 conversions with round-to-nearest-even */

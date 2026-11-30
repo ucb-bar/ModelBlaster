@@ -152,6 +152,8 @@ extern int k3_layout_mode;
 int k3_layout_plan(k3_graph *g);
 int8_t *k3_lay_row(const k3_op *q, int8_t *out, int64_t K, int64_t m);
 void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M);
+void k3_lay_put_block(const k3_op *q, int8_t *out, int64_t K, const int8_t *rows, int64_t mb, int nrows);
+void k3_lay_par_rows(int64_t M, int rows, int64_t work, k3_range_fn fn, void *ctx);
 void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx);
 void k3_lay_unpack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk);
 void k3_lay_pack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk);
