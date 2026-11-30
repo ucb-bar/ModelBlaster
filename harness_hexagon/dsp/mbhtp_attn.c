@@ -977,6 +977,50 @@ static void ab_unpack_task(void *vc, int w, int nw)
  * so P holds RN16(scale s); the worker takes the per-query maximum m from those tiles (as max_job, + mask) and subtracts it
  * in binary16 in place, then sm2_one exponentiates. One HMX score pass instead of two; s - m is rounded twice (bounded
  * class; numerics differ from the two-pass kernel: opt-in). */
+/* sm2_one's binary16-exp branch with x - m_q (binary16) taken inside the loop: the same values as subtracting in place first */
+static void sm2_sp(at_ctx *c, int cq, HVX_Vector mv)
+{
+    const int S = c->S, nkt = c->nkt;
+    const int npv = (S + 1) / 2;
+    uint8_t *Pc = c->P + (size_t)cq * nkt * T16;
+    const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;
+    HVX_Vector s0 = Q6_V_vzero(), s1 = Q6_V_vzero(), s2 = s0, s3 = s0;
+    const HVX_Vector evenmask = Q6_V_vsplat_R(0x0000ffff);
+    int p = 0;
+    for (; p + 4 <= npv; p += 4) {
+        uint8_t *a0 = Pc + (size_t)(p >> 4) * T16 + (p & 15) * 128;
+        HVX_Vector x0 = hsub(vld(a0), mv), x1 = hsub(vld(a0 + 128), mv), x2 = hsub(vld(a0 + 256), mv), x3 = hsub(vld(a0 + 384), mv);
+        if (Mq) {
+            const uint8_t *m = Mq + (size_t)p * 128;
+            x0 = hadd(x0, vld(m)); x1 = hadd(x1, vld(m + 128)); x2 = hadd(x2, vld(m + 256)); x3 = hadd(x3, vld(m + 384));
+        }
+        const HVX_Vector e0 = hexp_neg(x0), e1 = hexp_neg(x1), e2 = hexp_neg(x2);
+        HVX_Vector e3 = hexp_neg(x3);
+        if (2 * (p + 3) + 1 >= S) e3 = Q6_V_vand_VV(e3, evenmask);
+        vst(a0, e0); vst(a0 + 128, e1); vst(a0 + 256, e2); vst(a0 + 384, e3);
+        const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(e0), w1 = Q6_Wsf_vcvt_Vhf(e1), w2 = Q6_Wsf_vcvt_Vhf(e2), w3 = Q6_Wsf_vcvt_Vhf(e3);
+        s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(w0), Q6_V_lo_W(w2)));
+        s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(w0), Q6_V_hi_W(w2)));
+        s2 = Q6_Vsf_vadd_VsfVsf(s2, Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(w1), Q6_V_lo_W(w3)));
+        s3 = Q6_Vsf_vadd_VsfVsf(s3, Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(w1), Q6_V_hi_W(w3)));
+    }
+    for (; p < npv; p++) {
+        uint8_t *a0 = Pc + (size_t)(p / 16) * T16 + (p % 16) * 128;
+        const HVX_Vector x = hsub(vld(a0), mv);
+        HVX_Vector e0 = hexp_neg(Mq ? hadd(x, vld(Mq + (size_t)p * 128)) : x);
+        if (2 * p + 1 >= S) e0 = Q6_V_vand_VV(e0, evenmask);
+        vst(a0, e0);
+        const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(e0);
+        s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_V_lo_W(w0));
+        s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_V_hi_W(w0));
+    }
+    for (int q = npv; q < nkt * 16; q++) vst(Pc + (size_t)(q / 16) * T16 + (q % 16) * 128, Q6_V_vzero());
+    s0 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vadd_VsfVsf(s0, s2), Q6_Vsf_vadd_VsfVsf(s1, s3));
+    const HVX_Vector inv = vrecip(s0);
+    HVX_Vector *bb = (HVX_Vector *)(c->B3s + (size_t)cq * 256);
+    bb[0] = Q6_Vhf_vcvt_VsfVsf(inv, Q6_V_vzero());
+    bb[1] = Q6_V_vzero();
+}
 static void sp_pre(at_ctx *c, int cq)
 {
     const int S = c->S, nkt = c->nkt, npv = (S + 1) / 2;
@@ -1001,6 +1045,7 @@ static void sp_pre(at_ctx *c, int cq)
     const HVX_VectorPair dm = Q6_W_vdeal_VVR(m, m, -2);
     const HVX_Vector mx = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(dm), Q6_V_hi_W(dm));    /* lane q (< 32): max of query q */
     const HVX_Vector mv = Q6_V_lo_W(Q6_W_vshuff_VVR(mx, mx, -2));            /* halves (2q, 2q + 1) = m_q */
+    if (c->hexp) { sm2_sp(c, cq, mv); return; }                             /* subtraction inside the exp loop */
     for (p = 0; p + 4 <= npv; p += 4) {                                     /* four vectors of one tile (p % 4 == 0) */
         uint8_t *a = T + (size_t)(p >> 4) * T16 + (p & 15) * 128;
         vst(a, hsub(vld(a), mv)); vst(a + 128, hsub(vld(a + 128), mv)); vst(a + 256, hsub(vld(a + 256), mv)); vst(a + 384, hsub(vld(a + 384), mv));
@@ -1019,7 +1064,7 @@ static void sm4_task(void *vc, int w, int nw)
             const int t = atomic_fetch_add(&s->next, 1);
             if (t >= nt) return;
             sp_pre(&s->ac[s->jh[t]], s->jc[t]);
-            sm2_one(&s->ac[s->jh[t]], s->jc[t]);
+            if (!s->ac[s->jh[t]].hexp) sm2_one(&s->ac[s->jh[t]], s->jc[t]);
         }
     for (;;) {
         const int j = atomic_fetch_add(&s->next, 1);
