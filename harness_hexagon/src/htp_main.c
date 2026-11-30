@@ -323,10 +323,10 @@ static int cmd_run(int argc, char **argv)
     if (pon) {
         htp_prof = 1;
         int pi = iters < 5 ? iters : 5;
-        if (getenv("HTP_Q8STAT")) htp_q8_stat_print(1);       /* reset the q8 counters (timed loop) */
+        if (getenv("HTP_Q8STAT")) { htp_q8_stat_print(1); htp_q8_opstat_print(G, 0); }       /* reset the q8 counters (timed loop) */
         for (int i = 0; i < pi; i++) { set_inputs(G, in); run_graph(G); }
         print_prof(G, pi);
-        if (getenv("HTP_Q8STAT")) htp_q8_stat_print(pi);
+        if (getenv("HTP_Q8STAT")) { htp_q8_stat_print(pi); htp_q8_opstat_print(G, pi); }
         htp_prof = 0;
     }
     double mn = wall[0], mx = wall[0];
