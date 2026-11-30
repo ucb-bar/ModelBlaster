@@ -186,6 +186,7 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     }
     t->flags = (uint32_t)op->ip[24] & 1u;                          /* conv: fused 3x3 s2 maxpool (stem) */
     if (getenv("HTP_Q8X")) t->flags |= (uint32_t)strtoul(getenv("HTP_Q8X"), NULL, 0) << 4;   /* opt-in scheduling options */
+    if (getenv("HTP_Q8STAT") && atoi(getenv("HTP_Q8STAT")) == 2) t->flags |= 1u << 31;          /* per-op stage counters */
     if (getenv("HTP_Q8DIRONLY") && atoi(getenv("HTP_Q8DIRONLY")) != idx) t->flags |= 4u << 4;   /* debug: direct read on one op */
     static const char *nm[] = {"?", "q8_in", "q8_conv", "q8_pool", "q8_dconv", "q8_fc"};
     oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : "?";
@@ -427,7 +428,7 @@ void htp_q8_stat_print(int iters)
     const char *nm[7] = {"dma_in_wait", "pack", "hmx", "assemble_epi", "dma_out_wait", "weights_wait", "conv_calls"};
     printf("Q8STAT per run (ms):");
     for (int i = 0; i < 6; i++) printf(" %s %.3f", nm[i], st[i] / 19200.0 / iters);
-    printf(" %s %.1f\n", nm[6], (double)st[6] / iters);
+    printf(" %s %.1f wpf_in %.1f wpf_next %.1f wpf_clean %.1f\n", nm[6], (double)st[6] / iters, (double)st[7] / iters, (double)st[8] / iters, (double)st[9] / iters);
 }
 /* HTP_Q8STAT=2: per-op stage table (probe 30, n = 1), us per run */
 void htp_q8_opstat_print(htp_graph *G, int iters)
