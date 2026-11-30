@@ -1033,9 +1033,17 @@ def _requantize_int(acc: np.ndarray, multiplier: int, shift: int) -> np.ndarray:
 # holds target-indep IR; generated/<target>/ holds the target-specific
 # code) -- this allowlist is a deliberate, narrow exception scoped to ONLY
 # the extended-fusion opt-in path, not a general target-coupling of the IR.
-_FUSION_SAFE_TARGETS: frozenset = frozenset()  # see above: every prior
-# entry was measured as a 7.8x-42.6x regression. Re-add only with an FPGA
-# measurement showing the fused path beats the unfused one.
+_FUSION_SAFE_TARGETS: frozenset = frozenset({"gemmini_q31_rvv"})  # the prior
+# 7.8x-42.6x regressions were the conv2d_pool_s8 fused kernel falling back to
+# the SCALAR reference: gemmini_tiled_conv_pool was affinity-tagged
+# (gemmini, gemmini_q31) only, so on gemmini_q31_rvv it lost the accelerated
+# path entirely. Now that a gemmini_q31_rvv-affined curated fused kernel
+# exists (kernels/gemmini_q31_rvv/gemmini_q31_rvv_conv2d_pool_s8_gemmini_
+# tiled_conv_pool.c), conv2d_pool_s8 folds the maxpool into the conv mvout on
+# this target instead. Re-add other targets only alongside their own FPGA
+# measurement + affined curated kernel. Fusion is still opt-in per build via
+# --enable-fusion / MB_ENABLE_FUSION=1, so this does not fire for models that
+# do not request it.
 
 
 def _fusion_target_is_safe(fusion_target: "str | None") -> bool:
@@ -3962,7 +3970,8 @@ def extract_int8(
             else:
                 raise NotImplementedError(
                     f"int8 extract: unsupported call_method "
-                    f"'{target_name}' at {node.name}"
+                    f"'{target_name}' at {node.name} (the all-int8 extractor; "
+                    f"--int8-mixed lowers every generic op, expand included, as fp32)"
                 )
 
         elif node.op == "output":
@@ -3979,7 +3988,10 @@ def extract_int8(
                 output_names_multi = None
 
         elif node.op == "get_attr":
-            raise NotImplementedError(f"int8 extract: get_attr {node.name} not supported")
+            raise NotImplementedError(
+                f"int8 extract: get_attr {node.name} not supported by the all-int8 extractor; "
+                f"--int8-mixed (pipeline/int8_mixed.py) lowers graph constants as fp32 constant "
+                f"tensors and quantizes the linears")
 
     if not input_names or output_name is None:
         raise RuntimeError("int8 extract: graph missing input/output")
@@ -4720,6 +4732,22 @@ def extract_int8(
             activations[c_name] = c_new.astype(np.float16).reshape(1, H)
             activations[h_name] = out_f16.reshape(1, H)
             activations[out_name] = out_f16.reshape(1, H)
+        elif op['op'] == "relu_f16":
+            activations[out_name] = np.maximum(
+                in_arr.astype(np.float16), np.float16(0.0))
+        elif op['op'] == "add_f16":
+            a = activations[op['inputs'][0]].astype(np.float32)
+            b = activations[op['inputs'][1]].astype(np.float32)
+            activations[out_name] = (a + b).astype(np.float16)
+        elif op['op'] == "batchnorm2d_f16":
+            sh = op['shape']; q = op['quant']
+            scale_pc = weights_blob[op['weight']].astype(np.float32)
+            bias_pc = weights_blob[op['bias']].astype(np.float32)
+            x = in_arr.reshape(sh['N'], sh['C'], sh['H'], sh['W']).astype(np.float32)
+            y = scale_pc[None, :, None, None] * x + bias_pc[None, :, None, None]
+            if q.get('activation_min', -1) == 0:
+                y = np.maximum(y, np.float32(0.0))
+            activations[out_name] = y.astype(np.float16)
         else:
             raise NotImplementedError(
                 f"int8 simulator: unsupported op {op['op']}"
@@ -5128,10 +5156,18 @@ def extract(
     fusion_target: "str | None" = None,
     fold_conv_bn: bool = True,
     weight_bits: int = _WEIGHT_BITS_DEFAULT,
+    int8_mixed: "str | dict | None" = None,
     _generic: "set[str] | None" = None,
     _gm: "torch.fx.GraphModule | None" = None,
 ) -> dict[str, Any]:
     """Trace `model`, dump IR + weights + I/O into `out_dir`.
+
+    int8 with `int8_mixed` (a policy name, JSON string or dict;
+    pipeline/int8_mixed.py): the model is lowered by the fp32 path
+    (constants, broadcasts, slices and every generic op as fp32), then the
+    policy's ops (the linears) move to int8 -- an int8 IR with fp32 islands
+    (`quant: int8_mixed`) for models the all-int8 extractor cannot lower
+    (SmolVLA). calibration_samples (model samples) set the smoothing factors.
 
     `quant` is recorded in the IR top-level field so downstream stages (and
     cache-key naming) can branch on it. Supported: fp32, fp16, int8.
@@ -5168,6 +5204,16 @@ def extract(
     (`in.<name>`, `out.<name>`) next to the flat float32 `input` / `output`;
     the golden is the fp32 twin on the inputs, each output stored at its dtype.
     """
+    if quant == "int8" and int8_mixed:
+        import shutil
+        import tempfile
+        from modelblaster.pipeline import int8_mixed as _i8m
+        tmp = tempfile.mkdtemp(prefix="mb_int8_mixed_fp32_")
+        try:
+            extract(model, sample_input, name, tmp, quant="fp32")
+            return _i8m.extract_mixed(tmp, out_dir, calibration_samples, int8_mixed)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
     if quant == "int8":
         return extract_int8(
             model, sample_input, name, out_dir,
@@ -5321,6 +5367,12 @@ def extract(
                 raise NotImplementedError(
                     f"unsupported module {type(mod).__name__} at node {node.name}"
                 )
+            if type(mod).__name__ == "RMSNorm":
+                # nn.RMSNorm has no branch of its own below: lower it as F.rms_norm
+                # is (it used to fall through every branch and emit nothing, leaving
+                # its output a tensor no op writes)
+                _gl.lower(node)
+                continue
             in_name = node.args[0].name
             out_name = node.name
             # nn.LSTM returns a tuple (output, (h,c)); _tensor_meta can't read a
@@ -7657,6 +7709,14 @@ def main() -> None:
                          "applied downstream: restacking deployed int8 codes to "
                          "63 levels costs +0.740 WER points more than quantising "
                          "the float weights direct (Lab B75).")
+    ap.add_argument("--int8-mixed", default=None,
+                    help="int8 only: an int8 IR with fp32 islands (pipeline/int8_mixed.py) instead "
+                         "of the all-int8 FX extractor: the model is lowered by the fp32 path and "
+                         "the policy's ops go to int8 (dynamic per-row activations, calibrated "
+                         "SmoothQuant factors, per-channel weights). POLICY: 'linear' or a JSON "
+                         "dict, e.g. '{\"base\": \"linear\", \"alpha\": 0.5, \"keep_fp32\": "
+                         "[\"action_out_proj\"]}'. Default: the model's get_int8_mixed_policy(), "
+                         "if it has one.")
     ap.add_argument("--fp16-ops", default=None,
                     help="comma-separated IR op names to promote to fp16 in an "
                          "int8 extract (mixed precision), or @FILE with a JSON "
@@ -7807,6 +7867,12 @@ def main() -> None:
         sample = model_mod.get_sample_input()
         name = args.model
 
+    int8_mixed = args.int8_mixed
+    if (args.quant == "int8" and int8_mixed is None and model_mod is not None
+            and hasattr(model_mod, "get_int8_mixed_policy")):
+        int8_mixed = model_mod.get_int8_mixed_policy()
+        print(f"[extract_graph] int8 with fp32 islands, the model's policy: {int8_mixed}", flush=True)
+
     calibration_samples = None
     _bank = os.environ.get("MB_CALIB_BANK", "")
     if _bank and model_mod is not None and args.quant == "int8" and args.num_calibration > 1:
@@ -7848,7 +7914,10 @@ def main() -> None:
                   f"get_calibration_samples ...", flush=True)
             calibration_samples = list(model_mod.get_calibration_samples(
                 args.num_calibration))
-            sample = calibration_samples[0]
+            if not int8_mixed:
+                # (an int8_mixed IR keeps get_sample_input() as its golden: the
+                # calibration set only sets the smoothing factors)
+                sample = calibration_samples[0]
         else:
             print(f"[extract_graph] WARN: --num-calibration "
                   f"{args.num_calibration} requested but {args.model} "
@@ -7891,7 +7960,8 @@ def main() -> None:
             enable_fusion=getattr(args, "enable_fusion", False),
             fold_conv_bn=getattr(args, "fold_conv_bn", True),
             weight_bits=getattr(args, "weight_bits", _WEIGHT_BITS_DEFAULT),
-            fusion_target=getattr(args, "fusion_target", None))
+            fusion_target=getattr(args, "fusion_target", None),
+            int8_mixed=int8_mixed if args.quant == "int8" else None)
 
     if args.bench_file is not None:
         # a SOL-ExecBench bench (SOL_TOLERANCE at module level): its tolerance goes into graph.json (sol_tolerance;

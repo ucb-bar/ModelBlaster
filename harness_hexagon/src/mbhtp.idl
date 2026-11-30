@@ -1,0 +1,19 @@
+// mbhtp: control plane of the ModelBlaster Hexagon v75 NPU kernel kind ("htp"). The data plane is a dspqueue
+// (ranges of ops); buffers are rpcmem dma-bufs mapped once into the DSP process.
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface mbhtp : remote_handle64 {
+   // mode 0: power up HVX/HMX only (DCVS default); 1: burst vote (DCVS off, core/bus/HMX corners MAX, sleep off)
+   // info: [0] core clk Hz, [1] dcvs enabled, [2] vote failure mask, [3] VTCM bytes, [4] HW threads used
+   long init(in long mode, in long nworkers, rout sequence<long long> info);
+   // map rpcmem buffer fd (already fastrpc_mmap'ed by the host) into slot; info[0] = DSP virtual address
+   long map(in long slot, in long fd, in unsigned long size, rout sequence<long long> info);
+   long unmap(in long slot);
+   long dq_start(in unsigned long long qid);
+   long dq_stop();
+   // synchronous range execution through FastRPC (debug path; the runtime uses the dspqueue)
+   long run(in long slot, in unsigned long tab_off, in long i0, in long i1, rout sequence<long long> stats);
+   // unit probes of HVX / scalar arithmetic semantics (dsp/mbhtp_test.c)
+   long test(in long which, in sequence<octet> src, rout sequence<octet> dst, rout sequence<long long> stats);
+};
