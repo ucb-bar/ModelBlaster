@@ -1692,7 +1692,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
  * HMX activation tiles (pixel x k); one HMX tile product per 32 pixels with the stem LIN16's first weight tile and bias
  * bank; unpack (vdeal) + act (relu6) gives NHWC rows. ip[0] IH, ip[1] IW (input, even), ip[2] act; in0 x f32 [3][IH][IW];
  * w / bank = the stem linear's tiles / banks; out0 y [IH/2 * IW/2][32]. */
-typedef struct { const uint8_t *xin; uint8_t *tiles, *C, *out; int IH, IW, OW, nseg, act; atomic_int next; int y0; } fdst_ctx;
+typedef struct { const uint8_t *xin; uint8_t *tiles, *C, *out; int IH, IW, OW, nseg, act; atomic_int next; int y0, oldtr; } fdst_ctx;
 static void fdst_build_row(fdst_ctx *c, int oy, int yr);
 static void fdst_build(void *vc, int w, int nw)
 {
@@ -1705,9 +1705,94 @@ static void fdst_build(void *vc, int w, int nw)
         fdst_build_row(c, oy, oy);
     }
 }
+/* block-wise build (htp-qnn252-r5-fd, default; ip[3] bit 2: the register network below): the 27 column vectors of
+ * a segment are stored to their tile slots k (slot k at k * 128 of the segment's tile pair, 27..31 zero), then the
+ * same 32 x 32 word transpose runs in place as two blocks: rounds pairing slot bits 4, 3 on the groups {i, i+8, i+16,
+ * i+24}, then bits 2, 1, 0 on groups of 8 consecutive slots (vshuff of slots a, a + 2^p: lo -> a, hi -> a + 2^p).
+ * Each word ends at slot = its pixel pair, word = its k, as in the register network (both = the transpose; checked
+ * on a word model); only data movement differs, so the tiles are byte-identical. No spills (<= 8 vectors live). */
+#define FDSH(A, B) do { const HVX_VectorPair _p = Q6_W_vshuff_VVR(B, A, -4); A = Q6_V_lo_W(_p); B = Q6_V_hi_W(_p); } while (0)
+static __attribute__((noinline)) void fdst_tr_blk(uint8_t *t)
+{
+    HVX_Vector *T = (HVX_Vector *)t;
+    __asm__ volatile("" ::: "memory");                 /* keep the two blocks apart (else the compiler forwards the stores
+                                                        * and rebuilds the 32-register network, with spills) */
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; i++) {
+        HVX_Vector a = T[i], b = T[i + 8], c = T[i + 16], d = i + 24 < 27 ? T[i + 24] : Q6_V_vzero();
+        FDSH(a, c); FDSH(b, d);
+        FDSH(a, b); FDSH(c, d);
+        T[i] = a; T[i + 8] = b; T[i + 16] = c; T[i + 24] = d;
+    }
+    __asm__ volatile("" ::: "memory");
+#pragma clang loop unroll(full)
+    for (int g = 0; g < 4; g++) {
+        HVX_Vector x[8];
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++) x[j] = T[8 * g + j];
+        FDSH(x[0], x[4]); FDSH(x[1], x[5]); FDSH(x[2], x[6]); FDSH(x[3], x[7]);
+        FDSH(x[0], x[2]); FDSH(x[1], x[3]); FDSH(x[4], x[6]); FDSH(x[5], x[7]);
+        FDSH(x[0], x[1]); FDSH(x[2], x[3]); FDSH(x[4], x[5]); FDSH(x[6], x[7]);
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++) T[8 * g + j] = x[j];
+    }
+}
+#undef FDSH
+static uint64_t g_stp[4];                               /* debug (ip[3] bit 3): ticks of column build, transpose, unpack; rows */
+static int g_stpon;
+/* the column vectors of one (ic, kh) input row (NSEG > 0: that many segments, unrolled; 0: c->nseg) */
+static inline __attribute__((always_inline)) void fdst_gen_q(const fdst_ctx *c, uint8_t *t0, int oy, int q, const int NSEG)
+{
+    {
+        const int ic = q / 3, kh = q % 3, r = 2 * oy + kh - 1, k = q * 3;
+        if (r < 0 || r >= c->IH) {
+            for (int sg = 0; sg < c->nseg; sg++) {
+                HVX_Vector *T = (HVX_Vector *)(t0 + (size_t)sg * 2 * T16);
+                T[k] = T[k + 1] = T[k + 2] = Q6_V_vzero();
+            }
+            return;
+        }
+        const uint8_t *row0 = c->xin + ((size_t)ic * c->IH + r) * c->IW * 4;
+        HVX_Vector prevO = Q6_V_vzero();
+        const int ns = NSEG ? NSEG : c->nseg;
+#pragma clang loop unroll(full)
+        for (int sg = 0; sg < ns; sg++) {
+            const uint8_t *row = row0 + (size_t)sg * 512;
+            const int nv = (c->IW - sg * 128) / 32;
+            HVX_Vector a[4];
+            for (int i = 0; i < 4; i++) a[i] = i < nv ? vld(row + 128 * i) : Q6_V_vzero();
+            const HVX_VectorPair d0 = Q6_W_vdeal_VVR(a[1], a[0], -4), d1 = Q6_W_vdeal_VVR(a[3], a[2], -4);
+            const HVX_Vector E = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(d0), Q6_V_lo_W(d1)));
+            const HVX_Vector O = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(Q6_V_hi_W(d0), Q6_V_hi_W(d1)));
+            HVX_Vector *T = (HVX_Vector *)(t0 + (size_t)sg * 2 * T16);
+            T[k] = Q6_V_vlalign_VVR(O, prevO, 2);
+            T[k + 1] = E;
+            T[k + 2] = O;
+            prevO = O;
+        }
+    }
+}
+static __attribute__((noinline)) void fdst_build_row_blk(fdst_ctx *c, int oy, int yr)
+{
+    const uint64_t tp0 = g_stpon ? mbh_qt() : 0;
+    uint8_t *t0 = c->tiles + (size_t)yr * c->nseg * 2 * T16;
+    if (c->nseg == 2) {                                  /* unrolled (independent chains interleave; was latency-bound) */
+#pragma clang loop unroll(full)
+        for (int q = 0; q < 9; q++) fdst_gen_q(c, t0, oy, q, 2);
+    } else
+        for (int q = 0; q < 9; q++) fdst_gen_q(c, t0, oy, q, 0);
+    const uint64_t tp1 = g_stpon ? mbh_qt() : 0;
+    for (int sg = 0; sg < c->nseg; sg++) fdst_tr_blk(t0 + (size_t)sg * 2 * T16);
+    if (g_stpon) {
+        __atomic_fetch_add(&g_stp[0], tp1 - tp0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_stp[1], mbh_qt() - tp1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_stp[3], 1, __ATOMIC_RELAXED);
+    }
+}
 /* the columns of output row oy into tile row slot yr */
 static void fdst_build_row(fdst_ctx *c, int oy, int yr)
 {
+    if (!c->oldtr) { fdst_build_row_blk(c, oy, yr); return; }
     {
         HVX_Vector prevO[9];
         for (int i = 0; i < 9; i++) prevO[i] = Q6_V_vzero();
@@ -1750,6 +1835,20 @@ static void fdst_build_row(fdst_ctx *c, int oy, int yr)
 static void fdst_unpack_row(fdst_ctx *c, int oy)
 {
     const int nt = c->nseg * 2;
+    if (!c->oldtr) {                                     /* pixel pair pp = tile pp / 16, vector pp % 16: both sides contiguous;
+                                                          * 8 pairs per step, no early exit (the old loop was latency-bound) */
+        const uint8_t *src = c->C + (size_t)oy * nt * T16;
+        uint8_t *dst = c->out + (size_t)oy * c->OW * 64;
+        const int np = c->OW / 2, act = c->act;
+        int pp = 0;
+#define FDUNP(ACT) do { for (; pp + 8 <= np; pp += 8) {                                                     \
+            _Pragma("clang loop unroll(full)") for (int i = 0; i < 8; i++)                                  \
+                vst(dst + (size_t)(pp + i) * 128, fdep_act(Q6_Vh_vdeal_Vh(vld(src + (size_t)(pp + i) * 128)), ACT)); } } while (0)
+        if (act == 56) FDUNP(56); else if (act == 6) FDUNP(6); else FDUNP(0);
+#undef FDUNP
+        for (; pp < np; pp++) vst(dst + (size_t)pp * 128, fdep_act(Q6_Vh_vdeal_Vh(vld(src + (size_t)pp * 128)), act));
+        return;
+    }
     {
         for (int t = 0; t < nt; t++)
             for (int i = 0; i < 16; i++) {
@@ -1773,8 +1872,10 @@ static void fdst_unpack(void *vc, int w, int nw)
     }
 }
 static int fdstem_pipe(const mbh_op *op, uint8_t *base, int RB);
+static int fdstem_df(const mbh_op *op, uint8_t *base);
 static int fdstem_op(const mbh_op *op, uint8_t *base)
 {
+    if (op->n0 > 0 && !((op->ip[3] >> 4) & 1)) { const int r = fdstem_df(op, base); if (r != AEE_ENOMEMORY) return r; }
     if (op->n0 > 0) return fdstem_pipe(op, base, op->n0);
     const int IH = op->ip[0], IW = op->ip[1], act = op->ip[2], OH = IH / 2, OW = IW / 2, nseg = (OW + 63) / 64;
     if ((IW & 31) || (IH & 1) || OW > 128) return AEE_EBADPARM;
@@ -1793,6 +1894,7 @@ static int fdstem_op(const mbh_op *op, uint8_t *base)
     mbh_dma_wait(mbh_dma_1d(xin, base + op->in0, xb));
     const int nw = mbh_nworkers();
     fdst_ctx c = {xin, tiles, Cb, ost, IH, IW, OW, nseg, act};
+    c.oldtr = (op->ip[3] >> 2) & 1;
     atomic_store(&c.next, 0);
     mbh_parallel(fdst_build, &c, nw);
     fd_hmx_bias(bk);
@@ -1818,7 +1920,11 @@ static void fdst_combo_task(void *vc, int w, int nw)
     for (;;) {
         const int u = atomic_fetch_add(&x->next, 1);
         if (u < x->nbd) fdst_build_row(x->bd, x->bd->y0 + u, u);
-        else if (u < x->nbd + x->nun) fdst_unpack_row(x->un, u - x->nbd);
+        else if (u < x->nbd + x->nun) {
+            const uint64_t tp0 = g_stpon ? mbh_qt() : 0;
+            fdst_unpack_row(x->un, u - x->nbd);
+            if (g_stpon) __atomic_fetch_add(&g_stp[2], mbh_qt() - tp0, __ATOMIC_RELAXED);
+        }
         else break;
     }
 }
@@ -1828,6 +1934,8 @@ static int fdstem_pipe(const mbh_op *op, uint8_t *base, int RB)
     const int IH = op->ip[0], IW = op->ip[1], act = op->ip[2], OH = IH / 2, OW = IW / 2, nseg = (OW + 63) / 64, ntr = nseg * 2;
     if ((IW & 31) || (IH & 1) || OW > 128) return AEE_EBADPARM;
     if (RB > OH) RB = OH;
+    g_stpon = (op->ip[3] >> 3) & 1;
+    for (int k = 0; k < 4; k++) g_stp[k] = 0;
     const uint32_t xb = (uint32_t)3 * IH * IW * 4, tb = (uint32_t)RB * ntr * T16, ob = (uint32_t)RB * OW * 64;
     uint8_t *V = g_vtcm;
     uint32_t off = 0;
@@ -1859,6 +1967,7 @@ static int fdstem_pipe(const mbh_op *op, uint8_t *base, int RB)
     fdst_ctx bc[2], uc[2];
     for (int j = 0; j < 2; j++) {
         fdst_ctx c = {xin, tiles[j], Cb[j], ost[j], IH, IW, OW, nseg, act};
+        c.oldtr = (op->ip[3] >> 2) & 1;                                  /* ip[3] bit 2: old register transpose */
         bc[j] = c; uc[j] = c;
     }
     uint64_t trs[12] = {0}, tst = mbh_qt();                        /* ip[3] bit 0: per-step trace as an FDX row */
@@ -1905,6 +2014,158 @@ static int fdstem_pipe(const mbh_op *op, uint8_t *base, int RB)
         else trs[1] = trs[0];
         for (int k = 1; k < 12; k++) fx[k] = trs[k];
         fx[0] = mbh_qt() - tq0; fx[12] = (uint64_t)nb; fx[13] = 3 | (uint64_t)OH << 16;
+    }
+    if (g_stpon && g_fdxn < FDX_N) {                     /* second row: setup = build, exp = transpose, pro = unpack (thread sums) */
+        uint64_t *fx = g_fdx[g_fdxn++];
+        for (int k = 0; k < 14; k++) fx[k] = 0;
+        fx[1] = g_stp[0]; fx[2] = g_stp[1]; fx[4] = g_stp[2]; fx[12] = g_stp[3]; fx[13] = 4 | (uint64_t)OH << 16;
+        g_stpon = 0;
+    }
+    return 0;
+}
+
+/* stem, dataflow (htp-qnn252-r5-fd, default; ip[3] bit 4: the stepped pipeline above): whole-tensor VTCM buffers (no
+ * slot reuse, so only true dependencies), one worker launch. Units in one order: column build of rows 0 .. L - 1, then
+ * build row L + j / unpack row j alternating; a build waits for its input rows (executor flag after the DMA wait), an
+ * unpack for the HMX of its row. The executor flags input chunks, runs the HMX product of each group of HG rows once
+ * their builds are done (running ready units while it waits), and DMAs unpacked rows out in chunks. Same build /
+ * HMX / unpack per row as fdstem_pipe: byte-identical. */
+#define FDS_MAXR 256
+typedef struct {
+    fdst_ctx *c;
+    int OH, nu, L, RC;
+    atomic_int next, inok, hmxd;
+    atomic_int built[FDS_MAXR], unp[FDS_MAXR];
+} fdst_dfx;
+static fdst_dfx g_sdf;
+static inline int fdsd_unit(const fdst_dfx *x, int u, int *row)        /* 0 build, 1 unpack */
+{
+    if (u < x->L) { *row = u; return 0; }
+    const int k = u - x->L, nb = x->OH - x->L;                       /* after the lead: B(L + j), U(j) pairs, then U's */
+    if (k < 2 * nb) { *row = (k & 1) ? k >> 1 : x->L + (k >> 1); return k & 1; }
+    *row = nb + (k - 2 * nb);
+    return 1;
+}
+static inline int fdsd_ready(fdst_dfx *x, int t, int r)
+{
+    if (t == 0) return atomic_load_explicit(&x->inok, memory_order_acquire) > r / x->RC;
+    return atomic_load_explicit(&x->hmxd, memory_order_acquire) > r;
+}
+static inline void fdsd_run(fdst_dfx *x, int t, int r)
+{
+    const uint64_t tp0 = g_stpon ? mbh_qt() : 0;
+    if (t == 0) { fdst_build_row(x->c, r, r); atomic_store_explicit(&x->built[r], 1, memory_order_release); return; }
+    fdst_unpack_row(x->c, r);
+    if (g_stpon) __atomic_fetch_add(&g_stp[2], mbh_qt() - tp0, __ATOMIC_RELAXED);
+    atomic_store_explicit(&x->unp[r], 1, memory_order_release);
+}
+static void fdsd_task(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    fdst_dfx *x = vc;
+    for (;;) {
+        const int u = atomic_fetch_add(&x->next, 1);
+        if (u >= x->nu) break;
+        int r;
+        const int t = fdsd_unit(x, u, &r);
+        while (!fdsd_ready(x, t, r)) __asm__ volatile("pause(#16)");
+        fdsd_run(x, t, r);
+    }
+}
+static inline int fdsd_steal(fdst_dfx *x)
+{
+    int u = atomic_load(&x->next);
+    if (u >= x->nu) return 0;
+    int r;
+    const int t = fdsd_unit(x, u, &r);
+    if (!fdsd_ready(x, t, r)) return 0;
+    if (atomic_compare_exchange_strong(&x->next, &u, u + 1)) fdsd_run(x, t, r);
+    return 1;
+}
+static int fdstem_df(const mbh_op *op, uint8_t *base)
+{
+    const uint64_t tq0 = mbh_qt();
+    const int IH = op->ip[0], IW = op->ip[1], act = op->ip[2], OH = IH / 2, OW = IW / 2, nseg = (OW + 63) / 64, ntr = nseg * 2;
+    if ((IW & 31) || (IH & 1) || OW > 128) return AEE_EBADPARM;
+    if (OH > FDS_MAXR) return AEE_ENOMEMORY;
+    const uint32_t xb = (uint32_t)3 * IH * IW * 4, tb = (uint32_t)OH * ntr * T16, ob = (uint32_t)OH * OW * 64, orow = (uint32_t)OW * 64;
+    uint8_t *V = g_vtcm;
+    uint32_t off = 0;
+    uint8_t *xin = V + off; off = al(off + xb, 2048);
+    uint8_t *tiles = V + off; off = al(off + tb, 2048);
+    uint8_t *Cb = V + off; off = al(off + tb, 2048);
+    uint8_t *ost = V + off; off = al(off + ob, 2048);
+    uint8_t *W = V + off; off = al(off + T16, 2048);
+    uint8_t *bk = V + off; off = al(off + 256, 2048);
+    if (off > g_vtcm_size) return AEE_ENOMEMORY;
+    const int RC = 8, HG = op->n0 >= 1 && op->n0 <= 8 ? op->n0 : 4, nch = (OH + RC - 1) / RC;
+    const uint8_t *X = base + op->in0;
+    uint8_t *Y = base + op->out0;
+    static int inl[FDS_MAXR];
+    int hi = -1;                                                  /* input rows issued (all planes) */
+    for (int ch = 0; ch < nch; ch++) {                            /* chunk ch: output rows [8 ch, 8 ch + 8) need input rows <= 2 y1 - 1 */
+        int h = 2 * ((ch + 1) * RC < OH ? (ch + 1) * RC : OH) - 1;
+        if (h >= IH) h = IH - 1;
+        int l = -1;
+        if (h > hi)
+            for (int ic = 0; ic < 3; ic++) {
+                const size_t o = ((size_t)ic * IH + hi + 1) * IW * 4;
+                l = mbh_dma_1d(xin + o, X + o, (uint32_t)(h - hi) * IW * 4);
+            }
+        hi = h > hi ? h : hi;
+        inl[ch] = l >= 0 ? l : (ch ? inl[ch - 1] : -1);
+        if (ch == 0) { mbh_dma_1d(W, base + op->w, T16); inl[0] = mbh_dma_1d(bk, base + op->bank, 256); }
+    }
+    fdst_ctx c = {xin, tiles, Cb, ost, IH, IW, OW, nseg, act};
+    c.oldtr = (op->ip[3] >> 2) & 1;
+    g_stpon = (op->ip[3] >> 3) & 1;
+    for (int k = 0; k < 4; k++) g_stp[k] = 0;
+    fdst_dfx *x = &g_sdf;
+    x->c = &c; x->OH = OH; x->L = OH < 8 ? OH : 8; x->RC = RC; x->nu = 2 * OH;
+    atomic_store_explicit(&x->inok, 0, memory_order_relaxed);
+    atomic_store_explicit(&x->hmxd, 0, memory_order_relaxed);
+    for (int r = 0; r < OH; r++) { atomic_store_explicit(&x->built[r], 0, memory_order_relaxed); atomic_store_explicit(&x->unp[r], 0, memory_order_relaxed); }
+    atomic_store(&x->next, 0);
+    const int nw = mbh_nworkers();
+    const uint64_t tl0 = mbh_qt();
+    mbh_launch(fdsd_task, x, nw);
+    int inf = 0, od = 0, olast = -1;                              /* input chunks flagged, rows DMA'd out */
+    uint64_t thm = 0, twt = 0;
+    #define FDS_WAIT(cond) do { const uint64_t _w = mbh_qt(); while (!(cond)) { if (!fdsd_steal(x)) __asm__ volatile("pause(#16)"); } twt += mbh_qt() - _w; } while (0)
+    #define FDS_FLAG(upto) do { while (inf < nch && inf <= (upto)) { mbh_dma_wait(inl[inf]); inf++; atomic_store_explicit(&x->inok, inf, memory_order_release); } } while (0)
+    #define FDS_OUT(force) do { int _e = od; while (_e < OH && atomic_load_explicit(&x->unp[_e], memory_order_acquire)) _e++; \
+        if (_e > od && ((force) || _e - od >= RC || _e == OH)) { olast = mbh_dma_1d(Y + (size_t)od * orow, ost + (size_t)od * orow, (uint32_t)(_e - od) * orow); od = _e; } } while (0)
+    for (int g0 = 0; g0 < OH; g0 += HG) {
+        const int g1 = g0 + HG < OH ? g0 + HG : OH;
+        FDS_FLAG((g1 + x->L + RC) / RC);
+        if (g0 == 0) fd_hmx_bias(bk);
+        for (int r = g0; r < g1; r++) FDS_WAIT(atomic_load_explicit(&x->built[r], memory_order_acquire));
+        const uint64_t th0 = mbh_qt();
+        for (int i = g0 * ntr; i < g1 * ntr; i++) fd_hmx_tile(tiles + (size_t)i * T16, W, 1, Cb + (size_t)i * T16);
+        __asm__ volatile("syncht\n" ::: "memory");
+        thm += mbh_qt() - th0;
+        atomic_store_explicit(&x->hmxd, g1, memory_order_release);
+        FDS_OUT(0);
+    }
+    FDS_FLAG(nch);
+    while (od < OH) { FDS_WAIT(atomic_load_explicit(&x->unp[od], memory_order_acquire)); FDS_OUT(0); }
+    #undef FDS_WAIT
+    #undef FDS_FLAG
+    #undef FDS_OUT
+    mbh_join(fdsd_task, x);
+    (void)olast;
+    mbh_dma_drain();
+    if ((op->ip[3] & 1) && g_fdxn < FDX_N) {                     /* FDX row: setup, hmx, exec wait (join column) */
+        uint64_t *fx = g_fdx[g_fdxn++];
+        for (int k = 0; k < 14; k++) fx[k] = 0;
+        fx[0] = mbh_qt() - tq0; fx[1] = tl0 - tq0; fx[5] = mbh_qt() - tl0; fx[6] = thm; fx[7] = twt;
+        fx[12] = (uint64_t)((OH + HG - 1) / HG); fx[13] = 3 | (uint64_t)OH << 16;
+    }
+    if (g_stpon && g_fdxn < FDX_N) {
+        uint64_t *fx = g_fdx[g_fdxn++];
+        for (int k = 0; k < 14; k++) fx[k] = 0;
+        fx[1] = g_stp[0]; fx[2] = g_stp[1]; fx[4] = g_stp[2]; fx[12] = g_stp[3]; fx[13] = 4 | (uint64_t)OH << 16;
+        g_stpon = 0;
     }
     return 0;
 }
