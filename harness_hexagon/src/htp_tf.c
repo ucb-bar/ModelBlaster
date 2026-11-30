@@ -24,6 +24,7 @@ static int pass_attf(htp_graph *G)
         if (G->g.ops[i].kind == K_BMM_STRIDED) {                   /* the htp_rt.c fused chain (sdpa ops: pass_sdpaio) */
             if (!tf_noenv("HTP_TF_NOP1HI")) t->ip[17] |= 1;
             if (!tf_noenv("HTP_TF_NOWT32")) t->ip[17] |= 2;
+            if (!tf_noenv("HTP_TF_NOATTD")) t->ip[17] |= 16;       /* r3: one continuous pipeline per op (mbh_attn16d, byte-identical) */
         }
         if (tf_noenv("HTP_TF_NOKC")) t->ip[22] = 1;          /* experiment: no key centring (one key limb; numerics change) */
         if (tf_noenv("HTP_TF_ATT1P")) t->ip[17] |= 8;         /* opt-in single-pass scores (numerics change) */

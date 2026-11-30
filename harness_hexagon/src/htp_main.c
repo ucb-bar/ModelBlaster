@@ -351,6 +351,10 @@ static int cmd_run(int argc, char **argv)
                fs[1] / 19.2, fs[2] / 19.2, fs[3] / 19.2, (unsigned long long)fs[4], fs[5] / 19.2, fs[6] / 19.2, fs[7] / 19.2);
         printf("LSTAT4 quant_div_us(thread sum) %.1f | sdpa stage+pack %.1f hmx12+max %.1f softmax %.1f pass3+out %.1f\n", ls[13] / 19.2,
                ls[16] / 19.2, ls[17] / 19.2, ls[18] / 19.2, ls[19] / 19.2);
+        if (getenv("HTP_TF_ADSTAT"))           /* r3 mbh_attn16d counters (they reuse the linear slots) */
+            printf("LSTAT7 attn16d us: worker busy max %.1f softmax %.1f prepk %.1f prepqv %.1f unpack %.1f | exec P1 %.1f P2 %.1f P3 %.1f "
+                   "op %.1f tail %.1f | waits prep %.1f max+up %.1f sm %.1f\n", ls[0] / 19.2, ls[1] / 19.2, ls[2] / 19.2, ls[3] / 19.2,
+                   ls[4] / 19.2, ls[5] / 19.2, ls[6] / 19.2, ls[7] / 19.2, ls[8] / 19.2, ls[19] / 19.2, ls[16] / 19.2, ls[17] / 19.2, ls[18] / 19.2);
         printf("LSTAT6 attn prep (worker sums) transposes %.1f kmean+kc %.1f kmean+kc+packs %.1f | qkv dma %.1f\n", ls[20] / 19.2, ls[21] / 19.2,
                ls[22] / 19.2, ls[23] / 19.2);
         if (ls[15]) printf("LSTAT3 rows %llu again_1thr_us %.1f again_all_us %.1f\n", (unsigned long long)ls[15], ls[13] / 19.2, ls[14] / 19.2);
