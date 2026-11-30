@@ -426,6 +426,7 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
     case MBH_CONV: return conv_op(op, base);
     }
     if (op->kind >= 32 && op->kind < 48) return mbh_f16x(op, base);     /* dsp/mbhtp_f16x.c */
+    if (op->kind >= 56 && op->kind < 64) return mbh_fd(op, base);       /* dsp/mbhtp_fd.c (FastDepth NHWC variant) */
     return AEE_EUNSUPPORTED;
 }
 

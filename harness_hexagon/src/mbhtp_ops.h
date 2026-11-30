@@ -27,6 +27,10 @@ enum {
     MBH_RSZH = 32,         /* bilinear resize along H (transpose -> matmul -> transpose of a 2-tap matrix), exact */
     MBH_PWC = 33,          /* 1x1 conv2d with OC <= 4 (+ sigmoid, * scalar), fp32 sums in the reference order */
     MBH_Q8 = 40,           /* opt-in plan variant: static W8A8 kinds (dsp/mbhtp_q8.c, src/htp_q8.c); ip[0] = subkind */
+    MBH_FDW = 56,          /* opt-in FastDepth NHWC variant: depthwise conv NHWC binary16 on HVX (dsp/mbhtp_fd.c, src/htp_fd.c) */
+    MBH_FDH = 57,          /* opt-in FastDepth NHWC variant: 1x1 conv OC = 1 (head) on HVX */
+    MBH_FDSTEM = 59,       /* opt-in FastDepth NHWC variant: stem 3x3 s2 conv from the fp32 NCHW input (cast + im2col in VTCM, HMX) */
+    MBH_FDWP = 58,         /* opt-in FastDepth NHWC variant: depthwise (HVX) -> 1x1 conv (HMX fp16) fused in VTCM */
     MBH_NKINDS
 };
 
