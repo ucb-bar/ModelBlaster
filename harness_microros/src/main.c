@@ -1121,7 +1121,13 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 	 * Execute one OP-V instruction here, before the start barrier and outside every measured window, so the lazy trap
 	 * enables VS for this thread. Timing-neutral for the run window. */
 #if defined(CONFIG_RISCV_ISA_EXT_V) || defined(CONFIG_RISCV_V_DECOUPLED_LAZY)
-	__asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 0, e8, m1, ta, ma\n.option pop" ::: "memory");
+	{	/* only on harts with the V extension (misa bit 21): the Gemmini tiles (harts 0-1) have no vector unit */
+		unsigned long misa_;
+		__asm__ volatile("csrr %0, misa" : "=r"(misa_));
+		if (misa_ & (1UL << ('V' - 'A'))) {
+			__asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 0, e8, m1, ta, ma\n.option pop" ::: "memory");
+		}
+	}
 #endif
 
 	/* Wait our turn in the bring-up chain. */
