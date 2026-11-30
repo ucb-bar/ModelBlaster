@@ -30,6 +30,8 @@ DECL(add_f16, (const _Float16 *, const _Float16 *, _Float16 *, int))
 DECL(relu_f16, (const _Float16 *, _Float16 *, int))
 void kernel_cast_i8_to_f16_rvv(const int8_t *, _Float16 *, int, float);
 void kernel_add_s8_int(const int8_t *, const int8_t *, int8_t *, int, float, float, float, int, int);
+void kernel_conv2d_s8_pc_ihwoc(const int8_t *, const int8_t *, const int32_t *, int8_t *, int, int, int, int, int,
+                               int, int, int, int, int, int, int, int, int, const int32_t *, const int32_t *, int, int);
 DECL(relu6_s8, (const int8_t *, int8_t *, int, int))
 DECL(maxpool2d_f16, (const _Float16 *, _Float16 *, int, int, int, int, int, int, int, int, int, int, int, int))
 
@@ -422,6 +424,51 @@ int main(int argc, char **argv) {
             cmp8(bc, br, n);
         }
         end("add_s8_int");
+    }
+    /* ---- conv2d_s8_pc rvv_vsmul_vnclip_pc: IHWOC weights (repacked here), yolov8-like + random ---- */
+    {
+        static int8_t in[1 << 17], w[1 << 17], wi[1 << 17], oc_[1 << 17], or_[1 << 17];
+        static int32_t bias[1024], mult[1024], shift[1024];
+        int shapes[][11] = {   /* IC IH IW OC KH KW SH SW PH PW actmin */
+            {3, 32, 32, 16, 3, 3, 2, 2, 1, 1, -128}, {256, 7, 7, 80, 3, 3, 1, 1, 1, 1, -128},
+            {80, 7, 7, 80, 1, 1, 1, 1, 0, 0, -128}, {64, 14, 14, 64, 3, 3, 1, 1, 1, 1, -128},
+            {32, 28, 28, 64, 3, 3, 2, 2, 1, 1, 0}, {16, 20, 20, 33, 1, 1, 1, 1, 0, 0, -128},
+            {48, 9, 13, 100, 3, 3, 1, 1, 1, 1, -128}, {8, 11, 11, 7, 5, 5, 2, 2, 2, 2, -128},
+            {128, 10, 10, 128, 3, 3, 1, 1, 1, 1, -128}, {3, 224, 224, 16, 3, 3, 2, 2, 1, 1, -128},
+        };
+        int nsh = (int)(sizeof shapes / sizeof shapes[0]);
+        begin();
+        for (int k = 0; k < nsh + 80; k++) {
+            int s[11];
+            if (k < nsh) memcpy(s, shapes[k], sizeof s);
+            else {
+                s[0] = 1 + rnd() % 70; s[1] = 1 + rnd() % 16; s[2] = 1 + rnd() % 16; s[3] = 1 + rnd() % 140;
+                s[4] = 1 + 2 * (rnd() % 2); s[5] = s[4]; s[6] = 1 + rnd() % 2; s[7] = s[6];
+                s[8] = s[4] / 2; s[9] = s[8]; s[10] = (rnd() & 1) ? 0 : -128;
+            }
+            int IC = s[0], IH = s[1], IW = s[2], OC = s[3], KH = s[4], KW = s[5];
+            int OH = (IH + 2 * s[8] - KH) / s[6] + 1, OW = (IW + 2 * s[9] - KW) / s[7] + 1;
+            if (OH <= 0 || OW <= 0) continue;
+            if ((long)IC * IH * IW > (1 << 17) || (long)OC * IC * KH * KW > (1 << 17) || (long)OC * OH * OW > (1 << 17)) continue;
+            for (int i = 0; i < IC * IH * IW; i++) in[i] = (int8_t)rnd();
+            for (int i = 0; i < OC * IC * KH * KW; i++) w[i] = (int8_t)rnd();
+            /* OIHW -> IHWOC: wi[((ic*KH+kh)*KW+kw)*OC + oc] */
+            for (int o = 0; o < OC; o++) for (int c = 0; c < IC; c++) for (int a = 0; a < KH; a++) for (int b2 = 0; b2 < KW; b2++)
+                wi[((c * KH + a) * KW + b2) * OC + o] = w[((o * IC + c) * KH + a) * KW + b2];
+            for (int o = 0; o < OC; o++) {
+                bias[o] = (int32_t)(rnd() % 200001) - 100000;
+                mult[o] = (int32_t)(0x40000000u + (rnd() & 0x3FFFFFFF));
+                shift[o] = (int32_t)(rnd() % 16) - 2;
+            }
+            int oo = (int)(rnd() % 7) - 3;
+            const int32_t *bb_ = (k & 3) == 3 ? NULL : bias;
+            kernel_conv2d_s8_pc_ihwoc(in, wi, bb_, oc_, 1, IC, IH, IW, OC, KH, KW, s[6], s[7], s[8], s[9],
+                                      0, 0, oo, mult, shift, s[10], 127);
+            ref_kernel_conv2d_s8_pc(in, w, bb_, or_, 1, IC, IH, IW, OC, KH, KW, s[6], s[7], s[8], s[9],
+                                    0, 0, oo, mult, shift, s[10], 127);
+            cmp8(oc_, or_, (size_t)OC * OH * OW);
+        }
+        end("conv2d_s8_pc_ihwoc");
     }
     printf("DONE\n");
     return 0;

@@ -4764,7 +4764,7 @@ void kernel_add_s8(const int8_t *a, const int8_t *b, int8_t *output, int n,
         ),
         AlgorithmCandidate(
             name="rvv_f32_rmm",
-            target_affinity=("rvv_x60", "rvv_f16"),
+            target_affinity=("rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100"),
             description=(
                 "The reference's fp32 chain on the vector unit, separately "
                 "rounded (vfmul, vfmul, vfadd, vfdiv under RNE; no vfmacc, no "
@@ -11677,6 +11677,28 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                 "output_shift) in the epilogue. A100 cores only."
             ),
             reference_impl="(use the scalar reference_impl)",
+        ),
+        # A27 / Q384: the per-tensor production rvv conv (tiled-direct over
+        # IHWOC weights) with a per-channel requant. Replaces the OIHW `direct`
+        # file on every lineage that reaches kernels/rvv/, which re-transposed
+        # the weights and gathered an im2col patch on every call (per-channel
+        # yolov8_nano 1.7x slower than per-tensor on one Saturn hart). Every
+        # lineage that reaches kernels/rvv/ (affinity also matches through
+        # backends.affined's lineage rule) now packs these weights IHWOC; the
+        # ime_k3_* backends keep their own IHWOC IME kernels, probed first.
+        AlgorithmCandidate(
+            name="rvv_vsmul_vnclip_pc",
+            target_affinity=("rvv", "rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100",
+                             "ime_x60", "zvt"),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            weight_layout="ihwoc",
+            description=(
+                "Tiled-direct conv over IHWOC weights (OC-vectorised, OC cache "
+                "blocking, 4/2/1 output-pixel register tiles), per-OC requant: "
+                "vsmul.vv, vsll.vv / vnclip.wv by the per-lane shift, saturating "
+                "offset add, clamp, vsse8."
+            ),
+            reference_impl="(use the curated kernel in kernels/rvv/)",
         ),
     ],
 )
