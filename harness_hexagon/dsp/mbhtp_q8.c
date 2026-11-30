@@ -39,6 +39,9 @@ static const mbh_op *g_pfop;            /* conv whose weights the previous conv 
 static uint32_t g_pfofs;
 static int g_pfw[16], g_pfbk;
 #define g_q8deep (g_q8x & Q8X_DEEP)
+/* vipl3 options (host env HTP_Q8V -> op fp[7] bits; same arithmetic, byte-identical outputs) */
+static uint32_t g_q8v;
+#define Q8V_EPI 1u                      /* RT mode-2 epilogue: branch-free, software-pipelined row-tile loop (N = 64) */
 /* VTCM activation arena (host plan, src/htp_q8.c): op->nt = arena bytes at the top of VTCM, n0 / n1 / n2 = offset + 1
  * reserved, n0 / n1 / n2 = arena hi of in0 / in1 / out0 (0: the DDR arena) */
 static uint8_t *g_q8top;                /* top of VTCM; a tensor with arena hi v sits at g_q8top - v */
@@ -785,6 +788,7 @@ static void rt_epi(void *vc, int w, int nw)
     const int RR = (R << 16) | (R & 0xffff), pre = 15 - q, RS = Tpr * (int)TILE, so = (x->phsk - x->phout) * 32;
     const HVX_Vector rnd = Q6_Vh_vsplat_R(1 << (KV - 1));
     const int nu = x->rows * Tpr;
+    const uint64_t tq = g_q8cur ? mbh_qt() : 0;
     for (;;) {
         const int u = atomic_fetch_add(&x->next, 1);
         if (u >= nu) break;
@@ -833,6 +837,77 @@ static void rt_epi(void *vc, int w, int nw)
             }
         }
     }
+    if (g_q8cur) __atomic_fetch_add(&g_q8cur[10], mbh_qt() - tq, __ATOMIC_RELAXED);
+}
+
+/* Q8V_EPI: the same element arithmetic as rt_epi (mode 2, nct = 2), one row tile per unit with the two column tiles
+ * and the 16 pixel groups in a straight loop (no per-vector branches or reloads of the context); the two pad-column
+ * vectors are masked after the tile is written */
+static void rt_epi2(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    rt_ctx *x = vc;
+    const mbh_op *op = x->op;
+    const int R = op->ip[20], q = op->ip[21], Tpr = x->Tpr;
+    const int RR = (R << 16) | (R & 0xffff), pre = 15 - q, so = (x->phsk - x->phout) * 32;
+    const uint32_t RS = (uint32_t)Tpr * TILE, PS = x->PS;
+    const HVX_Vector rnd = Q6_Vh_vsplat_R(1 << (KV - 1)), z = Q6_V_vzero(), mL = x->mL, mR = x->mR;
+    const int nu = x->rows * Tpr, oy0 = x->oy0, outrt = x->outrt, OW = x->OW, phout = x->phout, vL = x->vL, vR = x->vR;
+    const uint8_t *otl = x->otl, *Sk = x->Sk;
+    uint8_t *Y = x->Y;
+    const uint64_t tq = g_q8cur ? mbh_qt() : 0;
+    for (;;) {
+        const int u = atomic_fetch_add(&x->next, 1);
+        if (u >= nu) break;
+        const int r = u / Tpr, j = u - r * Tpr, oy = oy0 + r;
+        const uint8_t *__restrict t0 = otl + (size_t)(r * Tpr + j) * 2 * 2 * TILE, *__restrict t1 = t0 + 2 * TILE;
+        const uint8_t *__restrict s0p = Sk + (size_t)(oy + 1) * RS + j * TILE + so, *__restrict s1p = s0p + PS;
+        if (outrt) {
+            uint8_t *__restrict y0 = Y + (size_t)(oy + 1) * RS + j * TILE, *__restrict y1 = y0 + PS;
+#pragma clang loop unroll_count(2)
+            for (int v = 0; v < 16; v++) {
+                const HVX_VectorPair P0 = Q6_W_vshuff_VVR(vld(t0 + TILE + v * 128), vld(t0 + v * 128), -1);
+                const HVX_VectorPair P1 = Q6_W_vshuff_VVR(vld(t1 + TILE + v * 128), vld(t1 + v * 128), -1);
+                const HVX_VectorPair X0 = Q6_W_vshuff_VVR(z, vldu(s0p + v * 128), -1), X1 = Q6_W_vshuff_VVR(z, vldu(s1p + v * 128), -1);
+                const HVX_Vector a0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X0), pre), RR);
+                const HVX_Vector a1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(X0), pre), RR);
+                const HVX_Vector b0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X1), pre), RR);
+                const HVX_Vector b1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(X1), pre), RR);
+                HVX_Vector c0 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_lo_W(P0), a0), rnd), KV);
+                HVX_Vector c1 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_hi_W(P0), a1), rnd), KV);
+                HVX_Vector d0 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_lo_W(P1), b0), rnd), KV);
+                HVX_Vector d1 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_hi_W(P1), b1), rnd), KV);
+                vst(y0 + v * 128, Q6_Vub_vpack_VhVh_sat(c1, c0));
+                vst(y1 + v * 128, Q6_Vub_vpack_VhVh_sat(d1, d0));
+            }
+            const int vv0 = j * 16;
+            if (vL >= vv0 && vL < vv0 + 16) { uint8_t *a = y0 + (vL - vv0) * 128, *b = y1 + (vL - vv0) * 128; vst(a, Q6_V_vand_VV(vld(a), mL)); vst(b, Q6_V_vand_VV(vld(b), mL)); }
+            if (vR >= vv0 && vR < vv0 + 16) { uint8_t *a = y0 + (vR - vv0) * 128, *b = y1 + (vR - vv0) * 128; vst(a, Q6_V_vand_VV(vld(a), mR)); vst(b, Q6_V_vand_VV(vld(b), mR)); }
+        } else {                                /* NHWC padded (pad 1, N = 64): 4 pixels x 64 ch per group */
+            const int v0 = (phout - j * 64 + 3) / 4 > 0 ? (phout - j * 64 + 3) / 4 : 0;
+            int v1 = (OW + phout - j * 64) / 4 + 1;
+            if (v1 > 16) v1 = 16;
+            for (int v = v0; v < v1; v++) {
+                const int x0 = j * 64 + v * 4 - phout;
+                if (x0 < 0 || x0 + 4 > OW) continue;
+                const HVX_VectorPair P0 = Q6_W_vshuff_VVR(vld(t0 + TILE + v * 128), vld(t0 + v * 128), -1);
+                const HVX_VectorPair P1 = Q6_W_vshuff_VVR(vld(t1 + TILE + v * 128), vld(t1 + v * 128), -1);
+                const HVX_VectorPair X0 = Q6_W_vshuff_VVR(z, vldu(s0p + v * 128), -1), X1 = Q6_W_vshuff_VVR(z, vldu(s1p + v * 128), -1);
+                const HVX_Vector a0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X0), pre), RR);
+                const HVX_Vector a1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(X0), pre), RR);
+                const HVX_Vector b0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X1), pre), RR);
+                const HVX_Vector b1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(X1), pre), RR);
+                HVX_Vector c0 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_lo_W(P0), a0), rnd), KV);
+                HVX_Vector c1 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_hi_W(P0), a1), rnd), KV);
+                HVX_Vector d0 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_lo_W(P1), b0), rnd), KV);
+                HVX_Vector d1 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_hi_W(P1), b1), rnd), KV);
+                const HVX_VectorPair P2 = Q6_W_vshuff_VVR(Q6_Vub_vpack_VhVh_sat(d1, d0), Q6_Vub_vpack_VhVh_sat(c1, c0), -32);
+                uint8_t *d = Y + ((size_t)(oy + 1) * (OW + 2) + x0 + 1) * 64;
+                vstu(d, Q6_V_lo_W(P2)); vstu(d + 128, Q6_V_hi_W(P2));
+            }
+        }
+    }
+    if (g_q8cur) __atomic_fetch_add(&g_q8cur[10], mbh_qt() - tq, __ATOMIC_RELAXED);
 }
 
 typedef struct { uint8_t *Y; uint32_t PS; int rows0, rows, RS, CB, vL, vR; HVX_Vector mL, mR; atomic_int next; } rtz_ctx;
@@ -859,6 +934,7 @@ static HVX_Vector rt_keepmask(int col)                      /* 0x00 on the 32 by
 
 static int q8_conv_rt(const mbh_op *op, uint8_t *base)
 {
+    const uint64_t tE = g_q8cur ? mbh_qt() : 0;
     const int mode = op->ip[1], OH = op->ip[10], OW = op->ip[11], N = op->ip[12], C = op->ip[4], CB = C >> 5, nct = N >> 5;
     const int Tpr = op->N, phin = op->K & 255, phsk = (op->K >> 8) & 255, phout = (op->K >> 16) & 255, outrt = (op->M & 4) != 0;
     const int kt = op->ip[17], nbank = mode == 0 ? 1 : 2, NP = 3 * CB;
@@ -904,16 +980,20 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
     memset(&ex, 0, sizeof ex);
     ex.op = op; ex.Sk = Sk; ex.Y = Y; ex.Tpr = Tpr; ex.nct = nct; ex.outrt = outrt; ex.OW = OW; ex.phout = phout; ex.phsk = phsk;
     ex.PS = PS; ex.mL = mL; ex.mR = mR; ex.vL = cL / 4; ex.vR = cR / 4; ex.mode = mode; ex.RSk = 2 * RS; ex.PSk = 2 * PS;
+    mbh_task_fn epi = (g_q8v & Q8V_EPI) && mode == 2 && nct == 2 ? rt_epi2 : rt_epi;
     rtz_ctx zx;
     memset(&zx, 0, sizeof zx);
     zx.Y = Y; zx.PS = PS; zx.RS = (int)RS; zx.CB = nct; zx.vL = cL / 4; zx.vR = cR / 4; zx.mL = mL; zx.mR = mR;
+    uint64_t tA = g_q8cur ? mbh_qt() : 0;
+    if (g_q8cur) { g_q8cur[1] += tA - tE; g_q8cur[7] = (uint64_t)nblk; }
     for (int b = 0; b <= nblk; b++) {
         const int pb = b - 1, prow0 = pb * R, prows = pb >= 0 ? (OH - prow0 < R ? OH - prow0 : R) : 0;
         int launched = 0;
         if (b < nblk) mbh_dma_wait(phd[b & 1]);
+        if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[2] += t - tA; tA = t; }
         if (b + 1 < nblk) RT_PHASE(b + 1);
         if (prows > 0) {
-            if (mode >= 2) { ex.otl = otl[pb & 1]; ex.oy0 = prow0; ex.rows = prows; atomic_init(&ex.next, 0); mbh_launch(rt_epi, &ex, nw); }
+            if (mode >= 2) { ex.otl = otl[pb & 1]; ex.oy0 = prow0; ex.rows = prows; atomic_init(&ex.next, 0); mbh_launch(epi, &ex, nw); }
             else { zx.rows0 = prow0; zx.rows = prows; atomic_init(&zx.next, 0); mbh_launch(rt_padcols, &zx, nw); }
             launched = 1;
         }
@@ -948,13 +1028,16 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
             }
             __asm__ volatile("syncht\n" ::: "memory");
         }
+        if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[3] += t - tA; tA = t; }
         if (launched) {
-            if (mode >= 2) mbh_join(rt_epi, &ex);
+            if (mode >= 2) mbh_join(epi, &ex);
             else mbh_join(rt_padcols, &zx);
         }
+        if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[5] += t - tA; tA = t; }
     }
 #undef RT_PHASE
     mbh_dma_drain();
+    if (g_q8cur) g_q8cur[6] += mbh_qt() - tA;
     return 0;
 }
 
@@ -1881,6 +1964,7 @@ int mbh_q8(const mbh_op *op, uint8_t *base)
     if (op->ip[0] >= 32) return mbh_cnn(op, base);   /* CNN kinds: own fields, none of the ViPlanner options below */
     uint64_t *st = g_q8op[((uintptr_t)op / sizeof(mbh_op)) & 63];
     g_q8x = op->flags >> 4;
+    memcpy(&g_q8v, &op->fp[7], 4);
     g_q8cur = (g_q8x >> 27 & 1) ? st : NULL;   /* option bit 27: per-op stage counters (HTP_Q8STAT=2) */
     const uint64_t t0 = g_q8cur ? mbh_qt() : 0;
     const uint32_t vs = g_vtcm_size;
