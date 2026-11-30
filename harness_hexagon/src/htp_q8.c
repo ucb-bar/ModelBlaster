@@ -86,6 +86,79 @@ size_t htp_q8_size(htp_graph *G, int idx)
 
 static uint32_t toff(htp_graph *G, int tid) { return tid >= 0 ? htp_off(G, tid) : 0; }
 
+/* opt-in VTCM activation arena (HTP_Q8X bit 1): encoder activations produced by q8_in / q8_conv and read only by
+ * q8_conv / q8_dconv live in a region at the top of VTCM instead of the DDR arena (intervals [producer, last reader]
+ * placed first-fit, 2048-aligned, HTP_Q8ARENA_KB budget, default 3584). The DDR copy of such a tensor is not written,
+ * so --check (which feeds each op reference inputs through DDR) runs without this bit. Tensors are placed downward
+ * from the top of VTCM: a tensor at [lo, hi) of the arena sits at vtcm_top - hi. Per op: nt = the highest hi of the
+ * tensors live at that op (the VTCM the kernel must leave alone), n0 / n1 / n2 = hi of in0 / in1 / out0 (0: DDR). */
+static htp_graph *q8a_G;
+static int32_t *q8a_off;                 /* per tensor: hi, or 0 */
+static uint32_t *q8a_res;                /* per op: reserved bytes */
+static uint32_t q8a_bytes;
+static void q8_arena_plan(htp_graph *G)
+{
+    k3_graph *g = &G->g;
+    const int nt = g->n_tensors;
+    free(q8a_off);
+    q8a_off = calloc((size_t)nt, sizeof *q8a_off);
+    free(q8a_res);
+    q8a_res = calloc((size_t)g->n_ops, sizeof *q8a_res);
+    q8a_G = G;
+    q8a_bytes = 0;
+    if (!getenv("HTP_Q8X") || !((strtoul(getenv("HTP_Q8X"), NULL, 0) >> 1) & 1)) return;
+    const uint32_t budget = (getenv("HTP_Q8ARENA_KB") ? (uint32_t)atoi(getenv("HTP_Q8ARENA_KB")) : 3584) << 10;
+    int *prod = malloc(sizeof(int) * nt), *last = malloc(sizeof(int) * nt), *ok = malloc(sizeof(int) * nt);
+    for (int t = 0; t < nt; t++) { prod[t] = -1; last[t] = -1; ok[t] = 1; }
+    for (int t = 0; t < g->n_in; t++) ok[g->inputs[t]] = 0;
+    for (int t = 0; t < g->n_out; t++) ok[g->outputs[t]] = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        const k3_op *op = &g->ops[i];
+        const int sub = op->kind == K_Q8 ? (int)op->ip[0] : 0;
+        for (int j = 0; j < op->nout; j++) {
+            const int t = op->out[j];
+            if (t < 0) continue;
+            if (prod[t] < 0) prod[t] = i;
+            if (sub != Q8_IN && sub != Q8_CONV) ok[t] = 0;
+        }
+        for (int j = 0; j < op->nin; j++) {
+            const int t = op->in[j];
+            if (t < 0) continue;
+            if (i > last[t]) last[t] = i;
+            if (sub != Q8_CONV && sub != Q8_DCONV) ok[t] = 0;
+        }
+    }
+    enum { NL = 64 };
+    uint32_t lo[NL], hi[NL];
+    int ll[NL], nl = 0;
+    for (int i = 0; i < g->n_ops; i++)
+        for (int j = 0; j < g->ops[i].nout; j++) {
+            const int t = g->ops[i].out[j];
+            if (t < 0 || prod[t] != i || !ok[t] || last[t] < 0) continue;
+            for (int k = 0; k < nl; k++)
+                if (ll[k] < i) { lo[k] = lo[nl - 1]; hi[k] = hi[nl - 1]; ll[k] = ll[nl - 1]; nl--; k--; }
+            const uint32_t sz = ((uint32_t)htp_tbytes(G, t) + 256 + 2047) & ~2047u;     /* + slack: vector over-reads stay in VTCM */
+            uint32_t at = 0;                                     /* lowest gap that fits */
+            for (int moved = 1; moved;) {
+                moved = 0;
+                for (int k = 0; k < nl; k++)
+                    if (at < hi[k] && at + sz > lo[k]) { at = hi[k]; moved = 1; }
+            }
+            if (at + sz > budget || nl == NL) continue;
+            lo[nl] = at; hi[nl] = at + sz; ll[nl] = last[t]; nl++;
+            q8a_off[t] = (int32_t)(at + sz);
+            if (getenv("HTP_Q8ARENA_DUMP")) printf("Q8ARENA t%d prod %d last %d lo %u hi %u bytes %zu\n", t, i, last[t], at, at + sz, htp_tbytes(G, t));
+            if (at + sz > q8a_bytes) q8a_bytes = at + sz;
+            for (int q = i; q <= last[t]; q++) if (q8a_res[q] < at + sz) q8a_res[q] = at + sz;
+        }
+    if (getenv("HTP_VERBOSE")) {
+        int n = 0;
+        for (int t = 0; t < nt; t++) n += q8a_off[t] != 0;
+        printf("HTP_Q8ARENA tensors=%d bytes=%u\n", n, q8a_bytes);
+    }
+    free(prod); free(last); free(ok);
+}
+
 int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
 {
     k3_op *op = &G->g.ops[idx];
@@ -103,7 +176,17 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     t->w = doff;
     t->bank = t->cs = doff + (uint32_t)op->ip[31];
     t->fp[0] = (float)op->fp[0];
+    if (q8a_G != G) q8_arena_plan(G);
+    if (q8a_bytes) {
+        int32_t v[3] = {op->nin > 0 && op->in[0] >= 0 ? q8a_off[op->in[0]] : 0, op->nin > 1 && op->in[1] >= 0 ? q8a_off[op->in[1]] : 0,
+                        op->nout > 0 && op->out[0] >= 0 ? q8a_off[op->out[0]] : 0};
+        if (v[0] || v[1] || v[2]) { t->nt = (int32_t)q8a_res[idx]; t->n0 = v[0]; t->n1 = v[1]; t->n2 = v[2]; }
+        if (IP(0) == Q8_DCONV) t->nt = 0;          /* dconv copies its arena inputs before writing any VTCM (last reader) */
+        else if (q8a_res[idx]) t->nt = (int32_t)q8a_res[idx];      /* tensors live across this op */
+    }
     t->flags = (uint32_t)op->ip[24] & 1u;                          /* conv: fused 3x3 s2 maxpool (stem) */
+    if (getenv("HTP_Q8X")) t->flags |= (uint32_t)strtoul(getenv("HTP_Q8X"), NULL, 0) << 4;   /* opt-in scheduling options */
+    if (getenv("HTP_Q8DIRONLY") && atoi(getenv("HTP_Q8DIRONLY")) != idx) t->flags |= 4u << 4;   /* debug: direct read on one op */
     static const char *nm[] = {"?", "q8_in", "q8_conv", "q8_pool", "q8_dconv", "q8_fc"};
     oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : "?";
     switch (IP(0)) {
@@ -345,6 +428,23 @@ void htp_q8_stat_print(int iters)
     printf("Q8STAT per run (ms):");
     for (int i = 0; i < 6; i++) printf(" %s %.3f", nm[i], st[i] / 19200.0 / iters);
     printf(" %s %.1f\n", nm[6], (double)st[6] / iters);
+}
+/* HTP_Q8STAT=2: per-op stage table (probe 30, n = 1), us per run */
+void htp_q8_opstat_print(htp_graph *G, int iters)
+{
+    static uint64_t t[64][16];
+    int64_t s1[1];
+    if (htp_probe(30, t, 1, t, (int)sizeof t, s1, 1)) return;
+    if (iters <= 0) return;
+    for (int i = 0; i < G->g.n_ops; i++) {
+        if (G->tab[i].kind != MBH_Q8) continue;
+        for (int k = 0; k < 64; k++) {
+            if (t[k][8] != G->tab[i].w || !t[k][0]) continue;
+            const double f = 1.0 / 19.2 / iters;
+            printf("Q8OP %2d sub %d total %7.1f pro %6.1f dmaw %6.1f hmx %6.1f wslot %6.1f join %6.1f tail %6.1f nblk %d | pack %6.1f out %6.1f pool %6.1f | pro_dma %5.1f pro_pack %5.1f plan %5.1f issued %5.1f\n", i,
+                   (int)G->tab[i].ip[0], t[k][0] * f, t[k][1] * f, t[k][2] * f, t[k][3] * f, t[k][4] * f, t[k][5] * f, t[k][6] * f, (int)t[k][7], t[k][9] * f, t[k][10] * f, t[k][11] * f, t[k][12] * f, t[k][13] * f, t[k][14] * f, t[k][15] * f);
+        }
+    }
 }
 
 /* q8bw: UDMA DDR -> VTCM read bandwidth with 1 and 2 issuing threads (probe 31) */
