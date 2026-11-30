@@ -43,6 +43,8 @@ static int g_pfw[16], g_pfbk;
 static uint32_t g_q8v;
 #define Q8V_EPI 1u                      /* RT mode-2 epilogue: branch-free, software-pipelined row-tile loop (N = 64) */
 #define Q8V_OUTF 2u                     /* generic conv residual epilogue fused with the int16 tile reassembly */
+#define Q8V_RTX0 1024u                  /* RT mode-0 convs: pad-column masking on the executor (no worker launch per block) */
+/* bits 11-14: RT conv rows per block / 4 (0 = 8); bits 15-18: RT stem rows per block / 4 (0 = 8) */
 #define Q8V_INDIR 512u                  /* input quantize writes the VTCM output rows in place (no per-row DMA) */
 #define Q8V_AL2 256u                    /* aligned loads / stores in the input quantize and the fused residual epilogue */
 #define Q8V_POOLF 128u                  /* RT stem fused maxpool: hoisted row pointers, straight tile loop */
@@ -1050,7 +1052,7 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
     const uint8_t *X = q8a(base, op->in0, op->n0), *Sk = q8a(base, op->in1, op->n1);
     uint8_t *Y = q8a(base, op->out0, op->n2);
     const uint32_t RS = (uint32_t)Tpr * TILE, PS = (uint32_t)(OH + 2) * RS;
-    const int R = 8, nblk = (OH + R - 1) / R;
+    const int R = (g_q8v >> 11 & 15) ? 4 * (int)(g_q8v >> 11 & 15) : 8, nblk = (OH + R - 1) / R;   /* Q8V bits 11-14: rows / 4 */
     uint8_t *V = g_vtcm;
     uint32_t off = 0;
     const uint32_t wb = (uint32_t)nct * kt * WT8, bb = (uint32_t)nct * nbank * BANK;
@@ -1100,8 +1102,9 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
         if (b + 1 < nblk) RT_PHASE(b + 1);
         if (prows > 0) {
             if (mode >= 2) { ex.otl = otl[pb & 1]; ex.oy0 = prow0; ex.rows = prows; atomic_init(&ex.next, 0); mbh_launch(epi, &ex, nw); }
+            else if (g_q8v & Q8V_RTX0) { zx.rows0 = prow0; zx.rows = prows; atomic_init(&zx.next, 0); rt_padcols(&zx, 0, 1); launched = -1; }
             else { zx.rows0 = prow0; zx.rows = prows; atomic_init(&zx.next, 0); mbh_launch(rt_padcols, &zx, nw); }
-            launched = 1;
+            if (!launched) launched = 1;
         }
         if (b < nblk) {
             const int oy0 = b * R, rows = OH - oy0 < R ? OH - oy0 : R;
@@ -1135,7 +1138,7 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
             __asm__ volatile("syncht\n" ::: "memory");
         }
         if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[3] += t - tA; tA = t; }
-        if (launched) {
+        if (launched > 0) {
             if (mode >= 2) mbh_join(epi, &ex);
             else mbh_join(rt_padcols, &zx);
         }
@@ -1246,7 +1249,7 @@ static int q8_stem_rt(const mbh_op *op, uint8_t *base)
 {
     const uint64_t tE = g_q8cur ? mbh_qt() : 0;
     const int IW = op->ip[3], C = op->ip[4], OH = op->ip[10], OW = op->ip[11], N = op->ip[12], kt = op->ip[17];
-    const int nct = N >> 5, phi = (op->K >> 16) & 255, Tpr = op->N, R = 8, rowb = (IW + 6) * C, gpr = OW >> 2, POW = OW / 2;
+    const int nct = N >> 5, phi = (op->K >> 16) & 255, Tpr = op->N, R = (g_q8v >> 15 & 15) ? 4 * (int)(g_q8v >> 15 & 15) : 8, rowb = (IW + 6) * C, gpr = OW >> 2, POW = OW / 2;
     if (!op->n0 || !op->n2 || nct != 2 || kt != 7 || (OW & 63) || OW / 64 != 5 || (OH % 2) || (phi & 3) || phi < 4 || Tpr * 64 < POW + phi + 4)
         return 0x70000008;
     g_pfop = NULL;
