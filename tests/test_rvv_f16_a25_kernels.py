@@ -181,6 +181,16 @@ def golden_checks(work):
     return out
 
 
+class NoIndexedLoadsInUpsample(unittest.TestCase):
+    """A27 / Q384: vluxei16 gave wrong output on the FireSim Saturn tile, so the
+    upsample kernel must not use indexed (gather/scatter) accesses."""
+    def test_upsample_has_no_indexed_access(self):
+        src = open(os.path.join(REPO, "kernels", "rvv_f16",
+                                "rvv_f16_upsample_nearest_f16_direct.c")).read()
+        code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+        self.assertIsNone(re.search(r"__riscv_v(lux|lox|sux|sox)ei", code))
+
+
 class AddS8CopiesIdentical(unittest.TestCase):
     def test_rvv_x60_copy_is_the_rvv_f16_file(self):
         a = open(os.path.join(REPO, "kernels", "rvv_f16", "rvv_f16_add_s8_rvv_f32_rmm.c")).read()
