@@ -94,6 +94,13 @@ class Backend:
         for f in self.kernel_cflags:
             f = f.replace("<repo_root>", repo_root)
             f = f.replace("<gemmini_config>", gem_cfg)
+            # MB_RVV_KERNEL_MARCH (scheduled builds only): -march for the plain
+            # rvv backend's kernels.c. A mixed int8/fp16 network generated with
+            # TARGET=rvv (auto-promoted to rvv_f16 at codegen) is linked as the
+            # rvv backend; on a Saturn tile with Zvfh (quad hetero SoC harts 2-3)
+            # its fp16 kernels need e.g. rv64gcv_zfh_zvfh. Unset: unchanged.
+            if self.name == "rvv" and f.startswith("-march=") and os.environ.get("MB_RVV_KERNEL_MARCH"):
+                f = "-march=" + os.environ["MB_RVV_KERNEL_MARCH"]
             out.append(f)
         return tuple(out)
 
