@@ -286,6 +286,11 @@ GEN_KERNELS_ARGS=(
     --cache-dir "${CACHE_DIR}"
     --algorithms "${ALGORITHMS:-all}"
 )
+# KEEP_REFERENCE_OPS (comma list of op kinds): pin those kinds to the reference
+# kernel (generate_kernels --keep-reference-ops), e.g. to bisect a failure.
+if [[ -n "${KEEP_REFERENCE_OPS:-}" ]]; then
+    GEN_KERNELS_ARGS+=(--keep-reference-ops "${KEEP_REFERENCE_OPS}")
+fi
 # The curated-kernel verify inside generate_kernels builds this harness
 # itself, so hand it the ram0 overlay the same way. See profile_kernel's
 # _west_build for what goes wrong without it.
