@@ -43,6 +43,7 @@ static int g_pfw[16], g_pfbk;
 static uint32_t g_q8v;
 #define Q8V_EPI 1u                      /* RT mode-2 epilogue: branch-free, software-pipelined row-tile loop (N = 64) */
 #define Q8V_OUTF 2u                     /* generic conv residual epilogue fused with the int16 tile reassembly */
+#define Q8V_POOLF 128u                  /* RT stem fused maxpool: hoisted row pointers, straight tile loop */
 #define Q8V_STAL 64u                    /* stem32 pack: the 4 shifted windows of a unit from 2 / 5 loads + valign */
 #define Q8V_ALGN 32u                    /* encoder im2col / phase packs: aligned loads when every address is 128-aligned */
 #define Q8V_DCAL 8u                     /* dconv im2col: aligned loads when every address is 128-aligned */
@@ -1189,6 +1190,32 @@ static void stp_task(void *vc, int w, int nw)
         } else if (u < x->npk + 2 * x->npool) {
             const int q = u - x->npk, pr = q >> 1, c = q & 1;
             uint8_t *row = x->Y + c * x->PS + (size_t)(x->p0 + pr + 1) * x->RS;
+            if ((g_q8v & Q8V_POOLF) && x->POW == 160) {
+                /* the same maxima with hoisted row pointers: tile t of a stem row holds k = 16 t .. 16 t + 15 (5 tiles,
+                 * 2 column tiles); no previous row = max with row 2 pr again (max(a, b, a) = max(a, b)) */
+                const size_t rsb = (size_t)5 * 2 * TILE;
+                const uint8_t *r1 = x->ot + (size_t)(2 * pr) * rsb + (size_t)c * TILE, *r2 = r1 + rsb;
+                const uint8_t *r0 = pr > 0 ? r1 - rsb : x->prev ? x->prev + (size_t)c * TILE : r1;
+                const int phi = x->phi;
+                HVX_Vector pv = Q6_V_vzero();
+                for (int t = 0; t < 5; t++) {
+                    const size_t ot = (size_t)t * 2 * TILE;
+                    for (int i = 0; i < 8; i++) {
+                        const size_t o = ot + (size_t)i * 256;
+                        const HVX_Vector a = Q6_Vub_vmax_VubVub(Q6_Vub_vmax_VubVub(vld(r1 + o), vld(r2 + o)), vld(r0 + o));
+                        const HVX_Vector b = Q6_Vub_vmax_VubVub(Q6_Vub_vmax_VubVub(vld(r1 + o + 128), vld(r2 + o + 128)), vld(r0 + o + 128));
+                        HVX_VectorPair D = Q6_W_vdeal_VVR(b, a, -32);
+                        const HVX_Vector ev = Q6_V_lo_W(D), od = Q6_V_hi_W(D);
+                        const HVX_Vector sh = Q6_V_vlalign_VVR(od, pv, 32);
+                        vst(row + (size_t)(4 * (8 * t + i) + phi) * 32, Q6_Vub_vmax_VubVub(Q6_Vub_vmax_VubVub(ev, od), sh));
+                        pv = od;
+                    }
+                }
+                vst(row + (size_t)(phi - 4) * 32, Q6_V_vzero());
+                vst(row + (size_t)(160 + phi) * 32, Q6_V_vzero());
+                if (g_q8cur) tu[ty] += mbh_qt() - tq;
+                continue;
+            }
             HVX_Vector ph = Q6_V_vzero();
             for (int uu = 0; uu < x->POW / 4; uu++) {
                 const HVX_Vector a = st_vmax(x, pr, c, 2 * uu), b = st_vmax(x, pr, c, 2 * uu + 1);
