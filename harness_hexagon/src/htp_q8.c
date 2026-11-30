@@ -148,8 +148,16 @@ static int32_t *q8rt_K, *q8rt_N;
 static int q8_is_rtconv(const k3_op *op)
 {
     const int64_t *ip = op->ip;
+    const int l2 = getenv("HTP_Q8RT_L2") ? atoi(getenv("HTP_Q8RT_L2")) : 0;   /* layer 2 on RT: measured ~0 gain (Tpr = 2 HMX waste) */
     return op->kind == K_Q8 && ip[0] == Q8_CONV && ip[8] == 1 && ip[6] == 3 && ip[7] == 3 && ip[9] == 1 && ip[5] == 1 &&
-           ip[4] == 64 && ip[12] == 64 && ip[23] == 1 && ip[15] == 1 && ip[14] == 0 && ip[13] == 64 && (ip[1] == 0 || ip[1] == 2);
+           (ip[4] == 64 || (l2 && ip[4] == 128)) && ip[12] == ip[4] && ip[23] == 1 && ip[15] == 1 && ip[14] == 0 && ip[13] == ip[12] &&
+           (ip[1] == 0 || ip[1] == 2 || ip[1] == 3);
+}
+static int q8_is_rtgen(const k3_op *op)            /* generic conv that can write its output as RT planes */
+{
+    const int64_t *ip = op->ip;
+    return op->kind == K_Q8 && ip[0] == Q8_CONV && ip[22] != 1 && ((ip[1] == 0 && ip[15] == 1 && ip[13] == ip[12]) ||
+           (ip[1] == 1 && ip[15] == 0 && ip[13] == 2 * ip[12])) && ip[14] == 0 && ip[12] >= 64;
 }
 static int q8_is_rtstem(const k3_op *op)
 {
@@ -170,14 +178,20 @@ static void q8_rt_plan(htp_graph *G, const int *prod, const int *last)
     for (int t = 0; t < nt; t++) {
         if (prod[t] < 0) continue;
         const k3_op *p = &g->ops[prod[t]];
-        if (!q8_is_rtconv(p) && !q8_is_rtstem(p)) continue;
+        const int gen = !q8_is_rtconv(p) && !q8_is_rtstem(p);
+        if (gen && !q8_is_rtgen(p)) continue;
         int ok = 1, nr = 0;
         for (int i = 0; i < no && ok; i++) {
             const k3_op *op = &g->ops[i];
             for (int j = 0; j < op->nin; j++)
-                if (op->in[j] == t) { nr++; if (!q8_is_rtconv(op) || j > 1) ok = 0; }
+                if (op->in[j] == t) {
+                    nr++;
+                    if (!q8_is_rtconv(op) || j > 1) ok = 0;
+                    else if (j == 0 && p->ip[1] == 1) ok = 0;                                  /* int16 only as a mode-3 skip */
+                    else if (j == 1 && (op->ip[1] == 3) != (gen && p->ip[1] == 1)) ok = 0;
+                }
         }
-        if (ok && nr) q8rt_bytes[t] = 1;
+        if (ok && nr) { q8rt_bytes[t] = 1; if (gen) { q8rt_phi[t] = Q8RT_PHI0; q8rt_op[prod[t]] = 16; q8rt_K[prod[t]] = Q8RT_PHI0 << 16; } }
     }
     /* phi: stem output PHI0, an RT conv's output phi = phi(in0) - 1; mode 2 needs phi(skip) = phi_out + 2; a non-RT output
      * of an RT conv is written NHWC and needs phi_out % 4 == 0 */
@@ -188,19 +202,22 @@ static void q8_rt_plan(htp_graph *G, const int *prod, const int *last)
         if (!q8_is_rtconv(op) || !q8rt_bytes[op->in[0]]) continue;
         const int pin = q8rt_phi[op->in[0]], pout = pin, mode = (int)op->ip[1];
         int ps = 0, okk = pout >= 1;
-        if (mode == 2) { ps = q8rt_bytes[op->in[1]] ? q8rt_phi[op->in[1]] : -1; okk = okk && ps == pout; }
+        if (mode >= 2) { ps = q8rt_bytes[op->in[1]] ? q8rt_phi[op->in[1]] : -1; okk = okk && ps == pout; }
         if (!q8rt_bytes[t]) okk = okk && (pout & 3) == 0;
         if (!okk) { fprintf(stderr, "htp: q8 RT plan rejected at op %d (phi %d)\n", i, pin); exit(5); }
         if (q8rt_bytes[t]) q8rt_phi[t] = pout;
-        q8rt_op[i] = 1 | (mode == 2 ? 2 : 0) | (q8rt_bytes[t] ? 4 : 0);
+        q8rt_op[i] = 1 | (mode >= 2 ? 2 : 0) | (q8rt_bytes[t] ? 4 : 0);
         q8rt_K[i] = pin | ps << 8 | pout << 16;
     }
     for (int t = 0; t < nt; t++)
         if (q8rt_bytes[t]) {                 /* geometry of the first reader (all RT convs here are 90 x 160 x 64) */
             int H = 0, W = 0, C = 0;
-            for (int i = 0; i < no && !H; i++) if (g->ops[i].nin > 0 && g->ops[i].in[0] == t) { H = (int)g->ops[i].ip[2]; W = (int)g->ops[i].ip[3]; C = (int)g->ops[i].ip[4]; }
-            const int Tpr = (W + Q8RT_PHI0 + 1 + 63) / 64;
-            q8rt_bytes[t] = (uint32_t)(C / 32) * (H + 2) * Tpr * 2048 + 2048;
+            for (int i = 0; i < no && !H; i++)
+                if (q8_is_rtconv(&g->ops[i]) && (g->ops[i].in[0] == t || (g->ops[i].nin > 1 && g->ops[i].in[1] == t))) {
+                    H = (int)g->ops[i].ip[2]; W = (int)g->ops[i].ip[3]; C = (int)g->ops[i].ip[4];
+                }
+            const int Tpr = (W + Q8RT_PHI0 + 1 + 63) / 64, es = g->ops[prod[t]].ip[1] == 1 && !q8_is_rtconv(&g->ops[prod[t]]) ? 2 : 1;
+            q8rt_bytes[t] = (uint32_t)(C / 32) * (H + 2) * Tpr * 2048 * es + 4096;
             for (int i = 0; i < no; i++) if (q8rt_op[i] && ((g->ops[i].nin > 0 && g->ops[i].in[0] == t) || (g->ops[i].nout > 0 && g->ops[i].out[0] == t))) q8rt_N[i] = Tpr;
         }
 }
@@ -219,7 +236,8 @@ static void q8_arena_plan(htp_graph *G)
     q8a_G = G;
     q8a_bytes = 0;
     if (!getenv("HTP_Q8X") || !((strtoul(getenv("HTP_Q8X"), NULL, 0) >> 1) & 1)) return;
-    const uint32_t budget = (getenv("HTP_Q8ARENA_KB") ? (uint32_t)atoi(getenv("HTP_Q8ARENA_KB")) : 3584) << 10;
+    const int rtbit = (strtoul(getenv("HTP_Q8X"), NULL, 0) >> 6) & 1;   /* RT planes are larger: default budget 5 MB */
+    const uint32_t budget = (getenv("HTP_Q8ARENA_KB") ? (uint32_t)atoi(getenv("HTP_Q8ARENA_KB")) : rtbit ? 5120 : 3584) << 10;
     int *prod = malloc(sizeof(int) * nt), *last = malloc(sizeof(int) * nt), *ok = malloc(sizeof(int) * nt);
     for (int t = 0; t < nt; t++) { prod[t] = -1; last[t] = -1; ok[t] = 1; }
     for (int t = 0; t < g->n_in; t++) ok[g->inputs[t]] = 0;
