@@ -353,13 +353,17 @@ static void ln_row16(const uint16_t *x, uint16_t *o, int C, const float *gam, co
  * rstd and per-lane arithmetic, so the outputs are byte-identical to four ln_row16 / ln_row calls; the four dependent
  * reduction / scalar chains overlap instead of running back to back */
 static inline __attribute__((always_inline)) float ln_hsum2(HVX_Vector a, HVX_Vector b) { return ln_hsum(Q6_Vsf_vadd_VsfVsf(a, b)); }
-static void ln_rows4(const uint16_t *x0, int xs, uint16_t *o0, int os, int C, const float *gam, const float *bet, float eps)
+/* pre (r5-stu): the first pass's per-row lane sums s0, t0, s1, t1, ... already accumulated by the producer (the same
+ * adds in the same order), so only the variance and normalisation passes read the rows */
+static inline __attribute__((always_inline)) void ln_rows4_x(const uint16_t *x0, int xs, uint16_t *o0, int os, int C, const float *gam,
+                                                              const float *bet, float eps, const HVX_Vector *pre)
 {
     const HVX_Vector zero = Q6_V_vzero();
     const uint8_t *x[4] = {(const uint8_t *)x0, (const uint8_t *)(x0 + xs), (const uint8_t *)(x0 + 2 * xs), (const uint8_t *)(x0 + 3 * xs)};
     uint8_t *o[4] = {(uint8_t *)o0, (uint8_t *)(o0 + os), (uint8_t *)(o0 + 2 * os), (uint8_t *)(o0 + 3 * os)};
     HVX_Vector s0 = zero, s1 = zero, s2 = zero, s3 = zero, t0 = zero, t1 = zero, t2 = zero, t3 = zero, a0, a1;
-    for (int k = 0; k < C; k += 64) {
+    if (pre) { s0 = pre[0]; t0 = pre[1]; s1 = pre[2]; t1 = pre[3]; s2 = pre[4]; t2 = pre[5]; s3 = pre[6]; t3 = pre[7]; }
+    else for (int k = 0; k < C; k += 64) {
         const size_t b = (size_t)k * 2;
         ld64(x[0] + b, 1, &a0, &a1); s0 = Q6_Vsf_vadd_VsfVsf(s0, a0); t0 = Q6_Vsf_vadd_VsfVsf(t0, a1);
         ld64(x[1] + b, 1, &a0, &a1); s1 = Q6_Vsf_vadd_VsfVsf(s1, a0); t1 = Q6_Vsf_vadd_VsfVsf(t1, a1);
@@ -399,6 +403,14 @@ static void ln_rows4(const uint16_t *x0, int xs, uint16_t *o0, int os, int C, co
             st64(o[r] + b, 1, a0, a1);
         }
     }
+}
+static void ln_rows4(const uint16_t *x0, int xs, uint16_t *o0, int os, int C, const float *gam, const float *bet, float eps)
+{
+    ln_rows4_x(x0, xs, o0, os, C, gam, bet, eps, NULL);
+}
+static void ln_rows4p(const uint16_t *x0, int xs, uint16_t *o0, int os, int C, const float *gam, const float *bet, float eps, const HVX_Vector *pre)
+{
+    ln_rows4_x(x0, xs, o0, os, C, gam, bet, eps, pre);
 }
 /* htp-qnn252-tf2 opt-in (lin16 ip[22] bit 1, HTP_TF_LN2P=1): four rows, two passes: sum and sum of squares in one pass,
  * var = E[x^2] - mean^2 (fp32), then the normalisation pass. A numerics change (not the hvx_norm arithmetic). */
@@ -1840,6 +1852,14 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
  * - the addend is read from a forwarded VTCM copy when one exists (no UDMA, no drain), else staged and waited for alone;
  * - no VTCM planning loop (fixed layout for one row tile). Anything else falls back to mbh_lin16. */
 typedef struct { ep16 e; int ostr, astr; } ep16s;
+/* r5-stu: the ln_rows4 first-pass step for one produced 64-element chunk (= ld64 of the stored vector + the adds) */
+static inline __attribute__((always_inline)) void ln_acc(HVX_Vector y, HVX_Vector *s, HVX_Vector *t)
+{
+    HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(y);
+    HVX_VectorPair o = Q6_W_vshuff_VVR(Q6_V_hi_W(w), Q6_V_lo_W(w), -4);
+    *s = Q6_Vsf_vadd_VsfVsf(*s, Q6_V_lo_W(o));
+    *t = Q6_Vsf_vadd_VsfVsf(*t, Q6_V_hi_W(o));
+}
 static inline __attribute__((always_inline)) void ep16s_units(ep16s *s, const int ACT, const int ADD)
 {
     ep16 *e = &s->e;
@@ -1870,15 +1890,21 @@ static inline __attribute__((always_inline)) void ep16s_units(ep16s *s, const in
         }
         return;
     }
+    /* r5-stu: four-row layer norm (ln_rows4) with its first pass (per-lane fp32 sums of each row, in column order) taken
+     * from the rows as they are produced: the same adds in the same order (g_stu_flags bit 12 = off) */
+    extern int g_stu_flags;
+    const int lnf = e->lnout && e->ln4 == 1 && !(g_stu_flags & 0x1000);
     for (;;) {
         const int k = atomic_fetch_add(&e->next, 2);
         if (k >= e->npair) break;
         const int ke = k + 2 < e->npair ? k + 2 : e->npair;
+        HVX_Vector pre[8];
         for (int rp = k; rp < ke; rp++) {
             const int rt = rp >> 4, pr = rp & 15;
             const uint8_t *c = e->C + (size_t)rt * e->pc * T16 + pr * 128;
             uint16_t *o0 = e->out + (size_t)(2 * rp) * ostr, *o1 = o0 + ostr;
             const uint16_t *a0 = ADD ? e->add + (size_t)(2 * rp) * astr : NULL;
+            HVX_Vector sa = Q6_V_vzero(), ta = sa, sb = sa, tb = sa;
             int cp = 0;
             for (; cp + 2 <= ncp; cp += 2, c += 4 * T16, o0 += 128, o1 += 128) {
                 HVX_VectorPair d = Q6_W_vdeal_VVR(vld(c + T16), vld(c), -2);
@@ -1891,6 +1917,7 @@ static inline __attribute__((always_inline)) void ep16s_units(ep16s *s, const in
                 vst(o1, y1);
                 vst(o0 + 64, y2);
                 vst(o1 + 64, y3);
+                if (lnf) { ln_acc(y0, &sa, &ta); ln_acc(y2, &sa, &ta); ln_acc(y1, &sb, &tb); ln_acc(y3, &sb, &tb); }
             }
             for (; cp < ncp; cp++, c += 2 * T16, o0 += 64, o1 += 64) {
                 HVX_VectorPair d = Q6_W_vdeal_VVR(vld(c + T16), vld(c), -2);
@@ -1898,15 +1925,19 @@ static inline __attribute__((always_inline)) void ep16s_units(ep16s *s, const in
                 const HVX_Vector y1 = act16(Q6_V_hi_W(d), ADD ? a0 + astr + cp * 64 : NULL, ACT);
                 vst(o0, y0);
                 vst(o1, y1);
+                if (lnf) { ln_acc(y0, &sa, &ta); ln_acc(y1, &sb, &tb); }
             }
+            if (lnf && rp - k < 2) { const int q = 4 * (rp - k); pre[q] = sa; pre[q + 1] = ta; pre[q + 2] = sb; pre[q + 3] = tb; }
             if (e->lnout && !(e->ln4 && ke - k == 2)) {    /* LN only with one panel = the whole row (ostr = pc * 32) */
                 const size_t r0 = (size_t)(2 * rp) * ostr;
                 ln_row(e, (const uint8_t *)(e->out + r0), (uint8_t *)(e->lnout + r0), ostr);
                 ln_row(e, (const uint8_t *)(e->out + r0 + ostr), (uint8_t *)(e->lnout + r0 + ostr), ostr);
             }
         }
-        if (e->lnout && e->ln4 && ke - k == 2)
-            (e->ln4 == 2 ? ln_rows4_2p : ln_rows4)(e->out + (size_t)(2 * k) * ostr, ostr, e->lnout + (size_t)(2 * k) * ostr, ostr, ostr, e->gam, e->bet, e->eps);
+        if (e->lnout && e->ln4 && ke - k == 2) {
+            if (lnf) ln_rows4p(e->out + (size_t)(2 * k) * ostr, ostr, e->lnout + (size_t)(2 * k) * ostr, ostr, ostr, e->gam, e->bet, e->eps, pre);
+            else (e->ln4 == 2 ? ln_rows4_2p : ln_rows4)(e->out + (size_t)(2 * k) * ostr, ostr, e->lnout + (size_t)(2 * k) * ostr, ostr, ostr, e->gam, e->bet, e->eps);
+        }
     }
 }
 static void ep16s_task(void *vc, int w, int nw)
@@ -1928,6 +1959,16 @@ static void ep16s_task(void *vc, int w, int nw)
     case EPI_MISH: if (ad) ep16s_units(s, EPI_MISH, 1); else ep16s_units(s, EPI_MISH, 0); break;
     default: ep16s_units(s, s->e.act, ad); break;
     }
+}
+/* r5-stu: a small activation pack (M <= 32: npair x nseg vector pairs) runs on the executor alone: no worker wake /
+ * done wait (the same stores, so the same tiles). g_stu_flags bits 8-11: v = 0 -> limit 32 pairs x segments, 15 -> off
+ * (always the workers), else 1 << v */
+static void pk16s_run(pk16 *p, int nw)
+{
+    extern int g_stu_flags;
+    const int v = (g_stu_flags >> 8) & 15, lim = v == 0 ? 32 : v == 15 ? 0 : 1 << v;
+    if (p->npair * p->nseg <= lim) pk16_task(p, 0, 1);
+    else mbh_parallel(pk16_task, p, nw);
 }
 static int mbh_lin16s(const mbh_op *op, uint8_t *base)
 {
@@ -1991,7 +2032,7 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
         mbh_tr(6);
         pk16 p = {fw, fstr, tiles, kt, 0, (rows + 1) / 2, Kp / 64};
         atomic_store(&p.next, 0);
-        mbh_parallel(pk16_task, &p, nw);
+        pk16s_run(&p, nw);
     } else {
         mbh_dma_wait(mbh_dma_2d(stg, Ad, (uint32_t)K * 2, (uint32_t)rows, sstr, (uint32_t)K * 2));
         if (Kp != K) {                                     /* pad columns K..Kp zero, written after the UDMA (no store / UDMA race) */
@@ -2007,7 +2048,7 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
         mbh_tr(6);
         pk16 p = {stg, sstr, tiles, kt, 0, (rows + 1) / 2, Kp / 64};
         atomic_store(&p.next, 0);
-        mbh_parallel(pk16_task, &p, nw);
+        pk16s_run(&p, nw);
     }
     g_f16stat[0] += mbh_qt() - t0;
     mbh_tr(1);
