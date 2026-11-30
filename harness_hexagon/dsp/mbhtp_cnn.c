@@ -503,7 +503,7 @@ static int cnn_s2d(const mbh_op *op, uint8_t *base)
     const int32_t *d = (const int32_t *)(base + op->w);
     multi_t m = {d, d[0], 0};
     for (int i = 0; i < m.n; i++) m.tot += d[1 + 18 * i + 2];
-    mbh_parallel(s2d_task, &m, mbh_nworkers());
+    mbh_parallel(s2d_task, &m, m.tot * 2 * d[1 + 7] < 12 * 128 ? 1 : mbh_nworkers());   /* tiny: no worker wake-up */
     return 0;
 }
 
@@ -729,6 +729,7 @@ static int cnn_head(const mbh_op *op, uint8_t *base)
 }
 
 
+#define CNN_SERIAL_V 96                     /* vectors below which a 16-bit elementwise op runs on the executor alone */
 /* ================= 16-bit activation kinds (W8A16 DroNet, subkinds 42..45) ================= */
 /* THR16: q' = max(q, T) on 16-bit planes. d: n {src_lo src_hi dst_lo dst_hi H W Wp tvec pat_lo pat_hi} */
 typedef struct { const int32_t *d; int n, nv[16], tot; } m16_t;
@@ -755,7 +756,7 @@ static int cnn_thr16(const mbh_op *op, uint8_t *base)
     m16_t t; t.d = d; t.n = d[0]; t.tot = 0;
     if (t.n > 16) return AEE_EBADPARM;
     for (int i = 0; i < t.n; i++) { const int32_t *e = d + 1 + 10 * i; t.nv[i] = (e[4] * e[6] + 3) / 4; t.tot += t.nv[i]; }
-    mbh_parallel(thr16_task, &t, mbh_nworkers());
+    mbh_parallel(thr16_task, &t, t.tot < CNN_SERIAL_V ? 1 : mbh_nworkers());
     for (int i = 0; i < t.n; i++) {
         const int32_t *e = d + 1 + 10 * i;
         cnn_fixpads(VT(e[2]), CV(VT(e[8])), e[4], e[5], e[6], t.nv[i] * 4);
@@ -794,7 +795,7 @@ static int cnn_add16(const mbh_op *op, uint8_t *base)
     m16_t t; t.d = d; t.n = d[0]; t.tot = 0;
     if (t.n > 16) return AEE_EBADPARM;
     for (int i = 0; i < t.n; i++) { const int32_t *e = d + 1 + 13 * i; t.nv[i] = (e[6] * e[8] + 3) / 4; t.tot += t.nv[i]; }
-    mbh_parallel(add16_task, &t, mbh_nworkers());
+    mbh_parallel(add16_task, &t, t.tot < CNN_SERIAL_V ? 1 : mbh_nworkers());
     for (int i = 0; i < t.n; i++) {
         const int32_t *e = d + 1 + 13 * i;
         cnn_fixpads(VT(e[4]), CV(VT(e[11])), e[6], e[7], e[8], t.nv[i] * 4);
@@ -803,73 +804,68 @@ static int cnn_add16(const mbh_op *op, uint8_t *base)
     return 0;
 }
 
-/* POOL16 (max, pads never win). d: n {src_p0_lo src_p0_hi H W Wp dst_A0_lo dst_A0_hi OH OW OWp k s p scr} */
-static void pool16_one(const int32_t *d, int w)
+/* POOL16 (max, pads never win). d: n {src_p0_lo src_p0_hi H W Wp dst_A0_lo dst_A0_hi OH OW OWp k s p scr}
+ * units = (plane pair, output row): each output row max-reduces its k input rows (horizontal pass per row, uint16
+ * pixels of 64 bytes in a per-thread scratch row) */
+typedef struct { const int32_t *d; int tot; } pool16_t;
+static void pool16_task(void *vc, int w, int nw)
 {
-    const int H = d[2], W = d[3], Wp = d[4], OH = d[7], OW = d[8], OWp = d[9], k = d[10], s = d[11], p = d[12];
-    const uint8_t *slo = VT(d[0]), *shi = VT(d[1]);
-    uint8_t *scr = VT(d[13]) + (size_t)w * 131072;
-    const int tw = (W + 2 * p + 16) * 64, hs = (OW * 64 + 255) & ~255, nvo = (OW + 3) / 4;
-    uint8_t *T = scr, *Hb = scr + ((tw + 255) & ~255);
+    const pool16_t *pt = vc;
+    const int32_t *dd = pt->d;
     const HVX_Vector zero = Q6_V_vzero();
-    for (int i = 0; i < tw; i += 128) CV(T + i) = zero;
-    for (int y = 0; y < H; y++) {
-        const uint8_t *rl = slo + ((size_t)(y + 1) * Wp + 1) * 32, *rh = shi + ((size_t)(y + 1) * Wp + 1) * 32;
-        for (int g = 0; 4 * g < W; g++) {                        /* row -> uint16 pixels of 64 bytes at T + p px */
-            HVX_Vector h0, h1;
-            cnn_join16(CU(rl + 128 * g), CU(rh + 128 * g), &h0, &h1);
-            const int np = imin(4, W - 4 * g);
-            cnn_vstn(T + (size_t)(p + 4 * g) * 64, h0, imin(2, np) * 64);
-            if (np > 2) cnn_vstn(T + (size_t)(p + 4 * g + 2) * 64, h1, (np - 2) * 64);
-        }
-        uint8_t *hr = Hb + (size_t)y * hs;
-        for (int g = 0; g < nvo; g++) {                          /* 4 output px = 2 uint16 vectors */
-            HVX_Vector m[2];
-            for (int hh = 0; hh < 2; hh++) {
+    for (int u = w; u < pt->tot; u += nw) {
+        int pl = 0, oy = u;
+        while (oy >= dd[1 + 14 * pl + 7]) { oy -= dd[1 + 14 * pl + 7]; pl++; }
+        const int32_t *d = dd + 1 + 14 * pl;
+        const int H = d[2], W = d[3], Wp = d[4], OW = d[8], OWp = d[9], k = d[10], s = d[11], p = d[12];
+        const int nvo = (OW + 3) / 4, tw = (W + 2 * p + 16) * 64;
+        uint8_t *T = VT(d[13]) + (size_t)w * 131072;
+        HVX_Vector acc[16];
+        if (nvo > 8) return;
+        for (int g = 0; g < 2 * nvo; g++) acc[g] = zero;
+        for (int i = 0; i < tw; i += 128) CV(T + i) = zero;
+        const int r0 = imax(0, oy * s - p), r1 = imin(H, oy * s - p + k);
+        for (int y = r0; y < r1; y++) {
+            const uint8_t *rl = VT(d[0]) + ((size_t)(y + 1) * Wp + 1) * 32, *rh = VT(d[1]) + ((size_t)(y + 1) * Wp + 1) * 32;
+            for (int g = 0; 4 * g < W; g++) {
+                HVX_Vector h0, h1;
+                cnn_join16(CU(rl + 128 * g), CU(rh + 128 * g), &h0, &h1);
+                const int np = imin(4, W - 4 * g);
+                cnn_vstn(T + (size_t)(p + 4 * g) * 64, h0, imin(2, np) * 64);
+                if (np > 2) cnn_vstn(T + (size_t)(p + 4 * g + 2) * 64, h1, (np - 2) * 64);
+            }
+            for (int g = 0; g < 2 * nvo; g++) {
                 if (s == 1) {
-                    HVX_Vector a = CU(T + (size_t)(4 * g + 2 * hh) * 64);
-                    for (int j = 1; j < k; j++) a = Q6_Vuh_vmax_VuhVuh(a, CU(T + (size_t)(4 * g + 2 * hh + j) * 64));
-                    m[hh] = a;
+                    HVX_Vector m = CU(T + (size_t)(2 * g) * 64);
+                    for (int j = 1; j < k; j++) m = Q6_Vuh_vmax_VuhVuh(m, CU(T + (size_t)(2 * g + j) * 64));
+                    acc[g] = Q6_Vuh_vmax_VuhVuh(acc[g], m);
                 } else {
-                    const int x0 = 2 * (4 * g + 2 * hh);
-                    HVX_Vector a = CU(T + (size_t)x0 * 64), b = CU(T + (size_t)(x0 + 2) * 64);
+                    const int x0 = 4 * g;
+                    HVX_Vector a = CU(T + (size_t)x0 * 64), bb = CU(T + (size_t)(x0 + 2) * 64);
                     for (int j = 1; j < k; j++) {
                         a = Q6_Vuh_vmax_VuhVuh(a, CU(T + (size_t)(x0 + j) * 64));
-                        b = Q6_Vuh_vmax_VuhVuh(b, CU(T + (size_t)(x0 + 2 + j) * 64));
+                        bb = Q6_Vuh_vmax_VuhVuh(bb, CU(T + (size_t)(x0 + 2 + j) * 64));
                     }
-                    m[hh] = Q6_V_lo_W(Q6_W_vdeal_VVR(b, a, -64));
+                    acc[g] = Q6_Vuh_vmax_VuhVuh(acc[g], Q6_V_lo_W(Q6_W_vdeal_VVR(bb, a, -64)));
                 }
             }
-            CV(hr + 256 * g) = m[0];
-            CV(hr + 256 * g + 128) = m[1];
         }
-    }
-    for (int oy = 0; oy < OH; oy++) {
-        const int r0 = imax(0, oy * s - p), r1 = imin(H, oy * s - p + k);
         uint8_t *ol = VT(d[5]) + (size_t)oy * OWp * 32, *oh = VT(d[6]) + (size_t)oy * OWp * 32;
         for (int g = 0; g < nvo; g++) {
-            HVX_Vector m0 = CV(Hb + (size_t)r0 * hs + 256 * g), m1 = CV(Hb + (size_t)r0 * hs + 256 * g + 128);
-            for (int r = r0 + 1; r < r1; r++) {
-                m0 = Q6_Vuh_vmax_VuhVuh(m0, CV(Hb + (size_t)r * hs + 256 * g));
-                m1 = Q6_Vuh_vmax_VuhVuh(m1, CV(Hb + (size_t)r * hs + 256 * g + 128));
-            }
             HVX_Vector lo, hi;
-            cnn_split16(m0, m1, &lo, &hi);
+            cnn_split16(acc[2 * g], acc[2 * g + 1], &lo, &hi);
             const int nb = imin(128, OW * 32 - 128 * g);
             cnn_vstn(ol + 128 * g, lo, nb);
             cnn_vstn(oh + 128 * g, hi, nb);
         }
     }
 }
-static void pool16_task(void *vc, int w, int nw)
-{
-    const int32_t *d = vc;
-    for (int i = w; i < d[0]; i += nw) pool16_one(d + 1 + 14 * i, w);
-}
 static int cnn_pool16(const mbh_op *op, uint8_t *base)
 {
     const int32_t *d = (const int32_t *)(base + op->w);
-    mbh_parallel(pool16_task, (void *)d, imin(d[0], mbh_nworkers()));
+    pool16_t pt = {d, 0};
+    for (int i = 0; i < d[0]; i++) pt.tot += d[1 + 14 * i + 7];
+    mbh_parallel(pool16_task, &pt, mbh_nworkers());
     return 0;
 }
 

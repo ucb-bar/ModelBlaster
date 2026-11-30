@@ -30,10 +30,13 @@ class B16:
         self.planes += [lo, hi]
         return (lo, hi)
 
-    def phases(self, pr, OH, OW):
+    def phases(self, pr, OH, OW, extra=()):
+        """phase planes of pair pr (and of the pairs in extra, in the same S2D op)"""
         lo, hi = pr
         if not hasattr(lo, "ph"):
-            for pl in (lo, hi):
+            srcs = []
+            for pl in [lo, hi] + [p_ for e in extra for p_ in e if not hasattr(p_, "ph")]:
+                srcs.append(pl)
                 pl.ph = {}
                 for a in (0, 1):
                     for b in (0, 1):
@@ -41,7 +44,7 @@ class B16:
                         ph.pv = pl.pv.copy()
                         self.planes.append(ph)
                         pl.ph[(a, b)] = ph
-            self.recs.append(dict(kind="s2d", srcs=[lo, hi]))
+            self.recs.append(dict(kind="s2d", srcs=srcs))
         return lo.ph, hi.ph
 
     def build(self):
@@ -114,7 +117,8 @@ class B16:
                             shift = lo.Wp + 1 if KH == 1 else kh * lo.Wp + kw
                             sl, sh_ = lo, hi
                         else:
-                            pl_, ph_ = self.phases((lo, hi), OH, OW)
+                            raw = self.blk[src[1]][bi] if isinstance(src, tuple) else ()
+                            pl_, ph_ = self.phases((lo, hi), OH, OW, extra=(raw,) if raw else ())
                             key = (1, 1) if KH == 1 else (kh & 1, kw & 1)
                             sl, sh_ = pl_[key], ph_[key]
                             shift = 0 if KH == 1 else (kh >> 1) * sl.Wp + (kw >> 1)
