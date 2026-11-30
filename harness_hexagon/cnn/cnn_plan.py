@@ -463,7 +463,7 @@ class Builder:
             elif k == "conv":
                 d = r["d"]
                 hdr = [r["MT"], r["kt"], r["nct"], r["mode"], r["Wpo"], r["OH"], r["OW"], r["wt_off"], r["bk_off"],
-                       r["lut_off"], r["nb"], 1 if "thr" in r else 0, self.scr_off, 0, 0, 0]
+                       r["lut_off"], r["nb"], 1 if "thr" in r else 0, self.scr_off, 0 if self.needs_pads(d["out"]) else 1, 0, 0]
                 ws = list(hdr)
                 for lo, hi in r["outs"]:
                     ws += [lo.A0, hi.A0 if hi is not None else 0, lo.pat_off]
@@ -562,7 +562,7 @@ class Builder:
         P.op = P_op
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
         plan_id = int(np.random.default_rng(len(V.buf)).integers(1, 2 ** 31 - 1))
-        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf), self.tscr], bytes(V.buf))
+        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf), self.tscr, len(ops)], bytes(V.buf))
         for a, k in ops:
             P.op(*a, **k)
         if self.dump:
@@ -572,6 +572,15 @@ class Builder:
                 outs_t.append(t)
         self.outputs = outs_t
         self.x_in = x_in
+
+    def needs_pads(self, v):
+        """True if some consumer reads the pads of v's planes (3x3 / stride-2 convs, through split / concat views)"""
+        for d in self.cons.get(v, []):
+            if d["op"] == "conv" and (d["k"] > 1 or d["stride"] > 1):
+                return True
+            if d["op"] in ("split", "concat") and self.needs_pads(d["out"]):
+                return True
+        return False
 
     def thr_pattern(self, r, pl):
         key = ("thr", id(r), id(pl))

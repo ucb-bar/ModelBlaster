@@ -28,7 +28,8 @@ static inline int imax(int a, int b) { return a > b ? a : b; }
 
 /* ---------------- LOAD (and debug dump) ---------------- */
 static int32_t g_cnn_id;
-static uint32_t g_cnn_tscr;              /* per-thread VTCM scratch: g_cnn_tscr + w * CNN_TSCR (set by LOAD, ip[3]) */
+static uint32_t g_cnn_tscr;
+static uint64_t g_cnn_t0;                /* LOAD time stamp: counter 14 = LOAD start -> end of the last output op */              /* per-thread VTCM scratch: g_cnn_tscr + w * CNN_TSCR (set by LOAD, ip[3]) */
 #define CNN_TSCR 32768u
 static inline HVX_Vector *tscr(int w) { return (HVX_Vector *)VT(g_cnn_tscr + (uint32_t)w * CNN_TSCR); }
 static unsigned g_cnn_rctx;
@@ -46,6 +47,13 @@ static int cnn_load(const mbh_op *op, uint8_t *base)
         return 0;
     }
     g_cnn_tscr = (uint32_t)op->ip[3];
+    g_cnn_t0 = mbh_qt();
+    /* L2 prefetch of the following ops' table entries and descriptors (DDR; a cold miss per op costs ~0.3 us) */
+    for (int k = 1; k <= op->ip[4]; k++) {
+        const mbh_op *o = op + k;
+        Q6_l2fetch_AR((void *)o, (128u << 16) | (128u << 8) | 2u);
+        Q6_l2fetch_AR(base + o->w, (128u << 16) | (128u << 8) | 8u);
+    }
     if (g_cnn_id != op->ip[1] || g_cnn_rctx != g_rctx || g_cnn_vt != g_vtcm) {
         if ((uint32_t)op->ip[2] > g_vtcm_size) return AEE_ENOMEMORY;
         mbh_dma_1d(g_vtcm, base + op->w, (uint32_t)op->ip[2]);
@@ -134,7 +142,7 @@ static void in_i2c_task(void *vc, int w, int nw)
         for (; (g + 1) * 128 <= nb; g++) CU(dst + 128 * g) = y[g];
         if (g * 128 < nb) cnn_vstn(dst + 128 * g, y[g], nb - g * 128);
     }
-    if (w == 0) { ST(15, t0); g_q8stat[7] += cnt; }
+    (void)t0; (void)cnt;
 }
 static int cnn_in(const mbh_op *op, uint8_t *base)
 {
@@ -148,10 +156,9 @@ static int cnn_in(const mbh_op *op, uint8_t *base)
         sl[c] = mbh_dma_1d(VT(d[5]) + (size_t)c * S * S * 4, base + op->in0 + (size_t)c * S * S * 4, (uint32_t)(S * S * 4));
     uint64_t a = mbh_qt();
     mbh_parallel(in_quant_task, &t, mbh_nworkers());
-    ST(9, a);
     a = mbh_qt();
     mbh_parallel(in_i2c_task, &t, mbh_nworkers());
-    ST(10, a);
+
     return 0;
 }
 
@@ -160,10 +167,11 @@ static int cnn_in(const mbh_op *op, uint8_t *base)
 #define CV_MAXU 4096
 typedef struct {
     const int32_t *d, *outs, *items;
-    int MT, kt, nct, mode, Wp, H, W, nb, npu, nunits;
+    int MT, kt, nct, mode, Wp, H, W, nb, npu, nunits, ch, fine, nofix;
     uint8_t *wt, *bk, *pk;
     HVX_Vector t0, t1;
     int gen;
+    uint64_t tb, tc, td;
     atomic_int pnext, lnext, hdone, ldone, fnext;
 } cv_t;
 static cv_t g_cv;
@@ -199,7 +207,7 @@ static inline __attribute__((always_inline)) void cv_pack_tile(uint8_t *restrict
 static void cv_pack_unit(cv_t *c, int u)
 {
     const int r = u / c->npu, j = u - r * c->npu;
-    const int i0 = j * CV_CH, i1 = imin(i0 + CV_CH, c->kt);
+    const int i0 = j * c->ch, i1 = imin(i0 + c->ch, c->kt);
     for (int i = i0; i < i1; i++) {
         const int thr = c->items[2 * i + 1];
         cv_pack_tile(c->pk + ((size_t)r * c->kt + i) * 2048, VT(c->items[2 * i]) + (size_t)r * 2048, thr ? VT(thr) : NULL);
@@ -231,49 +239,54 @@ static inline void cnn_fixtile(uint8_t *A0, HVX_Vector pat, int H, int W, int Wp
     if (hi > t0) cnn_fill(A0 + (size_t)t0 * 32, pat, (hi - t0) * 32);
 }
 /* after HMX of row tile r: restore the pixel row order (cnn_unperm8) of every output tile, with the LUT for silu */
+static void cv_lut_one(cv_t *c, int t)
+{
+    const int nu = c->MT * c->nct, np = c->mode == 2 ? 2 : 1;
+    const int r = t / c->nct, j = t - r * c->nct;
+    uint64_t a = mbh_qt();
+    for (int q = 0; q < np; q++) {
+        HVX_Vector *p = (HVX_Vector *)(VT(c->outs[3 * j + q]) + (size_t)r * 2048);
+        if (c->mode == 1) {
+#pragma unroll 2
+            for (int v = 0; v < 16; v += 2) {
+                HVX_Vector x0, x1;
+                cnn_unperm8(p[v], p[v + 1], &x0, &x1);
+                p[v] = cnn_lut(x0, c->t0, c->t1);
+                p[v + 1] = cnn_lut(x1, c->t0, c->t1);
+            }
+        } else {
+#pragma unroll 2
+            for (int v = 0; v < 16; v += 2) {
+                HVX_Vector x0, x1;
+                cnn_unperm8(p[v], p[v + 1], &x0, &x1);
+                p[v] = x0; p[v + 1] = x1;
+            }
+        }
+    }
+    STA(3, a);
+    if (atomic_fetch_add(&c->ldone, 1) == nu - 1) c->tc = mbh_qt();
+}
+/* restore / LUT units in tile order, each after its HMX tile is done (workers pack first, then come here) */
 static void cv_lut_units(cv_t *c)
 {
+    const int nu = c->MT * c->nct;
     for (;;) {
-        const int r = atomic_fetch_add(&c->lnext, 1);
-        if (r >= c->MT) return;
-        uint64_t a = mbh_qt();
-        while (atomic_load_explicit(&c->hdone, memory_order_acquire) <= r) __asm__ volatile("pause(#4)");
-        STA(4, a); a = mbh_qt();
-        const int np = c->mode == 2 ? 2 : 1;
-        for (int j = 0; j < c->nct; j++)
-            for (int q = 0; q < np; q++) {
-                HVX_Vector *p = (HVX_Vector *)(VT(c->outs[3 * j + q]) + (size_t)r * 2048);
-                if (c->mode == 1) {
-#pragma unroll 2
-                    for (int v = 0; v < 16; v += 2) {
-                        HVX_Vector x0, x1;
-                        cnn_unperm8(p[v], p[v + 1], &x0, &x1);
-                        p[v] = cnn_lut(x0, c->t0, c->t1);
-                        p[v + 1] = cnn_lut(x1, c->t0, c->t1);
-                    }
-                } else {
-#pragma unroll 2
-                    for (int v = 0; v < 16; v += 2) {
-                        HVX_Vector x0, x1;
-                        cnn_unperm8(p[v], p[v + 1], &x0, &x1);
-                        p[v] = x0; p[v + 1] = x1;
-                    }
-                }
-            }
-        STA(3, a);
-        atomic_fetch_add(&c->ldone, 1);
+        const int t = atomic_fetch_add(&c->lnext, 1);
+        if (t >= nu) return;
+        while (atomic_load_explicit(&c->hdone, memory_order_acquire) <= t) __asm__ volatile("pause(#4)");
+        cv_lut_one(c, t);
     }
 }
 /* pad fix units, once every output tile has been restored: (plane j, block of 8 image rows) + one tail unit per plane */
 #define FX_R 8
 static void cv_fix_units(cv_t *c)
 {
-    if (c->mode == 2) return;
+    if (c->mode == 2 || c->nofix) return;
     const int nb = (c->H + FX_R - 1) / FX_R + 1, nu = nb * c->nct;
     for (;;) {
         const int u = atomic_fetch_add(&c->fnext, 1);
         if (u >= nu) return;
-        while (atomic_load_explicit(&c->ldone, memory_order_acquire) < c->MT) __asm__ volatile("pause(#4)");
+        while (atomic_load_explicit(&c->ldone, memory_order_acquire) < c->MT * c->nct) __asm__ volatile("pause(#4)");
         const int j = u / nb, b = u - j * nb;
         uint8_t *A0 = VT(c->outs[3 * j]);
         const HVX_Vector pat = CV(VT(c->outs[3 * j + 2]));
@@ -284,6 +297,7 @@ static void cv_fix_units(cv_t *c)
             const int y1 = imin(c->H, (b + 1) * FX_R);
             for (int y = b * FX_R; y < y1; y++) cnn_vstn(A0 + ((size_t)y * c->Wp + c->W) * 32, pat, 64);
         }
+        c->td = mbh_qt();
     }
 }
 static void cv_hmx(cv_t *c)
@@ -302,7 +316,7 @@ static void cv_hmx(cv_t *c)
                         if (!cv_try_pack(c)) __asm__ volatile("pause(#4)");
                     STA(0, a);
                 }
-                const int i0 = q * CV_CH, n = imin(CV_CH, kt - i0);
+                const int i0 = q * c->ch, n = imin(c->ch, kt - i0);
                 const uint32_t ar = 2048u * n - 1, wr = mbh_wt_range(n * 1024u);
                 __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
                                  ::"r"(c->pk + ((size_t)r * kt + i0) * 2048), "r"(ar), "r"(w0 + (size_t)i0 * 1024), "r"(wr)
@@ -321,17 +335,23 @@ static void cv_hmx(cv_t *c)
                 __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_SAT) : "memory");
                 __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(VT(c->outs[3 * j]) + (size_t)r * 2048), "r"(orng) : "memory");
             }
+            if (c->fine) {
+                __asm__ volatile("syncht\n" ::: "memory");
+                atomic_store_explicit(&c->hdone, r * c->nct + j + 1, memory_order_release);
+            }
         }
-        __asm__ volatile("syncht\n" ::: "memory");
-        atomic_store_explicit(&c->hdone, r + 1, memory_order_release);
+        if (!c->fine) {
+            __asm__ volatile("syncht\n" ::: "memory");
+            atomic_store_explicit(&c->hdone, (r + 1) * c->nct, memory_order_release);
+        }
     }
 }
 static void cv_task(void *vc, int w, int nw)
 {
     cv_t *c = vc;
     (void)nw;
-    if (w == 0) { uint64_t a = mbh_qt(); cv_hmx(c); STA(2, a); }
-    else { uint64_t a = mbh_qt(); while (cv_try_pack(c)) { } STA(5, a); }
+    if (w == 0) { uint64_t a = mbh_qt(); cv_hmx(c); STA(2, a); c->tb = mbh_qt(); }
+    else while (cv_try_pack(c)) { }
     cv_lut_units(c);
     cv_fix_units(c);
 }
@@ -353,7 +373,10 @@ static int cnn_conv(const mbh_op *op, uint8_t *base)
     c->pk = VT(d[12]);
     c->outs = d + 16;
     c->items = d + 16 + 3 * c->nct;
-    c->npu = (c->kt + CV_CH - 1) / CV_CH;
+    c->ch = imax(1, imin(CV_CH, (c->MT * c->kt + 11) / 12));
+    c->npu = (c->kt + c->ch - 1) / c->ch;
+    c->fine = c->MT * c->nct <= 16;
+    c->nofix = d[13];                          /* no consumer reads the pads of these planes */
     c->nunits = c->MT * c->npu;
     if (c->nunits > CV_MAXU) return AEE_EBADPARM;
     c->gen++;
@@ -364,8 +387,18 @@ static int cnn_conv(const mbh_op *op, uint8_t *base)
     atomic_store(&c->fnext, 0);
     atomic_store(&c->hdone, 0);
     uint64_t a = mbh_qt();
+    c->tc = c->td = 0;
     mbh_parallel(cv_task, c, mbh_nworkers());
-    ST(13, a); a = mbh_qt();
+    ST(13, a);
+    {
+        const uint64_t e = mbh_qt();
+        const int k = c->MT <= 2 ? 8 : 9;          /* 8 small, 9 big: (hmx end - start) | 10/11: lut tail | 12/15: fix + return */
+        g_q8stat[k] += c->tb - a;
+        if (c->tc) g_q8stat[k + 2] += c->tc - c->tb;
+        g_q8stat[k == 8 ? 12 : 15] += e - (c->tc ? c->tc : c->tb);
+        if (k == 8) g_q8stat[7] += 1;
+    }
+    a = mbh_qt();
     ST(14, a);
     return 0;
 }
@@ -574,12 +607,11 @@ static int cnn_out(const mbh_op *op, uint8_t *base)
     atomic_store(&t.next, 0);
     uint64_t a = mbh_qt();
     mbh_parallel(out_task, &t, mbh_nworkers());
-    ST(11, a); a = mbh_qt();
+    a = mbh_qt();
     int C = 0;
     for (int i = 0; i < d[4]; i++) C = imax(C, d[5 + 7 * i + 3] + d[5 + 7 * i + 5]);
     mbh_dma_2d(base + op->out0, VT(d[3]), (uint32_t)(d[1] * 4), (uint32_t)(C * d[0]), (uint32_t)(d[1] * 4), 128);
-    if (d[5 + 7 * d[4]]) mbh_dma_drain();          /* last output op: every output DMA done before the range ends */
-    ST(12, a);
+    if (d[5 + 7 * d[4]]) { mbh_dma_drain(); g_q8stat[14] += mbh_qt() - g_cnn_t0; }   /* last output op: all output DMA done */
     return 0;
 }
 
@@ -637,6 +669,25 @@ static void bench_task(void *vc, int w, int nw)
         case 2: cv_pack_tile(dst, s2, NULL); break;                                              /* pack aligned */
         case 3: for (int k = 0; k < 16; k++) CV(dst + 128 * k) = cnn_lut(CV(dst + 128 * k), t0, t1); break;
         case 4: for (int k = 0; k < 16; k++) CV(dst + 128 * k) = Q6_Vb_vshuff_Vb(Q6_Vb_vshuff_Vb(CV(s2 + 128 * k))); break;
+        default: {                      /* HMX (executor only): 5 = kt 8 one deep + cvt, 6 = 8 deep of 1 + cvt,
+                                           7 = 5 + syncht, 8 = kt 32 one deep + cvt, 9 = kt 1 + cvt */
+            uint8_t *A = VT(0x300000), *W = VT(0x380000), *B = VT(0x3C0000), *O = VT(0x3D0000);
+            const int kt = b->which == 8 ? 32 : b->which == 9 ? 1 : 8;
+            __asm__ volatile("mxclracc\n" ::: "memory");
+            if (b->which == 6) {
+                for (int q = 0; q < 8; q++)
+                    __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
+                                     ::"r"(A + q * 2048), "r"(2047u), "r"(W + q * 1024), "r"(mbh_wt_range(1024u)) : "memory");
+            } else {
+                __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
+                                 ::"r"(A), "r"(2048u * kt - 1), "r"(W), "r"(mbh_wt_range(1024u * kt)) : "memory");
+            }
+            mbh_bias_bank(B);
+            __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_SAT) : "memory");
+            __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(O + (it & 7) * 2048), "r"(0x3Fu << 5) : "memory");
+            if (b->which == 7) __asm__ volatile("syncht\n" ::: "memory");
+            if (it == b->n - 1) __asm__ volatile("syncht\n" ::: "memory");
+        }
         }
     }
 }
