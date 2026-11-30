@@ -814,6 +814,75 @@ static inline void parallel_conv2d_s8_pc(void *pool_,
 }}
 """
 
+_CONV2D_S8_PC_SHARD_WRAPPER = """
+/* ---- conv2d_s8_pc, sharded over OC with PRE-PACKED per-shard weights ----- */
+/* parallel_conv2d_s8_sharded plus the per-output-channel multiplier / shift
+ * arrays, which are 1-D and contiguous on every backend, so shard i reads them
+ * at `+ oc0` like the bias. Weights are the shard's own re-packed array. */
+typedef struct {{
+    const int8_t *in;
+    const int8_t *const *w_shards;
+    const int32_t *b;
+    const int32_t *mult;
+    const int32_t *shift;
+    int8_t *out;
+    int N, IC, IH, IW, oc_per, KH, KW, SH, SW, PH, PW, OH, OW;
+    int input_offset, filter_offset, output_offset;
+    int activation_min, activation_max;
+}} parallel_conv2d_s8_pc_shard_ctx_t;
+
+static void parallel_conv2d_s8_pc_shard_fn(void *ctx_, size_t i) {{
+    parallel_conv2d_s8_pc_shard_ctx_t *c = (parallel_conv2d_s8_pc_shard_ctx_t *)ctx_;
+    int oc0 = (int)i * c->oc_per;
+    size_t per_oc_out = (size_t)c->OH * (size_t)c->OW;
+    kernel_conv2d_s8_pc_{mid}(c->in, c->w_shards[i],
+                              c->b ? c->b + oc0 : NULL,
+                              c->out + (size_t)oc0 * per_oc_out,
+                              c->N, c->IC, c->IH, c->IW,
+                              c->oc_per, c->KH, c->KW,
+                              c->SH, c->SW, c->PH, c->PW,
+                              c->input_offset, c->filter_offset,
+                              c->output_offset,
+                              c->mult + oc0, c->shift + oc0,
+                              c->activation_min, c->activation_max);
+}}
+
+static inline void parallel_conv2d_s8_pc_sharded(
+        void *pool_, const int8_t *in, const int8_t *const *w_shards,
+        int n_shards, int oc_per, const int32_t *b, int8_t *out,
+        int N, int IC, int IH, int IW, int KH, int KW,
+        int SH, int SW, int PH, int PW,
+        int input_offset, int filter_offset, int output_offset,
+        const int32_t *mult, const int32_t *shift,
+        int activation_min, int activation_max) {{
+    int OH = (IH + 2 * PH - KH) / SH + 1;
+    int OW = (IW + 2 * PW - KW) / SW + 1;
+    parallel_conv2d_s8_pc_shard_ctx_t ctx = {{
+        .in = in, .w_shards = w_shards, .b = b, .mult = mult, .shift = shift,
+        .out = out,
+        .N = N, .IC = IC, .IH = IH, .IW = IW,
+        .oc_per = oc_per, .KH = KH, .KW = KW,
+        .SH = SH, .SW = SW, .PH = PH, .PW = PW, .OH = OH, .OW = OW,
+        .input_offset = input_offset, .filter_offset = filter_offset,
+        .output_offset = output_offset,
+        .activation_min = activation_min, .activation_max = activation_max,
+    }};
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    if (pool != NULL && N == 1
+        && modelblaster_pool_get_threads_count(pool) > 1) {{
+        modelblaster_pool_parallelize_1d(pool, parallel_conv2d_s8_pc_shard_fn,
+                                         &ctx, (size_t)n_shards, 0);
+        return;
+    }}
+#else
+    (void)pool_;
+#endif
+    for (size_t i = 0; i < (size_t)n_shards; i++)
+        parallel_conv2d_s8_pc_shard_fn(&ctx, i);
+}}
+"""
+
 _CONV2D_BN_SILU_S8_SHARD_WRAPPER = """
 /* ---- conv2d+BN+SiLU, sharded over OC with PRE-PACKED per-shard weights --- */
 
@@ -1342,6 +1411,8 @@ def _emit_parallel_wrappers(mid: str, used_ops: set[str],
         parts.append(_CONV2D_BN_SILU_S8_SHARD_WRAPPER.format(mid=mid))
     if sharded and "conv2d_batchnorm2d_s8" in used_ops:
         parts.append(_CONV2D_BN_S8_SHARD_WRAPPER.format(mid=mid))
+    if sharded and "conv2d_s8_pc" in used_ops:
+        parts.append(_CONV2D_S8_PC_SHARD_WRAPPER.format(mid=mid))
     if sharded and "conv2d_s8" in used_ops:
         # The SHARDED entry point is correct on a repacking backend precisely
         # because it does not slice the parent -- each shard has its own
@@ -2100,7 +2171,12 @@ _SHARDABLE_CONV_OPS = _OC_SLICEABLE_CONV_OPS
 #: backend). They run on one core; they are not in `shareable_ops()` either. A pool path
 #: for conv2d_s8_pc would slice its multiplier / shift lists with the channels (k3-work
 #: TASK-019).
-_NO_SHARD_PATH_CONV_OPS = {"conv2d_s8_pc"}
+#: A25/A27 (Q373, Q384): conv2d_s8_pc has one (parallel_conv2d_s8_pc_sharded, which
+#: slices the multiplier / shift lists with the channels), but only on the backends
+#: whose conv2d_s8_pc kernel is the IHWOC rvv_vsmul_vnclip_pc; on the ime_k3_*
+#: backends (IME kernels, weight tiles) it stays a single plain call, as before.
+_NO_SHARD_PATH_CONV_OPS: set[str] = set()
+_PC_SHARD_BACKENDS = {"rvv", "rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100", "ime_x60", "zvt"}
 
 #: Conv kinds whose weights stay OIHW on EVERY backend. An OIHW OC slice is
 #: contiguous, so these tiles take the pointer-offset path into the parent array
@@ -2209,6 +2285,7 @@ def shard_conv_weights(
     ops = [op for op in ir.get("ops", [])
            if op.get("op") in _SHARDABLE_CONV_OPS
            and op.get("op") not in _NO_SHARD_PATH_CONV_OPS
+           and not (op.get("op") == "conv2d_s8_pc" and backend not in _PC_SHARD_BACKENDS)
            and _conv_weight_of(op)
            and not (op.get("split_from") or {})]
     # PER-OP WIDTH, model-wide default. `factor` is MB_SHARD_FACTOR, which
@@ -4409,20 +4486,44 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
             w, b, (mult, shift) = _oc_tile_operands(
                 op, sh, tile_w_plan, model_name, w, b,
                 per_oc=(mult, shift), backend=backend)
-            # Through the OC-split pool wrapper (serial when no pool / one
-            # thread, or where the weights are not OIHW -- see
-            # _emit_parallel_wrappers). A25 / Q373: the per-channel yolov8
-            # builds ran every conv on one hart while per-tensor scaled.
-            call = (
-                f"parallel_conv2d_s8_pc(pool, {in_ptr}, {w}, {b}, {out_ptr}, "
-                f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
-                f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
-                f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
-                f"{q['input_offset']}, {q['filter_offset']}, "
-                f"{q['output_offset']}, "
-                f"{mult}, {shift}, "
-                f"{q['activation_min']}, {q['activation_max']})"
-            )
+            sspec = shard_w_plan.get(op.get("dispatch_id"))
+            if sspec is not None:
+                # Sharded (IHWOC backends): per-shard pre-packed weight arrays,
+                # as conv2d_s8; the parent weight array is not emitted.
+                n_sh = int(sspec["n_shards"])
+                tbl = f"w_shards_d{op['dispatch_id']}"
+                shard_syms = ", ".join(
+                    _weight_name(model_name, _shard_key(op["weight"], t), backend)
+                    for t in range(n_sh))
+                shard_tables.append(
+                    f"static const int8_t *const {tbl}[{n_sh}] = "
+                    f"{{ {shard_syms} }};")
+                call = (
+                    f"parallel_conv2d_s8_pc_sharded(pool, {in_ptr}, {tbl}, "
+                    f"{n_sh}, {int(sspec['oc_per'])}, {b}, {out_ptr}, "
+                    f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                    f"{sh['KH']}, {sh['KW']}, "
+                    f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                    f"{q['input_offset']}, {q['filter_offset']}, "
+                    f"{q['output_offset']}, "
+                    f"{mult}, {shift}, "
+                    f"{q['activation_min']}, {q['activation_max']})"
+                )
+            else:
+                # Through the OC-split pool wrapper (serial when no pool / one
+                # thread, or where the weights are not OIHW -- see
+                # _emit_parallel_wrappers). A25 / Q373: the per-channel yolov8
+                # builds ran every conv on one hart while per-tensor scaled.
+                call = (
+                    f"parallel_conv2d_s8_pc(pool, {in_ptr}, {w}, {b}, {out_ptr}, "
+                    f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                    f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                    f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                    f"{q['input_offset']}, {q['filter_offset']}, "
+                    f"{q['output_offset']}, "
+                    f"{mult}, {shift}, "
+                    f"{q['activation_min']}, {q['activation_max']})"
+                )
         elif op["op"] == "linear_s8_pc":
             in_ptr = ptr_for(op["inputs"][0], "in")
             w = _weight_name(model_name, op["weight"], backend)
