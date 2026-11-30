@@ -4,6 +4,7 @@
 #include "AEEStdErr.h"
 #include "mbhtp_dsp.h"
 #include "mbhtp_vmath.h"
+#include "mbhtp_q8.h"
 
 int mbh_f16x_dmaprobe(int64_t *st, int ns);
 static inline HVX_Vector ld(const void *p) { return *(const HVX_UVector *)p; }
@@ -38,6 +39,7 @@ extern void mbh_spin(int on);
 int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *stt, int ns)
 {
     uint64_t t0 = mbh_qt();
+    if (which != 9 && which != 17 && which != 20 && which != 23 && which != 40 && which != 41) { extern void mbh_pf_res_drop(void); mbh_pf_res_drop(); }   /* r4-stu: probes may use VTCM */
     switch (which) {
     case 0: break;
     case 1: {                    /* HVX sf mul / add / sub: src = a[N] b[N]; dst = mul[N] add[N] sub[N] */
@@ -302,6 +304,7 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         stt[1] = ms; stt[2] = mi; stt[3] = nb; stt[4] = first;
         return 0;
     }
+    case 30: case 31: return mbh_q8_test(which, src, n, dst, m, stt, ns);   /* static W8A8 kinds (mbhtp_q8.c) */
     case 9: {                    /* linear debug counters (read and reset) */
         extern uint64_t g_lstat[24];
         if (m < 64) return AEE_EBADPARM;
@@ -367,6 +370,8 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         }
         break;
     }
+    case 19:                     /* UDMA 2D throughput vs row size (dsp/mbhtp_f16x.c) */
+        return mbh_f16x_dmaprobe(stt, ns);
     case 22: {                   /* fixed costs, 100 reps each (qtimer ticks): st[1] mbh_parallel(noop) spinning, st[2] UDMA 128 B
                                     DDR -> VTCM + wait, st[3] 8 KB DDR -> VTCM, st[4] 8 KB VTCM -> VTCM, st[5] 8 KB VTCM -> DDR,
                                     st[6] cache clean 16 B, st[7] launch + join (noop) spinning, st[8] mbh_parallel sleeping */
@@ -396,6 +401,7 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         for (int i = 1; i < 9; i++) stt[i] = (int64_t)(t[i] - t[i - 1]);
         break;
     }
+    case 42: case 43: { extern int mbh_stu_probe(int, const uint8_t *, int, uint8_t *, int, int64_t *, int); return mbh_stu_probe(which, src, n, dst, m, stt, ns); }   /* r4-stu */
     case 23: {                   /* trace: src[0] = enable; dst = n | n x {op | kind << 16} | n x 8 stamps (read and reset) */
         int en = 0;
         if (n >= 4) memcpy(&en, src, 4);
@@ -432,8 +438,7 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         if (n >= 8) { extern uint32_t g_pf_cap; memcpy(&c, src + 4, 4); if (c) g_pf_cap = c; }
         break;
     }
-    case 19:                     /* UDMA 2D throughput vs row size (dsp/mbhtp_f16x.c) */
-        return mbh_f16x_dmaprobe(stt, ns);
+    case 25: { extern int mbh_fd_stat(uint8_t *, int); if (mbh_fd_stat(dst, m)) return AEE_EBADPARM; break; }   /* fd per-call counters */
     case 17: {                   /* fp16 HMX kind counters (read and reset) */
         extern uint64_t g_f16stat[8];
         if (m < 64) return AEE_EBADPARM;
@@ -441,6 +446,7 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         memset(g_f16stat, 0, 64);
         break;
     }
+    case 40: { extern int mbh_hexp_probe(const uint8_t *, int, uint8_t *, int, int64_t *, int); return mbh_hexp_probe(src, n, dst, m, stt, ns); }   /* r4-clip: hexp table */
     default: return AEE_EBADPARM;
     }
     if (ns > 0) stt[0] = (int64_t)(mbh_qt() - t0);

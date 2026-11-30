@@ -26,6 +26,11 @@ enum {
      * dsp/mbhtp_f16x.c) */
     MBH_RSZH = 32,         /* bilinear resize along H (transpose -> matmul -> transpose of a 2-tap matrix), exact */
     MBH_PWC = 33,          /* 1x1 conv2d with OC <= 4 (+ sigmoid, * scalar), fp32 sums in the reference order */
+    MBH_Q8 = 40,           /* opt-in plan variant: static W8A8 kinds (dsp/mbhtp_q8.c, src/htp_q8.c); ip[0] = subkind */
+    MBH_FDW = 56,          /* opt-in FastDepth NHWC variant: depthwise conv NHWC binary16 on HVX (dsp/mbhtp_fd.c, src/htp_fd.c) */
+    MBH_FDH = 57,          /* opt-in FastDepth NHWC variant: 1x1 conv OC = 1 (head) on HVX */
+    MBH_FDSTEM = 59,       /* opt-in FastDepth NHWC variant: stem 3x3 s2 conv from the fp32 NCHW input (cast + im2col in VTCM, HMX) */
+    MBH_FDWP = 58,         /* opt-in FastDepth NHWC variant: depthwise (HVX) -> 1x1 conv (HMX fp16) fused in VTCM */
     MBH_NKINDS
 };
 
@@ -68,5 +73,8 @@ typedef struct { uint32_t seq, status, hard, pad; uint64_t t0, t1; } mbh_rsp;
  * runs each seq once, from whichever path sees it first, and answers only in the mailbox (offset 256) */
 #define MBH_MB_SLOT 15
 #define MBH_MB_RSP 256
+/* r4-stu: qtimer time (19.2 MHz, the host's cntvct) until which the executor is committed to polling the mailbox
+ * (written by the DSP at each poll window start); with HTP_MBONLY=1 the host skips the dspqueue doorbell before it */
+#define MBH_MB_DL 512
 
 #endif

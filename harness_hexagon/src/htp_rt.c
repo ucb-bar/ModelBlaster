@@ -3,10 +3,13 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <time.h>
 
 #include "htp.h"
+#include "htp_q8.h"
+#include "htp_fd.h"
 #include "remote.h"
 #include "rpcmem.h"
 #include "dspqueue.h"
@@ -31,6 +34,20 @@ const char *k3_kind_names[K_NKINDS] = {
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
     "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce"};
 
+/* kind names including the opt-in kinds outside the K3 enum (htp_q8.h) */
+const char *htp_kind_name(int kind)
+{
+    if (kind >= 0 && kind < K_NKINDS) return k3_kind_names[kind];
+    return kind == K_Q8 ? "q8" : kind == K_FD ? "fd_dw" : "?";
+}
+/* CPU reference of one op (the q8 kinds have their own reference in htp_q8.c) */
+void htp_ref_run(htp_graph *G, int i)
+{
+    if (G->g.ops[i].kind == K_Q8) htp_q8_ref(G, i);
+    else if (G->g.ops[i].kind == K_FD) htp_fd_ref(G, i);              /* FastDepth NHWC variant (htp_fd.c) */
+    else k3_ref_run(&G->g, &G->g.ops[i]);
+}
+
 double htp_now_ms(void)
 {
     struct timespec t;
@@ -40,8 +57,28 @@ double htp_now_ms(void)
 
 #define DIE(...) do { fprintf(stderr, "htp: " __VA_ARGS__); fprintf(stderr, "\n"); exit(4); } while (0)
 
+/* r5-stu: mailbox-only dispatch (r4-stu HTP_MBONLY) is the default; HTP_MBONLY=0 = doorbell with every message */
+static int htp_mbonly(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("HTP_MBONLY") ? atoi(getenv("HTP_MBONLY")) != 0 : 1;
+    return v;
+}
 int htp_init(int power_mode)
 {
+    /* Q351 (Dima 2026-11-29, adopted): DSP executor polling of the dspqueue (init bit 14) is the default of the htp flow;
+     * HTP_XSPIN=0 opts out. The matching host side is htp_wait_release (early-wakeup packet before each release). */
+    if (!(getenv("HTP_XSPIN") && !atoi(getenv("HTP_XSPIN")))) power_mode |= 0x4000;
+    else power_mode &= ~0x4000;
+    /* wake scheme (opt-in, htp-qnn252-r3-wake): HTP_WAKE=1 sets init bit 15 (workers spin only within HTP_WAKE_US,
+     * default 100, after their last task and after each range start; mode bits 16-27 carry HTP_WAKE_US) and turns the
+     * early wakeup of htp_wait_release into a pre-wake packet that also wakes the workers HTP_WAKE_LEAD_US (50) before
+     * the release */
+    /* Dima 2026-11-30 (Q273 / Q377 decided): the wake scheme is the default of our VENTUNO runtime; HTP_WAKE=0 opts out */
+    if (!(getenv("HTP_WAKE") && !atoi(getenv("HTP_WAKE")))) {
+        const int us = getenv("HTP_WAKE_US") ? atoi(getenv("HTP_WAKE_US")) : 0;
+        power_mode |= 0x8000 | (us > 0 && us < 4096 ? us << 16 : 0);
+    }
     htp_power_mode = power_mode;
     struct remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
     remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um);
@@ -60,6 +97,16 @@ int htp_init(int power_mode)
     if (!e) e = dspqueue_export(Q, &qid);
     if (!e) e = mbhtp_dq_start(H, qid);
     if (e) DIE("dspqueue setup failed 0x%x", e);
+    /* r4-stu: student fast-path flags (probe 42, hex). r5-stu: the fast paths (HTP_STU=7c) and mailbox-only dispatch
+     * (HTP_MBONLY=1) are the defaults (byte-identical; checked on every network, A5); HTP_STU=0 / HTP_MBONLY=0 opt out.
+     * Bit 7 (r5-stu, C586) = the executor publishes its mailbox poll deadline: set only when the host reads it
+     * (mailbox-only on) or HTP_MBDL=1 forces it */
+    {
+        uint32_t f = getenv("HTP_STU") ? (uint32_t)strtoul(getenv("HTP_STU"), NULL, 16) : 0x7cu;
+        if (htp_mbonly() || (getenv("HTP_MBDL") && atoi(getenv("HTP_MBDL")))) f |= 0x80;
+        int64_t s1[1];
+        if (f) mbhtp_test(H, 42, (const unsigned char *)&f, 4, (unsigned char *)&f, 4, (int64 *)s1, 1);
+    }
     if (getenv("HTP_WPF_CHUNK") || getenv("HTP_WPF_CAP")) {      /* prefetch descriptor chunk / bytes in flight */
         uint32_t c[2] = {getenv("HTP_WPF_CHUNK") ? (uint32_t)atoi(getenv("HTP_WPF_CHUNK")) : 0,
                          getenv("HTP_WPF_CAP") ? (uint32_t)atoi(getenv("HTP_WPF_CAP")) : 0};
@@ -199,11 +246,19 @@ void htp_prepare(htp_graph *G)
     off = (off + (size_t)g->cbytes + 4095) & ~(size_t)4095;
     if (getenv("HTP_PAD_MB")) off += (size_t)atoi(getenv("HTP_PAD_MB")) << 20;    /* debug: large-arena effects */
     size_t *poff = calloc(g->n_ops, sizeof(size_t));
+    /* ovh probe: HTP_FORCE_CPU=i,j,...: these ops run on the CPU reference (forced NPU -> CPU -> NPU switches) */
+    char *force = calloc(g->n_ops, 1);
+    if (getenv("HTP_FORCE_CPU")) {
+        char *fs = strdup(getenv("HTP_FORCE_CPU")), *tk, *sv;
+        for (tk = strtok_r(fs, ",", &sv); tk; tk = strtok_r(NULL, ",", &sv)) { int k = atoi(tk); if (k >= 0 && k < g->n_ops) force[k] = 1; }
+        free(fs);
+    }
     for (int i = 0; i < g->n_ops; i++) {
-        size_t n = ((g_cpu_kinds >> g->ops[i].kind) & 1) || i >= oplimit ? 0 : htp_kern_size(G, i);
+        size_t n = (g->ops[i].kind < 64 && ((g_cpu_kinds >> g->ops[i].kind) & 1)) || i >= oplimit || force[i] ? 0 : htp_kern_size(G, i);
         poff[i] = n ? off : 0;
         off = (off + n + 4095) & ~(size_t)4095;
     }
+    off = htp_tf_reserve(G, off);                         /* src/htp_tf.c: merged linear weights (fp16 HMX variant) */
     G->asize = (off + 65535) & ~(size_t)65535;
     G->arena = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)G->asize);
     if (!G->arena) DIE("rpcmem_alloc(%zu) failed", G->asize);
@@ -232,12 +287,13 @@ void htp_prepare(htp_graph *G)
         if (r) nnpu++;
         else {
             ncpu++;
-            const char *kn = k3_kind_names[g->ops[i].kind];
+            const char *kn = htp_kind_name(g->ops[i].kind);
             if (!strstr(miss, kn) && strlen(miss) < 1900) { strcat(miss, kn); strcat(miss, ","); }
         }
     }
     free(toff);
     free(poff);
+    free(force);
     /* quantize -> int8 linear fusion: a quantize whose int8 rows and row scales are read only by NPU linears is
      * skipped (npu = 2); each linear quantizes its own row blocks in VTCM from the quantize's float input */
     int nfused = 0;
@@ -551,7 +607,8 @@ void htp_prepare(htp_graph *G)
             G->oi[f].impl = "hmx16_lin+swiglu";
             nep++;
         }
-    nep += htp_fuse16(G);                               /* fp16 HMX variant: model-level passes (src/htp_fuse16.c) */
+    nep += htp_fuse16(G);
+    { const int f = htp_fd_fuse(G); nep += f; ncpu -= f; }  /* FastDepth NHWC variant: relu6 epilogue (htp_fd.c) */                               /* fp16 HMX variant: model-level passes (src/htp_fuse16.c) */
     /* layer norm into the fp16 HMX linear's epilogue (opt-in kind): a linear with a fused residual add whose output
      * T (M <= 64 rows of N <= 512, N % 64 == 0: one epilogue panel holds whole rows) is the input of a layer_norm
      * over the same rows also writes the norm's output (out1); the norm op is skipped. Same arithmetic as the HVX norm
@@ -616,7 +673,7 @@ void htp_prepare(htp_graph *G)
             if (G->oi[i].npu == 1 && ((G->tab[i].kind == MBH_LIN16 && G->tab[i].M > 64) || G->tab[i].kind == MBH_CONV16)) ok = 0;
         for (int i = 0; i < g->n_ops && ok; i++) {
             mbh_op *t = &G->tab[i];
-            if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || (t->ip[22] & 0x100)) continue;   /* lnf: pipelined kernel */
+            if (G->oi[i].npu != 1 || t->kind != MBH_LIN16) continue;
             const uint32_t sz = (((uint32_t)t->nt * 256 + 4095) & ~4095u) + (uint32_t)t->nt * t->kt * 2048u;
             if (sz > (kb << 10) / 2) continue;
             t->flags |= MBH_F_WPF;
@@ -625,13 +682,8 @@ void htp_prepare(htp_graph *G)
         if (nwpf) G->wpf_kb = kb | (getenv("HTP_HANDOFF") && !atoi(getenv("HTP_HANDOFF")) ? 0x80000000u : 0) |
                               (getenv("HTP_FWD") && !atoi(getenv("HTP_FWD")) ? 0x40000000u : 0);
     }
+    if (nwpf) G->wpf_kb |= htp_tf_wpf_bits(G);                  /* src/htp_tf.c: prefetch start offset (bits 16-23) */
     if (nwpf && getenv("HTP_VERBOSE")) printf("HTP_WPF %s linears=%d ring_kb=%u\n", G->tag, nwpf, G->wpf_kb);
-    /* the prefetch ring (decode-like graphs) and htp-dav2's row-pipelined linear (linp) are alternatives: in a prefetch
-     * range every fp16 HMX linear runs the streaming kernel with the ring, handoff and forwarding (htp-student, 16e),
-     * except a linear carrying htp-dav2's fused layer norm (lnf, ip[22] bit 8), which only the pipelined kernel has */
-    if (nwpf)
-        for (int i = 0; i < g->n_ops; i++)
-            if (G->oi[i].npu == 1 && G->tab[i].kind == MBH_LIN16 && !(G->tab[i].ip[22] & 0x100)) G->tab[i].ip[22] &= ~1;
     int nci1 = 0, nqf = 0;
     for (int j = 0; j < g->n_ops; j++) {
         mbh_op *t = &G->tab[j];
@@ -665,12 +717,20 @@ void htp_get_output(htp_graph *G, int i, void *dst)
     memcpy(dst, G->g.t[id].data, htp_tbytes(G, id));
 }
 
+uint64_t htp_dsp_ticks;
+long htp_nmsg;
+static int g_mb_skipped;                              /* r4-stu: the in-flight message was sent without its doorbell */
+static mbh_msg g_mb_pending;
 static void wait_mbx(void)
 {
     const volatile mbh_rsp *r = (const volatile mbh_rsp *)(g_mbx + MBH_MB_RSP);
     const double t0 = htp_now_ms(), lim = getenv("HTP_TIMEOUT_MS") ? atof(getenv("HTP_TIMEOUT_MS")) : 20000.0;
     long spins = 0;
     while (r->seq != g_seq) {
+        if (g_mb_skipped && (spins & 1023) == 0 && htp_now_ms() - t0 > 5.0) {    /* safety net: ring the doorbell */
+            g_mb_skipped = 0;
+            dspqueue_write(Q, 0, 0, NULL, sizeof g_mb_pending, (const uint8_t *)&g_mb_pending, 1000000);
+        }
         if ((++spins & 1023) == 0 && htp_now_ms() - t0 > lim) {
             if (g_last)
                 for (int k = 0; k < g_last->g.n_ops; k++)
@@ -684,6 +744,8 @@ static void wait_mbx(void)
     if (g_last) g_last->hard += r->hard;
     htp_last_range_us = (double)(r->t1 - r->t0) / 19.2;
     { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[2] = r->t0; htp_last_stamps[3] = r->t1; htp_last_stamps[4] = c; }
+    htp_dsp_ticks += r->t1 - r->t0;
+    htp_nmsg++;
     g_inflight--;
 }
 static void wait_one(void)
@@ -702,13 +764,15 @@ static void wait_one(void)
             if (g_last)
                 for (int k = 0; k < g_last->g.n_ops; k++)
                     if (g_last->ts[2 * k] && !g_last->ts[2 * k + 1])
-                        fprintf(stderr, "htp: op %d (%s) started and did not finish\n", k, k3_kind_names[g_last->g.ops[k].kind]);
+                        fprintf(stderr, "htp: op %d (%s) started and did not finish\n", k, htp_kind_name(g_last->g.ops[k].kind));
             DIE("DSP range timed out after %.0f ms (graph %s, last message seq %u)", lim, g_last ? g_last->tag : "?", g_seq);
         }
     } while (e == AEE_EWOULDBLOCK);
     if (e) DIE("dspqueue_read failed 0x%x", e);
     if (r.status) DIE("DSP range failed status %d (seq %u)", (int)r.status, r.seq);
     if (g_last) g_last->hard += r.hard;
+    htp_dsp_ticks += r.t1 - r.t0;           /* ovh probe: DSP-side span of every range (qtimer, 19.2 MHz) */
+    htp_nmsg++;
     htp_last_range_us = (double)(r.t1 - r.t0) / 19.2;
     { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[2] = r.t0; htp_last_stamps[3] = r.t1; htp_last_stamps[4] = c; }
     g_inflight--;
@@ -722,7 +786,10 @@ void htp_finish(void)
 static void send_range(htp_graph *G, int i0, int i1)
 {
     if (g_last != G || (g_mbx && g_inflight)) htp_finish();      /* the mailbox holds one message */
-    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb};
+    /* r5-stu: the student fast paths and mailbox-only dispatch apply to whole-graph ranges only; a partial range (range
+     * splits, per-op ranges, CPU-fallback breaks) carries pad bit 29 (fast paths off on the DSP) and rings the doorbell */
+    const int whole = i0 == 0 && i1 == G->g.n_ops;
+    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb | (whole ? 0u : 0x20000000u)};
     g_last = G;
     if (g_mbx) {
         volatile mbh_msg *x = (volatile mbh_msg *)g_mbx;
@@ -731,11 +798,53 @@ static void send_range(htp_graph *G, int i0, int i1)
         __asm__ volatile("dmb sy" ::: "memory");
     }
     { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[0] = c; }
+    /* r4-stu HTP_MBONLY=1 (opt-in): no dspqueue doorbell while the executor is committed to polling the mailbox (its
+     * published deadline MBH_MB_DL is > 200 us ahead; the message store above is ordered before this load). Without
+     * the doorbell's DSP-side packet handling the step range is ~50 us shorter on every other step (REPORT r4-stu).
+     * Safety net: wait_mbx sends the doorbell after 5 ms without an answer. */
+    const int mbonly = htp_mbonly();
+    g_mb_skipped = 0;
+    if (mbonly && g_mbx && whole) {
+        const uint64_t dl = *(volatile uint64_t *)((uint8_t *)g_mbx + MBH_MB_DL), now = htp_last_stamps[0];
+        if (now + 3840 < dl) { g_mb_skipped = 1; g_mb_pending = m; htp_last_stamps[1] = now; g_inflight++; return; }
+    }
     int e = dspqueue_write(Q, 0, 0, NULL, sizeof m, (const uint8_t *)&m, 1000000);
     if (e) DIE("dspqueue_write failed 0x%x", e);
     { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[1] = c; }
     g_inflight++;
 }
+
+/* ovh probe: early wakeup packet to the DSP (dspqueue_write_early_wakeup_noblock) */
+void htp_early_wakeup(uint32_t us) { dspqueue_write_early_wakeup_noblock(Q, us, 0); }
+/* wake scheme: pre-wake packet (cmd 3, no response): the DSP executor polls until release, and opens the worker spin
+ * window lead us before it (absolute 19.2 MHz counter time, the DSP qtimer runs on the same counter) for lead + window */
+static void htp_prewake(uint32_t us, uint32_t lead)
+{
+    static int win = -1;
+    if (win < 0) win = getenv("HTP_WAKE_US") ? atoi(getenv("HTP_WAKE_US")) : 100;
+    uint64_t c;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c));
+    const uint64_t at = c + (uint64_t)(us > lead ? us - lead : 0) * 192 / 10;
+    mbh_msg m = {3u, 0, (uint32_t)at, (uint32_t)(at >> 32), lead + (uint32_t)win, 0, 0, 0};
+    if (dspqueue_write_noblock(Q, 0, 0, NULL, sizeof m, (const uint8_t *)&m)) htp_early_wakeup(us);
+}
+/* Q351 default: wait for a time-triggered release at t_ms (htp_now_ms clock); HTP_EWAKE_US us before it (default 1000;
+ * < 0 = off) the DSP gets an early-wakeup packet so the executor is awake and polling when the job arrives */
+void htp_wait_release(double t_ms)
+{
+    static int ew = -2;
+    if (ew == -2) ew = getenv("HTP_EWAKE_US") ? atoi(getenv("HTP_EWAKE_US")) : 1000;
+    double now = htp_now_ms();
+    if (ew > 0 && t_ms - ew / 1000.0 > now) {
+        usleep((useconds_t)((t_ms - ew / 1000.0 - now) * 1000));
+        if (htp_power_mode & 0x8000) htp_prewake((uint32_t)ew, getenv("HTP_WAKE_LEAD_US") ? (uint32_t)atoi(getenv("HTP_WAKE_LEAD_US")) : 50);
+        else htp_early_wakeup((uint32_t)ew);
+        now = htp_now_ms();
+    }
+    if (t_ms > now) usleep((useconds_t)((t_ms - now) * 1000));
+}
+/* ovh probe: one dspqueue message for an empty range (the dispatch floor of the htp kind) */
+void htp_enqueue_empty(htp_graph *G) { send_range(G, 0, 0); }
 
 void htp_enqueue_ops(htp_graph *G, int i0, int i1)
 {
@@ -753,7 +862,7 @@ void htp_enqueue_ops(htp_graph *G, int i0, int i1)
         } else {
             htp_finish();
             double t0 = htp_prof ? htp_now_ms() : 0;
-            if (g->ops[i].kind != K_VIEW) k3_ref_run(g, &g->ops[i]);
+            if (g->ops[i].kind != K_VIEW) htp_ref_run(G, i);
             if (htp_prof) G->prof_ms[i] += htp_now_ms() - t0;
             i++;
         }

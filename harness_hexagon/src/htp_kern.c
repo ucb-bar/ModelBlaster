@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "htp_q8.h"
+#include "htp_fd.h"
 #include "htp.h"
 
 #define P(i) (op->ip[i])
@@ -611,6 +613,8 @@ size_t htp_kern_size(htp_graph *G, int idx)
     k3_graph *g = &G->g;
     k3_op *op = &g->ops[idx];
     int N;
+    if (op->kind == K_Q8) return htp_q8_size(G, idx);
+    if (op->kind == K_FD) return htp_fd_size(G, idx);               /* FastDepth NHWC variant (htp_fd.c) */               /* opt-in static W8A8 kinds (htp_q8.c) */
     if (linear_ok(g, op, &N)) {
         const size_t K = (size_t)P(1), kt = (K + 31) / 32, nt = (((size_t)N + 31) / 32 + 1) & ~(size_t)1;
         return nt * kt * 1024 + nt * 1024 + nt * 32 * 8 + 4096 + K * 4 + 512;   /* + a permuted col_inv (fused im2col) */
@@ -649,6 +653,8 @@ int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     memset(t, 0, sizeof *t);
     htp_opinfo *oi = &G->oi[idx];
     int N;
+    if (op->kind == K_Q8) return htp_q8_prepare(G, idx, dst, doff);
+    if (op->kind == K_FD) return htp_fd_prepare(G, idx, dst, doff);
     if (linear_ok(g, op, &N)) {
         const int M = (int)P(0), K = (int)P(1), kt = (K + 31) / 32, nt = ((N + 31) / 32 + 1) & ~1;
         t->kind = MBH_LINEAR;

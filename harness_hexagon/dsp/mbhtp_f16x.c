@@ -221,15 +221,28 @@ int mbh_convt16(const mbh_op *op, uint8_t *base)
     c.K = IC + 1; c.kt = op->ip[21]; c.nt = op->ip[22]; c.M = N; c.N = M;
     c.flags = MBH_F_IN16 | MBH_F_OUT16;
     c.in0 = op->in0; c.out0 = coff; c.w = (uint32_t)op->ip[20];
-    int e = mbh_conv16(&c, base);
-    if (e) return e;
     const int nck = (IW + 63) / 64, OWs = KW * 64 * nck;
     uint8_t *V = g_vtcm;
     uint16_t *Cv = (uint16_t *)V;
     const uint32_t cb = al((uint32_t)N * M * 2 + 256, 2048);
     uint16_t *Ys = (uint16_t *)(V + cb);
     if (cb + (uint32_t)OC * IH * KH * OWs * 2 > g_vtcm_size) return AEE_ENOMEMORY;
+    if (op->ip[23] == 0x7f03 && 2 * cb + (1u << 20) < g_vtcm_size) {
+        /* htp-qnn252-tf (htp_tf.c convtv): the GEMM output C stays in VTCM (top cb bytes, hidden from the conv kernel) instead of
+         * a DDR round trip with 54-byte rows; same GEMM, same interleave: byte-identical */
+        const uint32_t vs = g_vtcm_size;
+        Cv = (uint16_t *)(V + vs - cb);
+        c.out0 = (uint32_t)((uintptr_t)Cv - (uintptr_t)base);
+        g_vtcm_size = vs - cb;
+        int e = mbh_conv16(&c, base);
+        g_vtcm_size = vs;
+        if (e) return e;
+        Ys = (uint16_t *)V;
+    } else {
+    int e = mbh_conv16(&c, base);
+    if (e) return e;
     mbh_dma_wait(mbh_dma_1d(Cv, base + coff, (uint32_t)N * M * 2));
+    }
     ct16_ctx x = {Cv, Ys, OC, IH, IW, KH, KW, M, OWs, nck};
     atomic_store(&x.next, 0);
     mbh_parallel(ct16_task, &x, mbh_nworkers());

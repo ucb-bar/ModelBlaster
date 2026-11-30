@@ -5,7 +5,7 @@
 # --check + lat). Environment passes through (HTP_* flags).
 cd "$(dirname "$0")"; mkdir -p out
 export ADSP_LIBRARY_PATH="$PWD;$ADSP_LIBRARY_PATH"
-M=/home/arduino/vq/aocl/models; P=$M/dlm/f16; mode=$1; shift
+M=${VQ_MODELS:-/home/arduino/vq/aocl/models}; P=$M/dlm/f16; mode=$1; shift
 A="--win $M/dlm/win_5.bin --sched $M/dlm/sched_5.bin --temb $M/dlm/temb.bin"
 f16() { export HTP_F16HMX=1 HTP_SDPA_HMX=1 HTP_BMM_HMX=1; }
 case $mode in

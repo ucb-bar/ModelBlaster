@@ -1,6 +1,6 @@
 #!/bin/bash
 # board: model plans and inputs staged by aocl/stage.sh (shared, read-only): mdl MODEL -> "PLAN WBLOB CBLOB INPUT"
-M=/home/arduino/vq/aocl/models
+M=${VQ_MODELS:-/home/arduino/vq/aocl/models}
 mdl() {
   case $1 in
     vipl) echo "$M/vipl/mixed_nhwc/pk.plan $M/vipl/mixed_nhwc/pk.wblob $M/vipl/mixed_nhwc/pk.cblob --in $M/vipl/in1.bin" ;;
