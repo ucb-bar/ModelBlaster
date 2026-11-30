@@ -145,12 +145,18 @@ static uint32_t *q8rt_op;                /* per op: M (1 RT conv, 2 skip RT, 4 o
                                           * phi_sk << 8 | phi_out << 16, N = Tpr; packed as M | K << 4 in a table below */
 static int32_t *q8rt_K, *q8rt_N;
 #define Q8RT_PHI0 4
+/* HTP_Q8V bit 24 (Q8V_FRT, round 4): flat RT planes for RT tensors whose row pitch P (W + 2 rounded up to 32) is an odd
+ * multiple of 32 px: the plane is one pixel stream, pixel (y, x) at (y + 1) P + 32 + x, HMX tiles run across rows
+ * (layer 2: P = 96, 68 output tiles instead of 90); mbh_op N = 0x10000 | P (DSP q8_conv_frt). Also puts layer 2 on RT. */
+static int q8_frt(void) { return getenv("HTP_Q8V") && ((strtoul(getenv("HTP_Q8V"), NULL, 0) >> 24) & 1); }
+static int q8_fpitch(int W) { const int P = (W + 2 + 31) / 32 * 32; return q8_frt() && (P & 63) == 32 ? P : 0; }
+#define Q8FRT_PHI 32
 static int q8_is_rtconv(const k3_op *op)
 {
     const int64_t *ip = op->ip;
     const int l2 = getenv("HTP_Q8RT_L2") ? atoi(getenv("HTP_Q8RT_L2")) : 0;   /* layer 2 on RT: measured ~0 gain (Tpr = 2 HMX waste) */
     return op->kind == K_Q8 && ip[0] == Q8_CONV && ip[8] == 1 && ip[6] == 3 && ip[7] == 3 && ip[9] == 1 && ip[5] == 1 &&
-           (ip[4] == 64 || (l2 && ip[4] == 128)) && ip[12] == ip[4] && ip[23] == 1 && ip[15] == 1 && ip[14] == 0 && ip[13] == ip[12] &&
+           (ip[4] == 64 || ((l2 || q8_frt()) && ip[4] == 128)) && ip[12] == ip[4] && ip[23] == 1 && ip[15] == 1 && ip[14] == 0 && ip[13] == ip[12] &&
            (ip[1] == 0 || ip[1] == 2 || ip[1] == 3);
 }
 static int q8_is_rtgen(const k3_op *op)            /* generic conv that can write its output as RT planes */
@@ -191,7 +197,8 @@ static void q8_rt_plan(htp_graph *G, const int *prod, const int *last)
                     else if (j == 1 && (op->ip[1] == 3) != (gen && p->ip[1] == 1)) ok = 0;
                 }
         }
-        if (ok && nr) { q8rt_bytes[t] = 1; if (gen) { q8rt_phi[t] = Q8RT_PHI0; q8rt_op[prod[t]] = 16; q8rt_K[prod[t]] = Q8RT_PHI0 << 16; } }
+        const int gphi = q8_fpitch((int)p->ip[11]) ? Q8FRT_PHI : Q8RT_PHI0;
+        if (ok && nr) { q8rt_bytes[t] = 1; if (gen) { q8rt_phi[t] = gphi; q8rt_op[prod[t]] = 16; q8rt_K[prod[t]] = gphi << 16; } }
     }
     /* phi: stem output PHI0, an RT conv's output phi = phi(in0) - 1; mode 2 needs phi(skip) = phi_out + 2; a non-RT output
      * of an RT conv is written NHWC and needs phi_out % 4 == 0 */
@@ -217,8 +224,10 @@ static void q8_rt_plan(htp_graph *G, const int *prod, const int *last)
                     H = (int)g->ops[i].ip[2]; W = (int)g->ops[i].ip[3]; C = (int)g->ops[i].ip[4];
                 }
             const int Tpr = (W + Q8RT_PHI0 + 1 + 63) / 64, es = g->ops[prod[t]].ip[1] == 1 && !q8_is_rtconv(&g->ops[prod[t]]) ? 2 : 1;
-            q8rt_bytes[t] = (uint32_t)(C / 32) * (H + 2) * Tpr * 2048 * es + 4096;
-            for (int i = 0; i < no; i++) if (q8rt_op[i] && ((g->ops[i].nin > 0 && g->ops[i].in[0] == t) || (g->ops[i].nout > 0 && g->ops[i].out[0] == t))) q8rt_N[i] = Tpr;
+            const int FP = q8_fpitch(W);
+            q8rt_bytes[t] = FP ? (uint32_t)(C / 32) * (((uint32_t)(H + 2) * FP * 32 + 3 * 2048 + 2047) & ~2047u) * es + 4096
+                               : (uint32_t)(C / 32) * (H + 2) * Tpr * 2048 * es + 4096;
+            for (int i = 0; i < no; i++) if (q8rt_op[i] && ((g->ops[i].nin > 0 && g->ops[i].in[0] == t) || (g->ops[i].nout > 0 && g->ops[i].out[0] == t))) q8rt_N[i] = FP ? 0x10000 | FP : Tpr;
         }
 }
 static htp_graph *q8a_G;
@@ -359,8 +368,12 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             a[5] == 1 && a[22] != 1 && !(a[24] & 1) && !(pt->M & 1) && d[1] == 1 && d[6] == 1 && d[7] == 1 && d[8] == 2 && d[9] == 0 &&
             d[5] == 1 && pv->in[0] == op->in[0] && d[2] == a[2] && d[3] == a[3] && d[4] == a[4] && d[10] == a[10] && d[11] == a[11] &&
             d[12] == a[12] && d[17] == a[4] / 32 && d[13] == 2 * d[12] && d[14] == 0 && d[15] == 0 && (a[4] & 31) == 0 &&
-            op->nout > 0 && op->out[0] >= 0 && q8a_off[op->out[0]]) {
+            op->nout > 0 && op->out[0] >= 0 && q8a_off[op->out[0]] && (!(t->M & 16) || (t->N & 0x10000))) {   /* RT ds output: flat only */
             pt->nout = (int32_t)d[17]; pt->in2 = t->w; pt->cs = t->bank; pt->out2 = t->out0; pt->kt = q8a_off[op->out[0]];
+            if ((t->M & 16) && (t->N & 0x10000)) {       /* Q8V_FRT: the downsample output is int16 flat RT planes */
+                if (!(pt->M & 16) || pt->N != t->N || pt->K != t->K) { fprintf(stderr, "htp: q8 FRT ds geometry mismatch at op %d\n", idx); exit(5); }
+                pt->M |= 32;
+            }
             if (pt->nt < t->nt) pt->nt = t->nt;
             t->kind = MBH_NONE;
             oi->impl = "fused"; oi->npu = 2;
