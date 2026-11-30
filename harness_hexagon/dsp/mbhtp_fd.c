@@ -921,7 +921,15 @@ static fdw_ctx g_dfdw[FDF_PB];
 static fdes_ctx g_dfes[FDF_PB];
 static fdpk_ctx g_dfpk2[FDF_PB], g_dfpk[FDF_PB];
 static fdep_ctx g_dfep[FDF_PB];
-typedef struct { const mbh_op *op; const uint8_t *base, *vtcm, *pvt; int s0, b0, nseg, total; } fdf_cent;
+typedef struct { const mbh_op *op; const uint8_t *base, *vtcm, *pvt; int s0, b0, nseg, total; uint32_t key; } fdf_cent;   /* key: a
+                                                                    * hash of the op's fields (a reloaded table at the same address is a new entry) */
+static inline uint32_t fdf_key(const mbh_op *o)
+{
+    const uint32_t *w = (const uint32_t *)o;
+    uint32_t h = 2166136261u;
+    for (unsigned i = 0; i < sizeof *o / 4; i++) h = (h ^ w[i]) * 16777619u;
+    return h;
+}
 static fdf_cent g_dfc[64];
 static int g_dfcn, g_dfps, g_dfpb;                                 /* cache entries, segment / band pool use */
 #define FDF_LD(a) atomic_load_explicit(&(a), memory_order_acquire)
@@ -1367,14 +1375,16 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         x->ex = ex; x->head = head; x->nb = nb;
         const uint8_t *pvk = pfu ? pin.vt : NULL;
         int ci = -1;
+        const uint32_t okey = fdf_key(op);
         for (int i = 0; i < g_dfcn; i++)
-            if (g_dfc[i].op == op && g_dfc[i].base == base && g_dfc[i].vtcm == g_vtcm && g_dfc[i].pvt == pvk) { ci = i; break; }
+            if (g_dfc[i].op == op && g_dfc[i].base == base && g_dfc[i].vtcm == g_vtcm && g_dfc[i].pvt == pvk && g_dfc[i].key == okey) { ci = i; break; }
         const int nsmax = 5 * (nb + 6);
         if (ci < 0 && (g_dfcn >= 64 || g_dfps + nsmax > FDF_PS || g_dfpb + nb + 1 > FDF_PB)) { g_dfcn = 0; g_dfps = 0; g_dfpb = 0; }
         const int fresh = ci < 0;
         if (fresh) {
             ci = g_dfcn++;
             fdf_cent c0 = {op, base, g_vtcm, pvk, g_dfps, g_dfpb, 0, 0};
+            c0.key = okey;
             g_dfc[ci] = c0;
         }
         fdf_cent *ce_ = &g_dfc[ci];
