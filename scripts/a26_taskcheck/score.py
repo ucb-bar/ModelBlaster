@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""A26: parse verify-ELF console logs, rebuild every output as host golden + printed diffs, score it.
+  score.py <model> <log_c0> [<log_c1> ...] [--tag NAME] [--json OUT]
+Each log must hold the VB / V / VN / VE block of its chunk (vfy/<model>/c<k>, in order). Checks per input: the printed
+sum of outputs equals the sum of the rebuilt output, no truncation (np == nd). Reports, over the whole subset:
+max_abs_err and mismatches vs the host golden (A26 gate: <= 2 LSB for int8, <= 1e-5 for fp32), the task metric of
+the fp32 reference, the host golden and the FireSim output on the subset, the bar (A17 margin vs fp32 on the same
+subset) and pass/fail."""
+import argparse
+import json
+import os
+import re
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import a26lib as A  # noqa: E402
+
+TOK = re.compile(r"([0-9a-f]+)(?:([A-IP-X])|Z([^;]*);)")
+
+
+def parse_log(path, net):
+    txt = open(path, errors="replace").read()
+    b = txt.find(f"VB {net} ")
+    if b < 0:
+        raise SystemExit(f"{path}: no 'VB {net}' block")
+    e = txt.find(f"VE {net}", b)
+    if e < 0:
+        raise SystemExit(f"{path}: 'VB {net}' block has no VE (run cut short?)")
+    hdr = re.match(rf"VB {net} n=(\d+) in=(\d+) out=(\d+)", txt[b:])
+    n, nin, nout = map(int, hdr.groups())
+    diffs = {v: [] for v in range(n)}
+    vn = {}
+    for line in txt[b:e].splitlines():
+        line = line.strip()
+        if line.startswith("V ") and not line.startswith("VN"):
+            _, v, toks = line.split(" ", 2)
+            diffs[int(v)].append(toks)
+        elif line.startswith("VN "):
+            m = re.match(r"VN (\d+) \S+ nd=(\d+) np=(\d+) mx=(\S+) sum=(\S+) cyc=(\d+)", line)
+            v = int(m.group(1))
+            vn[v] = dict(nd=int(m.group(2)), np=int(m.group(3)), mx=float(m.group(4)), sum=float(m.group(5)),
+                         cyc=int(m.group(6)))
+    if sorted(vn) != list(range(n)):
+        raise SystemExit(f"{path}: VN lines for {len(vn)} of {n} inputs")
+    return n, nin, nout, diffs, vn
+
+
+def rebuild(gold, diffs, vn, is_int):
+    out = gold.astype(np.float64).copy()
+    bad = []
+    for v, chunks in diffs.items():
+        idx = -1
+        cnt = 0
+        for s in chunks:
+            pos = 0
+            for mt in TOK.finditer(s):
+                if mt.start() != pos:
+                    bad.append((v, "unparsed text"))
+                    break
+                pos = mt.end()
+                idx += int(mt.group(1), 16)
+                if mt.group(2):
+                    c = mt.group(2)
+                    d = -(ord(c) - ord("A") + 1) if c <= "I" else (ord(c) - ord("P") + 1)
+                    out[v, idx] = gold[v, idx] + d
+                else:
+                    out[v, idx] = float(mt.group(3))
+                cnt += 1
+        r = vn[v]
+        if cnt != r["np"]:
+            bad.append((v, f"parsed {cnt} tokens, VN says np={r['np']}"))
+        if r["np"] != r["nd"]:
+            bad.append((v, f"truncated: printed {r['np']} of {r['nd']} diffs"))
+        s = float(out[v].sum())
+        if (is_int and s != r["sum"]) or (not is_int and abs(s - r["sum"]) > 1e-6 * max(1.0, abs(s))):
+            bad.append((v, f"sum mismatch: rebuilt {s!r} vs printed {r['sum']!r}"))
+    return out, bad
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("model")
+    ap.add_argument("logs", nargs="+")
+    ap.add_argument("--tag", default="firesim")
+    ap.add_argument("--json", default=None)
+    a = ap.parse_args()
+    m = a.model
+    vd = f"{A.A26}/vfy/{m}"
+    info_in = json.load(open(f"{vd}/inputs.json"))
+    host = np.load(f"{vd}/host.npz")
+    gold = host["gold"]
+    is_int = gold.dtype.kind in "iu"
+    if len(a.logs) != len(info_in["chunks"]):
+        raise SystemExit(f"{m}: {len(info_in['chunks'])} chunks, {len(a.logs)} logs")
+    outs, problems, cyc = [], [], []
+    for ch, lp in zip(info_in["chunks"], a.logs):
+        s, n = ch["first"], ch["n"]
+        n2, nin, nout, diffs, vn = parse_log(lp, m)
+        if n2 != n or nout != gold.shape[1]:
+            raise SystemExit(f"{lp}: n={n2} out={nout}, expected n={n} out={gold.shape[1]}")
+        o, bad = rebuild(gold[s:s + n], diffs, vn, is_int)
+        outs.append(o)
+        problems += [(s + v, why) for v, why in bad]
+        cyc += [vn[v]["cyc"] for v in range(n)]
+    Y = np.concatenate(outs)
+    d = np.abs(Y - gold.astype(np.float64))
+    max_abs = float(np.nanmax(d)) if np.isfinite(d).all() else float("inf")
+    mism = int((d != 0).sum())
+    tol = 1e-5 if m in A.FP32_BUILDS else 2
+    gate = max_abs <= tol
+    X, info = A.subset(m)
+    wd = f"{A.A26}/work/coco"
+    ref = A.fp32_reference(m, info, wd)
+    s_host = A.score(m, A.dequant_outputs(m, gold), info, "host", wd)
+    Yc = Y.astype(np.float32) if m in A.FP32_BUILDS else Y.astype(np.int8)
+    s_fs = A.score(m, A.dequant_outputs(m, Yc), info, a.tag, wd)
+    task_ok = A.passes(m, s_fs, ref)
+    res = dict(model=m, kind="gemmini_q31", n=int(len(Y)), out_elems=int(gold.shape[1]),
+               max_abs_err=max_abs, mismatches=mism, mismatch_frac=mism / Y.size, gate_tol=tol, gate_pass=gate,
+               metric=s_fs["metric"], fp32=ref["value"], fp32_extra=ref.get("extra"), bar=ref["bar"], rule=ref["rule"],
+               host_golden=s_host["value"], host_extra=s_host.get("extra"), firesim=s_fs["value"],
+               firesim_extra=s_fs.get("extra"), host_pass=A.passes(m, s_host, ref), task_pass=task_ok,
+               integrity_problems=problems[:20], n_integrity_problems=len(problems),
+               cycles_per_inference_median=float(np.median(cyc)), logs=a.logs,
+               passed=bool(gate and task_ok and not problems))
+    print(json.dumps(res, default=float))
+    if a.json:
+        os.makedirs(os.path.dirname(a.json), exist_ok=True)
+        json.dump(res, open(a.json, "w"), indent=1, default=float)
+
+
+if __name__ == "__main__":
+    main()
