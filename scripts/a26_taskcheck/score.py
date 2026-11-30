@@ -32,7 +32,7 @@ def parse_log(path, net):
         raise SystemExit(f"{path}: 'VB {net}' block has no VE (run cut short?)")
     hdr = re.match(rf"VB {net} n=(\d+) in=(\d+) out=(\d+)", txt[b:])
     n, nin, nout = map(int, hdr.groups())
-    diffs = {v: [] for v in range(n)}
+    diffs = {v: [] for v in range(-1, n)}
     vn = {}
     for line in txt[b:e].splitlines():
         line = line.strip()
@@ -40,13 +40,30 @@ def parse_log(path, net):
             _, v, toks = line.split(" ", 2)
             diffs[int(v)].append(toks)
         elif line.startswith("VN "):
-            m = re.match(r"VN (\d+) \S+ nd=(\d+) np=(\d+) mx=(\S+) sum=(\S+) cyc=(\d+)", line)
+            m = re.match(r"VN (-?\d+) \S+ nd=(\d+) np=(\d+) mx=(\S+) sum=(\S+) cyc=(\d+)", line)
             v = int(m.group(1))
             vn[v] = dict(nd=int(m.group(2)), np=int(m.group(3)), mx=float(m.group(4)), sum=float(m.group(5)),
                          cyc=int(m.group(6)))
-    if sorted(vn) != list(range(n)):
+    if sorted(k for k in vn if k >= 0) != list(range(n)):
         raise SystemExit(f"{path}: VN lines for {len(vn)} of {n} inputs")
-    return n, nin, nout, diffs, vn
+    g = None
+    if -1 in vn:                      # golden pass (ELFs built after e812a2a1)
+        g = (diffs.pop(-1), vn.pop(-1))
+    else:
+        diffs.pop(-1)
+    return n, nin, nout, diffs, vn, g
+
+
+def elem_err(a, b, dt):
+    """max element error in the output's own unit: LSB (int), ulp (float16), absolute (float32)."""
+    if dt.kind in "iu":
+        return float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) if a.size else 0.0
+    if dt == np.float16:
+        def mono(x):
+            i = np.asarray(x, np.float16).view(np.int16).astype(np.int64)
+            return np.where(i < 0, -(i & 0x7FFF), i)
+        return float(np.max(np.abs(mono(a) - mono(b)))) if a.size else 0.0
+    return float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) if a.size else 0.0
 
 
 def rebuild(gold, diffs, vn, is_int):
@@ -96,10 +113,15 @@ def main():
     is_int = gold.dtype.kind in "iu"
     if len(a.logs) != len(info_in["chunks"]):
         raise SystemExit(f"{m}: {len(info_in['chunks'])} chunks, {len(a.logs)} logs")
-    outs, problems, cyc, gold_gate = [], [], [], []
+    outs, problems, cyc, gold_gate, gold_gate_exact = [], [], [], [], []
     for ch, lp in zip(info_in["chunks"], a.logs):
         s, n = ch["first"], ch["n"]
-        n2, nin, nout, diffs, vn = parse_log(lp, m)
+        n2, nin, nout, diffs, vn, gpass = parse_log(lp, m)
+        if gpass is not None:
+            tg = np.fromfile(f"{A.gen_dir(m)}/gemmini_q31/test_golden.bin", gold.dtype)[None]
+            go, gbad = rebuild(tg, {0: gpass[0]}, {0: gpass[1]}, is_int)
+            gold_gate_exact.append(dict(err=elem_err(go.astype(gold.dtype)[0], tg[0], gold.dtype),
+                                        mismatches=int(gpass[1]["nd"]), problems=gbad))
         gv = re.search(r"MODELBLASTER_VERIFY \[%s\] === max_abs_err=(\S+) mismatches=(\d+) size=(\d+) golden_len=(\d+)"
                        % re.escape(m), open(lp, errors="replace").read())
         if gv:
@@ -113,21 +135,25 @@ def main():
         cyc += [vn[v]["cyc"] for v in range(n)]
     Y = np.concatenate(outs)
     d = np.abs(Y - gold.astype(np.float64))
-    max_abs = float(np.nanmax(d)) if np.isfinite(d).all() else float("inf")
+    max_abs = (elem_err(Y.astype(gold.dtype), gold, gold.dtype) if gold.dtype == np.float16 else
+               float(np.nanmax(d))) if np.isfinite(d).all() else float("inf")
     mism = int((d != 0).sum())
-    tol = 1e-5 if m in A.FP32_BUILDS else 2
+    tol = 1e-5 if m in A.FP32_BUILDS else 2   # 2 LSB (int8) / 2 ulp (float16 outputs)
     gate = max_abs <= tol          # the 2-LSB / 1e-5 bound applied to every subset input (diagnostic)
     g_err = max([g["max_abs_err"] for g in gold_gate], default=float("nan"))
     g_gate = bool(gold_gate) and all(g["full"] for g in gold_gate) and g_err <= tol   # A26 golden check (test input)
+    if gold_gate_exact:               # exact per-element golden check from the v = -1 pass (LSB / ulp / abs)
+        g_err = max(g["err"] for g in gold_gate_exact)
+        g_gate = g_err <= tol and not any(g["problems"] for g in gold_gate_exact)
     X, info = A.subset(m)
     wd = f"{A.A26}/work/coco"
     ref = A.fp32_reference(m, info, wd)
     s_host = A.score(m, A.dequant_outputs(m, gold), info, "host", wd)
-    Yc = Y.astype(np.float32) if m in A.FP32_BUILDS else Y.astype(np.int8)
+    Yc = Y.astype(gold.dtype)
     s_fs = A.score(m, A.dequant_outputs(m, Yc), info, a.tag, wd)
     task_ok = A.passes(m, s_fs, ref)
     res = dict(model=m, kind="gemmini_q31", n=int(len(Y)), out_elems=int(gold.shape[1]),
-               golden_check=dict(max_abs_err=g_err, runs=gold_gate, pass_=g_gate),
+               golden_check=dict(max_abs_err=g_err, runs=gold_gate, exact=gold_gate_exact, pass_=g_gate),
                max_abs_err=max_abs, mismatches=mism, mismatch_frac=mism / Y.size, gate_tol=tol, gate_pass=gate,
                max_abs_err_per_input_hist={str(k): int(v) for k, v in zip(*np.unique(d.max(1), return_counts=True))}
                if np.isfinite(d).all() and d.shape[1] <= 1000000 else None,

@@ -7,12 +7,15 @@ import os
 A26 = "/scratch/dima/vsros_sweep_a26"
 ORDER = ["dronet", "dronet_se", "dronet_sb", "dronet_sc", "dronet_sd", "dronet_sf", "dronet_sg", "mlp_control_sa",
          "mlp_control_sb", "mlp_control_sf", "mlp_control", "mlp_control_sd", "yolov8_nano", "yolov8_nano_sc",
-         "yolov8_nano_se", "yolov8_nano_sf", "yolov8_nano_sh"]
+         "yolov8_nano_se", "yolov8_nano_sf", "yolov8_nano_sh", "yolov8_nano_se.mixed", "yolov8_nano_sf.mixed",
+         "yolov8_nano_sh.mixed", "fastdepth.mixed"]
 BUILD = {"dronet": "int8 per-tensor (A8), trained", "dronet_se": "int8 per-tensor (A8), trained",
          "mlp_control": "fp32 (A13a)", "mlp_control_sd": "fp32 (A13a)",
          "yolov8_nano": "int8 per-channel (A24)", "yolov8_nano_sc": "int8 per-channel (A24)",
          "yolov8_nano_se": "int8 per-channel (not in cells, A25)", "yolov8_nano_sf": "int8 per-channel (not in cells, A25)",
-         "yolov8_nano_sh": "int8 per-channel (not in cells, A25)"}
+         "yolov8_nano_sh": "int8 per-channel (not in cells, A25)",
+         "yolov8_nano_se.mixed": "mixed int8/fp16 (A25 cells)", "yolov8_nano_sf.mixed": "mixed int8/fp16 (A25 cells)",
+         "yolov8_nano_sh.mixed": "mixed int8/fp16 (A25 cells)", "fastdepth.mixed": "mixed int8/fp16, 224 (A25 cells)"}
 for m in ("dronet_sb", "dronet_sc", "dronet_sd", "dronet_sf", "dronet_sg"):
     BUILD[m] = "int8 per-tensor (A8), seeded"
 for m in ("mlp_control_sa", "mlp_control_sb", "mlp_control_sf"):
@@ -32,6 +35,8 @@ def fmt(v):
 
 
 def sub(m):
+    if m.startswith("fastdepth"):
+        return "50 NYU val (linspace of 654), F2 chunks"
     if m.startswith("yolo"):
         return SUBSET["yolo"]
     if m.startswith("mlp"):

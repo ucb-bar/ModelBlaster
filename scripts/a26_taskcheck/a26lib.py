@@ -18,7 +18,10 @@ Subsets (declared before any FireSim output is scored):
                     rel-L2 <= 0.05 AND pooled rel-L2 (1,600) <= 0.05. (A 200-of-1,600 subset was tried first and not
                     used: every 8th position gives pooled 0.054 for _sa vs 0.045 on all 1,600, so it is not
                     representative; the pooled metric is dominated by a few reset / command-change transients.)
-  fastdepth         not built (49 s per frame on the Gemmini hart; see RESULTS.md).
+  fastdepth (A25 mixed int8/fp16, 224)  NYU val 654 in fd_common.load_val order -> positions round(linspace(0, 653, 50))
+                    (50 frames), RoSE protocol (per-image metrics, prediction clamped to [0.5, 10] m); fp32 = the
+                    trained checkpoint (epoch12) on the same 50; bar d1 >= fp32 d1 - 0.02. Run as several chunk ELFs
+                    on AWS F2 (Dima 2026-11-30: all 50 frames).
 """
 from __future__ import annotations
 
@@ -34,6 +37,7 @@ ZCS = f"{A26}/zcs"
 MB = f"{ZCS}/modelblaster"
 os.environ.setdefault("A21_MB", MB)
 os.environ.setdefault("A21_WALK_THREADS", "8")
+os.environ.setdefault("A21_EXACT_F16", "1")     # fp16 convs in the golden simulator's own order (bit-exact goldens)
 for p in (ZCS, "/scratch/dima/vsros_sweep_a21/scripts"):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -56,7 +60,15 @@ YOLO_POS = np.arange(0, 500, 10)
 MLP_POOL_POS = np.arange(1600)
 
 
+def netof(b):
+    """build id -> network: '<net>' or '<net>.<variant>' (e.g. fastdepth.mixed = A25 mixed int8/fp16)."""
+    return b.split(".", 1)[0]
+
+
 def family(m):
+    m = netof(m)
+    if m == "fastdepth":
+        return "fastdepth"
     if m.startswith("yolov8"):
         return "yolo"
     if m in ("dronet", "dronet_se"):
@@ -69,11 +81,13 @@ def family(m):
 
 
 def quant_of(m):
+    if "." in m:
+        return m.split(".", 1)[1]
     return "fp32" if m in FP32_BUILDS else "int8"
 
 
 def gen_dir(m):
-    return f"{MB}/examples/{m}/{quant_of(m)}/generated"
+    return f"{MB}/examples/{netof(m)}/{quant_of(m)}/generated"
 
 
 def load_build(m):
@@ -84,6 +98,13 @@ def load_build(m):
 def subset(m):
     """(X float32 (N, C, H, W) or (N, D), info dict with whatever the scorer needs)."""
     f = family(m)
+    m = netof(m)
+    if f == "fastdepth":
+        C = fd_common()
+        rgb, gt, _ = C.load_val(654)
+        pos = np.round(np.linspace(0, 653, 50)).astype(int)
+        X = rgb[pos].astype(np.float32)
+        return X, dict(gt=gt[pos], pos=pos.tolist(), fp32=fd_fp32(X))
     if f == "yolo":
         S = YOLO_S[m]
         z = np.load(f"{Y11}/out/x{S}.npz")
@@ -109,6 +130,54 @@ def subset(m):
         X = np.concatenate([H.reshape(len(H), -1), P.reshape(len(P), -1)])
         return X, dict(n_held=len(H), fp32=mlp_fp32(m, X))
     raise KeyError(m)
+
+
+FD_SCRIPTS = "/scratch/dima/rose-infra/RoSE/experiments/fastdepth_int8/scripts"
+
+
+def fd_common():
+    if FD_SCRIPTS not in sys.path:
+        sys.path.insert(0, FD_SCRIPTS)
+    import fd_common as C
+    return C
+
+
+def _fd_fp32_inproc(X):
+    """RoSE eval_fp32.py's model: trained checkpoint epoch12 (A14 / A21 fp32 arm)."""
+    import torch
+    os.environ["FD_CKPT"] = "epoch12"
+    C = fd_common()
+    C.apply_trained_env()
+    sys.path.insert(0, "/scratch/dima/rose-infra/RoSE/soc/sw/xpu-rt/zephyr-chipyard-sw")
+    for k in [k for k in sys.modules if k.startswith("modelblaster")]:
+        del sys.modules[k]
+    from modelblaster.models import fastdepth as fdm
+    model = fdm.get_model()
+    with torch.no_grad():
+        return np.concatenate([model(torch.from_numpy(X[s:s + 8])).numpy()[:, 0] for s in range(0, len(X), 8)])
+
+
+def fd_fp32(X):
+    import hashlib
+    import subprocess
+    X = np.ascontiguousarray(X, np.float32)
+    key = hashlib.md5(X.tobytes()).hexdigest()[:12]
+    d = f"{A26}/work/fp32"
+    os.makedirs(d, exist_ok=True)
+    out = f"{d}/fastdepth_{key}.npy"
+    if not os.path.exists(out):
+        xin = f"{d}/fastdepth_{key}_x.npy"
+        np.save(xin, X)
+        code = ("import sys, numpy as np; sys.path.insert(0, %r); import a26lib as A; "
+                "np.save(%r, A._fd_fp32_inproc(np.load(%r)))" % (os.path.dirname(os.path.abspath(__file__)), out, xin))
+        subprocess.run([sys.executable, "-c", code], check=True)
+        os.remove(xin)
+    return np.load(out)
+
+
+def fd_d1(pred, info):
+    C = fd_common()
+    return C.aggregate([C.per_image(pred[i], info["gt"][i]) for i in range(len(pred))])
 
 
 def _mlp_fp32_inproc(m, X):
@@ -244,7 +313,11 @@ def dronet_task(o, info):
 def score(m, Yf, info, tag, workdir):
     """Yf: (N, OUT) float32 dequantised outputs. Returns dict(metric, value, fp32, bar, passed, extra)."""
     f = family(m)
+    m = netof(m)
     fin = bool(np.isfinite(Yf).all())
+    if f == "fastdepth":
+        ev = fd_d1(np.asarray(Yf, np.float32).reshape(len(Yf), 224, 224), info)
+        return dict(metric="NYU d1 (50 val)", value=ev["d1"], extra=dict(rel=ev["rel"], rmse=ev["rmse"]), finite=fin)
     if f == "yolo":
         v, v50 = coco_map(m, Yf, info, tag, workdir)
         return dict(metric="COCO mAP50-95 (50 img)", value=v, extra=dict(mAP50=v50), finite=fin)
@@ -265,6 +338,10 @@ def score(m, Yf, info, tag, workdir):
 def fp32_reference(m, info, workdir):
     """The fp32 metric on the same subset (and the bar derived from it)."""
     f = family(m)
+    m = netof(m)
+    if f == "fastdepth":
+        ev = fd_d1(info["fp32"], info)
+        return dict(value=ev["d1"], extra=dict(rel=ev["rel"]), bar=ev["d1"] - 0.02, rule="d1 >= fp32 d1 - 0.02")
     if f == "yolo":
         Y = np.load(YOLO_FP32_RAW[m])["y"][YOLO_POS]
         v, v50 = coco_map(m, Y, info, "fp32", workdir)
@@ -282,7 +359,7 @@ def passes(m, s, ref):
     f = family(m)
     if not s["finite"]:
         return False
-    if f == "yolo":
+    if f in ("yolo", "fastdepth"):
         return s["value"] >= ref["bar"]
     if f == "dronet_task":
         return s["value"][0] <= ref["bar"][0] and s["value"][1] >= ref["bar"][1]

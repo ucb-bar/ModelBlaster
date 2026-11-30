@@ -1654,6 +1654,9 @@ def _add_verify_inputs(src: str, upper: str, verify_inputs: dict[str, str],
       VN <v> <net> nd=<count> np=<printed> mx=<max|d|> sum=<sum of outputs> cyc=<cycles>
       VE <net>
 
+    v = -1 (printed first) is the timed run's output against the build's own test golden: the golden check, exact
+    per element for any output type.
+
     A token is the index gap since the previous differing element (lowercase hex; the first gap counts from -1)
     followed by either a delta letter (integer outputs, |out - golden| <= 9: 'A'..'I' = -1..-9, 'P'..'X' = +1..+9) or
     'Z<value>;' with the element's own value (%.9g; floats and larger deltas). At most XPURT_VFY_MAXD (default 65536)
@@ -1693,11 +1696,46 @@ extern const model_{mid}_output_t xpurt_vfy_gold_{mid}[];
         set_inputs = "\n".join(f"        s_{mid}_{k}.input = vin_;" for k in all_kinds)
         resets = "\n".join(f"        model_{mid}_reset_profile_{bs}();" for bs in all_backends)
         funcs.append(f"""
+static void xpurt_vfy_diff_{mid}(long v_, const model_{mid}_output_t *vg_, long n_out_, uint64_t cyc_)
+{{
+    const int is_int_ = ((model_{mid}_output_t)0.5) == 0;
+    long nd_ = 0, np_ = 0, prev_ = -1;
+    int ntok_ = 0;
+    double mx_ = 0.0, sum_ = 0.0;
+    for (long i = 0; i < n_out_; i++) {{
+        double o_ = (double)out_{mid}[i];
+        double d_ = o_ - (double)vg_[i];
+        sum_ += o_;
+        if (d_ == 0.0) continue;          /* NaN compares unequal, so it is printed */
+        double a_ = d_ < 0 ? -d_ : d_;
+        if (a_ > mx_ || a_ != a_) mx_ = a_;
+        nd_++;
+        if (np_ >= XPURT_VFY_MAXD) continue;
+        if (ntok_ == 0) printf("V %ld ", v_);
+        printf("%lx", (unsigned long)(i - prev_));
+        prev_ = i;
+        long di_ = (long)d_;
+        if (is_int_ && (double)di_ == d_ && di_ >= -9 && di_ <= 9) {{
+            putchar(di_ < 0 ? (int)('A' + (-di_ - 1)) : (int)('P' + (di_ - 1)));
+        }} else {{
+            printf("Z%.9g;", o_);
+        }}
+        np_++;
+        if (++ntok_ == 32) {{ putchar('\\n'); ntok_ = 0; }}
+    }}
+    if (ntok_) putchar('\\n');
+    printf("VN %ld {net} nd=%ld np=%ld mx=%.9g sum=%.17g cyc=%llu\\n", v_, nd_, np_, mx_, sum_,
+           (unsigned long long)cyc_);
+}}
+
 static void xpurt_vfy_{mid}(void)
 {{
     const long n_in_ = MODEL_{umid}_INPUT_SIZE, n_out_ = MODEL_{umid}_OUTPUT_SIZE;
-    const int is_int_ = ((model_{mid}_output_t)0.5) == 0;
     printf("VB {net} n=%ld in=%ld out=%ld\\n", XPURT_VFY_N_{umid}, n_in_, n_out_);
+    /* v = -1: the timed run's own output (still in out_{mid}: nothing ran since) against the build's test golden,
+     * element by element, so the golden check is exact in LSB / ulp for any output type. */
+    if (MODEL_{umid}_TEST_OUTPUT_LEN == n_out_)
+        xpurt_vfy_diff_{mid}(-1L, model_{mid}_test_golden, n_out_, 0);
     for (long v_ = 0; v_ < XPURT_VFY_N_{umid}; v_++) {{
         const model_{mid}_input_t *vin_ = xpurt_vfy_in_{mid} + v_ * n_in_;
         const model_{mid}_output_t *vg_ = xpurt_vfy_gold_{mid} + v_ * n_out_;
@@ -1711,33 +1749,7 @@ static void xpurt_vfy_{mid}(void)
 {bs_select_by_net[net]}
         }}
         uint64_t c1_ = (uint64_t)k_cycle_get_64();
-        long nd_ = 0, np_ = 0, prev_ = -1;
-        int ntok_ = 0;
-        double mx_ = 0.0, sum_ = 0.0;
-        for (long i = 0; i < n_out_; i++) {{
-            double o_ = (double)out_{mid}[i];
-            double d_ = o_ - (double)vg_[i];
-            sum_ += o_;
-            if (d_ == 0.0) continue;          /* NaN compares unequal, so it is printed */
-            double a_ = d_ < 0 ? -d_ : d_;
-            if (a_ > mx_ || a_ != a_) mx_ = a_;
-            nd_++;
-            if (np_ >= XPURT_VFY_MAXD) continue;
-            if (ntok_ == 0) printf("V %ld ", v_);
-            printf("%lx", (unsigned long)(i - prev_));
-            prev_ = i;
-            long di_ = (long)d_;
-            if (is_int_ && (double)di_ == d_ && di_ >= -9 && di_ <= 9) {{
-                putchar(di_ < 0 ? (int)('A' + (-di_ - 1)) : (int)('P' + (di_ - 1)));
-            }} else {{
-                printf("Z%.9g;", o_);
-            }}
-            np_++;
-            if (++ntok_ == 32) {{ putchar('\\n'); ntok_ = 0; }}
-        }}
-        if (ntok_) putchar('\\n');
-        printf("VN %ld {net} nd=%ld np=%ld mx=%.9g sum=%.17g cyc=%llu\\n", v_, nd_, np_, mx_, sum_,
-               (unsigned long long)(c1_ - c0_));
+        xpurt_vfy_diff_{mid}(v_, vg_, n_out_, c1_ - c0_);
     }}
     printf("VE {net}\\n");
 }}""")

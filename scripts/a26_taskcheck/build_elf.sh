@@ -4,16 +4,17 @@
 # hart 0, quad hetero SatGem Q31 registry, XPURT_IRQ_GUARD=1, --worker-granularity hart, XPURT_TRACE=1), plus
 # --verify-inputs <model>=<vfy dir>, built from this worktree (branch a26-taskcheck).
 set -o pipefail
-M=$1; C=${2:-c0}
+B=$1; C=${2:-c0}      # B = build id: <net> or <net>.<variant> (e.g. fastdepth.mixed)
+M=${B%%.*}
 A26=/scratch/dima/vsros_sweep_a26
 source /scratch2/dima/vsros_sweep/firesim/env.sh
 export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v '^/ecad' | awk '!s[$0]++' | paste -sd:)
 ZCS_A26=$A26/zcs
 MBW=$ZCS_A26/modelblaster
 export PYTHONPATH=$ZCS_A26
-case $M in mlp_control|mlp_control_sd) Q=fp32;; *) Q=int8;; esac
-TAG=a26_${M}_${C}
-VD=$A26/vfy/$M/$C
+case $B in *.*) Q=${B#*.};; mlp_control|mlp_control_sd) Q=fp32;; *) Q=int8;; esac
+TAG=a26_${B//./_}_${C}
+VD=$A26/vfy/$B/$C
 mkdir -p $A26/logs/build $A26/sched $A26/elf
 LOG=$A26/logs/build/$TAG.log
 exec > $LOG 2>&1
@@ -33,5 +34,5 @@ RC=$?; echo "#### build rc=$RC"
 [ $RC -eq 0 ] && [ -f $BUILT ] && [ $BUILT -nt $STAMP ] || { rm -f $STAMP; echo "### ABORT build"; exit 1; }
 rm -f $STAMP
 cp $BUILT $A26/elf/$TAG.elf
-cp $MBW/examples/a26_verify/int8/generated/${TAG}_main.c $A26/elf/${TAG}_main.c
+cp "$MBW/examples/a26_verify/int8/generated/${TAG}_main.c" $A26/elf/${TAG}_main.c
 echo "############ BUILDDONE $TAG $(md5sum < $A26/elf/$TAG.elf | cut -c1-32)"

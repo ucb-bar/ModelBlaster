@@ -22,11 +22,27 @@ a = ap.parse_args()
 m = a.model
 gd = A.gen_dir(m)
 
-# 1) walker vs the build's own golden
+# 1) walker vs the build's own golden (every backend's test_golden.bin, and the extractor's io.npz)
 chk = {}
+if m in A.FP32_BUILDS:
+    out_dt = np.float32
+else:
+    _g, _ = A.load_build(m)
+    _dts = {_g["tensors"][t].get("dtype", "i8") for t in _g["output"]["tensors"]}
+    out_dt = np.float16 if _dts == {"f16"} else np.int8
+    if _dts not in ({"f16"}, {"i8"}):
+        sys.exit(f"### mixed output dtypes {_dts} not supported")
+    z = np.load(f"{gd}/io.npz")
+    xq0 = z["input"].reshape(1, *_g["tensors"][_g["input"]["tensor"]]["shape"][1:])
+    mine0 = A.golden_from_q(_g, _, xq0).reshape(-1)
+    g0 = z["output"].reshape(-1)
+    ok0 = mine0.dtype == g0.dtype and np.array_equal(mine0.view(np.uint8), g0.view(np.uint8))
+    chk["io.npz"] = dict(n=int(g0.size), differing=int((mine0 != g0).sum()), ok=bool(ok0))
+    print(f"walker-check {m} io.npz: size {g0.size} differing {chk['io.npz']['differing']} {'OK' if ok0 else 'FAIL'}",
+          flush=True)
 for d in sorted(glob.glob(f"{gd}/*/test_golden.bin")):
     bs = d.split("/")[-2]
-    gold = np.fromfile(d, np.float32 if m in A.FP32_BUILDS else np.int8)
+    gold = np.fromfile(d, out_dt)
     if m in A.FP32_BUILDS:
         xin = np.fromfile(f"{gd}/{bs}/test_input.bin", np.float32)[None]
         mine = A.fp32_golden(m, xin).reshape(-1)
@@ -37,11 +53,13 @@ for d in sorted(glob.glob(f"{gd}/*/test_golden.bin")):
         tin = g["input"]["tensor"]
         xq = np.fromfile(f"{gd}/{bs}/test_input.bin", np.int8).reshape(1, *g["tensors"][tin]["shape"][1:])
         mine = A.golden_from_q(g, W, xq).reshape(-1)
-        err = float(np.max(np.abs(mine.astype(np.int32) - gold.astype(np.int32)))) if mine.size == gold.size else -1
-        ok = mine.size == gold.size and err == 0
+        err = float(np.max(np.abs(mine.astype(np.float64) - gold.astype(np.float64)))) if mine.size == gold.size else -1
+        ok = mine.size == gold.size and mine.dtype == gold.dtype and np.array_equal(mine.view(np.uint8), gold.view(np.uint8))
     chk[bs] = dict(n=int(gold.size), max_abs_err=err, ok=bool(ok))
     print(f"walker-check {m} {bs}: size {gold.size} max_abs_err {err} {'OK' if ok else 'FAIL'}", flush=True)
-if not chk or not all(v["ok"] for v in chk.values()):
+if not any(k != "io.npz" for k in chk) and not os.environ.get("A26_HOST_ONLY"):
+    sys.exit(f"### {m}: no backend test_golden.bin in {gd} (generated code missing)")
+if not all(v["ok"] for v in chk.values()):
     sys.exit(f"### walker does not reproduce {m}'s test_golden.bin: {chk}")
 
 # 2) subset -> input codes + host goldens
