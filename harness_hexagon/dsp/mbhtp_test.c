@@ -444,6 +444,7 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         memset(g_f16stat, 0, 64);
         break;
     }
+    case 40: { extern int mbh_hexp_probe(const uint8_t *, int, uint8_t *, int, int64_t *, int); return mbh_hexp_probe(src, n, dst, m, stt, ns); }   /* r4-clip: hexp table */
     default: return AEE_EBADPARM;
     }
     if (ns > 0) stt[0] = (int64_t)(mbh_qt() - t0);

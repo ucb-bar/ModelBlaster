@@ -13,6 +13,9 @@
 #include <stdatomic.h>
 #include "AEEStdErr.h"
 #include "mbhtp_dsp.h"
+#include "mbhtp_hexp.h"             /* r4-clip: hexp_neg3, hsum2, wt32_blk (byte-identical replacements) */
+static int g_r4old = 1;             /* r4-clip: the round-3 code paths (all kernels but mbh_attn16d; there sdpa ip[17] bit 5) */
+static int g_r4z0, g_r4k0;          /* r4-clip: bit 6 = round-3 staging zeroing / DMA order, bit 7 = round-3 key centring */
 extern void mbh_launch(mbh_task_fn fn, void *ctx, int nw);
 extern void mbh_join(mbh_task_fn fn, void *ctx);
 
@@ -266,7 +269,63 @@ static void sm2_one(at_ctx *c, int cq)
     HVX_Vector s0 = Q6_V_vzero(), s1 = Q6_V_vzero(), s2 = s0, s3 = s0;
     const HVX_Vector evenmask = Q6_V_vsplat_R(0x0000ffff);
     int p = 0;
-    if (c->hexp) {                               /* binary16 exp (64 lanes per op), fp32 sums; four chains per step */
+    if (c->hexp && !g_r4old && !Mq) {            /* r4-clip: the same values with hexp_neg3 and hsum2 (probe 40); the next
+                                                  * four score vectors loaded one step ahead (P tiles are contiguous:
+                                                  * vector p at p * 128) */
+        HVX_Vector x0 = vld(Pc), x1 = vld(Pc + 128), x2 = vld(Pc + 256), x3 = vld(Pc + 384);
+        for (; p + 4 <= npv; p += 4) {
+            uint8_t *a0 = Pc + (size_t)p * 128;
+            const uint8_t *nx = p + 8 <= 16 * nkt ? a0 + 512 : a0;      /* stays inside the query tile's P block */
+            const HVX_Vector n0 = *(volatile const HVX_Vector *)nx, n1 = *(volatile const HVX_Vector *)(nx + 128),
+                             n2 = *(volatile const HVX_Vector *)(nx + 256), n3 = *(volatile const HVX_Vector *)(nx + 384);
+            const HVX_Vector e0 = hexp_neg3(x0), e1 = hexp_neg3(x1), e2 = hexp_neg3(x2);
+            HVX_Vector e3 = hexp_neg3(x3);
+            if (2 * (p + 3) + 1 >= S) e3 = Q6_V_vand_VV(e3, evenmask);
+            vst(a0, e0); vst(a0 + 128, e1); vst(a0 + 256, e2); vst(a0 + 384, e3);
+            const HVX_VectorPair w02 = hsum2(e0, e2), w13 = hsum2(e1, e3);
+            s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_V_lo_W(w02));
+            s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_V_hi_W(w02));
+            s2 = Q6_Vsf_vadd_VsfVsf(s2, Q6_V_lo_W(w13));
+            s3 = Q6_Vsf_vadd_VsfVsf(s3, Q6_V_hi_W(w13));
+            x0 = n0; x1 = n1; x2 = n2; x3 = n3;
+        }
+        for (; p < npv; p++) {
+            uint8_t *a0 = Pc + (size_t)p * 128;
+            HVX_Vector e0 = hexp_neg3(vld(a0));
+            if (2 * p + 1 >= S) e0 = Q6_V_vand_VV(e0, evenmask);
+            vst(a0, e0);
+            const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(e0);
+            s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_V_lo_W(w0));
+            s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_V_hi_W(w0));
+        }
+    } else if (c->hexp && !g_r4old) {            /* r4-clip, with a mask: the same values with hexp_neg3 and hsum2 */
+        for (; p + 4 <= npv; p += 4) {
+            uint8_t *a0 = Pc + (size_t)(p >> 4) * T16 + (p & 15) * 128;
+            HVX_Vector x0 = vld(a0), x1 = vld(a0 + 128), x2 = vld(a0 + 256), x3 = vld(a0 + 384);
+            if (Mq) {
+                const uint8_t *m = Mq + (size_t)p * 128;
+                x0 = hadd(x0, vld(m)); x1 = hadd(x1, vld(m + 128)); x2 = hadd(x2, vld(m + 256)); x3 = hadd(x3, vld(m + 384));
+            }
+            const HVX_Vector e0 = hexp_neg3(x0), e1 = hexp_neg3(x1), e2 = hexp_neg3(x2);
+            HVX_Vector e3 = hexp_neg3(x3);
+            if (2 * (p + 3) + 1 >= S) e3 = Q6_V_vand_VV(e3, evenmask);
+            vst(a0, e0); vst(a0 + 128, e1); vst(a0 + 256, e2); vst(a0 + 384, e3);
+            const HVX_VectorPair w02 = hsum2(e0, e2), w13 = hsum2(e1, e3);
+            s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_V_lo_W(w02));
+            s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_V_hi_W(w02));
+            s2 = Q6_Vsf_vadd_VsfVsf(s2, Q6_V_lo_W(w13));
+            s3 = Q6_Vsf_vadd_VsfVsf(s3, Q6_V_hi_W(w13));
+        }
+        for (; p < npv; p++) {
+            uint8_t *a0 = Pc + (size_t)(p / 16) * T16 + (p % 16) * 128;
+            HVX_Vector e0 = hexp_neg3(Mq ? hadd(vld(a0), vld(Mq + (size_t)p * 128)) : vld(a0));
+            if (2 * p + 1 >= S) e0 = Q6_V_vand_VV(e0, evenmask);
+            vst(a0, e0);
+            const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(e0);
+            s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_V_lo_W(w0));
+            s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_V_hi_W(w0));
+        }
+    } else if (c->hexp) {                        /* binary16 exp (64 lanes per op), fp32 sums; four chains per step */
         for (; p + 4 <= npv; p += 4) {
             /* p is a multiple of 4: the four vectors are in one tile, 128 bytes apart */
             uint8_t *a0 = Pc + (size_t)(p >> 4) * T16 + (p & 15) * 128;
@@ -1482,6 +1541,34 @@ static void ad_kc(const uint16_t *Ks, uint16_t *Kc, const float *mean, int S, in
         }
     }
 }
+/* r4-clip: ad_kc with k - kmean as RN(-kmean + k) (widening multiply-accumulate by 1: exact product, one rounding) and
+ * the second limb's e - RN16(e) as RN(e + RN16(e) x -1): the same fp32 values, 2 widening ops instead of 2 converts + 4 subs */
+static void ad_kc4(const uint16_t *Ks, uint16_t *Kc, const float *mean, int S, int Dp)
+{
+    const HVX_Vector one = Q6_Vh_vsplat_R(0x3C00), mone = Q6_Vh_vsplat_R(0xBC00), sgn = Q6_V_vsplat_R(0x80000000);
+    for (int sg = 0; sg < Dp / 64; sg++) {
+        const HVX_Vector nme = Q6_V_vxor_VV(vld(mean + 64 * sg), sgn), nmo = Q6_V_vxor_VV(vld(mean + 64 * sg + 32), sgn);
+        const HVX_VectorPair nm = Q6_W_vcombine_VV(nmo, nme);
+        int j = 0;
+        for (; j + 2 <= S; j += 2) {
+            const HVX_VectorPair wa = Q6_Wsf_vmpyacc_WsfVhfVhf(nm, vld(Ks + (size_t)j * Dp + 64 * sg), one);
+            const HVX_VectorPair wb = Q6_Wsf_vmpyacc_WsfVhfVhf(nm, vld(Ks + (size_t)(j + 1) * Dp + 64 * sg), one);
+            const HVX_Vector ka = Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(wa), Q6_V_hi_W(wa)), kb = Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(wb), Q6_V_hi_W(wb));
+            const HVX_VectorPair la = Q6_Wsf_vmpyacc_WsfVhfVhf(wa, ka, mone), lb = Q6_Wsf_vmpyacc_WsfVhfVhf(wb, kb, mone);
+            vst(Kc + (size_t)j * 2 * Dp + 64 * sg, ka);
+            vst(Kc + (size_t)j * 2 * Dp + Dp + 64 * sg, Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(la), Q6_V_hi_W(la)));
+            vst(Kc + (size_t)(j + 1) * 2 * Dp + 64 * sg, kb);
+            vst(Kc + (size_t)(j + 1) * 2 * Dp + Dp + 64 * sg, Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(lb), Q6_V_hi_W(lb)));
+        }
+        for (; j < S; j++) {
+            const HVX_VectorPair wa = Q6_Wsf_vmpyacc_WsfVhfVhf(nm, vld(Ks + (size_t)j * Dp + 64 * sg), one);
+            const HVX_Vector ka = Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(wa), Q6_V_hi_W(wa));
+            const HVX_VectorPair la = Q6_Wsf_vmpyacc_WsfVhfVhf(wa, ka, mone);
+            vst(Kc + (size_t)j * 2 * Dp + 64 * sg, ka);
+            vst(Kc + (size_t)j * 2 * Dp + Dp + 64 * sg, Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(la), Q6_V_hi_W(la)));
+        }
+    }
+}
 static inline void ad_spin(atomic_int *a, int v) { while (atomic_load(a) < v) { } }
 static void ad_prep_keys(ad_ctx *a, int g, int h, int w)
 {
@@ -1494,7 +1581,20 @@ static void ad_prep_keys(ad_ctx *a, int g, int h, int w)
     uint8_t *Ka = B + L->Ka;
     const int Dp = a->Dp;
     (void)g;
-    if (a->kc != a->kd) {
+    if (a->kc != a->kd && !g_r4k0) {                            /* r4-clip: the same sums / differences with widening hf ops */
+        for (int sg = 0; sg < Dp / 64; sg++) {
+            HVX_VectorPair W = Q6_W_vcombine_VV(Q6_V_vzero(), Q6_V_vzero());
+            const HVX_Vector one = Q6_Vh_vsplat_R(0x3C00);
+            for (int j = 0; j < a->Sk; j++) W = Q6_Wsf_vmpyacc_WsfVhfVhf(W, vld(Ks + (size_t)j * Dp + 64 * sg), one);   /* RN(s + k) */
+            const HVX_Vector invS = fsplat(1.0f / (float)a->Sk);
+            vst(kmean + 64 * sg, Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(W), invS));
+            vst(kmean + 64 * sg + 32, Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(W), invS));
+        }
+        ad_kc4(Ks, Kc, kmean, a->Sk, Dp);
+        pk_ctx p1 = {Kc, Ka, a->Skp, 2 * Dp, 0, a->kc, 0};
+        atomic_store(&p1.next, 0);
+        pk_task(&p1, w, 1);
+    } else if (a->kc != a->kd) {
         for (int sg = 0; sg < Dp / 64; sg++) {
             HVX_Vector se = Q6_V_vzero(), so = Q6_V_vzero();
             for (int j = 0; j < a->Sk; j++) {
@@ -1524,11 +1624,22 @@ static void ad_prep_qv(ad_ctx *a, int g, int h, int w, int vonly)
     uint8_t *Qw = B + L->Qw, *Va = B + L->Va + ((g & 1) ? a->vab : 0);
     const int Dp = a->Dp, kd = a->kd, kc = a->kc;
     HVX_Vector *ta = a->tb + (size_t)w * 128, *tbb = ta + 64;
+    if (!g_r4old) {                                              /* r4-clip: the same shuffles in register blocks */
+        if (vonly) {
+            for (int kt = 0; kt < a->nkt; kt++)
+                wt32_blk((const uint8_t *)(Vs + (size_t)kt * 32 * Dp), (size_t)Dp * 2, (size_t)Dp * 32, Va + (size_t)kt * T16, 128,
+                         (size_t)a->nkt * T16, ta);
+            return;
+        }
+        for (int cq = 0; cq < a->nqt; cq++)
+            wt32_blk((const uint8_t *)(Qs + (size_t)cq * 32 * Dp), (size_t)Dp * 2, (size_t)Dp * 32, Qw + (size_t)cq * kc * T16, 128, T16, ta);
+    } else {
     if (vonly) {
         for (int kt = 0; kt < a->nkt; kt++) wt32_tiles(Vs + (size_t)kt * 32 * Dp, Dp, ta, tbb, Va + (size_t)kt * T16, (size_t)a->nkt * T16);
         return;
     }
     for (int cq = 0; cq < a->nqt; cq++) wt32_tiles(Qs + (size_t)cq * 32 * Dp, Dp, ta, tbb, Qw + (size_t)cq * kc * T16, T16);
+    }
     if (kc != kd)
         for (int cq = 0; cq < a->nqt; cq++)
             for (int t = 0; t < kd; t++) {
@@ -1544,6 +1655,12 @@ static void ad_unpack(ad_ctx *a, int h, int cq0, int w)
     uint8_t *B = a->hb[h];
     const uint8_t *O = B + L->Oa;
     const int cqe = cq0 + AD_UPQ < a->nqt ? cq0 + AD_UPQ : a->nqt;
+    if (!g_r4old) {                                              /* r4-clip: the same shuffles in register blocks */
+        for (int cq = cq0; cq < cqe; cq++)
+            wt32_blk(O + (size_t)cq * T16, 128, (size_t)a->nqt * T16, B + L->Os + (size_t)cq * 32 * a->Dp * 2, (size_t)a->Dp * 2,
+                     (size_t)a->Dp * 32, x);
+        return;
+    }
     for (int cq = cq0; cq < cqe; cq++) {
         for (int p = 0; p < 32; p++) x[p] = vld(O + ((size_t)(p >> 4) * a->nqt + cq) * T16 + (p & 15) * 128);
         for (int round = 0; round < 5; round++) {
@@ -1649,6 +1766,9 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
     if (G < 1 || nqt > 32) return AEE_ENOMEMORY;
     const int ng = (BH + G - 1) / G, nuj = (nqt + AD_UPQ - 1) / AD_UPQ;
     if ((size_t)ng * G * (2 * nqt + 3 + nuj) + 3 * G > AD_MAXJ || ng > 255) return AEE_ENOMEMORY;
+    g_r4old = (op->ip[17] & 32) != 0;                            /* r4-clip: on for this op unless bit 5; reset at the end */
+    g_r4z0 = g_r4old || (op->ip[17] & 64) != 0;
+    g_r4k0 = g_r4old || (op->ip[17] & 128) != 0;
     static ad_ctx g_ad;                                          /* DDR (atomics), one executor */
     ad_ctx *A = &g_ad;
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
@@ -1667,11 +1787,29 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
     memset(A, 0, sizeof *A);
     A->L = &L; A->G = G; A->BH = BH; A->Sk = Sk; A->Skp = Skp; A->Sqp = Sqp; A->Dp = Dp; A->kd = kd; A->kc = kc;
     A->nkt = nkt; A->nqt = nqt; A->ndt = ndt; A->sp = sp; A->nuj = nuj; A->tb = tb; A->vab = (uint32_t)ndt * nkt * T16;
+    int inl[AB_MAXG], outl[AB_MAXG], sig0 = 0, oiss[AB_MAXG] = { 0 };
+    const int r4tail = !g_r4old && !(op->ip[17] & 256);         /* r4-clip: last group's output DMAs during its P3 phase */
+    /* r4-clip: the first group's q / k / v DMAs issued before the staging pads are zeroed and the job list is built, and
+     * only the pad rows zeroed when the DMA writes whole rows (D = Dp): the rows it writes are disjoint from them */
+    const int padonly = !g_r4z0 && D == Dp, early = padonly;          /* a full zeroing must precede the DMA */
+    for (int h = 0; h < G; h++) A->hb[h] = V + off + (size_t)h * L.size;
+    if (early)
+        for (int h = 0; h < (BH < G ? BH : G); h++) {
+            uint8_t *hb = A->hb[h];
+            mbh_dma_2d(hb + L.Qs, q + h * qhs, (uint32_t)D * 2, (uint32_t)Sq, (uint32_t)Dp * 2, qrs * 2);
+            mbh_dma_2d(hb + L.Ks, k + h * khs, (uint32_t)D * 2, (uint32_t)Sk, (uint32_t)Dp * 2, krs * 2);
+            inl[h] = mbh_dma_2d(hb + L.Vs, v + h * vhs, (uint32_t)D * 2, (uint32_t)Sk, (uint32_t)Dp * 2, vrs * 2);
+        }
     for (int h = 0; h < G; h++) {
-        uint8_t *hb = V + off + (size_t)h * L.size;
-        A->hb[h] = hb;
+        uint8_t *hb = A->hb[h];
+        if (padonly) {
+            for (uint32_t i = (uint32_t)Sq * Dp * 2; i < matq; i += 128) vst(hb + L.Qs + i, Q6_V_vzero());
+            for (uint32_t i = (uint32_t)Sk * Dp * 2; i < matk; i += 128) { vst(hb + L.Ks + i, Q6_V_vzero()); vst(hb + L.Vs + i, Q6_V_vzero()); }
+            if (kc != kd) for (uint32_t i = (uint32_t)Sk * Dp * 4; i < 2 * matk; i += 128) vst(hb + L.Kc + i, Q6_V_vzero());
+        } else {
         for (uint32_t i = 0; i < matq + 2 * matk; i += 128) vst(hb + L.Qs + i, Q6_V_vzero());
         if (kc != kd) for (uint32_t i = 0; i < 2 * matk; i += 128) vst(hb + L.Kc + i, Q6_V_vzero());
+        }
         for (int par = 0; par < 2; par++) {
             at_ctx *c = &A->ac[par][h];
             c->P = hb + L.P; c->S = Sk; c->Sp = Sqp; c->Dp = Dp; c->nkt = nkt; c->kd = kd; c->ndt = ndt;
@@ -1695,10 +1833,9 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
     ad_reset(A, 0); ad_reset(A, 1);
     mbh_dma_wait(last);
     const int nw = mbh_nworkers();
-    int inl[AB_MAXG], outl[AB_MAXG];
     {
         const int g = BH < G ? BH : G;
-        for (int h = 0; h < g; h++) {
+        for (int h = 0; h < g && !early; h++) {
             uint8_t *hb = A->hb[h];
             mbh_dma_2d(hb + L.Qs, q + h * qhs, (uint32_t)D * 2, (uint32_t)Sq, (uint32_t)Dp * 2, qrs * 2);
             mbh_dma_2d(hb + L.Ks, k + h * khs, (uint32_t)D * 2, (uint32_t)Sk, (uint32_t)Dp * 2, krs * 2);
@@ -1706,7 +1843,8 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
         }
         atomic_store(&A->next, 0);
         mbh_launch(ad_task, A, nw);
-        for (int h = 0; h < g; h++) { mbh_dma_wait(inl[h]); atomic_store(&A->dmagen[h], 1); }
+        sig0 = early ? 1 : g;                                    /* r4-clip: later heads signalled ahead of their P1 */
+        for (int h = 0; h < sig0; h++) { mbh_dma_wait(inl[h]); atomic_store(&A->dmagen[h], 1); }
     }
     for (int h = 0; h < G; h++) outl[h] = -1;
     uint64_t tw = 0, tp1 = 0, tp2 = 0, tp3 = 0, tw1 = 0, tw2 = 0, tw3 = 0, twe = 0;
@@ -1720,6 +1858,8 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
         hmx_bias(B1);
         for (int h = 0; h < g; h++) {
             uint8_t *hb = A->hb[h];
+            if (gi == 0)                                         /* r4-clip: first-group DMAs signalled two heads ahead */
+                while (sig0 < g && sig0 <= h + 2) { mbh_dma_wait(inl[sig0]); atomic_store(&A->dmagen[sig0], 1); sig0++; }
             uint64_t w0 = mbh_qt();
             ad_spin(&A->prepcnt[h], 2 * (gi + 1));
             tw1 += mbh_qt() - w0;
@@ -1731,6 +1871,7 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
                 atomic_store(&ac[h].ready1, cq + 1);
             }
         }
+        if (gi == 0) while (sig0 < g) { mbh_dma_wait(inl[sig0]); atomic_store(&A->dmagen[sig0], 1); sig0++; }
         for (int h = 0; h < g1; h++) {                           /* Qs / Ks / Vs of slot h free (all three prep jobs of (gi, h)) */
             uint8_t *hb = A->hb[h];
             const int b = h1 + h;
@@ -1775,6 +1916,12 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
         const uint32_t vcur = (gi & 1) ? A->vab : 0;
         for (int h = 0; h < g; h++) {
             uint8_t *hb = A->hb[h];
+            if (r4tail && gi == ng - 1)                          /* r4-clip: unpacked heads of the last group go out now */
+                for (int h2 = 0; h2 < h; h2++)
+                    if (!oiss[h2] && atomic_load(&A->upcnt[h2]) >= ng * nuj) {
+                        last = mbh_dma_2d(y + (h0 + h2) * yhs, A->hb[h2] + L.Os, (uint32_t)D * 2, (uint32_t)Sq, yrs * 2, (uint32_t)Dp * 2);
+                        oiss[h2] = 1;
+                    }
             mbh_dma_wait(outl[h]);                               /* Os of slot h drained before unpack (gi, h) */
             {
                 uint64_t w0 = mbh_qt();
@@ -1800,6 +1947,7 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
         uint64_t w0 = mbh_qt();
         twe = w0 - t0;
         for (int h = 0; h < g; h++) {
+            if (oiss[h]) continue;
             ad_spin(&A->upcnt[h], ng * nuj);
             last = mbh_dma_2d(y + (h0 + h) * yhs, A->hb[h] + L.Os, (uint32_t)D * 2, (uint32_t)Sq, yrs * 2, (uint32_t)Dp * 2);
         }
@@ -1814,5 +1962,6 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
     for (int t = 0; t < 5; t++) g_lstat[t] += A->busy[t];
     g_lstat[3] += A->busy[AD_PV];
     g_lstat[5] += tp1; g_lstat[6] += tp2; g_lstat[7] += tp3; g_lstat[8] += twe;
+    g_r4old = 1;
     return 0;
 }

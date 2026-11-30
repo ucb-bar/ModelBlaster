@@ -1080,6 +1080,7 @@ static int cmd_probe(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+    if (argc >= 2 && !strcmp(argv[1], "eprobe")) { extern int htp_hexp_probe(int, char **); htp_init(1); return htp_hexp_probe(argc, argv); }   /* r4-clip */
     if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2") || !strcmp(argv[1], "fprobe") || !strcmp(argv[1], "dmaprobe") || !strcmp(argv[1], "q8probe") || !strcmp(argv[1], "q8bw") || !strcmp(argv[1], "lprobe")))) {
         fprintf(stderr, "usage: htp run|feed|ddpm|chunk PLAN WBLOB CBLOB ... | htp probe (see htp_main.c)\n");
         return 2;

@@ -25,6 +25,10 @@ static int pass_attf(htp_graph *G)
             if (!tf_noenv("HTP_TF_NOP1HI")) t->ip[17] |= 1;
             if (!tf_noenv("HTP_TF_NOWT32")) t->ip[17] |= 2;
             if (!tf_noenv("HTP_TF_NOATTD")) t->ip[17] |= 16;       /* r3: one continuous pipeline per op (mbh_attn16d, byte-identical) */
+            if (tf_noenv("HTP_TF_NOR4")) t->ip[17] |= 32;          /* r4-clip: old softmax exp / sums and transposes (opt-out) */
+            if (tf_noenv("HTP_TF_R4Z0")) t->ip[17] |= 64;          /* r4-clip: old staging zeroing / DMA order */
+            if (tf_noenv("HTP_TF_R4K0")) t->ip[17] |= 128;         /* r4-clip: old key mean / centring */
+            if (tf_noenv("HTP_TF_R4T0")) t->ip[17] |= 256;         /* r4-clip: old output DMA order (all in the tail) */
         }
         if (tf_noenv("HTP_TF_NOKC")) t->ip[22] = 1;          /* experiment: no key centring (one key limb; numerics change) */
         if (tf_noenv("HTP_TF_ATT1P")) t->ip[17] |= 8;         /* opt-in single-pass scores (numerics change) */
