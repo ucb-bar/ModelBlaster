@@ -395,7 +395,7 @@ target_compile_definitions(app PRIVATE
 # refuses to call such a run valid).
 foreach(_kv MICROROS_WINDOW_DEADLINE_MS MICROROS_EDGE_WAIT_MS
             MICROROS_EDGE_SPIN_MS NET_A_MAX_ITERS ROS_TRACE_MAX
-            MB_MAX_RCL_TIMERS)
+            MB_MAX_RCL_TIMERS MICROROS_COMPACT_TRACE MICROROS_COMPACT_KEEP_FULL MICROROS_COMPACT_APER)
     if(DEFINED ${_kv})
         target_compile_definitions(app PRIVATE ${_kv}=${${_kv}})
     endif()

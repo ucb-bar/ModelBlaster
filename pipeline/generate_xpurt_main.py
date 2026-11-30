@@ -1685,6 +1685,81 @@ struct xpurt_worker_arg {{""")
     return src
 
 
+
+def _add_compact_trace(src: str, upper: str, aper) -> str:
+    """vsros fig510 (coordinator [D]): compact trace for cells with > ~5k entries. The per-entry HTIF trace prints at ~1.7
+    lines/s wall on the FireSim U250, so a 25k-entry trace outlasts the run timeout. Replaces the per-entry dump (printed after
+    the run window, so timing is unchanged) with: one line per (network, instance) [n dispatches, first start, last end,
+    planned first start / last end], every entry of the aperiodic networks in the full format, and aggregate XPU-RT drift
+    lines (per network: planned vs actual sum of dispatch durations, per-instance start lateness max/median; aperiodic chain
+    planned vs actual end). Enabled by XPURT_COMPACT_TRACE=1; XPURT_COMPACT_APER = comma list of aperiodic networks."""
+    import re as _re
+    m = _re.search(r'    printf\("=== MODELBLASTER_XPURT_TRACE_BEGIN ===\\n"\);.*?printf\("=== MODELBLASTER_XPURT_TRACE_END ===\\n"\);', src, _re.S)
+    if not m:
+        raise SystemExit("compact trace: trace block not found")
+    full = m.group(0)
+    loop = _re.search(r'(    for \(int i = 0; i < ' + upper + r'_N_ENTRIES; i\+\+\) \{.*?\n    \})', full, _re.S).group(1)
+    aper_c = ", ".join('"%s"' % a for a in aper) + (", " if aper else "") + "NULL"
+    body = loop.replace("        const xpurt_sched_entry_t *e = &" + upper + "_TABLE[i];",
+                        "        const xpurt_sched_entry_t *e = &" + upper + "_TABLE[i];\n        if (!cmp_is_aper(e->network)) continue;")
+    hdr = _re.search(r'    printf\("entry_id,network.*?\);\n', full, _re.S).group(0)
+    U = upper
+    code = f"""    {{
+    static const char *cmp_aper[] = {{ {aper_c} }};
+#define CMP_MAXNET 16
+    static const char *cnet[CMP_MAXNET]; static int cmaxi[CMP_MAXNET], cbase[CMP_MAXNET]; int nn_ = 0;
+    static uint64_t cfirst[{U}_N_ENTRIES], clast[{U}_N_ENTRIES]; static int ccnt[{U}_N_ENTRIES];
+    static double cpf[{U}_N_ENTRIES], cpl[{U}_N_ENTRIES], clate[{U}_N_ENTRIES];
+    static double dpred[CMP_MAXNET], dact[CMP_MAXNET];
+    #define cmp_is_aper(nm_) ({{ int r_ = 0; for (int a_ = 0; cmp_aper[a_]; a_++) if (!strcmp(cmp_aper[a_], (nm_))) r_ = 1; r_; }})
+    for (int i = 0; i < {U}_N_ENTRIES; i++) {{
+        const xpurt_sched_entry_t *e = &{U}_TABLE[i]; int k_;
+        for (k_ = 0; k_ < nn_; k_++) if (cnet[k_] == e->network || !strcmp(cnet[k_], e->network)) break;
+        if (k_ == nn_ && nn_ < CMP_MAXNET) {{ cnet[nn_] = e->network; cmaxi[nn_] = -1; nn_++; }}
+        if (k_ < CMP_MAXNET && e->instance > cmaxi[k_]) cmaxi[k_] = e->instance;
+    }}
+    int tot_ = 0; for (int k_ = 0; k_ < nn_; k_++) {{ cbase[k_] = tot_; tot_ += cmaxi[k_] + 1; }}
+    for (int j = 0; j < tot_ && j < {U}_N_ENTRIES; j++) {{ cfirst[j] = UINT64_MAX; clast[j] = 0; ccnt[j] = 0; cpf[j] = 1e300; cpl[j] = 0; }}
+    double aper_pl_ = 0; uint64_t aper_al_ = 0;
+    for (int i = 0; i < {U}_N_ENTRIES; i++) {{
+        const xpurt_sched_entry_t *e = &{U}_TABLE[i]; int k_;
+        for (k_ = 0; k_ < nn_; k_++) if (cnet[k_] == e->network || !strcmp(cnet[k_], e->network)) break;
+        if (k_ >= nn_) continue;
+        int j = cbase[k_] + e->instance; if (j >= {U}_N_ENTRIES) continue;
+        double ps_ = (double)e->start_time_ms, pe_ = ps_ + (double)e->duration_ms;
+        if (ps_ < cpf[j]) cpf[j] = ps_;
+        if (pe_ > cpl[j]) cpl[j] = pe_;
+        if (e->dispatch_id < 0 || (xpurt_trace[i].start_cycles == 0 && xpurt_trace[i].end_cycles == 0)) continue;
+        ccnt[j]++;
+        if (xpurt_trace[i].start_cycles < cfirst[j]) cfirst[j] = xpurt_trace[i].start_cycles;
+        if (xpurt_trace[i].end_cycles > clast[j]) clast[j] = xpurt_trace[i].end_cycles;
+        dpred[k_] += (double)e->duration_ms; dact[k_] += (double)(xpurt_trace[i].end_cycles - xpurt_trace[i].start_cycles) / 1e3;
+        if (cmp_is_aper(e->network)) {{ if (pe_ > aper_pl_) aper_pl_ = pe_; if (xpurt_trace[i].end_cycles > aper_al_) aper_al_ = xpurt_trace[i].end_cycles; }}
+    }}
+    printf("=== MODELBLASTER_XPURT_TRACE_COMPACT_BEGIN ===\\n");
+    printf("inst,network,instance,n_dispatches,first_start_cycles,last_end_cycles,planned_first_start_ms,planned_last_end_ms\\n");
+    for (int k_ = 0; k_ < nn_; k_++)
+        for (int q_ = 0; q_ <= cmaxi[k_]; q_++) {{
+            int j = cbase[k_] + q_; if (j >= {U}_N_ENTRIES || !ccnt[j]) continue;
+            printf("inst,%s,%d,%d,%llu,%llu,%.6f,%.6f\\n", cnet[k_], q_, ccnt[j], (unsigned long long)cfirst[j], (unsigned long long)clast[j], cpf[j], cpl[j]);
+        }}
+    printf("=== MODELBLASTER_XPURT_TRACE_COMPACT_APER ===\\n");
+{hdr}{body}
+    for (int k_ = 0; k_ < nn_; k_++) {{
+        int n_ = 0; double mx_ = -1e300;
+        for (int q_ = 0; q_ <= cmaxi[k_]; q_++) {{ int j = cbase[k_] + q_; if (j >= {U}_N_ENTRIES || !ccnt[j]) continue;
+            double l_ = (double)cfirst[j] / 1e3 - cpf[j]; clate[n_++] = l_; if (l_ > mx_) mx_ = l_; }}
+        for (int a_ = 1; a_ < n_; a_++) {{ double v_ = clate[a_]; int b_ = a_ - 1; while (b_ >= 0 && clate[b_] > v_) {{ clate[b_ + 1] = clate[b_]; b_--; }} clate[b_ + 1] = v_; }}
+        printf("drift,%s,planned_sum_ms=%.6f,actual_sum_ms=%.6f,start_late_max_ms=%.6f,start_late_median_ms=%.6f,instances=%d\\n",
+               cnet[k_], dpred[k_], dact[k_], n_ ? mx_ : 0.0, n_ ? clate[n_ / 2] : 0.0, n_);
+    }}
+    printf("aper_chain,planned_end_ms=%.6f,actual_end_ms=%.6f\\n", aper_pl_, (double)aper_al_ / 1e3);
+    printf("=== MODELBLASTER_XPURT_TRACE_COMPACT_END ===\\n");
+    }}"""
+    if os.environ.get("XPURT_COMPACT_KEEP_FULL") == "1":   # validation build: compact block, then the full per-entry trace
+        return src.replace(full, code + "\n" + full)
+    return src.replace(full, code)
+
 def _add_stamps(src: str) -> str:
     """Two more trace stamps per entry: `got_cores` and `kernel_end`.
 
@@ -1988,6 +2063,9 @@ def main() -> None:
                 pool_networks=pool_networks or None,
                 warmup=args.warmup, placement=args.placement,
                 stamps=args.stamps, own_lines=args.own_lines)
+    if os.environ.get("XPURT_COMPACT_TRACE") == "1":   # vsros fig510 compact trace (coordinator [D])
+        src = _add_compact_trace(src, re.search(r"static struct xpurt_trace_slot xpurt_trace\[(\w+)_N_ENTRIES\]", src).group(1),
+                                 [a for a in os.environ.get("XPURT_COMPACT_APER", "").split(",") if a])
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
         f.write(src)

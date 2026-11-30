@@ -405,6 +405,15 @@ struct ros_trace_slot {
 static struct ros_trace_slot ros_trace[ROS_TRACE_MAX];
 static atomic_t              ros_trace_count = ATOMIC_INIT(0);
 static uint64_t              global_t0       = 0;
+#if defined(MICROROS_COMPACT_TRACE)
+#define CMPG_STR_(x) #x
+#define CMPG_STR(x) CMPG_STR_(x)
+#ifdef MICROROS_COMPACT_APER
+static const char cmp_aper_g[] = ":" CMPG_STR(MICROROS_COMPACT_APER) ":";
+#else
+static const char cmp_aper_g[] = "::";
+#endif
+#endif
 
 static atomic_t net_b_done = ATOMIC_INIT(0);
 static atomic_t net_b_ready = ATOMIC_INIT(0);
@@ -2313,6 +2322,48 @@ static int emit_trace_block(void) {
                dropped, attempted, (int)ROS_TRACE_MAX);
         printk("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
     }
+#if defined(MICROROS_COMPACT_TRACE)
+    /* vsros fig510 compact trace (coordinator [D]): the per-entry HTIF dump prints at ~1.7 lines/s wall on the FireSim U250,
+     * so a trace > ~15k rows outlasts the run timeout. One line per (network, instance) [n rows, first start, last end],
+     * then the aperiodic networks' rows in full (MICROROS_COMPACT_APER: colon list). Printed after the run; timing unchanged. */
+    {
+#define CMP_STR_(x) #x
+#define CMP_STR(x) CMP_STR_(x)
+#ifdef MICROROS_COMPACT_APER
+        static const char cmp_aper[] = ":" CMP_STR(MICROROS_COMPACT_APER) ":";
+#else
+        static const char cmp_aper[] = "::";
+#endif
+#define CMP_MAXNET 16
+        static const char *cnet[CMP_MAXNET]; static int cmaxi[CMP_MAXNET], cbase[CMP_MAXNET]; int nn_ = 0;
+        static uint64_t cfirst[ROS_TRACE_MAX], clast[ROS_TRACE_MAX]; static int ccnt[ROS_TRACE_MAX];
+        for (int i = 0; i < n; i++) {
+            struct ros_trace_slot *s = &ros_trace[i]; int k_;
+            if (s->magic != ROS_TRACE_MAGIC || !is_rodata_str(s->net)) continue;
+            for (k_ = 0; k_ < nn_; k_++) if (cnet[k_] == s->net || !strcmp(cnet[k_], s->net)) break;
+            if (k_ == nn_ && nn_ < CMP_MAXNET) { cnet[nn_] = s->net; cmaxi[nn_] = -1; nn_++; }
+            if (k_ < CMP_MAXNET && s->instance > cmaxi[k_]) cmaxi[k_] = s->instance;
+        }
+        int tot_ = 0; for (int k_ = 0; k_ < nn_; k_++) { cbase[k_] = tot_; tot_ += cmaxi[k_] + 1; }
+        for (int j = 0; j < tot_ && j < ROS_TRACE_MAX; j++) { cfirst[j] = UINT64_MAX; clast[j] = 0; ccnt[j] = 0; }
+        for (int i = 0; i < n; i++) {
+            struct ros_trace_slot *s = &ros_trace[i]; int k_;
+            if (s->magic != ROS_TRACE_MAGIC || !is_rodata_str(s->net)) continue;
+            for (k_ = 0; k_ < nn_; k_++) if (cnet[k_] == s->net || !strcmp(cnet[k_], s->net)) break;
+            if (k_ >= nn_) continue;
+            int j = cbase[k_] + s->instance; if (j >= ROS_TRACE_MAX) continue;
+            ccnt[j]++; if (s->start_cycles < cfirst[j]) cfirst[j] = s->start_cycles; if (s->end_cycles > clast[j]) clast[j] = s->end_cycles;
+        }
+        printk("=== MODELBLASTER_ROS_TRACE_COMPACT_BEGIN ===\n");
+        printk("inst,network,instance,n_rows,first_start_cycles,last_end_cycles\n");
+        for (int k_ = 0; k_ < nn_; k_++)
+            for (int q_ = 0; q_ <= cmaxi[k_]; q_++) {
+                int j = cbase[k_] + q_; if (j >= ROS_TRACE_MAX || !ccnt[j]) continue;
+                printk("inst,%s,%d,%d,%llu,%llu\n", cnet[k_], q_, ccnt[j], (unsigned long long)cfirst[j], (unsigned long long)clast[j]);
+            }
+        printk("=== MODELBLASTER_ROS_TRACE_COMPACT_END ===\n");
+    }
+#endif
     printk("=== MODELBLASTER_ROS_TRACE_BEGIN ===\n");
     printk("entry_id,network,instance,dispatch_id,op,name,kind,hart,start_cycles,end_cycles\n");
     int skipped = 0;
@@ -2324,6 +2375,12 @@ static int emit_trace_block(void) {
             skipped++;
             continue;
         }
+#if defined(MICROROS_COMPACT_TRACE) && !defined(MICROROS_COMPACT_KEEP_FULL)
+        {   /* compact mode: full rows only for the aperiodic networks */
+            char key_[72]; snprintk(key_, sizeof(key_), ":%s:", s->net);
+            if (!strstr(cmp_aper_g, key_)) { emitted++; continue; }
+        }
+#endif
         printk("%d,%s,%d,%d,,,%s,%d,%llu,%llu\n",
                i, s->net, s->instance, s->dispatch_id,
                s->kind, s->hart,
