@@ -32,6 +32,12 @@ void kernel_cast_i8_to_f16_rvv(const int8_t *, _Float16 *, int, float);
 void kernel_add_s8_int(const int8_t *, const int8_t *, int8_t *, int, float, float, float, int, int);
 void kernel_conv2d_s8_pc_ihwoc(const int8_t *, const int8_t *, const int32_t *, int8_t *, int, int, int, int, int,
                                int, int, int, int, int, int, int, int, int, const int32_t *, const int32_t *, int, int);
+DECL(depthwise_conv2d_s8, (const int8_t *, const int8_t *, const int32_t *, int8_t *, int, int, int, int,
+                           int, int, int, int, int, int, int, int, int, int, int, int, int))
+void kernel_conv2d_f16_ow(const _Float16 *, const _Float16 *, const _Float16 *, _Float16 *, int, int, int, int, int,
+                          int, int, int, int, int, int, int, int);
+void kernel_depthwise_conv2d_f16_ow(const _Float16 *, const _Float16 *, const _Float16 *, _Float16 *, int, int, int, int,
+                                    int, int, int, int, int, int, int);
 DECL(relu6_s8, (const int8_t *, int8_t *, int, int))
 DECL(maxpool2d_f16, (const _Float16 *, _Float16 *, int, int, int, int, int, int, int, int, int, int, int, int))
 
@@ -347,6 +353,8 @@ int main(int argc, char **argv) {
             kernel_conv2d_f16(x, wt, bb_, o1, 1, IC, IH, IW, OC, KH, KW, s[6], s[7], s[8], s[9], D, D);
             ref_kernel_conv2d_f16(x, wt, bb_, o2, 1, IC, IH, IW, OC, KH, KW, s[6], s[7], s[8], s[9], D, D);
             cmp16(o1, o2, (size_t)OC * OH * OW);
+            kernel_conv2d_f16_ow(x, wt, bb_, o1, 1, IC, IH, IW, OC, KH, KW, s[6], s[7], s[8], s[9], D, D);
+            cmp16(o1, o2, (size_t)OC * OH * OW);
         }
         end("conv2d_f16");
         begin();
@@ -362,6 +370,8 @@ int main(int argc, char **argv) {
             const _Float16 *bb_ = (k & 3) == 3 ? NULL : bs;
             kernel_depthwise_conv2d_f16(x, wt, bb_, o1, 1, C, IH, IW, C, K, K, S, S, P, P);
             ref_kernel_depthwise_conv2d_f16(x, wt, bb_, o2, 1, C, IH, IW, C, K, K, S, S, P, P);
+            cmp16(o1, o2, (size_t)C * OH * OW);
+            kernel_depthwise_conv2d_f16_ow(x, wt, bb_, o1, 1, C, IH, IW, C, K, K, S, S, P, P);
             cmp16(o1, o2, (size_t)C * OH * OW);
         }
         end("depthwise_conv2d_f16");
@@ -469,6 +479,36 @@ int main(int argc, char **argv) {
             cmp8(oc_, or_, (size_t)OC * OH * OW);
         }
         end("conv2d_s8_pc_ihwoc");
+    }
+    /* ---- depthwise_conv2d_s8 (per-tensor) rvv_ow_lanes_taps: FastDepth shapes + random ---- */
+    {
+        static int8_t din[1 << 18], dw[1 << 14], doc[1 << 18], dor[1 << 18];
+        static int32_t dbias[2048];
+        int dsh[][9] = {  /* C H K S P mult shift amin oo */
+            {32, 64, 3, 1, 1, 1933340513, 5, -128, 0}, {64, 64, 5, 1, 2, 1222384550, 7, 0, 0},
+            {96, 40, 3, 2, 1, 1114176591, 3, -128, 0}, {960, 7, 3, 1, 1, 1358058400, 2, -128, 0},
+            {1280, 14, 5, 1, 2, 1631813784, 6, 0, 0}, {144, 33, 3, 2, 1, 1459823872, 4, -128, 2},
+        };
+        begin();
+        for (int k = 0; k < 6 + 80; k++) {
+            int C, IH, IW, K, S, P, mul, shf, am, oo;
+            if (k < 6) { C = dsh[k][0]; IH = IW = dsh[k][1]; K = dsh[k][2]; S = dsh[k][3]; P = dsh[k][4];
+                         mul = dsh[k][5]; shf = dsh[k][6]; am = dsh[k][7]; oo = dsh[k][8]; }
+            else { C = 1 + rnd() % 40; IH = 1 + rnd() % 30; IW = 1 + rnd() % 80; K = 1 + 2 * (rnd() % 3); S = 1 + rnd() % 2;
+                   P = rnd() % (K / 2 + 1); mul = (int)(0x40000000u + (rnd() & 0x3FFFFFFF)); shf = (int)(rnd() % 12) - 1;
+                   am = (rnd() & 1) ? 0 : -128; oo = (int)(rnd() % 5) - 2; }
+            int OH = (IH + 2 * P - K) / S + 1, OW = (IW + 2 * P - K) / S + 1;
+            if (OH <= 0 || OW <= 0) continue;
+            if ((long)C * IH * IW > (1 << 18) || (long)C * OH * OW > (1 << 18) || C * K * K > (1 << 14)) continue;
+            for (int i = 0; i < C * IH * IW; i++) din[i] = (int8_t)rnd();
+            for (int i = 0; i < C * K * K; i++) dw[i] = (int8_t)rnd();
+            for (int i = 0; i < C; i++) dbias[i] = (int32_t)(rnd() % 20001) - 10000;
+            const int32_t *bb_ = (k & 3) == 3 ? NULL : dbias;
+            kernel_depthwise_conv2d_s8(din, dw, bb_, doc, 1, C, IH, IW, K, K, S, S, P, P, 0, 0, oo, mul, shf, am, 127);
+            ref_kernel_depthwise_conv2d_s8(din, dw, bb_, dor, 1, C, IH, IW, K, K, S, S, P, P, 0, 0, oo, mul, shf, am, 127);
+            cmp8(doc, dor, (size_t)C * OH * OW);
+        }
+        end("depthwise_conv2d_s8");
     }
     printf("DONE\n");
     return 0;

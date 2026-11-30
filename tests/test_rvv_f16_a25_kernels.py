@@ -66,11 +66,17 @@ KERNELS = {   # op -> path under kernels/
     "cast_i8_to_f16_rvv": "rvv/rvv_cast_i8_to_f16_direct.c",
     "add_s8_int": "rvv/rvv_add_s8_rvv_int_exact.c",
     "conv2d_s8_pc_ihwoc": "rvv/rvv_conv2d_s8_pc_rvv_vsmul_vnclip_pc.c",
+    "depthwise_conv2d_s8": "rvv/rvv_depthwise_conv2d_s8_rvv_ow_lanes_taps.c",
+    "conv2d_f16_ow": "rvv_f16/rvv_f16_conv2d_f16_ow_vec.c",
+    "depthwise_conv2d_f16_ow": "rvv_f16/rvv_f16_depthwise_conv2d_f16_ow_vec.c",
 }
 # Ops whose curated file is tested under another name (same signature).
 ALIAS = {"cast_i8_to_f16_rvv": "cast_i8_to_f16", "add_s8_int": "add_s8",
-         "conv2d_s8_pc_ihwoc": "conv2d_s8_pc"}
-TESTS = list(KERNELS)
+         "conv2d_s8_pc_ihwoc": "conv2d_s8_pc",
+         "conv2d_f16_ow": "conv2d_f16", "depthwise_conv2d_f16_ow": "depthwise_conv2d_f16"}
+# conv2d_f16_ow / depthwise_conv2d_f16_ow are checked inside the conv2d_f16 /
+# depthwise_conv2d_f16 RESULT lines (same inputs, same reference), so they have no line of their own.
+TESTS = [k for k in KERNELS if k not in ("conv2d_f16_ow", "depthwise_conv2d_f16_ow")]
 HAVE_TOOLS = all(os.path.exists(p) for p in (CROSS + "gcc", SPIKE, PK))
 
 
@@ -181,6 +187,16 @@ def golden_checks(work):
         out["golden add_s8 (C-float golden, roundf)"] = (bad, 65536 * len(prm), 0)
         out["info add_s8 elements where the default np.round golden differs"] = (0, 65536 * len(prm), ties)
     return out
+
+
+class NoIndexedLoadsInUpsample(unittest.TestCase):
+    """A27 / Q384: vluxei16 gave wrong output on the FireSim Saturn tile, so the
+    upsample kernel must not use indexed (gather/scatter) accesses."""
+    def test_upsample_has_no_indexed_access(self):
+        src = open(os.path.join(REPO, "kernels", "rvv_f16",
+                                "rvv_f16_upsample_nearest_f16_direct.c")).read()
+        code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+        self.assertIsNone(re.search(r"__riscv_v(lux|lox|sux|sox)ei", code))
 
 
 class AddS8CopiesIdentical(unittest.TestCase):
