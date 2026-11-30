@@ -64,9 +64,10 @@ KERNELS = {   # op -> path under kernels/
     "add_f16": "rvv_f16/rvv_f16_add_f16_direct.c",
     "relu_f16": "rvv_f16/rvv_f16_relu_f16_direct.c",
     "cast_i8_to_f16_rvv": "rvv/rvv_cast_i8_to_f16_direct.c",
+    "add_s8_int": "rvv/rvv_add_s8_rvv_int_exact.c",
 }
 # Ops whose curated file is tested under another name (same signature).
-ALIAS = {"cast_i8_to_f16_rvv": "cast_i8_to_f16"}
+ALIAS = {"cast_i8_to_f16_rvv": "cast_i8_to_f16", "add_s8_int": "add_s8"}
 TESTS = list(KERNELS)
 HAVE_TOOLS = all(os.path.exists(p) for p in (CROSS + "gcc", SPIKE, PK))
 
@@ -185,6 +186,12 @@ class AddS8CopiesIdentical(unittest.TestCase):
         a = open(os.path.join(REPO, "kernels", "rvv_f16", "rvv_f16_add_s8_rvv_f32_rmm.c")).read()
         b = open(os.path.join(REPO, "kernels", "rvv_x60", "rvv_x60_add_s8_rvv_f32_rmm.c")).read()
         self.assertEqual(a, b)
+
+    def test_int_exact_copies_identical(self):
+        k = os.path.join(REPO, "kernels")
+        a = open(os.path.join(k, "rvv", "rvv_add_s8_rvv_int_exact.c")).read()
+        for p in ("rvv_x60/rvv_x60_add_s8_rvv_int_exact.c", "rvv_f16/rvv_f16_add_s8_rvv_int_exact.c"):
+            self.assertEqual(a, open(os.path.join(k, p)).read(), p)
 
 
 @unittest.skipUnless(HAVE_TOOLS, "RISC-V GCC >= 14 / spike / pk not found")

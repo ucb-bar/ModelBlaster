@@ -4742,6 +4742,26 @@ void kernel_add_s8(const int8_t *a, const int8_t *b, int8_t *output, int n,
         # integer file stays for rvv / rvv_k3* / ime_x60 and the integer-only
         # cores. Kernels: kernels/{rvv_x60,rvv_f16}/<backend>_add_s8_rvv_f32_rmm.c
         # (identical); gate: tests/test_rvv_f16_a25_kernels.py.
+        # A25 follow-up (2026-11-30): the fast integer formulation, made exact.
+        # Fixed-point a*ma + b*mb on the int32 datapath (as the integer
+        # rvv_frm_rmm file), plus an error-bound guard: a chunk with any lane
+        # within the bound of a rounding boundary is recomputed on the fp32
+        # chain (rvv_f32_rmm's arithmetic). Bit-exact, integer speed. Listed
+        # first; identical files in kernels/rvv, kernels/rvv_x60, kernels/rvv_f16
+        # (every backend that reaches them has F and Zve32f).
+        AlgorithmCandidate(
+            name="rvv_int_exact",
+            target_affinity=("rvv", "rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100"),
+            description=(
+                "int32 fixed-point rescale (ma, mb in Q(S), |m| < 2^23) with "
+                "round-half-away, guarded: lanes whose fixed-point value is "
+                "within E_int + E_fp of a half-integer force the chunk onto "
+                "the reference's separately rounded fp32 chain with roundf as "
+                "vfcvt RMM. Bit-exact."
+            ),
+            reference_impl="(use the curated kernel in kernels/rvv/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         AlgorithmCandidate(
             name="rvv_f32_rmm",
             target_affinity=("rvv_x60", "rvv_f16"),
