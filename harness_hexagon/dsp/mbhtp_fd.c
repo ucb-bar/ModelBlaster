@@ -1303,8 +1303,8 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             for (uint32_t rt = 0; rt < MBp / 32; rt++)
                 for (uint32_t i = 0; i < T16; i += 128) vst(tiles[j] + (rt * 2 + 1) * T16 + i, z);
     const int hwr = up && op->ip[11] && (op->ip[10] & 2048);    /* HTP_FD_DBG bit 2048: weights in registers (measured slower) */
-    /* K 3 / S 1, full-vector slots, separate products: the two-row kernel (HTP_FD_DBG bit 16 opts out) */
-    const int r2k = !p2 && !hwr && !cpt && !up && K == 3 && S == 1 && (OW <= 16 || (op->ip[10] & 65536)) && op->ip[11] && !(op->ip[10] & 16) && !hk2;
+    /* K 3 / S 1, full-vector slots, separate products: the two-row kernel at every width (HTP_FD_DBG bit 16 opts out) */
+    const int r2k = !p2 && !hwr && !cpt && !up && K == 3 && S == 1 && op->ip[11] && !(op->ip[10] & 16) && !hk2;
     const fdu_fn ufn = r2k ? g_fd_units_r[0][act] : p2 ? g_fd_units_p2[act] : hwr ? g_fd_units_h[act] : cpt ? g_fd_units_c[S == 2][act] : g_fd_units[op->ip[11] ? 0 : 1][up ? 4 : (K == 5) * 2 + (S == 2)][act];
     const int nw = mbh_nworkers();
     const int xw = up ? OW / 2 : OW;
