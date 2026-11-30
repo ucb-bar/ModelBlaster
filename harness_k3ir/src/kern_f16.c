@@ -884,6 +884,21 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
             i += (int64_t)vl;
         }
         return;
+    case K_EWISE1:
+        if (P(0) == 15) {   /* (A9) clamp(p0, p1) (relu6): the reference's x < p0 ? p0 : x > p1 ? p1 : x on the binary16
+                             * values (NaN passes through, as in the reference); p0, p1 binary16-exact: byte-exact */
+            const h16 lo = (h16)(float)op->fp[0], hi = (h16)(float)op->fp[1];
+            for (int64_t i = i0; i < i1;) {
+                size_t vl = __riscv_vsetvl_e16m8(i1 - i);
+                vfloat16m8_t x = __riscv_vle16_v_f16m8(a + i, vl);
+                x = __riscv_vfmerge_vfm_f16m8(x, hi, __riscv_vmfgt_vf_f16m8_b2(x, hi, vl), vl);
+                x = __riscv_vfmerge_vfm_f16m8(x, lo, __riscv_vmflt_vf_f16m8_b2(x, lo, vl), vl);
+                __riscv_vse16_v_f16m8(y + i, x, vl);
+                i += (int64_t)vl;
+            }
+            return;
+        }
+        break;
     default: break;
     }
     for (int64_t i = i0; i < i1;) {
@@ -2803,8 +2818,65 @@ static void hmaxpool_nhwc_range(void *vc, int64_t r0, int64_t r1, int wid)
  * columns, vfwmacc in the reference's kh, kw order, bias after, one rounding: byte-exact */
 static int hdw_ok(k3_op *op)
 {
-    return P(0) == 1 && P(15) == P(1) && P(4) == P(1) && P(11) == 0 && P(12) == 0 && (P(K3_IP_WF16) & 1) &&
+    return P(0) == 1 && P(15) == P(1) && P(4) == P(1) && (P(K3_IP_WF16) & 1) &&
            (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
+}
+
+/* (A9) padded depthwise (FastDepth's MobileNet, 3 x 3 / 5 x 5, pad 1 / 2): rows take only the in-range kh taps and
+ * the interior columns (every kw tap in range) the vector loop below; border columns are scalar, skipping the
+ * out-of-range taps exactly as the reference does (no 0 * w terms, so -0 / +0 stay as in the reference): byte-exact */
+static void hdw_pad_range(void *vc, int64_t c0, int64_t c1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t IH = P(2), IW = P(3), OH = P(5), OW = P(6), KH = P(7), KW = P(8), SH = P(9), SW = P(10),
+                  PH = P(11), PW = P(12), DH = P(13), DW = P(14);
+    const h16 *x = IN(0), *W = op->wp[0], *bias = op->wp[1];
+    h16 *y = OUT(0);
+    int64_t lo = (PW + SW - 1) / SW, hi = (IW - 1 + PW - (KW - 1) * DW) / SW + 1;   /* interior [lo, hi) */
+    if (IW - 1 + PW - (KW - 1) * DW < 0) hi = 0;
+    if (hi > OW) hi = OW;
+    if (lo > hi) lo = hi;
+    for (int64_t ch = c0; ch < c1; ch++) {
+        const h16 *wc = W + ch * KH * KW, *xc = x + ch * IH * IW;
+        const float bb = bias ? (float)bias[ch] : 0.0f;
+        for (int64_t oh = 0; oh < OH; oh++) {
+            h16 *yr = y + (ch * OH + oh) * OW;
+            for (int64_t ow = 0; ow < OW; ow++) {
+                if (ow == lo && hi > lo) { ow = hi - 1; continue; }
+                float acc = 0.0f;
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    if (ih < 0 || ih >= IH) continue;
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        const int64_t iw = ow * SW - PW + kw * DW;
+                        if (iw < 0 || iw >= IW) continue;
+                        acc += (float)xc[ih * IW + iw] * (float)wc[kh * KW + kw];
+                    }
+                }
+                yr[ow] = (h16)(bias ? acc + bb : acc);
+            }
+            for (int64_t ow0 = lo; ow0 < hi;) {
+                size_t vl = __riscv_vsetvl_e32m4(hi - ow0);
+                vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    if (ih < 0 || ih >= IH) continue;
+                    const h16 *xr = xc + ih * IW + ow0 * SW - PW;
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        vfloat16m2_t v = SW == 1 ? __riscv_vle16_v_f16m2(xr + kw * DW, vl)
+                                                 : __riscv_vlse16_v_f16m2(xr + kw * DW, SW * 2, vl);
+                        acc = __riscv_vfwmacc_vf_f32m4(acc, wc[kh * KW + kw], v, vl);
+                    }
+                }
+                if (bias) acc = __riscv_vfadd_vf_f32m4(acc, bb, vl);
+                st16(yr + ow0, acc, vl);
+                ow0 += (int64_t)vl;
+            }
+        }
+    }
 }
 
 static void hdw_range(void *vc, int64_t c0, int64_t c1, int wid)
@@ -2943,7 +3015,7 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
         return all_f16(g, op);
     case K_LAYER_NORM: case K_RMS_NORM:
         return all_f16(g, op) && (!op->wp[0] || (P(K3_IP_WF16) & 1)) && (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
-    case K_EWISE1: return all_f16(g, op) && P(0) == 14;
+    case K_EWISE1: return all_f16(g, op) && (P(0) == 14 || P(0) == 15);
     case K_EWISE2: return all_f16(g, op) && (P(0) == 0 || P(0) == 2) && op->fp[0] == 1.0 &&
                           (op->ip[7 + 5] == 0 || op->ip[7 + 5] == 1) && (op->ip[13 + 5] == 0 || op->ip[13 + 5] == 1);
     case K_QUANTIZE_ROWS_S8:
@@ -2984,7 +3056,7 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     case K_LAYER_NORM: case K_RMS_NORM: par(P(0), P(0) * P(1), hnorm_range, &c); break;
     case K_ROPE_HALF: par(P(0), P(0) * P(1) * P(2) * 2, hrope_range, &c); break;
     case K_EWISE1:
-        if (hlut_run(IN(0), OUT(0), P(1), K_EWISE1, (float)op->fp[0])) break;
+        if (P(0) == 14 && hlut_run(IN(0), OUT(0), P(1), K_EWISE1, (float)op->fp[0])) break;
         if (P(1) < k3_par_min) hew_range(&c, 0, P(1), 0); else k3_parallel(P(1), 8192, hew_range, &c); break;
     case K_GELU_EXACT: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH: case K_SOFTPLUS: case K_SIGMOID:
         if (hlut_run(IN(0), OUT(0), P(0), op->kind, (float)op->fp[0])) break;
@@ -3023,7 +3095,8 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     case K_IM2COL:
         if (op->prep.kpad == BIL_MARK) { const bil_d *b_ = op->prep.wpack; par(b_->H2, (int64_t)b_->H2 * b_->W2 * b_->C * 4, bil_range, &c); break; }
         par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), him2col_range, &c); break;
-    case K_CONV2D_GROUPED: par(P(1), P(1) * P(5) * P(6) * P(7) * P(8), hdw_range, &c); break;
+    case K_CONV2D_GROUPED: par(P(1), P(1) * P(5) * P(6) * P(7) * P(8), (P(11) || P(12)) ? hdw_pad_range : hdw_range, &c);
+        break;
     default: k3_ref_run(g, op);
     }
 }

@@ -44,7 +44,7 @@ def check_trace(table, trace, expect_all=True, tol_ns=0):
     return bad, len(rows)
 
 
-def synth_table(path, H, epochs, warm, seed, n_jobs=12, shed_dur=None):
+def synth_table(path, H, epochs, warm, seed, n_jobs=12, shed_dur=None, lanes=None):
     rnd = random.Random(seed)
     nodes = [("na", "sa", H / 4, H / 4), ("nb", "sb", H / 2, H / 2), ("nc", "sc", H, H)]
     groups = {"sa": [(0, 3), (3, 6), (6, 8)], "sb": [(0, 2), (2, 6)], "sc": [(0, 4)]}
@@ -65,9 +65,12 @@ def synth_table(path, H, epochs, warm, seed, n_jobs=12, shed_dur=None):
         d = [dur[model] * (u1 - u0) / gr[-1][1] for u0, u1 in gr]
         for g, (u0, u1) in enumerate(gr):
             b = rnd.choice(blocks)
-            st = max([t] + [free[c] for c in b])
+            if lanes and name in lanes:            # S8c: lane entries on one hart, own lane walker (not in free[])
+                b = [rnd.choice([0, 1, 2, 3, 8, 9, 10, 11])]
+            st = max([t] + ([free[c] for c in b] if not (lanes and name in lanes) else []))
             for c in b:
-                free[c] = st + d[g]
+                if not (lanes and name in lanes):
+                    free[c] = st + d[g]
             preds = [(len(ents) - 1, 0)] if g else []
             ents.append(mt.Entry(id=len(ents), node=name, inst=inst, group=g, job=njobs, u0=u0, u1=u1, start=st,
                                  dur=d[g], rem=sum(d[g:]), rel=rel, dl=rel + D, root=(g == 0), cpus=b, preds=preds))
@@ -80,7 +83,7 @@ def synth_table(path, H, epochs, warm, seed, n_jobs=12, shed_dur=None):
                 e.preds.append((last[(e.node, e.inst - 1)], 0))
             else:
                 e.preds.append((last[(e.node, ninst[e.node] - 1)], 1))
-    mt.write_table(path, H, epochs, warm, 0.0, nodes, njobs, ents)
+    mt.write_table(path, H, epochs, warm, 0.0, nodes, njobs, ents, lanes=lanes)
     return ents
 
 
@@ -119,6 +122,42 @@ def main():
         fails.append("shed order")
     if r1.returncode or r0.returncode:
         fails.append("overload rc")
+    # 3. (A16a) S8 / S8c priority lanes: node na on its own lane walkers (width 1), random tables; every entry runs,
+    # every edge (incl. cross-walker) respected, synth results exact
+    tabs = []
+    for s in range(6):
+        p = f"{W}/lane{s}.txt"
+        synth_table(p, 40.0, 25, 1, 100 + s, lanes={"na": 1})
+        tabs.append(p)
+    r = run(tabs)
+    for i, t in enumerate(tabs):
+        bad, n = check_trace(t, f"{W}/out.{i}.csv")
+        print(f"lane{i}: records={n} order_violations_or_missing={bad}")
+        if bad:
+            fails.append(f"lane{i}")
+    if "bad_items=0" not in r.stdout or "bad_items=" in r.stdout.replace("bad_items=0", "") or r.returncode:
+        fails.append(f"lane synth results / rc {r.returncode}")
+    print([l for l in r.stdout.splitlines() if "lane=1" in l][:2])
+    if not any("lane=1" in l for l in r.stdout.splitlines()):
+        fails.append("no lane walker ran")
+    # 4. the A16a tables as deployed label hart h's lane list 16 + h (now 32 + h, 16-23 being proxy harts); k3mm
+    # still reads them as lane lists
+    tabs = []
+    for s in range(3):
+        p, q = f"{W}/lane{s}.txt", f"{W}/lane16_{s}.txt"
+        txt = open(p).read().splitlines()
+        txt = [f"l {int(l.split()[1]) - 16} " + " ".join(l.split()[2:]) if l.startswith("l ") and int(l.split()[1]) >= 32
+               else l for l in txt]
+        open(q, "w").write("\n".join(txt) + "\n")
+        tabs.append(q)
+    r = run(tabs)
+    for i, t in enumerate(tabs):
+        bad, n = check_trace(t, f"{W}/out.{i}.csv")
+        print(f"lane16_{i}: records={n} order_violations_or_missing={bad}")
+        if bad:
+            fails.append(f"lane16_{i}")
+    if "bad_items=0" not in r.stdout or "bad_items=" in r.stdout.replace("bad_items=0", "") or r.returncode:
+        fails.append(f"lane16 synth results / rc {r.returncode}")
     print("FAILS:", fails if fails else "none")
     sys.exit(1 if fails else 0)
 

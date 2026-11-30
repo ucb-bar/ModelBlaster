@@ -25,6 +25,11 @@
 #include "k3ir.h"
 int k3_frm_once = -1, k3_frm_a100 = 0;
 #include "mb_placement.h"
+#if defined(__linux__)
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 
 const char *k3_kind_names[K_NKINDS] = {
     "view", "strided_copy", "catn", "ewise1", "ewise2", "mul_scalar", "add", "softmax", "layer_norm",
@@ -71,6 +76,11 @@ typedef struct k3_pool {
     _Atomic uint64_t rdone __attribute__((aligned(64)));
     void (*rfn)(void *);
     void *rarg;
+    /* --pool-block 1 (vsros_sweep A19): futex words for blocking idle / completion waits */
+    _Atomic uint32_t fgen __attribute__((aligned(64)));
+    _Atomic int nsleep;
+    _Atomic uint32_t fdone __attribute__((aligned(64)));
+    _Atomic int msleep;
 } k3_pool;
 static k3_pool g_pool[2];
 static __thread k3_pool *tp = &g_pool[0];
@@ -94,6 +104,67 @@ static void run_units(k3_pool *P, int wid)
 }
 
 static uint64_t g_spin_max = 1ull << 22;   /* --spin-log2 N: spins before an idle worker sleeps */
+/* --pool-block 1 (vsros_sweep A19): pool 0's idle workers and the master's completion wait use the k3ir mm walker's
+ * wait policy (k3mm.c wait_done): spin at most --pool-spin-us (default 20 us), then a futex wait (register, re-check,
+ * sleep; 2 ms safety timeout), and the publisher wakes registered sleepers. Default 0: the spinning pool as before. */
+int k3_pool_block = 0;
+static int64_t g_pool_spin_ns = 20000;
+static void pfx_wait(_Atomic uint32_t *w, uint32_t v)
+{
+    struct timespec ts = {0, 2000000};
+    syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, &ts, NULL, 0);
+}
+static void pfx_wake(_Atomic uint32_t *w) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0); }
+/* blocking wait until *g != seen (or stop); returns the new value in *gnow */
+static void block_wait(k3_pool *P, uint64_t seen, uint64_t *gnow)
+{
+    const uint64_t t0 = k3_host_ns();
+    while (k3_host_ns() - t0 < (uint64_t)g_pool_spin_ns)
+        if ((*gnow = atomic_load_explicit(&P->gen, memory_order_acquire)) != seen) return;
+    atomic_fetch_add_explicit(&P->nsleep, 1, memory_order_seq_cst);
+    for (;;) {
+        const uint32_t v = atomic_load_explicit(&P->fgen, memory_order_seq_cst);
+        if ((*gnow = atomic_load_explicit(&P->gen, memory_order_seq_cst)) != seen) break;
+        if (atomic_load_explicit(&P->stop, memory_order_relaxed)) { *gnow = seen; break; }
+        pfx_wait(&P->fgen, v);
+    }
+    atomic_fetch_sub_explicit(&P->nsleep, 1, memory_order_seq_cst);
+}
+static void block_publish(k3_pool *P)
+{
+    atomic_fetch_add_explicit(&P->fgen, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&P->nsleep, memory_order_seq_cst) > 0) pfx_wake(&P->fgen);
+}
+static void block_done(k3_pool *P)
+{
+    atomic_fetch_add_explicit(&P->fdone, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&P->msleep, memory_order_seq_cst) > 0) pfx_wake(&P->fdone);
+}
+/* master: wait until cond(P) holds (bounded spin, then futex on fdone) */
+static void block_master(k3_pool *P, int (*cond)(k3_pool *, uint64_t), uint64_t arg)
+{
+    const uint64_t t0 = k3_host_ns();
+    while (k3_host_ns() - t0 < (uint64_t)g_pool_spin_ns)
+        if (cond(P, arg)) return;
+    atomic_fetch_add_explicit(&P->msleep, 1, memory_order_seq_cst);
+    for (;;) {
+        const uint32_t v = atomic_load_explicit(&P->fdone, memory_order_seq_cst);
+        if (cond(P, arg)) break;
+        pfx_wait(&P->fdone, v);
+    }
+    atomic_fetch_sub_explicit(&P->msleep, 1, memory_order_seq_cst);
+}
+static int cond_static(k3_pool *P, uint64_t gen)
+{
+    for (int w = 1; w < P->nw; w++)
+        if (atomic_load_explicit(&P->wdone[w].v, memory_order_acquire) != gen) return 0;
+    return 1;
+}
+static int cond_dyn(k3_pool *P, uint64_t unused)
+{
+    (void)unused;
+    return atomic_load_explicit(&P->done, memory_order_acquire) >= P->nw - 1;
+}
 static void spin_wait(_Atomic uint64_t *w, uint64_t seen, _Atomic int *stop, uint64_t *gnow)
 {
     uint64_t spins = 0;
@@ -119,8 +190,10 @@ static void *worker(void *arg)
     }
     tp = P;
     uint64_t seen = 0, gnow;
+    const int blk = k3_pool_block && P == &g_pool[0];
     for (;;) {
-        spin_wait(&P->gen, seen, &P->stop, &gnow);
+        if (blk) block_wait(P, seen, &gnow);
+        else spin_wait(&P->gen, seen, &P->stop, &gnow);
         if (gnow == seen) return NULL;              /* stop */
         seen = gnow;
         if (P->mode == 1) {
@@ -130,6 +203,7 @@ static void *worker(void *arg)
             run_units(P, wid);
             atomic_fetch_add_explicit(&P->done, 1, memory_order_release);
         }
+        if (blk) block_done(P);
     }
 }
 
@@ -177,10 +251,13 @@ void k3_parallel(int64_t n, int64_t grain, k3_range_fn fn, void *ctx)
     P->grain = grain;
     P->fn = fn;
     P->ctx = ctx;
+    const int blk = k3_pool_block && P == &g_pool[0];
     if (P->mode == 1) {
         const uint64_t gen = atomic_load_explicit(&P->gen, memory_order_relaxed) + 1;
         atomic_store_explicit(&P->gen, gen, memory_order_release);
+        if (blk) block_publish(P);
         run_static(P, 0);
+        if (blk) { block_master(P, cond_static, gen); return; }
         for (int w = 1; w < P->nw; w++)
             while (atomic_load_explicit(&P->wdone[w].v, memory_order_acquire) != gen) {
             }
@@ -189,7 +266,9 @@ void k3_parallel(int64_t n, int64_t grain, k3_range_fn fn, void *ctx)
     atomic_store_explicit(&P->next, 0, memory_order_relaxed);
     atomic_store_explicit(&P->done, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&P->gen, 1, memory_order_release);
+    if (blk) block_publish(P);
     run_units(P, 0);
+    if (blk) { block_master(P, cond_dyn, 0); return; }
     while (atomic_load_explicit(&P->done, memory_order_acquire) < P->nw - 1) {
     }
 }
@@ -248,6 +327,8 @@ void k3_pool_stop(void)
     for (int p = g_npools - 1; p >= 0; p--) {
         k3_pool *P = &g_pool[p];
         atomic_store(&P->stop, 1);
+        atomic_fetch_add_explicit(&P->fgen, 1, memory_order_seq_cst);
+        pfx_wake(&P->fgen);
         for (int i = (p == 0); i < P->nw; i++) pthread_join(P->th[i], NULL);
     }
     g_pool[0].nw = 1;
@@ -767,6 +848,8 @@ static void setup_flags(int argc, char **argv)
     k3_pool_mode = atoi(argval(argc, argv, "--pool", "0"));
     k3_pool2_mode = atoi(argval(argc, argv, "--pool2", "0"));
     g_spin_max = 1ull << atoi(argval(argc, argv, "--spin-log2", "22"));
+    k3_pool_block = atoi(argval(argc, argv, "--pool-block", "0"));
+    g_pool_spin_ns = (int64_t)(atof(argval(argc, argv, "--pool-spin-us", "20")) * 1e3);
     { extern int k3_attn_i8_min; k3_attn_i8_min = atoi(argval(argc, argv, "--attn-i8-min", "128")); }
     k3_rowq_mode = argflag(argc, argv, "--fuse-rowq");
     g_place_graphs = argval(argc, argv, "--place-graphs", NULL);
@@ -834,8 +917,19 @@ static int cmp_i64(const void *a, const void *b)
     int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
     return x < y ? -1 : x > y;
 }
+/* External release driver (vsros-synth, the ROS 2 arm): when set, periodic() runs the warm-up jobs and hands the
+ * job function to the hook, which owns the releases (an rclcpp wall timer on this thread, the pool's worker 0);
+ * the load / pool / prepare path is the driver's own. */
+int (*k3x_periodic_hook)(k3_job_fn fn, void *ctx, const char *name) = 0;
 static int periodic(int argc, char **argv, k3_job_fn fn, void *ctx, const char *name)
 {
+    if (k3x_periodic_hook) {
+        const int w = atoi(argval(argc, argv, "--warm", "2"));
+        for (int i = 0; i < w; i++) fn(ctx);
+        const int r = k3x_periodic_hook(fn, ctx, name);
+        k3_pool_stop();
+        return r;
+    }
     const double P = atof(argval(argc, argv, "--period-ms", "0"));
     const double H = atof(argval(argc, argv, "--hyper-ms", argval(argc, argv, "--period-ms", "0")));
     const double D = atof(argval(argc, argv, "--deadline-ms", argval(argc, argv, "--period-ms", "0")));
@@ -929,7 +1023,13 @@ static int cmd_run(int argc, char **argv)
     const int nrec = (int)((size_t)n / in_bytes(&g));
     if (argval(argc, argv, "--period-ms", NULL)) {
         run_job_ctx c = {&g, in};
-        return periodic(argc, argv, run_job, &c, argval(argc, argv, "--name", "run"));
+        const int r = periodic(argc, argv, run_job, &c, argval(argc, argv, "--name", "run"));
+        if (argval(argc, argv, "--out", NULL)) {
+            uint8_t *o = malloc(out_bytes(&g));
+            get_outputs(&g, o);
+            write_file(argval(argc, argv, "--out", NULL), o, out_bytes(&g));
+        }
+        return r;
     }
         if (nrec > 1 && !argval(argc, argv, "--iters", NULL)) {
         /* several records and no --iters (k3-kernopt): each record runs once, the outputs are concatenated;
@@ -1104,7 +1204,9 @@ static int cmd_chunk(int argc, char **argv)
     const float dt = -1.0f / steps;
     if (argval(argc, argv, "--period-ms", NULL)) {
         chunk_job_ctx c = {&V, &Pg, &S, obs, temb, x, steps, pix, lang, state, noise};
-        return periodic(argc, argv, chunk_job, &c, argval(argc, argv, "--name", "chunk"));
+        const int r = periodic(argc, argv, chunk_job, &c, argval(argc, argv, "--name", "chunk"));
+        if (argval(argc, argv, "--out", NULL)) write_file(argval(argc, argv, "--out", NULL), x, noise);
+        return r;
     }
     uint64_t *tv = calloc((size_t)iters * nobs, 8), *tp = calloc((size_t)iters * nobs, 8),
              *ts = calloc((size_t)iters * nobs * steps, 8), *tc = calloc((size_t)iters * nobs, 8);
@@ -1417,7 +1519,9 @@ static int cmd_ddpm(int argc, char **argv)
     }
     if (argval(argc, argv, "--period-ms", NULL)) {
         ddpm_job_ctx c = {&G, (const float *)win, sch, temb, x, steps, n, nc, ne, ri};
-        return periodic(argc, argv, ddpm_job, &c, argval(argc, argv, "--name", "ddpm"));
+        const int r = periodic(argc, argv, ddpm_job, &c, argval(argc, argv, "--name", "ddpm"));
+        if (argval(argc, argv, "--out", NULL)) write_file(argval(argc, argv, "--out", NULL), x, n * 4);
+        return r;
     }
     uint64_t *ts = calloc((size_t)nw * iters * steps + 1, 8), *ta = calloc((size_t)nw * iters + 1, 8);
     int nts = 0, nta = 0;
@@ -1542,8 +1646,9 @@ int main(int argc, char **argv)
     sigaction(SIGBUS, &sa, NULL);
     g_argc = argc;
     g_argv = argv;
-#ifdef K3_NO_IME
-    /* Spike + pk build: no clone() under pk, and no cluster migration to guard against */
+#if defined(K3_NO_IME) || defined(K3_SPIKE)
+    /* Spike + pk builds (with or without the IME kernels): no clone() under pk, and no cluster migration to guard
+     * against */
     return dispatch(argc, argv);
 #endif
     pthread_attr_t at;
