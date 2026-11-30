@@ -271,6 +271,13 @@ static int pf_own_step(void)
     const unsigned gen = atomic_load_explicit(&o_gen, memory_order_acquire);
     if (gen != o_tgen) {                                   /* new range */
         o_tgen = gen;
+        { extern int g_stu_flags;
+          if (g_stu_flags & 0x40) {                        /* every earlier descriptor is complete: restart the chain at slot 0 */
+              pf_dpush = (pf_dpush + PF_NDESC - 1) & ~(unsigned)(PF_NDESC - 1);
+              memset(&pf_dummy, 0, sizeof pf_dummy);
+              pf_dummy.done = 1;
+              pf_tail = &pf_dummy;
+          } }
         o_cur = pf_skip > pf_cursor ? pf_skip : pf_cursor;
         o_wr = 0; o_teh = o_ted = 0; o_started = 0;
     }

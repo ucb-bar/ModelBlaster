@@ -707,12 +707,18 @@ void htp_get_output(htp_graph *G, int i, void *dst)
 
 uint64_t htp_dsp_ticks;
 long htp_nmsg;
+static int g_mb_skipped;                              /* r4-stu: the in-flight message was sent without its doorbell */
+static mbh_msg g_mb_pending;
 static void wait_mbx(void)
 {
     const volatile mbh_rsp *r = (const volatile mbh_rsp *)(g_mbx + MBH_MB_RSP);
     const double t0 = htp_now_ms(), lim = getenv("HTP_TIMEOUT_MS") ? atof(getenv("HTP_TIMEOUT_MS")) : 20000.0;
     long spins = 0;
     while (r->seq != g_seq) {
+        if (g_mb_skipped && (spins & 1023) == 0 && htp_now_ms() - t0 > 5.0) {    /* safety net: ring the doorbell */
+            g_mb_skipped = 0;
+            dspqueue_write(Q, 0, 0, NULL, sizeof g_mb_pending, (const uint8_t *)&g_mb_pending, 1000000);
+        }
         if ((++spins & 1023) == 0 && htp_now_ms() - t0 > lim) {
             if (g_last)
                 for (int k = 0; k < g_last->g.n_ops; k++)
@@ -779,6 +785,17 @@ static void send_range(htp_graph *G, int i0, int i1)
         __asm__ volatile("dmb sy" ::: "memory");
     }
     { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[0] = c; }
+    /* r4-stu HTP_MBONLY=1 (opt-in): no dspqueue doorbell while the executor is committed to polling the mailbox (its
+     * published deadline MBH_MB_DL is > 200 us ahead; the message store above is ordered before this load). Without
+     * the doorbell's DSP-side packet handling the step range is ~50 us shorter on every other step (REPORT r4-stu).
+     * Safety net: wait_mbx sends the doorbell after 5 ms without an answer. */
+    static int mbonly = -1;
+    if (mbonly < 0) mbonly = getenv("HTP_MBONLY") && atoi(getenv("HTP_MBONLY"));
+    g_mb_skipped = 0;
+    if (mbonly && g_mbx) {
+        const uint64_t dl = *(volatile uint64_t *)((uint8_t *)g_mbx + MBH_MB_DL), now = htp_last_stamps[0];
+        if (now + 3840 < dl) { g_mb_skipped = 1; g_mb_pending = m; htp_last_stamps[1] = now; g_inflight++; return; }
+    }
     int e = dspqueue_write(Q, 0, 0, NULL, sizeof m, (const uint8_t *)&m, 1000000);
     if (e) DIE("dspqueue_write failed 0x%x", e);
     { uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); htp_last_stamps[1] = c; }

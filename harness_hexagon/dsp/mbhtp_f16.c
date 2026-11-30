@@ -1611,9 +1611,6 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
     if (ln && (nt > 16 || (N & 63))) return AEE_EUNSUPPORTED;
     const int mo = (op->ip[22] & 0x4000) ? op->ip[4] : 0, mw = op->ip[5];
     if (mo && (mo > 4 || mw < 2 || (mw & 1) || mo * mw != nt || add || ln || act)) return AEE_EUNSUPPORTED;
-    { extern int g_stu_flags; const int x = g_stu_flags;               /* debug: classes excluded from the fast path */
-      if (((x & 0x1000) && mo) || ((x & 0x2000) && ln) || ((x & 0x4000) && add) || ((x & 0x8000) && !mo && !ln && nt > 8) ||
-          ((x & 0x10000) && !(K == Kp && !(K & 63))) || ((x & 0x20000) && !mo && !ln && nt <= 8)) return AEE_EUNSUPPORTED; }
     const uint8_t *pfB = NULL, *pfW = mbh_pf_cur(&pfB);
     if (!pfW) return AEE_EUNSUPPORTED;
     int pc = 8;
@@ -1656,7 +1653,6 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
     uint32_t fas = 0;
     const uint8_t *fa = add ? mbh_fwd_get(addd, (uint32_t)N * 2, (uint32_t)M, &fas) : NULL;
     if (fa && (fas & 127)) fa = NULL;
-    { extern int g_stu_flags; if (g_stu_flags & 0x40) fa = NULL; }    /* debug: no forwarded addend */
     const int nw = mbh_nworkers(), rows = M, nrt = 1;
     /* ---- input ---- */
     uint32_t fstr = 0;
@@ -1750,10 +1746,9 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
         if (ln) ldma = mbh_dma_1d(Y2, lnb, (uint32_t)rows * N * 2);
         mbh_handoff_done(ho, ln ? ldma : odma);
         if (op->flags & MBH_F_PIN) mbh_fwd_pin(Y, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)rowsb, (uint32_t)N * 2);
-        else { extern int g_stu_flags; if (!(g_stu_flags & 0x80) || jc == 1) mbh_fwd_put(Y, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)rowsb, (uint32_t)N * 2); }   /* 0x80 debug: one-panel only */
+        else mbh_fwd_put(Y, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)rowsb, (uint32_t)N * 2);
         if (ln) mbh_fwd_put(Y2, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)lnb, (uint32_t)N * 2);
     }
-    { extern int g_stu_flags; if (g_stu_flags & 0x100) mbh_dma_drain(); }     /* debug: output complete on return */
     mbh_tr(5);
     return 0;
 }

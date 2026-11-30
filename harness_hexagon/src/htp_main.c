@@ -537,8 +537,24 @@ static int cmd_ddpm(int argc, char **argv)
         }
     }
     if (pw) { double wv = pwr_stop(); printf("RESULT_POWER idle_W=%.2f run_W=%.2f above_idle_W=%.2f energy_mJ_above_idle_per_action=%.2f\n", g_idle_w, wv, wv - g_idle_w, (wv - g_idle_w) * median(ta, nta)); }
-    if (rs_dsp) printf("RSTAT dsp_range_us %.1f send_to_start_us %.1f end_to_recv_us %.1f host_write_us %.1f (medians over steps)\n",
-                       median(rs_dsp, nts), median(rs_a, nts), median(rs_b, nts), median(rs_w, nts));
+    if (rs_dsp && steps > 0 && steps <= 16) {                /* r4-stu: range median per step index of the action */
+        double *b = calloc((size_t)nts + 1, sizeof(double));
+        printf("RSTAT_STEP");
+        for (int s0 = 0; s0 < steps; s0++) {
+            int nb2 = 0;
+            for (int k = s0; k < nts; k += steps) b[nb2++] = rs_dsp[k];
+            printf(" s%d %.1f", s0, median(b, nb2));
+        }
+        printf("\n");
+        free(b);
+    }
+    if (rs_dsp && getenv("HTP_RSTAT_SEQ")) {                  /* r4-stu: the per-step range series */
+        printf("RSTAT_SEQ");
+        for (int k = 0; k < nts; k++) printf(" %.0f", rs_dsp[k]);
+        printf("\n");
+    }
+    if (rs_dsp) printf("RSTAT dsp_range_us %.1f send_to_start_us %.1f end_to_recv_us %.1f host_write_us %.1f (medians over steps) range_p10 %.1f p90 %.1f\n",
+                       median(rs_dsp, nts), median(rs_a, nts), median(rs_b, nts), median(rs_w, nts), pct(rs_dsp, nts, 0.1), pct(rs_dsp, nts, 0.9));
     lstat_one(G);
     if (getenv("HTP_TRACE")) {             /* one more step with per-op DSP stamps (probe 23) */
         int en = 1;
