@@ -1124,6 +1124,7 @@ static int fdwp_run(const mbh_op *op, uint8_t *base, const fd_prereq *pq)
     if (R > OH) R = OH;
     if (up) R = (R + 1) & ~1;
     if (ralign > 1) { R = R / ralign * ralign; if (R < ralign) R = ralign; if (R > OH) R = OH; }
+    const uint64_t tpa = mbh_qt();                                  /* trace (DBG 65536): plan sub-phases */
     int *const by = g_byv[pre];
     int NS = 0, nb = 0, R0 = R, npmax = 0;
     uint32_t need = 0, exb = 0;
@@ -1147,6 +1148,7 @@ static int fdwp_run(const mbh_op *op, uint8_t *base, const fd_prereq *pq)
         if (ralign > 1) { R = R / ralign * ralign; if (R < ralign) R = ralign; }
     }
     if (nb <= 0 || need > g_vtcm_size) return AEE_ENOMEMORY;
+    const uint64_t tpb = mbh_qt();
     const uint32_t MBp = (uint32_t)((R * OW + 63) & ~63), npp = (uint32_t)((npmax + 31) & ~31);
     uint8_t *V = g_vtcm;
     uint32_t off = vbase;
@@ -1202,6 +1204,7 @@ static int fdwp_run(const mbh_op *op, uint8_t *base, const fd_prereq *pq)
     if (off > g_vtcm_size) return AEE_ENOMEMORY;
     if (pre && (off > pq->top || (vb0 < pq->a0 && off > pq->a0))) return 1;
     /* weights prefetched by the previous kernel (HTP_FD_DBG bit 16384: off) */
+    const uint64_t tpc = mbh_qt();
     const fd_pfrec pin = g_fdpf;
     if (!pre) g_fdpf.valid = 0;
     const int pfoff = (op->ip[10] & 16384) != 0;
@@ -1343,7 +1346,10 @@ static int fdwp_run(const mbh_op *op, uint8_t *base, const fd_prereq *pq)
             if (pfo >= pflen[pfb]) { pfb++; pfo = 0; } } } while (0)
     const uint64_t tq1 = mbh_qt();
     fx[1] += tq1 - tq0;
-    if (op->ip[10] & 65536) { fx[2] += tplan - tq0; fx[3] += tdma - tplan; fx[4] += tzer - tdma; }   /* setup split: plan, dma, zero */
+    if (op->ip[10] & 65536) {                                     /* setup split: plan, dma, zero; plan = head, R search, alloc, rest */
+        fx[2] += tplan - tq0; fx[3] += tdma - tplan; fx[4] += tzer - tdma;
+        fx[8] += tpa - tq0; fx[9] += tpb - tpa; fx[10] += tpc - tpb; fx[11] += tplan - tpc;
+    }
     /* output column tiles computed: the real ones only (columns >= N are padding, never stored; columns are independent
      * in the GEMM). Expand: columns >= C feed the depthwise pad lanes (times zero weights), so they must be finite: their
      * C tiles are zeroed once and never written. HTP_FD_DBG bit 512: all padded columns as before. */
@@ -2230,6 +2236,12 @@ static int fdstem_df(const mbh_op *op, uint8_t *base)
         uint64_t *fx = g_fdx[g_fdxn++];
         for (int k = 0; k < 14; k++) fx[k] = 0;
         fx[0] = mbh_qt() - tq0; fx[1] = tl0 - tq0; fx[5] = mbh_qt() - tl0; fx[6] = thm; fx[7] = twt;
+        if (op->ip[3] & 32) {                                     /* debug: cost of 1000 qtimer reads (exp column, ticks) */
+            const uint64_t a = mbh_qt();
+            uint64_t z = 0;
+            for (int i = 0; i < 1000; i++) z += mbh_qt();
+            fx[2] = mbh_qt() - a + (z & 0);
+        }
         fx[12] = (uint64_t)((OH + HG - 1) / HG); fx[13] = 3 | (uint64_t)OH << 16;
     }
     if (g_stpon && g_fdxn < FDX_N) {
