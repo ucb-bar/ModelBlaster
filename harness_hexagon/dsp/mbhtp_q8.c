@@ -1440,6 +1440,30 @@ static int q8_in(const mbh_op *op, uint8_t *base)
     const float *x = (const float *)(base + op->in0);
     uint8_t *Y = q8a(base, op->out0, op->n2);
     if (op->n2) q8_zero_border(Y, H, W, p, Cs);
+    const uint32_t sb = al((uint32_t)C * R * W * 4 + 512, 2048), obb = al((uint32_t)R * ostr, 2048);
+    if ((g_q8x & 0x4000000u) && 2 * (sb + obb) <= g_vtcm_size) {
+        /* option bit 26: double-buffered (load of block i + 1 under the convert of block i) */
+        float *sr[2] = {(float *)V, (float *)(V + sb)};
+        uint8_t *os[2] = {V + 2 * sb, V + 2 * sb + obb};
+        const int nb = (H + R - 1) / R;
+        int ldi[2] = {-1, -1};
+#define IN_LOAD(i_) do { const int r0_ = (i_) * R, Rb_ = H - r0_ < R ? H - r0_ : R; \
+            for (int c = 0; c < C; c++) ldi[(i_) & 1] = mbh_dma_1d(sr[(i_) & 1] + (size_t)c * Rb_ * W, x + ((size_t)c * H + r0_) * W, (uint32_t)Rb_ * W * 4); } while (0)
+        IN_LOAD(0);
+        for (int i = 0; i < nb; i++) {
+            const int r0 = i * R, Rb = H - r0 < R ? H - r0 : R;
+            mbh_dma_wait(ldi[i & 1]);                 /* also covers the output DMAs of block i - 2 (issued before it) */
+            if (i + 1 < nb) IN_LOAD(i + 1);
+            in_ctx ic = {.src = sr[i & 1], .ost = os[i & 1], .rows = Rb, .C = C, .Cs = Cs, .W = W, .ostr = (int)ostr, .inv = op->fp[0]};
+            atomic_init(&ic.next, 0);
+            mbh_parallel(in_task, &ic, mbh_nworkers());
+            for (int r = 0; r < Rb; r++)
+                mbh_dma_1d(Y + ((size_t)(r0 + r + p) * Wp + p) * Cs, os[i & 1] + (size_t)r * ostr, (uint32_t)W * Cs);
+        }
+#undef IN_LOAD
+        mbh_dma_drain();
+        return 0;
+    }
     int odma = -1;
     for (int r0 = 0; r0 < H; r0 += R) {
         const int Rb = H - r0 < R ? H - r0 : R;
