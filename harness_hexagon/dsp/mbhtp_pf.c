@@ -466,13 +466,13 @@ void mbh_pf_end_op(uint32_t i)
 void mbh_pf_end(void)
 {
     if (!pf_rs) return;
-    if (pf_om) pf_own_end();
+    if (pf_om) { pf_own_end(); mbh_dma_drain(); }          /* r4-stu own mode */
     else {
     const unsigned q = atomic_load(&pf_qhead);
     while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - q) < 0) __asm__ volatile("pause(#4)");
+    mbh_dma_drain();                                       /* outputs left in flight by handoff kernels */
     atomic_store(&pf_active, 0);
     }
-    mbh_dma_drain();                                       /* outputs left in flight by handoff kernels */
     g_vtcm_size = pf_vtcm_saved;
     pf_ho = NULL;
     pf_fn = 0;
