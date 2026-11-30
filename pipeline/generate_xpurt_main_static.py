@@ -141,6 +141,7 @@ static int g_warm_cursor;
 /* k1a27 (C588 follow-up + start-lag fix): warm-pass and release audits, printed and gated. */
 static int g_warm_ran;              /* entries actually executed by the warm pass */
 static int g_rel_n, g_rel_before;   /* workers released / released before run_t0 */
+static uint64_t g_diag_spin_exit[64], g_diag_first_iter[64]; static int g_diag_cpu[64], g_diag_main_cpu = -1;   /* start-lag diagnostics */
 
 static void xpurt_warm_entry(const xpurt_sched_entry_t *e_)
 {
@@ -197,6 +198,7 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
         __atomic_fetch_add(&g_rel_n, 1, __ATOMIC_RELAXED);
         if (now_ < run_t0) __atomic_fetch_add(&g_rel_before, 1, __ATOMIC_RELAXED);
         while ((uint64_t)k_cycle_get_64() < run_t0) { __asm__ volatile("" ::: "memory"); }
+        if (wa->worker_idx >= 0 && wa->worker_idx < 64) { g_diag_spin_exit[wa->worker_idx] = (uint64_t)k_cycle_get_64(); g_diag_cpu[wa->worker_idx] = sched_getcpu(); }
     }
 '''.replace("@UPPER@", upper)
 
@@ -236,6 +238,7 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
             run_t0 = (uint64_t)k_cycle_get_64() + (uint64_t)rus_ * (uint64_t)XPURT_TICKS_PER_SEC / 1000000ULL;   /* the REAL t=0 */
         }
         pthread_barrier_wait(&g_warm_b2);
+        g_diag_main_cpu = sched_getcpu();
     }
 '''.replace("@RESTORE@", restore)
     return defs, worker, pre, post
@@ -1257,6 +1260,7 @@ static int xs_init_locks_only(void)
     struct xpurt_trace_slot *const xs_last_ = me_->last;
     uint8_t *done_ = calloc((size_t)n_ + 1, 1);
     if (!done_) { printf("FATAL: static walker alloc\n"); sys_reboot(SYS_REBOOT_COLD); }
+    if (my_acc_idx >= 0 && my_acc_idx < 64) g_diag_first_iter[my_acc_idx] = (uint64_t)k_cycle_get_64();
     for (int cyc_ = 0; cyc_ < g_cycles; cyc_++) {
         const uint64_t epoch_ = (uint64_t)cyc_;
         const uint64_t cyc_base_ = run_t0 + epoch_ * g_cycle_ticks;
@@ -1533,6 +1537,8 @@ static int xs_init_locks_only(void)
     main_post = r'''    {
         uint64_t t_end_ = (uint64_t)k_cycle_get_64() - run_t0;
         printf("xpurt: workers released before t0: %d of %d\n", g_rel_before, g_rel_n);
+        printf("xpurt: diag main_cpu=%d\n", g_diag_main_cpu);
+        for (int w = 0; w < g_n_workers && w < 64; w++) printf("xpurt: diag worker[%d] cpu=%d spin_exit_us=%.1f first_iter_us=%.1f\n", w, g_diag_cpu[w], ((double)(int64_t)(g_diag_spin_exit[w] - run_t0)) * 1e6 / (double)XPURT_TICKS_PER_SEC, ((double)(int64_t)(g_diag_first_iter[w] - run_t0)) * 1e6 / (double)XPURT_TICKS_PER_SEC);
         printf("xpurt: static run_ticks=%llu ticks_per_sec=%llu\n",
                (unsigned long long)t_end_, (unsigned long long)XPURT_TICKS_PER_SEC);
         for (int w = 0; w < g_n_workers; w++) {
