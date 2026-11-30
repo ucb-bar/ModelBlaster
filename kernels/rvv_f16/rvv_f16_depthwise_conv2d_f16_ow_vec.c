@@ -184,6 +184,53 @@ static int mb_dw_packed_rows(const _Float16 *input, const _Float16 *weight,
     return 1;
 }
 
+/* one tap on one accumulator, masked if partial */
+#define TAP(acc, rowp, kw, wv) do { \
+    int lo_ = PW - (kw); lo_ = lo_ <= 0 ? 0 : lo_; int hi_ = IW - 1 - (kw) + PW; \
+    if (lo_ < ow0) { lo_ = ow0; } if (hi_ > last) { hi_ = last; } \
+    if (lo_ <= hi_) { const _Float16 *b_ = (rowp) + ow0 + (kw) - PW; \
+      if (lo_ == ow0 && hi_ == last) acc = __riscv_vfwmacc_vf_f32m8(acc, wv, __riscv_vle16_v_f16m4(b_, vlh), vl); \
+      else { vbool4_t m_ = __riscv_vmand_mm_b4(__riscv_vmsgeu_vx_u32m8_b4(lane, (uint32_t)(lo_ - ow0), vl), \
+                                               __riscv_vmsleu_vx_u32m8_b4(lane, (uint32_t)(hi_ - ow0), vl), vl); \
+             acc = __riscv_vfwmacc_vf_f32m8_mu(m_, acc, wv, __riscv_vle16_v_f16m4_m(m_, b_, vlh), vl); } } } while (0)
+
+/* Wide rows, stride 1 (K1 board bench dwbench2 "2row": -13 to -23 % on FastDepth's 224/112/56
+ * planes): two output rows (oh, oh+1) per pass, s1 only; input row ih serves tap kh of row oh and
+ * tap kh-1 of row oh+1, interleaved so the two accumulator chains alternate. */
+static void mb_dw_2row(const _Float16 *input, const _Float16 *weight, const _Float16 *bias, _Float16 *output,
+                       int C, int IH, int IW, int KH, int KW, int PH, int PW)
+{
+    const int OH = IH + 2 * PH - KH + 1, OW = IW + 2 * PW - KW + 1;
+    for (int c = 0; c < C; c++) {
+        const _Float16 *plane = input + (size_t)c * IH * IW, *wc = weight + (size_t)c * KH * KW;
+        const float b = bias ? (float)bias[c] : 0.0f;
+        _Float16 *op = output + (size_t)c * OH * OW;
+        for (int oh = 0; oh < OH; oh += 2) {
+            const int two = oh + 1 < OH;
+            size_t vl;
+            for (int ow0 = 0; ow0 < OW; ow0 += (int)vl) {
+                vl = __riscv_vsetvl_e32m8((size_t)(OW - ow0)); size_t vlh = __riscv_vsetvl_e16m4((size_t)(OW - ow0));
+                const int last = ow0 + (int)vl - 1;
+                vuint32m8_t lane = __riscv_vid_v_u32m8(vl);
+                vfloat32m8_t a0 = __riscv_vfmv_v_f_f32m8(b, vl), a1 = a0;
+                /* rows kh = 0..KH: input row ih = oh - PH + kh. Row oh uses kh in [0,KH), row oh+1 uses kh-1. */
+                for (int kh = 0; kh <= KH; kh++) {
+                    const int ih = oh - PH + kh;
+                    if (ih < 0 || ih >= IH) continue;
+                    const _Float16 *row = plane + (size_t)ih * IW;
+                    for (int kw = 0; kw < KW; kw++) {
+                        if (kh < KH) TAP(a0, row, kw, wc[kh * KW + kw]);
+                        if (two && kh >= 1) TAP(a1, row, kw, wc[(kh - 1) * KW + kw]);
+                    }
+                }
+                __riscv_vse16_v_f16m4(op + (size_t)oh * OW + ow0, __riscv_vfncvt_f_f_w_f16m4(a0, vlh), vlh);
+                if (two) __riscv_vse16_v_f16m4(op + (size_t)(oh + 1) * OW + ow0, __riscv_vfncvt_f_f_w_f16m4(a1, vlh), vlh);
+            }
+        }
+    }
+}
+
+
 void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                  const _Float16 *bias, _Float16 *output,
                                  int N, int IC, int IH, int IW, int OC,
@@ -199,6 +246,12 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
         return;
     if (OW < 8) {
         mb_dw_oc_vec(input, weight, bias, output, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW);
+        return;
+    }
+    if (SH == 1 && SW == 1) {
+        for (int n = 0; n < N; n++)
+            mb_dw_2row(input + (size_t)n * OC * IH * IW, weight, bias,
+                       output + (size_t)n * OC * OH * OW, OC, IH, IW, KH, KW, PH, PW);
         return;
     }
     const ptrdiff_t sstride = (ptrdiff_t)SW * (ptrdiff_t)sizeof(_Float16);
