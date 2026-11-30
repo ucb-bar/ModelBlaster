@@ -73,6 +73,7 @@ typedef struct {
     uint16_t *lnout;                         /* layer norm of the output rows or NULL (htp-dav2 lsadd: pc = all columns; MBH_F_LN) */
     const float *gam, *bet;                  /* its gamma / beta (NULL = none), eps */
     float eps;
+    int ln4;                                 /* htp-qnn252-tf: layer norm four rows interleaved (ln_rows4; C % 64 == 0) */
 } ep16;
 /* erf by Abramowitz-Stegun 7.1.28 (|err| <= 3e-7, no exp): 1 - (1 + a1 z + ... + a6 z^6)^-16, odd */
 static inline HVX_Vector verf_as28(HVX_Vector x)
@@ -180,6 +181,7 @@ static inline void ln_row(const ep16 *e, const uint8_t *pa, uint8_t *po, int C)
         st64(po + (size_t)k * 2, 1, a0, a1);
     }
 }
+static void ln_rows4(const uint16_t *x0, int xs, uint16_t *o0, int os, int C, const float *gam, const float *bet, float eps);
 static inline __attribute__((always_inline)) void ep16_units(ep16 *e, const int ACT, const int ADD)
 {
     /* work items: two row pairs, all column pairs (no integer division in the loop: Hexagon divides in software) */
@@ -213,12 +215,14 @@ static inline __attribute__((always_inline)) void ep16_units(ep16 *e, const int 
                 vst(o0, y0);
                 vst(o1, y1);
             }
-            if (e->lnout) {                                /* the panel is the whole row (MBH_F_LN) */
+            if (e->lnout && !(e->ln4 && ke - k == 2)) {    /* the panel is the whole row (MBH_F_LN) */
                 const size_t r0 = (size_t)(2 * rp) * ostr;
                 ln_row(e, (const uint8_t *)(e->out + r0), (uint8_t *)(e->lnout + r0), ostr);
                 ln_row(e, (const uint8_t *)(e->out + r0 + ostr), (uint8_t *)(e->lnout + r0 + ostr), ostr);
             }
         }
+        if (e->lnout && e->ln4 && ke - k == 2)
+            ln_rows4(e->out + (size_t)(2 * k) * ostr, ostr, e->lnout + (size_t)(2 * k) * ostr, ostr, ostr, e->gam, e->bet, e->eps);
     }
 }
 #define EPI_LSADD 30
@@ -293,6 +297,57 @@ static void ln_row16(const uint16_t *x, uint16_t *o, int C, const float *gam, co
         st64((uint8_t *)(o + k), 1, a0, a1);
     }
 }
+/* htp-qnn252-tf: four rows of ln_row16 interleaved (C % 64 == 0: no tails), per row the same vector sums, scalar mean /
+ * rstd and per-lane arithmetic, so the outputs are byte-identical to four ln_row16 / ln_row calls; the four dependent
+ * reduction / scalar chains overlap instead of running back to back */
+static inline __attribute__((always_inline)) float ln_hsum2(HVX_Vector a, HVX_Vector b) { return ln_hsum(Q6_Vsf_vadd_VsfVsf(a, b)); }
+static void ln_rows4(const uint16_t *x0, int xs, uint16_t *o0, int os, int C, const float *gam, const float *bet, float eps)
+{
+    const HVX_Vector zero = Q6_V_vzero();
+    const uint8_t *x[4] = {(const uint8_t *)x0, (const uint8_t *)(x0 + xs), (const uint8_t *)(x0 + 2 * xs), (const uint8_t *)(x0 + 3 * xs)};
+    uint8_t *o[4] = {(uint8_t *)o0, (uint8_t *)(o0 + os), (uint8_t *)(o0 + 2 * os), (uint8_t *)(o0 + 3 * os)};
+    HVX_Vector s0 = zero, s1 = zero, s2 = zero, s3 = zero, t0 = zero, t1 = zero, t2 = zero, t3 = zero, a0, a1;
+    for (int k = 0; k < C; k += 64) {
+        const size_t b = (size_t)k * 2;
+        ld64(x[0] + b, 1, &a0, &a1); s0 = Q6_Vsf_vadd_VsfVsf(s0, a0); t0 = Q6_Vsf_vadd_VsfVsf(t0, a1);
+        ld64(x[1] + b, 1, &a0, &a1); s1 = Q6_Vsf_vadd_VsfVsf(s1, a0); t1 = Q6_Vsf_vadd_VsfVsf(t1, a1);
+        ld64(x[2] + b, 1, &a0, &a1); s2 = Q6_Vsf_vadd_VsfVsf(s2, a0); t2 = Q6_Vsf_vadd_VsfVsf(t2, a1);
+        ld64(x[3] + b, 1, &a0, &a1); s3 = Q6_Vsf_vadd_VsfVsf(s3, a0); t3 = Q6_Vsf_vadd_VsfVsf(t3, a1);
+    }
+    const float m0 = ln_hsum2(s0, t0) / (float)C, m1 = ln_hsum2(s1, t1) / (float)C, m2 = ln_hsum2(s2, t2) / (float)C,
+                m3 = ln_hsum2(s3, t3) / (float)C;
+    const HVX_Vector mv0 = fsplat(m0), mv1 = fsplat(m1), mv2 = fsplat(m2), mv3 = fsplat(m3);
+    s0 = s1 = s2 = s3 = t0 = t1 = t2 = t3 = zero;
+    for (int k = 0; k < C; k += 64) {
+        const size_t b = (size_t)k * 2;
+        ld64(x[0] + b, 1, &a0, &a1); a0 = Q6_Vsf_vsub_VsfVsf(a0, mv0); a1 = Q6_Vsf_vsub_VsfVsf(a1, mv0);
+        s0 = Q6_Vsf_vadd_VsfVsf(s0, Q6_Vsf_vmpy_VsfVsf(a0, a0)); t0 = Q6_Vsf_vadd_VsfVsf(t0, Q6_Vsf_vmpy_VsfVsf(a1, a1));
+        ld64(x[1] + b, 1, &a0, &a1); a0 = Q6_Vsf_vsub_VsfVsf(a0, mv1); a1 = Q6_Vsf_vsub_VsfVsf(a1, mv1);
+        s1 = Q6_Vsf_vadd_VsfVsf(s1, Q6_Vsf_vmpy_VsfVsf(a0, a0)); t1 = Q6_Vsf_vadd_VsfVsf(t1, Q6_Vsf_vmpy_VsfVsf(a1, a1));
+        ld64(x[2] + b, 1, &a0, &a1); a0 = Q6_Vsf_vsub_VsfVsf(a0, mv2); a1 = Q6_Vsf_vsub_VsfVsf(a1, mv2);
+        s2 = Q6_Vsf_vadd_VsfVsf(s2, Q6_Vsf_vmpy_VsfVsf(a0, a0)); t2 = Q6_Vsf_vadd_VsfVsf(t2, Q6_Vsf_vmpy_VsfVsf(a1, a1));
+        ld64(x[3] + b, 1, &a0, &a1); a0 = Q6_Vsf_vsub_VsfVsf(a0, mv3); a1 = Q6_Vsf_vsub_VsfVsf(a1, mv3);
+        s3 = Q6_Vsf_vadd_VsfVsf(s3, Q6_Vsf_vmpy_VsfVsf(a0, a0)); t3 = Q6_Vsf_vadd_VsfVsf(t3, Q6_Vsf_vmpy_VsfVsf(a1, a1));
+    }
+    const float r0 = 1.0f / sqrtf(ln_hsum2(s0, t0) / (float)C + eps), r1 = 1.0f / sqrtf(ln_hsum2(s1, t1) / (float)C + eps),
+                r2 = 1.0f / sqrtf(ln_hsum2(s2, t2) / (float)C + eps), r3 = 1.0f / sqrtf(ln_hsum2(s3, t3) / (float)C + eps);
+    const HVX_Vector mv[4] = {mv0, mv1, mv2, mv3}, rv[4] = {fsplat(r0), fsplat(r1), fsplat(r2), fsplat(r3)};
+    for (int k = 0; k < C; k += 64) {
+        const size_t b = (size_t)k * 2;
+        HVX_Vector g0 = zero, g1 = zero, b0 = zero, b1 = zero;
+        if (gam) { g0 = vld(gam + k); g1 = vld(gam + k + 32); }
+        if (bet) { b0 = vld(bet + k); b1 = vld(bet + k + 32); }
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            ld64(x[r] + b, 1, &a0, &a1);
+            a0 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(a0, mv[r]), rv[r]);
+            a1 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(a1, mv[r]), rv[r]);
+            if (gam) { a0 = Q6_Vsf_vmpy_VsfVsf(a0, g0); a1 = Q6_Vsf_vmpy_VsfVsf(a1, g1); }
+            if (bet) { a0 = Q6_Vsf_vadd_VsfVsf(a0, b0); a1 = Q6_Vsf_vadd_VsfVsf(a1, b1); }
+            st64(o[r] + b, 1, a0, a1);
+        }
+    }
+}
 static void ep16_lsadd(ep16 *e)
 {
     const int ncp = e->pc / 2, ostr = e->pc * 32;
@@ -311,13 +366,15 @@ static void ep16_lsadd(ep16 *e)
                 vst(o0, lsadd16(Q6_V_lo_W(d), lv, vld(a0)));
                 vst(o1, lsadd16(Q6_V_hi_W(d), lv, vld(a1)));
             }
-            if (e->lnout) {                                  /* the rows are complete (pc = all column tiles) */
+            if (e->lnout && !(e->ln4 && ke - k == 2)) {      /* the rows are complete (pc = all column tiles) */
                 const uint16_t *y0 = e->out + (size_t)(2 * rp) * ostr;
                 uint16_t *l0 = e->lnout + (size_t)(2 * rp) * ostr;
                 ln_row16(y0, l0, e->pc * 32, e->gam, e->bet, e->eps);
                 ln_row16(y0 + ostr, l0 + ostr, e->pc * 32, e->gam, e->bet, e->eps);
             }
         }
+        if (e->lnout && e->ln4 && ke - k == 2)
+            ln_rows4(e->out + (size_t)(2 * k) * ostr, ostr, e->lnout + (size_t)(2 * k) * ostr, ostr, ostr, e->gam, e->bet, e->eps);
     }
 }
 
@@ -539,7 +596,7 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
                 e->pc = pcn; e->npair = (rows + 1) / 2;            /* pad rows of the last tile are not unpacked */
                 e->act = op->ip[18] && act && act != EPI_LSADD ? act + EPI_SF : act;
                 e->ls = lsv ? (const uint16_t *)lsv + c0 : NULL;
-                e->lnout = ln ? lb[b] : NULL;
+                e->lnout = ln ? lb[b] : NULL; e->ln4 = ln && !(op->ip[22] & 0x8000) && !((nt * 32) & 63);
                 e->gam = ln && !(op->ip[21] & 1) ? lgam : NULL;
                 e->bet = ln && !(op->ip[21] & 2) ? lbet : NULL;
                 e->eps = op->fp[4];
@@ -968,6 +1025,12 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
         if (need <= avail) break;
     }
     if (R < 1) return AEE_ENOMEMORY;
+    {                                                             /* htp-qnn252-tf: at least ip[23] bits 8-15 row blocks */
+        const int nbmin = (op->ip[23] >> 8) & 0xff;
+        int rc = (OH + nbmin - 1) / nbmin;
+        if (tpr & 1) { rc += rc & 1; if (OH & 1) rc = R; }          /* the unpack takes pixel tiles in pairs: R tpr, rr tpr even */
+        if (nbmin > 1 && rc >= 1 && rc < R) R = rc;
+    }
     const int rowsx = R + KH - 1;
     const uint32_t Ptxm = (uint32_t)rowsx * tpr + 1, Ptm = (uint32_t)R * tpr;
     const uint32_t slabB = al((uint32_t)IC * rowsx * OWq * 2 + 512, 2048);
@@ -1223,7 +1286,7 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
             e->C = Cb[b]; e->out = ob[b]; e->add = add ? ab[b] : NULL; e->pc = nt; e->npair = ((CROWS(c - 1) + 31) & ~31) / 2;
             e->act = op->ip[18] && act && act != EPI_LSADD ? act + EPI_SF : act;
             e->ls = (const uint16_t *)lsv;
-            e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[5];
+            e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[5]; e->ln4 = lnf && !(op->ip[22] & 0x8000) && !(N & 63);
             atomic_store(&e->next, 0);
             l.e = e;
         }
@@ -1233,11 +1296,13 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
             const int nrt = (CROWS(c) + 31) / 32;
             const uint8_t *Tl = tiles[c & 1];
             uint8_t *Cc = Cb[c & 1];
+            const int band = (op->ip[22] & 0x2000) != 0;       /* htp_tf.c band: k-tile range per column tile in ip[ct] */
             for (int ct = 0; ct < nt; ct++) {
                 if (wes && c == 0 && ct % wps == 0) mbh_dma_wait(wpc[ct / wps]);
                 hmx_bias(banks + (size_t)ct * 256);
+                const int k0 = band ? (op->ip[ct] & 0xffff) : 0, nk = band ? (op->ip[ct] >> 16) - k0 : kt;
                 for (int rt = 0; rt < nrt; rt++)
-                    hmx_tile(Tl + (size_t)rt * wtile, Wr + (size_t)ct * wtile, kt, Cc + ((size_t)rt * nt + ct) * T16);
+                    hmx_tile(Tl + (size_t)rt * wtile + (size_t)k0 * T16, Wr + (size_t)ct * wtile + (size_t)k0 * T16, nk, Cc + ((size_t)rt * nt + ct) * T16);
             }
             __asm__ volatile("syncht\n" ::: "memory");
         }
@@ -1261,7 +1326,7 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
         e->C = Cb[b]; e->out = ob[b]; e->add = add ? ab[b] : NULL; e->pc = nt; e->npair = ((CROWS(c - 1) + 31) & ~31) / 2;
         e->act = op->ip[18] && act && act != EPI_LSADD ? act + EPI_SF : act;
         e->ls = (const uint16_t *)lsv;
-        e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[5];
+        e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[5]; e->ln4 = lnf && !(op->ip[22] & 0x8000) && !(N & 63);
         atomic_store(&e->next, 0);
         mbh_parallel(ep16_task, e, nw);
         mbh_dma_2d(Y + (size_t)(c - 1) * RC * N, ob[b], (uint32_t)N * 2, (uint32_t)CROWS(c - 1), (uint32_t)N * 2, pcb);

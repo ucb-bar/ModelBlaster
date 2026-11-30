@@ -101,6 +101,51 @@ static int pass_linx(htp_graph *G)
     return n;
 }
 
+/* band: constant-B matmuls on the fp16 linear (htp_fuse16 mmw: the W-direction resize, a 2-tap matrix) skip the
+ * all-zero weight tiles: per column tile the k-tile range [k0, k1) holding every nonzero tile goes in ip[ct] (k0 | k1 << 16,
+ * nt <= 16), ip[22] bit 13. Adding a zero tile product leaves the HMX accumulator unchanged: byte-identical. */
+static int pass_band(htp_graph *G)
+{
+    int n = 0;
+    for (int i = 0; i < G->g.n_ops; i++) {
+        mbh_op *t = &G->tab[i];
+        if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || !G->oi[i].impl || strcmp(G->oi[i].impl, "hmx16_lin(mm)") || t->nt > 16 || !(t->ip[22] & 1)) continue;
+        int tot = 0;
+        for (int ct = 0; ct < t->nt; ct++) {
+            int k0 = -1, k1 = 0;
+            for (int k = 0; k < t->kt; k++) {
+                const uint16_t *w = (const uint16_t *)(G->arena + t->w + ((size_t)ct * t->kt + k) * 2048);
+                int nz = 0;
+                for (int e = 0; e < 1024 && !nz; e++) nz = (w[e] & 0x7fff) != 0;
+                if (nz) { if (k0 < 0) k0 = k; k1 = k + 1; }
+            }
+            if (k0 < 0) { k0 = 0; k1 = 1; }
+            t->ip[ct] = k0 | (k1 << 16);
+            tot += k1 - k0;
+        }
+        t->ip[22] |= 0x2000;
+        if (getenv("HTP_TF_VERBOSE")) printf("HTP_TF band op %d M %d K %d N %d kt %d nt %d tiles %d of %d\n", i, t->M, t->K, t->N, t->kt, t->nt, tot, t->kt * t->nt);
+        n++;
+    }
+    return n;
+}
+
+/* convnb: kh-offset fp16 convs (htp_fuse16 convk) use at least HTP_TF_CONVNB (default 4) row blocks, so the serial
+ * first-block slab + pack and last-block epilogue are a small share (ip[23] bits 8-15; scheduling only, byte-identical) */
+static int pass_convnb(htp_graph *G)
+{
+    const int nb = getenv("HTP_TF_CONVNB") ? atoi(getenv("HTP_TF_CONVNB")) : 4;
+    int n = 0;
+    if (nb < 2) return 0;
+    for (int i = 0; i < G->g.n_ops; i++) {
+        mbh_op *t = &G->tab[i];
+        if (G->oi[i].npu != 1 || t->kind != MBH_CONV16 || !t->ip[20]) continue;
+        t->ip[23] = (t->ip[23] & ~0xff00) | ((nb > 255 ? 255 : nb) << 8);
+        n++;
+    }
+    return n;
+}
+
 int htp_fuse_tf(htp_graph *G)
 {
     int na = 0, nl = 0, nw = 0, nx = 0;
@@ -108,6 +153,10 @@ int htp_fuse_tf(htp_graph *G)
     if (!tf_noenv("HTP_TF_NOATTF")) na = pass_attf(G);
     if (!tf_noenv("HTP_TF_NOLNFA")) nl = pass_lnfa(G);
     if (!tf_noenv("HTP_TF_NOWES")) nw = pass_wes(G);
-    printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d\n", G->tag, na, nx, nl, nw);
+    const int nb = tf_noenv("HTP_TF_NOBAND") ? 0 : pass_band(G);
+    const int nc = pass_convnb(G);
+    if (tf_noenv("HTP_TF_NOLN4"))                                /* fused layer norms one row at a time (ln_rows4 off) */
+        for (int i = 0; i < G->g.n_ops; i++) if (G->tab[i].kind == MBH_LIN16) G->tab[i].ip[22] |= 0x8000;
+    printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d band=%d convnb=%d\n", G->tag, na, nx, nl, nw, nb, nc);
     return na + nl;
 }
