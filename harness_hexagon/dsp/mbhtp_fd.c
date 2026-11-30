@@ -921,7 +921,7 @@ static fdw_ctx g_dfdw[FDF_PB];
 static fdes_ctx g_dfes[FDF_PB];
 static fdpk_ctx g_dfpk2[FDF_PB], g_dfpk[FDF_PB];
 static fdep_ctx g_dfep[FDF_PB];
-typedef struct { const mbh_op *op; const uint8_t *base, *vtcm, *pvt; int s0, b0, nseg, total; uint32_t key; } fdf_cent;   /* key: a
+typedef struct { const mbh_op *op; const uint8_t *base, *vtcm, *pvt; int s0, b0, nseg, total; uint32_t key, vb; } fdf_cent;   /* key: a
                                                                     * hash of the op's fields (a reloaded table at the same address is a new entry) */
 static inline uint32_t fdf_key(const mbh_op *o)
 {
@@ -973,7 +973,7 @@ static inline void fdtl_ev(int type, int th, uint64_t a, uint64_t b)
 static void fdf_run(fddf *x, int k, int l, int th)
 {
     const int g = x->sgr[k];
-    const uint64_t ta = g_fdtl_on ? mbh_qt() : 0;
+    const uint64_t ta = g_fdtl_on || g_fdwst ? mbh_qt() : 0;
     switch (x->sty[k]) {
     case FDF_DW: fd_do_unit(&x->dw[g], l); break;
     case FDF_ES: fdes_one(&x->es[g], l); break;
@@ -982,6 +982,10 @@ static void fdf_run(fddf *x, int k, int l, int th)
     default: fdep_one(&x->ep[g], l, x->head); break;
     }
     if (g_fdtl_on) fdtl_ev(x->sty[k], th, ta, mbh_qt());
+    if (g_fdwst && g_fdxn < FDX_N) {                               /* HTP_FD_DBG bit 128: thread sums (dw 8, ep 9, pk 10, es 11) */
+        static const signed char fk[FDF_NT] = {8, 11, 10, 10, 9};
+        __atomic_fetch_add(&g_fdx[g_fdxn][fk[x->sty[k]]], mbh_qt() - ta, __ATOMIC_RELAXED);
+    }
     atomic_fetch_add_explicit(&x->sdone[k], 1, memory_order_release);
 }
 static void fdf_task(void *vc, int w, int nw)
@@ -1037,9 +1041,23 @@ static int fd_wlay_of(const mbh_op *o, fd_wlay *L, uint32_t *src, uint32_t *len,
 typedef struct { const mbh_op *op; const uint8_t *base, *vtcm; uint8_t *vt; fd_wlay L; uint64_t tend; int valid; } fd_pfrec;
 static fd_pfrec g_fdpf;
 #define FD_PFQ (32u << 10)                                         /* prefetch piece bytes */
-
-static int fdwp_op(const mbh_op *op, uint8_t *base)
+/* cross-kernel fill overlap (htp-qnn252-r5-fd, opt-in HTP_FD_DBG bit 131072): kernel k, after its last HMX, pre-starts
+ * the next fused kernel k + 1 (fp[7]) when it has an expand with tile-layout input and weights prefetched by k: k + 1's
+ * buffers are laid out at a VTCM base clear of k's buffers and of both weight regions, its expand input chunk 0 is DMA'd
+ * (after k's output DMA of those rows) and its expand HMX of chunk 0 runs on k's executor. k + 1 then uses the same base
+ * and skips that DMA and HMX (same values in the same places: byte-identical). Measured +16 us per inference (1.641 vs
+ * 1.625 ms): the pre-start (~1.6-3 us of plan, DMA wait, HMX) is exposed on k's executor (k's last epilogue ends ~0.5 us
+ * after its last HMX), and k + 1's critical path is its serial expand-HMX chain, of which only chunk 0 moves. */
+typedef struct { const mbh_op *op; const uint8_t *base, *vtcm; uint32_t vbase; int valid; } fd_prerec;
+static fd_prerec g_fdpre;
+typedef struct { uint32_t a0, a1, top, avail; } fd_prereq;        /* k's buffers [a0, a1), free below top, k+1 input pixels out */
+static int g_byv[2][FD_MAXB + 1], g_pev[2][FD_MAXB + 1], g_inslbv[2][FD_MAXB];
+static uint64_t g_fdxdummy[14];
+static int fdwp_run(const mbh_op *op, uint8_t *base, const fd_prereq *pq);
+static int fdwp_op(const mbh_op *op, uint8_t *base) { return fdwp_run(op, base, NULL); }
+static int fdwp_run(const mbh_op *op, uint8_t *base, const fd_prereq *pq)
 {
+    const int pre = pq != NULL;
     const int C = op->ip[0], IH = op->ip[1], IW = op->ip[2], OH = op->ip[3], OW = op->ip[4], K = op->ip[5], S = op->ip[6],
               P0 = op->ip[7], u = op->ip[8], act = op->ip[9];
     if ((K != 3 && K != 5) || (S != 1 && S != 2) || (u != 1 && u != 2) || act < 0 || act > 2) return AEE_EBADPARM;
@@ -1049,9 +1067,13 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     const int N = op->N, kt = op->kt, nt = op->nt, pact = op->ip[16], head = op->ip[14], add = (op->flags & MBH_F_ADD) != 0;
     if (kt * 32 != Cp || (nt & 1) || nt * 32 < N || (head && (N != 32 || nt != 2 || pact != 6 || add))) return AEE_EBADPARM;
     const uint64_t tq0 = mbh_qt();
-    uint64_t *fx = g_fdxn < FDX_N ? g_fdx[g_fdxn] : g_fdx[FDX_N - 1];
-    g_fdwst = (op->ip[10] & 128) != 0;
+    uint64_t *fx = pre ? g_fdxdummy : g_fdxn < FDX_N ? g_fdx[g_fdxn] : g_fdx[FDX_N - 1];
+    if (!pre) g_fdwst = (op->ip[10] & 128) != 0;
     fx[13] = (uint64_t)C | (uint64_t)OH << 16;
+    const int preoff = !(op->ip[10] & 131072);                    /* opt-in (HTP_FD_DBG bit 131072): measured slower, see below */
+    const int prd = !pre && !preoff && g_fdpre.valid && g_fdpre.op == op && g_fdpre.base == base && g_fdpre.vtcm == g_vtcm;
+    const uint32_t vbase = prd ? g_fdpre.vbase : 0;
+    if (!pre) g_fdpre.valid = 0;
     /* fused skip projection (ip[17]): y = act(pw) + skip_in x Ws (a second HMX GEMM, K = ip[18], kt ip[19], tiles ip[20],
      * banks ip[21], skip input in1 [OH*OW][Ks]) */
     const int skip = op->ip[17], Ks = op->ip[18], kts = op->ip[19];
@@ -1092,15 +1114,17 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
      * n1 = depthwise x segment (output pixels; 0 = whole rows) */
     const int fbmin = op->n0 & 255, r0q = (op->n0 >> 8) & 255, segq = op->n1;
     const int dwr = (op->n2 >> 28) & 15;                          /* n2 bits 28-31: depthwise rows per work unit (0: auto, 1: one) */
-    g_fdu_ep = (op->n2 & 255) ? (op->n2 & 255) : 4;           /* n2: bits 0-7 epilogue unit (row pairs), 8-15 pack unit */
-    g_fdu_pk = ((op->n2 >> 8) & 255) ? ((op->n2 >> 8) & 255) : 8;
+    if (!pre) {                                               /* (pre-start: the running kernel's workers read these) */
+        g_fdu_ep = (op->n2 & 255) ? (op->n2 & 255) : 4;       /* n2: bits 0-7 epilogue unit (row pairs), 8-15 pack unit */
+        g_fdu_pk = ((op->n2 >> 8) & 255) ? ((op->n2 >> 8) & 255) : 8;
+    }
     int R = (int)((768u << 10) / (perpx * (uint32_t)OW));
     if (fbmin > 0) { const int Rt = (OH + fbmin - 1) / fbmin; if (Rt < R) R = Rt; }
     if (R < 1) R = 1;
     if (R > OH) R = OH;
     if (up) R = (R + 1) & ~1;
     if (ralign > 1) { R = R / ralign * ralign; if (R < ralign) R = ralign; if (R > OH) R = OH; }
-    static int by[FD_MAXB + 1];
+    int *const by = g_byv[pre];
     int NS = 0, nb = 0, R0 = R, npmax = 0;
     uint32_t need = 0, exb = 0;
     #define HIy(y) ({ const int _y = (y); int _h = up ? (_y >> 1) + 1 : _y * SE - P + KE - 1; _h >= IH ? IH - 1 : _h; })
@@ -1125,7 +1149,15 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     if (nb <= 0 || need > g_vtcm_size) return AEE_ENOMEMORY;
     const uint32_t MBp = (uint32_t)((R * OW + 63) & ~63), npp = (uint32_t)((npmax + 31) & ~31);
     uint8_t *V = g_vtcm;
-    uint32_t off = 0;
+    uint32_t off = vbase;
+    if (pre) {                                                    /* base for k + 1: below k's buffers, or above them */
+        if (!ex) return 1;
+        const uint32_t F = need;                                  /* an upper bound of the footprint (as the R search) */
+        if (F <= pq->a0) off = 0;
+        else if (al(pq->a1, 2048) + F <= pq->top) off = al(pq->a1, 2048);
+        else return 1;
+    }
+    const uint32_t vb0 = off;
     uint8_t *wv = V + off; off = al(off + wbytes, 2048);
     uint8_t *zrow = V + off; off = al(off + sbytes, 2048);
     uint8_t *slots = V + off; off = al(off + (uint32_t)NS * sbytes, 2048);
@@ -1168,12 +1200,14 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         for (int j = 0; j < 2; j++) { hpk[j] = V + off; off += hpb; hcv[j] = V + off; off += hcb; }
     }
     if (off > g_vtcm_size) return AEE_ENOMEMORY;
+    if (pre && (off > pq->top || (vb0 < pq->a0 && off > pq->a0))) return 1;
     /* weights prefetched by the previous kernel (HTP_FD_DBG bit 16384: off) */
     const fd_pfrec pin = g_fdpf;
-    g_fdpf.valid = 0;
+    if (!pre) g_fdpf.valid = 0;
     const int pfoff = (op->ip[10] & 16384) != 0;
-    const int pfu = pin.valid && pin.op == op && pin.base == base && pin.vtcm == g_vtcm && mbh_qt() - pin.tend < 1920 &&
-                    pin.vt >= V + off && !pfoff && !hk2;
+    const int pfu = (pre || (pin.valid && mbh_qt() - pin.tend < 1920)) && pin.op == op && pin.base == base && pin.vtcm == g_vtcm &&
+                    pin.vt >= V + off && !pfoff && !hk2;           /* pre-start: k's prefetch for this op, all pieces issued */
+    if (pre && !pfu) return 1;
     if (pfu) {
         if (ex) { We = pin.vt + pin.L.we; bke = pin.vt + pin.L.bke; }
         wv = pin.vt + pin.L.dw; Wr = pin.vt + pin.L.wr; banks = pin.vt + pin.L.bk;
@@ -1186,7 +1220,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     int xel0 = -1, xel1 = -1, wdl = -1, wpl = -1;
     /* expand chunk e = pixels [pe[e], pe[e + 1]): through the last input row of band e (tile-layout input: rounded up to
      * whole 32-pixel tile rows, so the A tiles are the input's own tiles) */
-    static int pe[FD_MAXB + 1];
+    int *const pe = g_pev[pre];
     pe[0] = 0;
     for (int e = 0; e < nb; e++) {
         int q = (HI(e) + 1) * IW;
@@ -1198,8 +1232,24 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     const uint32_t n0b = ex ? (tin ? (uint32_t)((pe[1] + 31) & ~31) : (uint32_t)pe[1]) * xrb : 0,
                    nall = tin ? (uint32_t)((Me + 31) & ~31) * xrb : (uint32_t)Me * Ke * 2;
     const int nowd = (op->ip[10] & 8192) != 0 || pfu;            /* HTP_FD_DBG bit 8192: no weight DMA (timing probe only) */
+    if (pre) {                                                    /* pre-start: chunk 0's expand input + HMX, then return */
+        const int dfp = ((op->n2 >> 21) & 1) && !hk2 && nb <= 250 && tin && pe[1] > 0 && (uint32_t)((pe[1] + 31) & ~31) <= pq->avail;
+        if (!dfp) return 1;
+        const int allc = (op->ip[10] & 512) != 0, ntec = allc ? nte : (C + 31) / 32, ktec = (op->n2 >> 16) & 1 ? (Ke + 31) / 32 : kte;
+        const int nrt = (pe[1] + 31) / 32;
+        if (nrt * ntec * ktec > (op->ip[10] & 262144 ? 100000 : 96)) return 1;   /* only a short HMX pass (HTP_FD_DBG bit 262144: any) */
+        mbh_dma_wait(mbh_dma_1d(xe, base + op->out1, n0b));      /* (the pad columns of ce are zeroed by k + 1 before its units) */
+        for (int ct = 0; ct < ntec; ct++) {
+            fd_hmx_bias(bke + (size_t)ct * 256);
+            for (int rt = 0; rt < nrt; rt++)
+                fd_hmx_tile(xe + (size_t)rt * kae * T16, We + (size_t)ct * kte * T16, ktec, ce[0] + ((size_t)rt * nte + ct) * T16);
+        }
+        __asm__ volatile("syncht\n" ::: "memory");
+        g_fdpre.op = op; g_fdpre.base = base; g_fdpre.vtcm = g_vtcm; g_fdpre.vbase = vb0; g_fdpre.valid = 1;
+        return 0;
+    }
     if (ex) {
-        xel0 = mbh_dma_1d(xe, base + op->out1, n0b);
+        xel0 = prd ? -1 : mbh_dma_1d(xe, base + op->out1, n0b);   /* pre-started: chunk 0 resident, its HMX done */
         if (!nowd) {
             mbh_dma_1d(We, base + op->out2, (uint32_t)nte * kte * T16);
             xel0 = mbh_dma_1d(bke, base + op->cs, (uint32_t)nte * 256);
@@ -1213,6 +1263,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     const uint8_t *SK = skip ? base + op->in1 : NULL;
     #define SKDMA(b) (tsk ? mbh_dma_1d(stl[(b) & 1], SK + (size_t)(BY(b) * OW / 32) * kas * T16, (uint32_t)((BROWS(b) * OW + 31) / 32) * kas * T16) \
                           : mbh_dma_1d(sst[(b) & 1], SK + (size_t)BY(b) * OW * Ks * 2, (uint32_t)(BROWS(b) * OW) * Ks * 2))
+    const uint64_t tdma = mbh_qt();                                 /* trace (HTP_FD_DBG bit 65536): end of the first DMA issue */
     const HVX_Vector z = Q6_V_vzero();
     for (uint32_t i = 0; i < sbytes; i += 128) vst(zrow + i, z);
     /* slots: pad pixels zero; lanes past C zero too when the DMA writes only C lanes (the expand epilogue writes all Cp
@@ -1233,6 +1284,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             for (uint32_t i = 0; i < (uint32_t)P * ps; i += 128) { vst(sp + i, z); vst(sp + sbytes - (uint32_t)P * ps + i, z); }
         }
     }
+    const uint64_t tzer = mbh_qt();                                 /* trace: end of the zeroing */
     const uint8_t *X = base + op->in0;
     const uint8_t *A = add ? base + op->in2 : NULL;
     uint8_t *Y = base + op->out0;
@@ -1245,7 +1297,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             _l = C == Cp || cpt ? mbh_dma_1d(d, s, xrow) : mbh_dma_2d(d, s, (uint32_t)C * 2, (uint32_t)IW, ps, (uint32_t)C * 2); \
         } _l; })
     int odma[2] = {-1, -1}, adl[2] = {-1, -1}, skl[2] = {-1, -1}, lastin = -1;
-    static int inslb[FD_MAXB];                                     /* DMA slot covering the input rows of band b */
+    int *const inslb = g_inslbv[pre];                              /* DMA slot covering the input rows of band b */
     const int LD = hk2 ? 3 : 1;                                    /* bands of input rows ahead of the depthwise */
     for (int b = 0; b <= LD && b < nb && !ex; b++) { const int l = ISSUE(HI(b)); lastin = l >= 0 ? l : lastin; inslb[b] = lastin; }
     if (skip) { skl[0] = SKDMA(0); if (nb > 1) skl[1] = SKDMA(1); }
@@ -1291,6 +1343,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             if (pfo >= pflen[pfb]) { pfb++; pfo = 0; } } } while (0)
     const uint64_t tq1 = mbh_qt();
     fx[1] += tq1 - tq0;
+    if (op->ip[10] & 65536) { fx[2] += tplan - tq0; fx[3] += tdma - tplan; fx[4] += tzer - tdma; }   /* setup split: plan, dma, zero */
     /* output column tiles computed: the real ones only (columns >= N are padding, never stored; columns are independent
      * in the GEMM). Expand: columns >= C feed the depthwise pad lanes (times zero weights), so they must be finite: their
      * C tiles are zeroed once and never written. HTP_FD_DBG bit 512: all padded columns as before. */
@@ -1377,14 +1430,14 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         int ci = -1;
         const uint32_t okey = fdf_key(op);
         for (int i = 0; i < g_dfcn; i++)
-            if (g_dfc[i].op == op && g_dfc[i].base == base && g_dfc[i].vtcm == g_vtcm && g_dfc[i].pvt == pvk && g_dfc[i].key == okey) { ci = i; break; }
+            if (g_dfc[i].op == op && g_dfc[i].base == base && g_dfc[i].vtcm == g_vtcm && g_dfc[i].pvt == pvk && g_dfc[i].key == okey && g_dfc[i].vb == vb0) { ci = i; break; }
         const int nsmax = 5 * (nb + 6);
         if (ci < 0 && (g_dfcn >= 64 || g_dfps + nsmax > FDF_PS || g_dfpb + nb + 1 > FDF_PB)) { g_dfcn = 0; g_dfps = 0; g_dfpb = 0; }
         const int fresh = ci < 0;
         if (fresh) {
             ci = g_dfcn++;
             fdf_cent c0 = {op, base, g_vtcm, pvk, g_dfps, g_dfpb, 0, 0};
-            c0.key = okey;
+            c0.key = okey; c0.vb = vb0;                            /* contexts hold VTCM addresses: the base is part of the key */
             g_dfc[ci] = c0;
         }
         fdf_cent *ce_ = &g_dfc[ci];
@@ -1474,7 +1527,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             if (skip && !tsk && s + 1 >= 0 && s + 1 < nb) { mbh_dma_wait(skl[(s + 1) & 1]); FDF_SET(x->pkok[s + 1]); }
             if (ex && s + 3 >= 0 && s + 3 < nb) {                    /* expand HMX of chunk s + 3 */
                 const int e = s + 3;
-                if (CHN(e) > 0) {
+                if (CHN(e) > 0 && !(prd && e == 0)) {               /* chunk 0 of a pre-started kernel: done by the previous one */
                     { const uint64_t tw0 = mbh_qt(); if (tin) mbh_dma_wait(e == 0 ? xel0 : xel1); fdtl_ev(11, 0, tw0, mbh_qt()); }
                     FDF_WAIT(fdf_cmp(x, FDF_ES, e - 2) && (tin || fdf_cmp(x, FDF_PK2, e)));
                     const int nrt = (CHN(e) + 31) / 32;
@@ -1517,6 +1570,24 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             }
             if (skip && s >= 0 && s + 2 < nb) skl[s & 1] = SKDMA(s + 2);
             if (add && s >= 0 && s + 1 < nb) { FDF_WAIT(fdf_cmp(x, FDF_EP, s - 1)); adl[(s + 1) & 1] = ADDMA(s + 1, (s + 1) & 1); }
+            if (s >= 2 && s == nb - 1 && !preoff && op->fp[7] > 0.0f && pfn) {   /* pre-start the next kernel, after the last HMX */
+                const int dn = (int)op->fp[7];
+                {                                                    /* its expand weights / banks (the first two pieces' buffers)
+                                                                      * issued; its input DMA queues behind them, the remaining
+                                                                      * pieces follow as before (not all now: the queue is in order) */
+                    const int pb = pfn < 2 ? pfn : 2;
+                    while (pfb < pb) { const uint32_t _c = pflen[pfb] - pfo < FD_PFQ ? pflen[pfb] - pfo : FD_PFQ;
+                        mbh_dma_1d(pvt + pfdof[pfb] + pfo, base + pfsrc[pfb] + pfo, _c); pfo += _c; pfq++;
+                        if (pfo >= pflen[pfb]) { pfb++; pfo = 0; } }
+                }
+                mbh_dma_wait(odma[s & 1]);                           /* bands < s - 1 of this output in DDR (waited above) */
+                const uint32_t pv = (uint32_t)(pvt - V), ow = pfu ? (uint32_t)(pin.vt - V) : g_vtcm_size;
+                const fd_prereq q = {vb0, off, pv < ow ? pv : ow, (uint32_t)(BY(s - 1) * OW)};
+                const uint64_t tp0 = mbh_qt();
+                const int r = fdwp_run(&op[dn], base, &q);
+                fdtl_ev(14, 0, tp0, mbh_qt());                       /* 14: pre-start of the next kernel */
+                if (!r) fx[12] |= 1ull << 33;
+            }
             if (s >= 1) { FDF_WAIT(fdf_cmp(x, FDF_EP, s - 1)); FD_ODMA(s); }
         }
         #undef FDF_WAIT
@@ -1660,7 +1731,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         fx[3] += tx - t0;
     }
     fx[4] += tpro;
-    fx[12] = (uint64_t)nb;
+    fx[12] = (fx[12] & (1ull << 33)) | (uint64_t)nb | (uint64_t)prd << 32;   /* bit 32: pre-started, 33: pre-started the next */
     #undef HI
     #undef HIy
     #undef ISSUE
