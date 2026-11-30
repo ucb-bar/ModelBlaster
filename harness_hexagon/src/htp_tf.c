@@ -26,6 +26,7 @@ static int pass_attf(htp_graph *G)
             if (!tf_noenv("HTP_TF_NOWT32")) t->ip[17] |= 2;
         }
         if (tf_noenv("HTP_TF_NOKC")) t->ip[22] = 1;          /* experiment: no key centring (one key limb; numerics change) */
+        if (tf_noenv("HTP_TF_ATT1P")) t->ip[17] |= 8;         /* opt-in single-pass scores (numerics change) */
         n++;
     }
     return n;

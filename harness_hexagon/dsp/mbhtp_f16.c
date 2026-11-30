@@ -748,6 +748,41 @@ typedef struct {
     atomic_int next;
     int relu;                          /* htp-dav2 conv16k: relu on the packed input (fused relu op) */
 } cj16;
+/* C558: the unpack of a block whose pixel-tile count pc is odd. Rows are pc * 64 bytes, so odd rows start 64 bytes off a
+ * vector boundary (unaligned stores / addend loads) and the last tile of each row is unpacked alone (vdeal against zero,
+ * 64-byte masked stores). Per element the same operations as the paired loops below: same outputs. */
+static inline __attribute__((always_inline)) HVX_Vector cj_y(const ep16 *e, HVX_Vector h, const uint16_t *a)
+{
+    if (e->add && e->act == 0) {
+        const HVX_VectorPair h0 = Q6_Wsf_vcvt_Vhf(h), x0 = Q6_Wsf_vcvt_Vhf(*(const HVX_UVector *)a);
+        return Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(h0), Q6_V_lo_W(x0)), Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(h0), Q6_V_hi_W(x0)));
+    }
+    if (e->act == EW_RELU) return act16(h, NULL, EW_RELU);
+    if (e->act == 0) return h;
+    return act16(h, NULL, e->act + EPI_SF);
+}
+static inline void st64m(uint16_t *p, HVX_Vector v)       /* the first 64 bytes of v at p (p 64-byte aligned) */
+{
+    const HVX_VectorPred q = Q6_Q_vsetq_R(64);
+    if (((uintptr_t)p & 127) == 0) Q6_vmem_QRIV(q, (HVX_Vector *)p, v);
+    else Q6_vmem_QRIV(Q6_Q_not_Q(q), (HVX_Vector *)((uintptr_t)p - 64), Q6_V_vror_VR(v, 64));
+}
+static void cj16_unpack_odd(const ep16 *e, int rp)
+{
+    const int rt = rp >> 4, pr = rp & 15, ostr = e->pc * 32, ncp = e->pc / 2;
+    const uint8_t *c = e->C + (size_t)rt * e->pc * T16 + pr * 128;
+    uint16_t *o0 = e->out + (size_t)(2 * rp) * ostr, *o1 = o0 + ostr;
+    const uint16_t *a0 = e->add ? e->add + (size_t)(2 * rp) * ostr : NULL, *a1 = a0 ? a0 + ostr : NULL;
+    const int ad = e->add && e->act == 0;
+    for (int cp = 0; cp < ncp; cp++, c += 2 * T16) {
+        const HVX_VectorPair dd = Q6_W_vdeal_VVR(vld(c + T16), vld(c), -2);
+        *(HVX_UVector *)(o0 + cp * 64) = cj_y(e, Q6_V_lo_W(dd), ad ? a0 + cp * 64 : NULL);
+        *(HVX_UVector *)(o1 + cp * 64) = cj_y(e, Q6_V_hi_W(dd), ad ? a1 + cp * 64 : NULL);
+    }
+    const HVX_VectorPair dd = Q6_W_vdeal_VVR(Q6_V_vzero(), vld(c), -2);      /* last tile: 32 pixels of rows 2rp, 2rp+1 */
+    st64m(o0 + ncp * 64, cj_y(e, Q6_V_lo_W(dd), ad ? a0 + ncp * 64 : NULL));
+    st64m(o1 + ncp * 64, cj_y(e, Q6_V_hi_W(dd), ad ? a1 + ncp * 64 : NULL));
+}
 static void cj16_task(void *vc, int w, int nw)
 {
     (void)w; (void)nw;
@@ -783,6 +818,10 @@ static void cj16_task(void *vc, int w, int nw)
         } else {                                           /* unpack: two row pairs of the previous block */
             ep16 *e = j->ep;
             const int rp0 = 2 * (u - j->npk);
+            if (e->pc & 1) {                               /* odd pixel-tile count (C558): rows of pc * 64 bytes */
+                for (int rp = rp0; rp < rp0 + 2 && rp < j->nup; rp++) cj16_unpack_odd(e, rp);
+                continue;
+            }
             for (int rp = rp0; rp < rp0 + 2 && rp < j->nup; rp++) {
                 const int rt = rp >> 4, pr = rp & 15, ostr = e->pc * 32;
                 const uint8_t *c = e->C + (size_t)rt * e->pc * T16 + pr * 128;
@@ -1053,7 +1092,6 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
     {                                                             /* htp-qnn252-tf: at least ip[23] bits 8-15 row blocks */
         const int nbmin = (op->ip[23] >> 8) & 0xff;
         int rc = (OH + nbmin - 1) / nbmin;
-        if (tpr & 1) { rc += rc & 1; if (OH & 1) rc = R; }          /* the unpack takes pixel tiles in pairs: R tpr, rr tpr even */
         if (nbmin > 1 && rc >= 1 && rc < R) R = rc;
     }
     const int rowsx = R + KH - 1;
