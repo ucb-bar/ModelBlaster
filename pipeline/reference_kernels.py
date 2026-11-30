@@ -2679,6 +2679,10 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
             name="ime_vmadot_4x4x8",
             target_affinity=("ime", "ime_x60"),
             accuracy_class=AccuracyClass.BIT_EXACT,
+            # The kernel reads weight[k*OC + oc] (its header: "native IHWOC layout"), and the rvv
+            # algorithms ime_x60 inherits declare ihwoc: with the oihw default every ime_x60
+            # conv2d_s8 generation stopped in _conv_weight_layout_for_op ("algorithms disagree").
+            weight_layout="ihwoc",
             description=(
                 "SpaceMiT K1 IME conv2d_s8 via im2col -> smt.vmadot GEMM.\n"
                 "Builds the im2col matrix A[M=OH*OW, K=IC*KH*KW] on the fly\n"
@@ -2701,6 +2705,27 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
                 "Verify+bench: scripts/ime_conv_verify_bench.py."
             ),
             reference_impl="",  # curated: kernels/ime/ime_conv2d_s8_ime_vmadot_4x4x8.c
+        ),
+        AlgorithmCandidate(
+            # PREDECLARE A31 (Option A). Opt-in: only a build that passes
+            # --pin-algorithm conv2d_s8=ime_vmadot_tiled gets it, so every other ime_x60
+            # build keeps ime_vmadot_4x4x8.
+            name="ime_vmadot_tiled",
+            target_affinity=("ime_x60",),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            pin_only=True,
+            weight_layout="ihwoc",
+            description=(
+                "K1 IME conv2d_s8, latency-hiding: GEMM with the reduction reordered as\n"
+                "(kh, kw, ic), im2col packed with vector row loads + vsseg8e8 into a\n"
+                "slab-major buffer, 8x16 micro-tile = 8 independent smt.vmadot chains with\n"
+                "the next slab's operand loads issued ahead. Taken per dispatch for\n"
+                "symmetric KxK>1 convs with IC >= 32; every other dispatch runs an embedded\n"
+                "copy of the rvv_x60 int8 kernel. K1 board (ime2 bench, 165 cell shapes):\n"
+                "bit-exact on all; deep-3x3 shapes 157.7 -> 104.7 ms vs the rvv_x60 kernel.\n"
+                "CLUSTER 0 ONLY."
+            ),
+            reference_impl="",  # curated: kernels/ime/ime_conv2d_s8_ime_vmadot_tiled.c
         ),
         AlgorithmCandidate(
             name="x100_vmadot_4x4x8",
