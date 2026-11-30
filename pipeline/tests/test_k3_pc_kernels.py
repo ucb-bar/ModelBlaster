@@ -35,11 +35,12 @@ def test_selected_and_signature(backend, op, algo, layout):
     assert f"void kernel_{op}(" in src
 
 
-def test_conv_weights_packed_ihwoc_on_k3_ime_only():
+def test_conv_weights_packed_ihwoc():
     assert gs._conv_weight_layout_for_op("conv2d_s8_pc", "ime_k3_x100") == "ihwoc"
     assert gs._conv_weight_layout_for_op("conv2d_s8_pc", "ime_k3_a100") == "ihwoc"
-    for be in ("rvv_k3", "rvv_k3_a100", "rvv_x60", "ime_x60"):
-        assert gs._conv_weight_layout_for_op("conv2d_s8_pc", be) is None   # OIHW, as before
+    # A27: every rvv lineage runs the IHWOC rvv_vsmul_vnclip_pc kernel (was OIHW direct).
+    for be in ("rvv", "rvv_x60", "rvv_f16", "ime_x60", "rvv_k3", "rvv_k3_a100"):
+        assert gs._conv_weight_layout_for_op("conv2d_s8_pc", be) == "ihwoc"
 
 
 def test_no_x100_linear_pc():
@@ -64,9 +65,16 @@ def _pc_conv_ir(shard_factor):
                   "activation_min": -128, "activation_max": 127}}]}
 
 
-@pytest.mark.parametrize("backend", ["ime_k3_x100", "ime_k3_a100", "rvv_k3", "rvv_x60"])
+@pytest.mark.parametrize("backend", ["ime_k3_x100", "ime_k3_a100"])
 def test_pc_conv_never_planned_for_shard_weights(backend):
     # Its dispatch is one plain kernel call that names the full weight; per-shard arrays
     # would drop that array (the build broke at MB_SHARD_FACTOR > 1 before TASK-019).
     assert gs.shard_conv_weights(_pc_conv_ir(4), backend, 4) == {}
     assert "conv2d_s8_pc" not in gs.shareable_ops()
+
+
+@pytest.mark.parametrize("backend", ["rvv", "rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100"])
+def test_pc_conv_sharded_on_rvv_ihwoc_backends(backend):
+    # A27: the IHWOC rvv_vsmul_vnclip_pc kernel has a sharded pool entry point.
+    plan = gs.shard_conv_weights(_pc_conv_ir(4), backend, 4)
+    assert plan and plan[0]["op"] == "conv2d_s8_pc" and plan[0]["n_shards"] == 4
