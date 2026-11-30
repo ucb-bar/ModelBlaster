@@ -373,17 +373,25 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     *t0 = mbh_qt();
     if (!g_nospin) mbh_spin(1);
     if (g_wake) mbh_wake_window(*t0 + g_wake_ticks);
-    const int pf = m->pad ? mbh_pf_begin(tab, m->i0, m->i1, base, m->pad) : 0;
+    /* r5-stu: pad bit 29 = a partial range of its graph (range splits, per-op ranges): the student fast paths (HTP_STU
+     * bits 0-6: own-mode pump, residency, tiny attention, one-row-block linear) are off for it; the residency is keyed
+     * per range and its VTCM region assumes the whole-graph range (tracker C576 class; per-op ranges failed with 0x48) */
+    extern int g_stu_flags;
+    const uint32_t pad = m->pad & ~0x20000000u;
+    const int stu_saved = g_stu_flags;
+    if (m->pad & 0x20000000u) g_stu_flags &= ~0x7f;
+    const int pf = pad ? mbh_pf_begin(tab, m->i0, m->i1, base, pad) : 0;
     if (!pf) { extern void mbh_pf_res_drop(void); mbh_pf_res_drop(); }   /* r4-stu: VTCM not reserved: resident weights die */
+    const int kill3 = g_stu_flags & 8, tron = g_tron;    /* r5-stu (C586): read once per range */
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
         if (op->kind == MBH_NONE) { if (ts) ts[2 * i] = ts[2 * i + 1] = 0; continue; }   /* fused / CPU op */
-        if (g_tron && g_tr_n < MBH_TRN) { extern uint64_t g_trpre[]; g_trpre[g_tr_n] = mbh_qt(); }   /* r4-stu trace: before bookkeeping */
+        if (tron && g_tr_n < MBH_TRN) { extern uint64_t g_trpre[]; g_trpre[g_tr_n] = mbh_qt(); }   /* r4-stu trace: before bookkeeping */
         if (pf) {
             mbh_pf_pump(i);
-            if (g_tron && g_tr_n < MBH_TRN) { extern uint64_t g_trpre[]; g_trpre[MBH_TRN + g_tr_n] = mbh_qt(); }   /* r4-stu trace */
-            { extern int g_stu_flags; extern void mbh_fwd_kill3(const void *, const void *, const void *);
-              if (g_stu_flags & 8) mbh_fwd_kill3(base + op->out0, base + op->out1, base + op->out2);   /* r4-stu */
+            if (tron && g_tr_n < MBH_TRN) { extern uint64_t g_trpre[]; g_trpre[MBH_TRN + g_tr_n] = mbh_qt(); }   /* r4-stu trace */
+            { extern void mbh_fwd_kill3(const void *, const void *, const void *);
+              if (kill3) mbh_fwd_kill3(base + op->out0, base + op->out1, base + op->out2);   /* r4-stu */
               else { mbh_fwd_kill(base + op->out0); mbh_fwd_kill(base + op->out1); mbh_fwd_kill(base + op->out2); } }   /* forwarded copies of what this op overwrites */
         }
         if (g_tron && g_tr_n < MBH_TRN) { memset(g_tr[g_tr_n], 0, 64); g_tr_op[g_tr_n] = i | op->kind << 16; }
@@ -408,6 +416,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
         if (rc) FARF(ERROR, "mbhtp: op %u kind %u failed %d", i, op->kind, rc);
     }
     if (pf) mbh_pf_end();
+    g_stu_flags = stu_saved;
     if (!g_execspin) mbh_spin(0);              /* exec spin: the executor stops the workers when its window ends */
     if (ts) mbh_clean(ts + 2 * m->i0, 16 * (m->i1 - m->i0));
     *t1 = mbh_qt();
@@ -435,8 +444,10 @@ static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, 
 static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1);
 /* wake scheme: pending pre-wake (qtimer time to open the worker window at, its length); set by a cmd 3 packet */
 static uint64_t g_pw_at, g_pw_len;
+static void mb_retract(void);
 static void exec_wait(void)
 {
+    for (;;) {
     if (g_xspin || g_pw_at) {        /* poll the packet queue itself for up to 2 ms, then sleep on the semaphore */
         uint64_t t0 = mbh_qt();
         uint64_t end = t0 + 38400;
@@ -447,8 +458,8 @@ static void exec_wait(void)
             const uint64_t t = mbh_qt();
             if (g_pw_at && t >= g_pw_at) { mbh_wake_window(t + g_pw_len); g_pw_at = 0; }
             if (t >= end) break;
-            if (qurt_sem_try_down(&g_jsem) == 0) return;
-            if (dq_take() && qurt_sem_try_down(&g_jsem) == 0) return;
+            if (qurt_sem_try_down(&g_jsem) == 0) { mb_retract(); return; }
+            if (dq_take() && qurt_sem_try_down(&g_jsem) == 0) { mb_retract(); return; }
             mbh_msg mm;
             if (g_wake && g_mb && !g_share && mb_poll(&mm)) {           /* wake scheme + mailbox: run it here */
                 uint32_t hard;
@@ -460,7 +471,26 @@ static void exec_wait(void)
             }
         }
     }
+    /* r5-stu: before sleeping, withdraw the published deadline, then look at the mailbox once more: a host that read
+     * the old deadline (and skipped the doorbell) stored its message before that read, so it is seen here; one that
+     * reads the withdrawn deadline rings the doorbell (only with the publish on, g_stu_flags bit 7) */
+    {
+        extern int g_stu_flags;
+        mbh_msg mm;
+        if ((g_stu_flags & 0x80) && g_wake && g_mb && !g_share) {
+            mb_retract();
+            if (mb_poll(&mm)) {
+                uint32_t hard;
+                uint64_t a, b;
+                const int st = run_range(&mm, &hard, &a, &b);
+                mb_answer(&mm, st, hard, a, b);
+                continue;
+            }
+        }
+    }
     qurt_sem_down(&g_jsem);
+    return;
+    }
 }
 void mbh_mb_set(int on) { g_mb = on && g_slot_va[MBH_MB_SLOT] ? g_slot_va[MBH_MB_SLOT] : NULL; g_mb_last = 0; }
 static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, uint64_t t1)
@@ -477,10 +507,13 @@ static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, 
 /* r4-stu: publish the end of the executor's mailbox poll window (MBH_MB_DL); it only ever grows */
 static void mb_deadline(uint64_t d)
 {
-    if (!g_mb || g_share) return;
+    extern int g_stu_flags;                    /* r5-stu (C586): only when the host reads it (g_stu_flags bit 7) */
+    if (!g_mb || g_share || !(g_stu_flags & 0x80)) return;
     *(volatile uint64_t *)(g_mb + MBH_MB_DL) = d;
     mbh_clean((const void *)(g_mb + MBH_MB_DL), 8);
 }
+/* r5-stu: the executor stops polling the mailbox: publish "now" (the host then rings the doorbell) */
+static void mb_retract(void) { mb_deadline(mbh_qt()); }
 /* a mailbox message not yet run: copy it out (NULL otherwise) */
 static int mb_poll(mbh_msg *out)
 {
@@ -524,6 +557,7 @@ static void exec_main(void *arg)
                 }
                 __asm__ volatile("pause(#8)");
             }
+            if (g_jhead != g_jtail) mb_retract();               /* r5-stu: a job ends the poll window early */
             if (g_jhead == g_jtail) mbh_spin(0);
         }
         exec_wait();
