@@ -140,8 +140,10 @@ static int pass_convnb(htp_graph *G)
     if (nb < 2) return 0;
     for (int i = 0; i < G->g.n_ops; i++) {
         mbh_op *t = &G->tab[i];
-        if (G->oi[i].npu != 1 || t->kind != MBH_CONV16 || !t->ip[20]) continue;
-        t->ip[23] = (t->ip[23] & ~0xff00) | ((nb > 255 ? 255 : nb) << 8);
+        if (G->oi[i].npu != 1 || t->kind != MBH_CONV16) continue;
+        const int nbg = t->ip[20] ? nb : (getenv("HTP_TF_CONVNBG") ? atoi(getenv("HTP_TF_CONVNBG")) : 0);   /* generic conv16 */
+        if (nbg < 2) continue;
+        t->ip[23] = (t->ip[23] & ~0xff00) | ((nbg > 255 ? 255 : nbg) << 8);
         n++;
     }
     return n;
@@ -210,6 +212,43 @@ static int pass_rcswap(htp_graph *G, uint32_t *used)
     }
     return n;
 }
+/* rzmm: rszh (H taps) whose only reader is the row-pipelined W matmul: the matmul computes its A rows from the rszh input
+ * in VTCM with rszh's arithmetic (lin16 ip[22] bit 11, ip[17] = tap table, ip[20] = H, ip[21] = OH); the H-resized tensor
+ * no longer goes through DDR. Byte-identical. HTP_TF_NORZMM=1: off. */
+static int pass_rzmm(htp_graph *G)
+{
+    int n = 0;
+    for (int r = 0; r < G->g.n_ops; r++) {
+        mbh_op *R = &G->tab[r];
+        if (G->oi[r].npu != 1 || R->kind != MBH_RSZH) continue;
+        int m = -1;
+        for (int j = r + 1; j < G->g.n_ops && m < 0; j++) if (G->oi[j].npu == 1 && G->tab[j].kind != MBH_NONE) m = j;
+        if (m < 0) continue;
+        mbh_op *Mm = &G->tab[m];
+        const int C = R->ip[0], H = R->ip[1], W = R->ip[2], OH = R->ip[3];
+        if (Mm->kind != MBH_LIN16 || Mm->in0 != R->out0 || Mm->ip[16] || (Mm->flags & MBH_F_ADD) || !(Mm->ip[22] & 1) ||
+            (Mm->ip[22] & 0x4900) || Mm->M != C * OH || Mm->K != W || tf_reads(G, R->out0, m)) continue;
+        mbh_op t = *Mm;
+        t.in0 = R->in0; t.ip[17] = (int32_t)R->cs; t.ip[20] = H; t.ip[21] = OH; t.ip[22] |= 0x800;
+        /* VTCM: the lin16p layout + C H rows of Kp halves */
+        if (!lin16p_fits(&t, 0)) continue;
+        {
+            const uint32_t extra = (uint32_t)C * H * t.kt * 64 + 2048;
+            mbh_op u = t; (void)u;
+            uint32_t RC = 64, Kp = (uint32_t)t.kt * 32, pcb = (uint32_t)t.nt * 64, sstr = Kp * 2;
+            uint32_t off = tf_al((uint32_t)t.nt * 256);
+            off = tf_al(off + (uint32_t)t.nt * t.kt * 2048);
+            for (int b = 0; b < 4; b++) off = tf_al(off + RC * sstr);
+            for (int b = 0; b < 4; b++) off = tf_al(off + RC * pcb);
+            if (off + extra + 8192 + 65536 > (8u << 20)) continue;
+        }
+        *Mm = t;
+        R->kind = MBH_NONE; G->oi[r].npu = 2; G->oi[r].impl = "fused";
+        G->oi[m].impl = "hmx16_lin(rz+mm)";
+        n++;
+    }
+    return n;
+}
 static int pass_merge(htp_graph *G);
 static uint32_t g_tf_used;
 int htp_fuse_tf(htp_graph *G)
@@ -223,10 +262,13 @@ int htp_fuse_tf(htp_graph *G)
     if (!tf_noenv("HTP_TF_NOLNFA")) nl = pass_lnfa(G);
     if (!tf_noenv("HTP_TF_NOWES")) nw = pass_wes(G);
     const int nb = tf_noenv("HTP_TF_NOBAND") ? 0 : pass_band(G);
+    const int nz = tf_noenv("HTP_TF_RZMM") ? pass_rzmm(G) : 0;   /* opt-in: byte-identical, measured break-even (1.19 vs 1.22 ms) */
     const int nc = pass_convnb(G);
+    if (tf_noenv("HTP_TF_LN2P"))                                 /* opt-in two-pass fused layer norm (numerics change) */
+        for (int i = 0; i < G->g.n_ops; i++) if (G->tab[i].kind == MBH_LIN16 && (G->tab[i].ip[22] & 0x100)) G->tab[i].ip[22] |= 2;
     if (tf_noenv("HTP_TF_NOLN4"))                                /* fused layer norms one row at a time (ln_rows4 off) */
         for (int i = 0; i < G->g.n_ops; i++) if (G->tab[i].kind == MBH_LIN16) G->tab[i].ip[22] |= 0x8000;
-    printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d band=%d convnb=%d merge=%d convtv=%d rcswap=%d\n", G->tag, na, nx, nl, nw, nb, nc, nm, nv, nr);
+    printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d band=%d convnb=%d merge=%d convtv=%d rcswap=%d rzmm=%d\n", G->tag, na, nx, nl, nw, nb, nc, nm, nv, nr, nz);
     return na + nl;
 }
 
