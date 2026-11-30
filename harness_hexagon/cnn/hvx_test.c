@@ -150,6 +150,36 @@ int main(void)
         if (memcmp(U, X, 256)) { printf("pack2/unperm mismatch\n"); fails++; }
     }
     printf("pack2 done fails=%d\n", fails);
+    /* 5d. 16-bit add */
+    {
+        uint16_t Ma[32], Mb[32]; int32_t C[32];
+        static uint8_t al_[128] __attribute__((aligned(128))), ah[128] __attribute__((aligned(128))), bl[128] __attribute__((aligned(128))), bh[128] __attribute__((aligned(128)));
+        static uint8_t ol[128] __attribute__((aligned(128))), oh[128] __attribute__((aligned(128)));
+        static uint16_t mav[64] __attribute__((aligned(128))), mbv[64] __attribute__((aligned(128)));
+        static int32_t cev[32] __attribute__((aligned(128))), cov[32] __attribute__((aligned(128)));
+        for (int it = 0; it < 300; it++) {
+            int S = 8 + it % 7;
+            for (int l = 0; l < 32; l++) { Ma[l] = rnd() % 16384; Mb[l] = rnd() % 16384; C[l] = (int32_t)(rnd() % 2000000000u) - 1000000000; }
+            for (int i = 0; i < 64; i++) { mav[i] = Ma[i % 32]; mbv[i] = Mb[i % 32]; }
+            for (int i = 0; i < 32; i++) { cev[i] = C[(2 * i) % 32]; cov[i] = C[(2 * i + 1) % 32]; }
+            cnn_add16c cc = {CV(mav), CV(mbv), CV(cev), CV(cov), S};
+            for (int i = 0; i < 128; i++) { al_[i] = rnd(); ah[i] = rnd(); bl[i] = rnd(); bh[i] = rnd(); }
+            HVX_Vector a0, a1, b0, b1, l, h;
+            cnn_join16(CV(al_), CV(ah), &a0, &a1); cnn_join16(CV(bl), CV(bh), &b0, &b1);
+            cnn_split16(cnn_add16h(a0, b0, &cc), cnn_add16h(a1, b1, &cc), &l, &h);
+            CV(ol) = l; CV(oh) = h;
+            for (int i = 0; i < 128; i++) {
+                int ln = i % 32;
+                long long qa = al_[i] | ah[i] << 8, qb = bl[i] | bh[i] << 8;
+                long long v = qa * Ma[ln] + qb * Mb[ln] + C[ln];
+                long long w = (long long)(int32_t)(uint32_t)v;      /* int32 wrap as the hardware */
+                long long q = w >> S; if (q < 0) q = 0; if (q > 65535) q = 65535;
+                int got = ol[i] | oh[i] << 8;
+                CHECK(got == q, "add16 it %d i %d got %d want %lld\n", it, i, got, q);
+            }
+        }
+    }
+    printf("add16 done fails=%d\n", fails);
     /* 6. lane semantics of the remaining shuffles */
     {
         uint8_t a[256] __attribute__((aligned(128))), o[256] __attribute__((aligned(128)));

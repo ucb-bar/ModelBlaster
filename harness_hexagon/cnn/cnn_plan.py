@@ -466,7 +466,7 @@ class Builder:
                        r["lut_off"], r["nb"], 1 if "thr" in r else 0, self.scr_off, 0 if self.needs_pads(d["out"]) else 1, 0, 0]
                 ws = list(hdr)
                 for lo, hi in r["outs"]:
-                    ws += [lo.A0, hi.A0 if hi is not None else 0, lo.pat_off]
+                    ws += [lo.A0, hi.A0 if hi is not None else 0, lo.pat_off, hi.pat_off if hi is not None else 0]
                 for (src, shift, pl) in r["items"]:
                     thr = 0
                     if "thr" in r:

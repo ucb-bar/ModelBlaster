@@ -98,6 +98,28 @@ static inline __attribute__((always_inline)) HVX_Vector cnn_add(HVX_Vector a, HV
     return Q6_Vub_vasr_VhVhR_sat(ho, he, c->s2);
 }
 
+/* 16-bit planes: (lo, hi) byte vectors of 4 px x 32 lanes <-> two uint16 vectors (px 0-1, px 2-3; halfword i = lane i % 32) */
+static inline __attribute__((always_inline)) void cnn_join16(HVX_Vector lo, HVX_Vector hi, HVX_Vector *h0, HVX_Vector *h1)
+{
+    HVX_VectorPair p = Q6_W_vshuff_VVR(hi, lo, -1);
+    *h0 = Q6_V_lo_W(p); *h1 = Q6_V_hi_W(p);
+}
+static inline __attribute__((always_inline)) void cnn_split16(HVX_Vector h0, HVX_Vector h1, HVX_Vector *lo, HVX_Vector *hi)
+{
+    HVX_VectorPair p = Q6_W_vdeal_VVR(h1, h0, -1);
+    *lo = Q6_V_lo_W(p); *hi = Q6_V_hi_W(p);
+}
+/* 16-bit add: q = clamp((qa Ma + qb Mb + C) >> S, 0, 65535); ma / mb: uint16 coefficient per halfword lane (< 2^14),
+ * ce / co: int32 C of the even / odd halfwords (vmpy even/odd split) */
+typedef struct { HVX_Vector ma, mb, ce, co; int s; } cnn_add16c;
+static inline __attribute__((always_inline)) HVX_Vector cnn_add16h(HVX_Vector a, HVX_Vector b, const cnn_add16c *c)
+{
+    HVX_VectorPair pa = Q6_Wuw_vmpy_VuhVuh(a, c->ma), pb = Q6_Wuw_vmpy_VuhVuh(b, c->mb);
+    HVX_Vector e = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(Q6_V_lo_W(pa), Q6_V_lo_W(pb)), c->ce);
+    HVX_Vector o = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(Q6_V_hi_W(pa), Q6_V_hi_W(pb)), c->co);
+    return Q6_Vuh_vasr_VwVwR_sat(o, e, c->s);
+}
+
 /* 32 byte streams x 128 pixels -> 32 vectors of [4 px][32 streams] (byte transpose, 5 rounds of byte shuffles):
  * in[k][p] -> out[p >> 2][(p & 3) * 32 + k]; x and t are 32-vector buffers (VTCM scratch on the DSP: arrays of this
  * size on the stack spill to DDR), the result is returned (x or t) */
