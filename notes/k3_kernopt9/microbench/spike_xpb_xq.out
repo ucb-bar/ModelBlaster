@@ -1,0 +1,4 @@
+VLEN 256: RESULT bench xq vlenb=32 cases=32 check_mismatches=0
+VLEN 256: RESULT bench xpb cases=48 check_mismatches=0
+VLEN 1024: RESULT bench xq vlenb=128 cases=32 check_mismatches=0
+VLEN 1024: RESULT bench xpb cases=48 check_mismatches=0

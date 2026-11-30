@@ -25,8 +25,38 @@
  *     e ID NODE INST GROUP JOB U0 U1 START_MS DUR_MS REM_MS REL_MS DL_MS ROOT NCPU CPU... NPRED [PRED EOFF]...
  *   lists L, then L x: l HART N ENTRY_ID ...       (per-hart order; an entry appears in the list of each of its
  *                                                   CPUs: the lowest CPU is the master, the others are helpers)
+ * MMTABLE 2 (vsros_sweep A16a, S8 / S8c priority lanes): node lines carry a fifth field LANE (0 = the hart's shared
+ *   walker; > 0 = the node's entries run on CPU hart h's lane walker, one more SCHED_FIFO level than the shared
+ *   walker under --fifo, --lane-boost B). A lane list is written `l 32+h` (h = 0-15, CPU harts only; accelerator
+ *   proxy harts have no lane walker); the A16a tables as deployed on the K3 wrote `l 16+h`, which is still read as
+ *   a lane list when its entries belong to lane nodes. Lane lists hold only width-1 entries of lane nodes (S8c:
+ *   single hart, no gang); cross-walker edges use the same done stamps and futex wakes (waiter mask bit = walker
+ *   slot). Walker slots: 0-23 the harts (16-23 proxy harts), MM_MAXH + h = CPU hart h's lane walker. A version-1
+ *   table runs exactly as before (no lane walkers).
  * Output: OUTPREFIX.<table index>.csv (one row per entry and epoch), OUTPREFIX.<i>.stat0/.stat1 (/proc/stat at the
  * start and end of the measured window), RESULT / MMSTAT lines on stdout.
+ *
+ * Kernel kinds (2026-11-28, VENTUNO Q port). A hart's kind decides which implementation of a unit it runs:
+ *   CPU kinds 0 / 1    k3ir graphs (ModelBlaster IR ops; reference kernels off the K3, RVV/IME kernels on it).
+ *                      --platform k3 (default): harts 0-7 X100 (kind 0), 8-15 A100 (kind 1).
+ *                      --platform vq (QCS8275): harts 0-3 Cortex-A78C (kind 0), 4-7 Cortex-A55 (kind 1).
+ *   accelerator kinds  proxy harts: one walker thread per accelerator lane, placed on a host CPU (--proxy-cpu
+ *                      H:C,...; default 16:3,17:2,18:1), that issues the lane's units and blocks until they finish.
+ *                      hart 16, 17, 19-23 = HTP lanes (kind H), hart 18 = GPU (kind G); lanes without a
+ *                      --proxy-cpu entry float. Units are QNN context graphs
+ *                      (xk_qnn.c, built with -DXK_QNN); NEON / OpenCL / HVX ModelBlaster kernels plug in as further
+ *                      unit types with the same walker, tables and teams.
+ * A table node names a model; an entry resolves it per kind as MODEL@K (K = X/A on the K3, B/L/H/G on the VENTUNO)
+ * if such a model is loaded, else MODEL. QNN models (lines after the k3ir forms above):
+ *   model NAME qrun  BE PRIO CTX[,CTX...] INPUTS.txt      segments in order; IO bound by tensor name to host
+ *                                                         buffers (a segment's output is the next one's input)
+ *   model NAME qddpm BE PRIO CTX WIN.bin SCHED.bin TEMB.bin   diffusion student: per step the host DDPM glue of
+ *                                                         the k3ir ddpm model around one graph execute (x, temb, cond)
+ *   model NAME qseq  BE PRIO CTX[,CTX...] ORDER           latency-only sequence (zero inputs), ORDER = 0,1,2,2,...
+ *   model NAME ort   ONNX INPUT.raw                       ONNX Runtime CPU session, one inference per job (-DXK_ORT;
+ *                                                         vsros_sweep A10: the A7 runtime of the mlp_control rungs)
+ * BE = htp | gpu; PRIO = QNN context priority (0 low, 100 normal, 200 high; -1 backend default). On the HTP a
+ * higher-priority graph preempts a running lower-priority one (graph yield).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -46,9 +76,31 @@
 
 #include "k3ir.h"
 #include "mb_placement.h"
+#ifdef XK_QNN
+#include "xk_qnn.h"
+#endif
+#ifdef XK_HTP
+#include "htp.h"                    /* harness_hexagon: ModelBlaster kernels on the v75 NPU (htp kind) */
+#endif
+#ifdef XK_AOCL
+#include "xk_aocl.h"                /* harness_adreno: ModelBlaster kernels on the Adreno 623 (aocl kind) */
+#endif
 
-#define MM_MAXH 16
-#define MM_MAXM 8
+#define MM_MAXH 24
+#define MM_LANE0 MM_MAXH            /* walker slot of CPU hart 0's S8 lane walker (A16a): slot MM_LANE0 + h */
+#define MM_MAXW (MM_LANE0 + 16)     /* walker slots: harts 0-23, then the 16 CPU harts' lane walkers */
+#define MM_LANE_FILE0 32            /* table list label of hart h's lane list: 32 + h */
+#define MM_MAXQ 16
+enum { KIND_HTP = 2, KIND_GPU = 3 };
+static int g_vq;                    /* --platform vq */
+static int g_proxy_cpu[MM_MAXH];    /* host CPU of each accelerator proxy hart (-1 = not pinned) */
+static int hart_kind(int h)
+{
+    if (h >= 16) return h == 18 ? KIND_GPU : KIND_HTP;     /* 16, 17, 19-23: HTP lanes; 18: GPU */
+    return g_vq ? (h >= 4) : (h >= 8);
+}
+static char kind_letter(int k) { return k == KIND_HTP ? 'H' : k == KIND_GPU ? 'G' : g_vq ? (k ? 'L' : 'B') : (k ? 'A' : 'X'); }
+#define MM_MAXM 32
 #define MM_MAXPRED 6
 
 /* ---- time and futex ------------------------------------------------------------------------------- */
@@ -109,9 +161,15 @@ static inline void rt_breath(void)
 }
 
 /* ---- models --------------------------------------------------------------------------------------- */
-enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH };
-enum { U_OP, U_GLUE, U_SYNTH };
-enum { GL_RUN_IN, GL_DD_INIT, GL_DD_PRE, GL_DD_POST, GL_CH_VIN, GL_CH_PIN, GL_CH_SINIT, GL_CH_SPRE, GL_CH_SPOST };
+enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH, MT_QRUN, MT_QDDPM, MT_QSEQ, MT_HRUN, MT_GRUN, MT_ORT };
+enum { U_OP, U_GLUE, U_SYNTH, U_QNN, U_XOP, U_ORT };
+enum { GL_RUN_IN, GL_DD_INIT, GL_DD_PRE, GL_DD_POST, GL_CH_VIN, GL_CH_PIN, GL_CH_SINIT, GL_CH_SPRE, GL_CH_SPOST, GL_Q_IN,
+       GL_X_IN };
+/* A9 (vsros sweep, 2026-11-29): own-kernel accelerator kinds. `model NAME hrun PLAN_PREFIX INPUT.bin` = the plan on the
+ * htp kind (v75 NPU, harness_hexagon), `model NAME grun PLAN_PREFIX INPUT.bin` = the plan on the aocl kind (Adreno
+ * OpenCL, harness_adreno). Units: the input glue, then one U_XOP per IR op; an entry's contiguous op units are issued as
+ * one range (htp_enqueue_ops + htp_finish: one dspqueue message per run of NPU ops; xk_aocl_exec_ops), so a table may
+ * cut a job at any op boundary of the accelerator plan. The NPU is one device: every htp model goes to one lane. */
 typedef struct { uint8_t type, graph; int16_t arg; int32_t op; } mm_unit;
 typedef struct {
     char name[32];
@@ -134,8 +192,26 @@ typedef struct {
     int synth_work;                 /* synth: LCG steps per item; 64 items per unit, split over the team */
     uint64_t *synth_out;
     _Atomic long synth_bad;
+    /* QNN models: graphs (segments), host buffers by tensor name, staged inputs, DDPM pointers */
+    int qkind, nq, nbuf, nstage;
+    void *ort;                 /* model NAME ort ONNX INPUT.raw (vsros A10): ONNX Runtime CPU session */
+#ifdef XK_QNN
+    xk_qnn_graph *qg[MM_MAXQ];
+#endif
+    char *bname[64];
+    void *bptr[64];
+    size_t bsz[64];
+    void *stage_dst[8], *stage_src[8];
+    size_t stage_n[8];
+    float *qx, *qt, *qc, *qeps;
+    uint64_t nexec;
+    void *xg;                       /* hrun: htp_graph *, grun: xk_aocl_graph * */
+    int xn_in, xn_out;
+    size_t xin_b[8], xout_b[8];
 } mm_model;
 static mm_model g_models[MM_MAXM];
+static int g_htp_share;             /* A9: an htp model shares the NPU lane with a QNN HTP context of the same process */
+static int g_fifo;                  /* --fifo (set in k3mm_main; declared here for the htp fallback thread) */
 static int g_nmodels;
 
 static size_t tb(k3_graph *g, int id) { return (size_t)g->t[id].nelem * k3_esz(g->t[id].dtype); }
@@ -199,13 +275,34 @@ static void run_glue(mm_model *m, int id, int s)
         break;
     }
     case GL_DD_INIT:
-        memcpy(G->t[G->inputs[2]].data, m->win, m->nc * 4);
+        memcpy(m->type == MT_QDDPM ? (void *)m->qc : G->t[G->inputs[2]].data, m->win, m->nc * 4);
         memcpy(m->x, m->win + m->nc, m->n * 4);
         break;
+    case GL_Q_IN:
+        for (int i = 0; i < m->nstage; i++) memcpy(m->stage_dst[i], m->stage_src[i], m->stage_n[i]);
+        break;
+    case GL_X_IN: {
+        const uint8_t *src = m->in;
+        for (int i = 0; i < m->xn_in; i++) {
+#ifdef XK_HTP
+            if (m->type == MT_HRUN) htp_set_input((htp_graph *)m->xg, i, src);
+#endif
+#ifdef XK_AOCL
+            if (m->type == MT_GRUN) xk_aocl_set_input((xk_aocl_graph *)m->xg, i, src);
+#endif
+            src += m->xin_b[i];
+        }
+        break;
+    }
     case GL_DD_PRE: {
         const double *cc = m->sch + s * 6;
         /* steps after the first of a job skip the cond-only ops / shorten row ops (byte-identical, as cmd_ddpm);
          * both kinds' op arrays, so a job on either cluster sees the same state; step 0 restores the full ops */
+        if (m->type == MT_QDDPM) {
+            memcpy(m->qx, m->x, m->n * 4);
+            memcpy(m->qt, m->temb + (size_t)cc[0] * m->ne, m->ne * 4);
+            break;
+        }
         for (int k = 0; k < 2; k++)
             if (m->ri[k]) k3_rowinv_apply(&m->g[0][k], m->ri[k], s > 0);
         memcpy(G->t[G->inputs[0]].data, m->x, m->n * 4);
@@ -214,7 +311,7 @@ static void run_glue(mm_model *m, int id, int s)
     }
     case GL_DD_POST: {
         const double *cc = m->sch + s * 6;
-        const float *eps = G->t[G->outputs[0]].data, *nz = m->win + m->nc + m->n + (size_t)s * m->n;
+        const float *eps = m->type == MT_QDDPM ? m->qeps : (const float *)G->t[G->outputs[0]].data, *nz = m->win + m->nc + m->n + (size_t)s * m->n;
         for (size_t i = 0; i < m->n; i++) {
             float x0 = (m->x[i] - (float)cc[1] * eps[i]) / (float)cc[2];
             x0 = x0 < -1.0f ? -1.0f : (x0 > 1.0f ? 1.0f : x0);
@@ -280,26 +377,187 @@ static void run_synth(mm_model *m, int u)
 }
 
 static int g_optime;
+static void run_qnn(mm_model *m, int gi)
+{
+#ifdef XK_QNN
+    if (xk_qnn_exec(m->qg[gi])) { fprintf(stderr, "k3mm: %s segment %d failed\n", m->name, gi); _exit(5); }
+    m->nexec++;
+#else
+    (void)m; (void)gi;
+#endif
+}
+#ifdef XK_HTP
+/* A12 (vsros): the htp plan's CPU-fallback ops may run on a fallback thread pinned to --htp-fb-cpu F instead of inline
+ * on the lane's proxy thread. The proxy hands one op range over and waits (the ops are sequential with the NPU ranges
+ * around them, so this moves where they run, not how much runs in parallel). F = -1 (default): inline. */
+static int g_fb_cpu = -1;
+static _Atomic uint32_t g_fb_req, g_fb_done;
+static htp_graph *g_fb_g;
+static int g_fb_i0, g_fb_i1;
+static void *fb_thread(void *arg)
+{
+    (void)arg;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(g_fb_cpu, &cs);
+    if (pthread_setaffinity_np(pthread_self(), sizeof cs, &cs)) { fprintf(stderr, "k3mm: fallback thread: cannot pin to %d\n", g_fb_cpu); _exit(4); }
+    if (g_fifo > 0) { struct sched_param sp = {.sched_priority = g_fifo}; pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp); }
+    uint32_t seen = 0;
+    for (;;) {
+        uint32_t r;
+        const int64_t t0 = mm_now();
+        while ((r = atomic_load_explicit(&g_fb_req, memory_order_acquire)) == seen) {
+            if (mm_now() - t0 < 50000) { cpu_relax(); continue; }
+            fx_wait(&g_fb_req, seen, 2000000);
+        }
+        seen = r;
+        for (int i = g_fb_i0; i < g_fb_i1; i++)
+            if (g_fb_g->g.ops[i].kind != K_VIEW) k3_ref_run(&g_fb_g->g, &g_fb_g->g.ops[i]);
+        atomic_store_explicit(&g_fb_done, r, memory_order_release);
+        fx_wake(&g_fb_done);
+    }
+    return NULL;
+}
+static void fb_run(htp_graph *G, int i0, int i1)
+{
+    g_fb_g = G; g_fb_i0 = i0; g_fb_i1 = i1;
+    const uint32_t r = atomic_load_explicit(&g_fb_req, memory_order_relaxed) + 1;
+    atomic_store_explicit(&g_fb_req, r, memory_order_release);
+    fx_wake(&g_fb_req);
+    const int64_t t0 = mm_now();
+    while (atomic_load_explicit(&g_fb_done, memory_order_acquire) != r) {
+        if (mm_now() - t0 < 50000) { cpu_relax(); continue; }
+        fx_wait(&g_fb_done, atomic_load(&g_fb_done), 2000000);
+    }
+}
+#endif
+static void run_xops(mm_model *m, int i0, int i1)
+{
+#ifdef XK_HTP
+    if (m->type == MT_HRUN) {
+        htp_graph *G = (htp_graph *)m->xg;
+        if (g_fb_cpu < 0) { htp_enqueue_ops(G, i0, i1); htp_finish(); }
+        else
+            for (int i = i0; i < i1;) {
+                int j = i + 1;
+                const int npu = !!G->oi[i].npu;      /* NPU ranges as htp_enqueue_ops forms them (npu 1 or 2) */
+                while (j < i1 && !!G->oi[j].npu == npu) j++;
+                if (npu) { htp_enqueue_ops(G, i, j); htp_finish(); }
+                else fb_run(G, i, j);
+                i = j;
+            }
+    }
+#endif
+#ifdef XK_AOCL
+    if (m->type == MT_GRUN) xk_aocl_exec_ops((xk_aocl_graph *)m->xg, i0, i1);
+#endif
+    (void)m; (void)i0; (void)i1;
+    m->nexec++;
+}
+#ifdef XK_ORT
+#include "xk_ort.h"
+#endif
+static void run_ort(mm_model *m)
+{
+#ifdef XK_ORT
+    if (xk_ort_exec((xk_ort *)m->ort)) { fprintf(stderr, "k3mm: %s ORT run failed\n", m->name); _exit(5); }
+    m->nexec++;
+#else
+    (void)m;
+#endif
+}
 static void run_units(mm_model *m, int kind, int u0, int u1)
 {
+    if (m->type == MT_HRUN || m->type == MT_GRUN) {       /* coalesce contiguous op units into one device range */
+        for (int u = u0; u < u1;) {
+            const uint64_t t0 = g_optime ? k3_now_ns() : 0;
+            int v = u + 1;
+            if (m->u[u].type == U_XOP) {
+                while (v < u1 && m->u[v].type == U_XOP && m->u[v].op == m->u[v - 1].op + 1) v++;
+                run_xops(m, m->u[u].op, m->u[v - 1].op + 1);
+            } else run_glue(m, m->u[u].arg, m->u[u].op);
+            if (g_optime) {           /* a coalesced range is charged to its first unit */
+                m->optime[kind & 1][u] += k3_now_ns() - t0;
+                m->opcount[kind & 1][u]++;
+            }
+            u = v;
+        }
+        return;
+    }
     for (int u = u0; u < u1; u++) {
         const mm_unit *x = &m->u[u];
         if (g_optime) {
             const uint64_t t0 = k3_now_ns();
             if (x->type == U_OP) k3x_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
+            else if (x->type == U_QNN) run_qnn(m, x->graph);
+            else if (x->type == U_ORT) run_ort(m);
             else if (x->type == U_SYNTH) run_synth(m, u);
             else run_glue(m, x->arg, x->op);
-            m->optime[kind][u] += k3_now_ns() - t0;
-            m->opcount[kind][u]++;
+            m->optime[kind & 1][u] += k3_now_ns() - t0;
+            m->opcount[kind & 1][u]++;
             continue;
         }
         if (x->type == U_OP) k3x_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
+        else if (x->type == U_QNN) run_qnn(m, x->graph);
+        else if (x->type == U_ORT) run_ort(m);
         else if (x->type == U_SYNTH) run_synth(m, u);
         else run_glue(m, x->arg, x->op);
         rt_breath();
     }
 }
 
+#ifdef XK_QNN
+static xk_qnn_be *g_qbe[2];          /* 0 = HTP, 1 = GPU */
+static const char *g_qperf = "burst";
+static int g_qpoll = 9999;
+static void *qbuf(mm_model *m, const char *name, size_t n)
+{
+    for (int i = 0; i < m->nbuf; i++)
+        if (!strcmp(m->bname[i], name)) {
+            if (m->bsz[i] != n) { fprintf(stderr, "k3mm: %s tensor %s size %zu vs %zu\n", m->name, name, m->bsz[i], n); exit(2); }
+            return m->bptr[i];
+        }
+    if (m->nbuf == 64) { fprintf(stderr, "k3mm: %s: too many tensors\n", m->name); exit(2); }
+    m->bname[m->nbuf] = strdup(name);
+    m->bsz[m->nbuf] = n;
+    m->bptr[m->nbuf] = aligned_alloc(64, (n + 63) & ~(size_t)63);
+    memset(m->bptr[m->nbuf], 0, n);
+    return m->bptr[m->nbuf++];
+}
+/* load the comma-separated contexts; shared: bind IO by name to the model's host buffers (else every segment its own) */
+static void qload(mm_model *m, const char *be, int prio, const char *list, int shared)
+{
+    const int bi = !strcmp(be, "gpu");
+    m->qkind = bi ? KIND_GPU : KIND_HTP;
+    if (!g_qbe[bi]) {
+        g_qbe[bi] = xk_qnn_open(bi ? "libQnnGpu.so" : "libQnnHtp.so", g_qperf, g_qpoll);
+        if (!g_qbe[bi]) { fprintf(stderr, "k3mm: QNN backend %s unavailable\n", be); exit(2); }
+    }
+    char buf[4096];
+    snprintf(buf, sizeof buf, "%s", list);
+    for (char *sv, *c = strtok_r(buf, ",", &sv); c; c = strtok_r(NULL, ",", &sv)) {
+        if (m->nq == MM_MAXQ) { fprintf(stderr, "k3mm: too many segments\n"); exit(2); }
+        xk_qnn_graph *g = xk_qnn_load(g_qbe[bi], c, prio);
+        if (!g) exit(2);
+        for (int o = 0; o < 2; o++)
+            for (int i = 0; i < xk_qnn_nio(g, o); i++) {
+                if (!shared) continue;
+                xk_qnn_bind(g, o, i, qbuf(m, xk_qnn_io_name(g, o, i), xk_qnn_io_bytes(g, o, i)));
+            }
+        xk_qnn_bind_rest(g);
+        printf("QNNSEG %s %d %s graph=%s load_ms=%.1f in=%d out=%d prio=%d\n", m->name, m->nq, be, xk_qnn_graph_name(g),
+               xk_qnn_load_ms(g), xk_qnn_nio(g, 0), xk_qnn_nio(g, 1), prio);
+        m->qg[m->nq++] = g;
+    }
+}
+static float *qnamed(mm_model *m, int gi, int out, const char *name)
+{
+    const int i = xk_qnn_io_index(m->qg[gi], out, name);
+    if (i < 0) { fprintf(stderr, "k3mm: %s: no tensor %s\n", m->name, name); exit(2); }
+    return xk_qnn_buf(m->qg[gi], out, i);
+}
+#endif
+static void add_unit(mm_model *m, int type, int graph, int op, int arg);
 static void load_model(const char *line)
 {
     mm_model *m = &g_models[g_nmodels];
@@ -308,7 +566,7 @@ static void load_model(const char *line)
     memset(a, 0, sizeof a);
     int n = sscanf(line, "model %31s %15s %d %d %511s %511s %511s %511s %511s %511s %d", m->name, ty, &m->attn,
                    &m->rowq, a[0], a[1], a[2], a[3], a[4], a[5], &steps);
-    if (n < 6) { fprintf(stderr, "k3mm: bad model line: %s\n", line); exit(2); }
+    if (n < 6 && !(n >= 2 && (ty[0] == 'q' || !strcmp(ty, "hrun") || !strcmp(ty, "grun") || !strcmp(ty, "ort")))) { fprintf(stderr, "k3mm: bad model line: %s\n", line); exit(2); }
     int64_t sz;
     if (!strcmp(ty, "run")) {
         m->type = MT_RUN;
@@ -343,6 +601,136 @@ static void load_model(const char *line)
         m->state = tb(P, P->inputs[2]);
         m->noise = tb(S, S->inputs[1]);
         m->x = malloc(m->noise);
+    } else if (!strncmp(ty, "q", 1)) {
+#ifdef XK_QNN
+        /* model NAME qTYPE BE PRIO A0 A1 ...: re-scan with the QNN field layout */
+        char be[16];
+        int prio;
+        memset(a, 0, sizeof a);
+        int nq = sscanf(line, "model %31s %15s %15s %d %511s %511s %511s %511s", m->name, ty, be, &prio, a[0], a[1], a[2],
+                        a[3]);
+        if (nq < 6) { fprintf(stderr, "k3mm: bad QNN model line: %s\n", line); exit(2); }
+        m->ng = 0;
+        if (!strcmp(ty, "qrun")) {
+            m->type = MT_QRUN;
+            qload(m, be, prio, a[0], 1);
+            add_unit(m, U_GLUE, 0, 0, GL_Q_IN);
+            for (int i = 0; i < m->nq; i++) add_unit(m, U_QNN, i, 0, 0);
+            FILE *f = fopen(a[1], "r");
+            char tok[1024];
+            while (f && fscanf(f, "%1023s", tok) == 1) {
+                char *e = strstr(tok, ":=");
+                if (!e) continue;
+                *e = 0;
+                int64_t sz2;
+                void *src = k3x_read_file(e + 2, &sz2);
+                int bi2 = -1;      /* the model's host buffer of that tensor (any segment's input) */
+                for (int q = 0; q < m->nbuf; q++)
+                    if (!strcmp(m->bname[q], tok)) bi2 = q;
+                if (bi2 < 0 || (size_t)sz2 != m->bsz[bi2] || m->nstage == 8) {
+                    fprintf(stderr, "k3mm: %s: input %s missing or wrong size\n", m->name, tok);
+                    exit(2);
+                }
+                m->stage_dst[m->nstage] = m->bptr[bi2];
+                m->stage_src[m->nstage] = src;
+                m->stage_n[m->nstage++] = (size_t)sz2;
+            }
+            if (f) fclose(f);
+        } else if (!strcmp(ty, "qddpm")) {
+            m->type = MT_QDDPM;
+            qload(m, be, prio, a[0], 1);
+            int64_t sb, tbz;
+            m->win = k3x_read_file(a[1], &sz);
+            m->sch = k3x_read_file(a[2], &sb);
+            m->temb = k3x_read_file(a[3], &tbz);
+            m->steps = (int)(sb / (6 * 8));
+            m->qx = qnamed(m, 0, 0, "x");
+            m->qt = qnamed(m, 0, 0, "temb");
+            m->qc = qnamed(m, 0, 0, "cond");
+            m->qeps = xk_qnn_buf(m->qg[0], 1, 0);
+            m->n = xk_qnn_io_bytes(m->qg[0], 0, xk_qnn_io_index(m->qg[0], 0, "x")) / 4;
+            m->ne = xk_qnn_io_bytes(m->qg[0], 0, xk_qnn_io_index(m->qg[0], 0, "temb")) / 4;
+            m->nc = xk_qnn_io_bytes(m->qg[0], 0, xk_qnn_io_index(m->qg[0], 0, "cond")) / 4;
+            m->x = malloc(m->n * 4);
+            add_unit(m, U_GLUE, 0, 0, GL_DD_INIT);
+            for (int st = 0; st < m->steps; st++) {
+                add_unit(m, U_GLUE, 0, st, GL_DD_PRE);
+                add_unit(m, U_QNN, 0, 0, 0);
+                add_unit(m, U_GLUE, 0, st, GL_DD_POST);
+            }
+        } else if (!strcmp(ty, "qseq")) {
+            m->type = MT_QSEQ;
+            qload(m, be, prio, a[0], 0);
+            char ob[1024];
+            snprintf(ob, sizeof ob, "%s", a[1]);
+            for (char *sv, *c = strtok_r(ob, ",", &sv); c; c = strtok_r(NULL, ",", &sv)) add_unit(m, U_QNN, atoi(c), 0, 0);
+        } else {
+            fprintf(stderr, "k3mm: model type %s\n", ty);
+            exit(2);
+        }
+#else
+        fprintf(stderr, "k3mm: QNN model %s needs a build with -DXK_QNN\n", m->name);
+        exit(2);
+#endif
+    } else if (!strcmp(ty, "hrun") || !strcmp(ty, "grun")) {
+        char pp[3][560];
+        snprintf(pp[0], sizeof pp[0], "%s.plan", a[0]); snprintf(pp[1], sizeof pp[1], "%s.wblob", a[0]);
+        snprintf(pp[2], sizeof pp[2], "%s.cblob", a[0]);
+        /* field layout: model NAME hrun PLAN_PREFIX INPUT.bin (no ATTN / ROWQ): re-scan */
+        memset(a, 0, sizeof a);
+        if (sscanf(line, "model %31s %15s %511s %511s", m->name, ty, a[0], a[1]) != 4) { fprintf(stderr, "k3mm: bad line: %s\n", line); exit(2); }
+        snprintf(pp[0], sizeof pp[0], "%s.plan", a[0]); snprintf(pp[1], sizeof pp[1], "%s.wblob", a[0]);
+        snprintf(pp[2], sizeof pp[2], "%s.cblob", a[0]);
+        m->ng = 0;
+        m->in = k3x_read_file(a[1], &sz);
+        int nops = 0;
+        if (ty[0] == 'h') {
+#ifdef XK_HTP
+            static int hinit;
+            /* lane sharing with QNN contexts (REPORT 14.1 / 16: --share = init bit 8, VTCM + HMX acquired per range) when the
+             * models file also loads a QNN HTP context (g_htp_share) */
+            if (!hinit) { htp_init(atoi(getenv("XK_HTP_POWER") ? getenv("XK_HTP_POWER") : "1") | (g_htp_share ? 0x100 : 0)); hinit = 1; }
+            htp_graph *G = htp_load(pp[0], pp[1], pp[2], m->name);
+            htp_prepare(G);
+            m->xg = G; m->type = MT_HRUN; m->qkind = KIND_HTP; nops = G->g.n_ops;
+            m->xn_in = G->g.n_in; m->xn_out = G->g.n_out;
+            for (int i = 0; i < m->xn_in; i++) m->xin_b[i] = htp_tbytes(G, G->g.inputs[i]);
+            for (int i = 0; i < m->xn_out; i++) m->xout_b[i] = htp_tbytes(G, G->g.outputs[i]);
+            printf("HTPMODEL %s ops=%d cpu_fallback_ops=%d\n", m->name, nops, G->nfallback);
+#else
+            fprintf(stderr, "k3mm: hrun model %s needs -DXK_HTP\n", m->name); exit(2);
+#endif
+        } else {
+#ifdef XK_AOCL
+            static int ginit;
+            if (!ginit) { if (xk_aocl_open()) { fprintf(stderr, "k3mm: aocl unavailable\n"); exit(2); } ginit = 1; }
+            xk_aocl_graph *G = xk_aocl_load(pp[0], pp[1], pp[2], m->name);
+            m->xg = G; m->type = MT_GRUN; m->qkind = KIND_GPU; nops = xk_aocl_n_ops(G);
+            m->xn_in = xk_aocl_nio(G, 0); m->xn_out = xk_aocl_nio(G, 1);
+            for (int i = 0; i < m->xn_in; i++) m->xin_b[i] = xk_aocl_io_bytes(G, 0, i);
+            for (int i = 0; i < m->xn_out; i++) m->xout_b[i] = xk_aocl_io_bytes(G, 1, i);
+            printf("AOCLMODEL %s ops=%d cpu_fallback_ops=%d\n", m->name, nops, xk_aocl_cpu_ops(G));
+#else
+            fprintf(stderr, "k3mm: grun model %s needs -DXK_AOCL\n", m->name); exit(2);
+#endif
+        }
+        add_unit(m, U_GLUE, 0, 0, GL_X_IN);
+        for (int i = 0; i < nops; i++) add_unit(m, U_XOP, 0, i, 0);
+    } else if (!strcmp(ty, "ort")) {
+#ifdef XK_ORT
+        /* model NAME ort ONNX INPUT.raw : one ONNX Runtime CPU inference per job (one unit) */
+        memset(a, 0, sizeof a);
+        if (sscanf(line, "model %31s %15s %511s %511s", m->name, ty, a[0], a[1]) != 4) { fprintf(stderr, "k3mm: bad ort line: %s\n", line); exit(2); }
+        m->type = MT_ORT;
+        m->ng = 0;
+        m->ort = xk_ort_load(a[0], a[1]);
+        if (!m->ort) exit(2);
+        add_unit(m, U_ORT, 0, 0, 0);
+        printf("ORTMODEL %s %s\n", m->name, a[0]);
+#else
+        fprintf(stderr, "k3mm: ORT model %s needs a build with -DXK_ORT\n", m->name);
+        exit(2);
+#endif
     } else if (!strcmp(ty, "synth")) {
         m->type = MT_SYNTH;
         m->ng = 0;
@@ -362,7 +750,7 @@ static void load_model(const char *line)
         m->g[i][1].ops = malloc(sizeof(k3_op) * (size_t)g->n_ops);
         memcpy(m->g[i][1].ops, m->ops0[i], sizeof(k3_op) * (size_t)g->n_ops);
     }
-    if (m->type != MT_SYNTH) build_program(m);
+    if (m->type < MT_SYNTH) build_program(m);
     m->unsafe = calloc((size_t)m->nu + 1, 1);
     for (int k = 0; k < 2; k++) {
         m->optime[k] = calloc((size_t)m->nu, 8);
@@ -371,6 +759,17 @@ static void load_model(const char *line)
     g_nmodels++;
 }
 
+static int model_index_any(const char *name)
+{   /* a node's model: NAME, or the first NAME@K */
+    for (int i = 0; i < g_nmodels; i++)
+        if (!strcmp(g_models[i].name, name)) return i;
+    const size_t n = strlen(name);
+    for (int i = 0; i < g_nmodels; i++)
+        if (!strncmp(g_models[i].name, name, n) && g_models[i].name[n] == '@') return i;
+    fprintf(stderr, "k3mm: no model %s\n", name);
+    exit(2);
+}
+static int model_index(const char *name) __attribute__((unused));
 static int model_index(const char *name)
 {
     for (int i = 0; i < g_nmodels; i++)
@@ -455,6 +854,7 @@ typedef struct mm_team {
     int64_t n, grain;
     k3_range_fn fn;
     void *ctx;
+    _Alignas(64) _Atomic int64_t next;      /* --team-dyn: next unclaimed unit of the current fork */
     _Alignas(64) _Atomic uint32_t ndone;    /* helpers done with the current fork (futex word of the master) */
     _Atomic int msleep;
     /* session hand-over: every helper leaves session s before the master opens session s + 1 (otherwise a helper
@@ -465,9 +865,24 @@ typedef struct mm_team {
 } mm_team;
 
 int k3mm_team_size(void *t) { return ((mm_team *)t)->nw; }
+/* --team-dyn 1 (default on --platform vq): forks are split dynamically (chunks of max(grain, n / (4 nw)) units
+ * claimed from a shared counter) instead of the static contiguous split: the VENTUNO's A78s run at 2.11 / 2.36 GHz
+ * and the NEON kernels are written for dynamic dispatch (neon-a78 INTERFACE.md). */
+static int g_team_dyn;
+int k3mm_team_static(void) { return !g_team_dyn; }
+static void team_dyn_run(mm_team *T, int wid)
+{
+    const int64_t n = T->n, ch = T->grain > n / (4 * T->nw) ? T->grain : (n / (4 * T->nw) > 0 ? n / (4 * T->nw) : 1);
+    for (;;) {
+        const int64_t i0 = atomic_fetch_add_explicit(&T->next, ch, memory_order_relaxed);
+        if (i0 >= n) break;
+        T->fn(T->ctx, i0, i0 + ch < n ? i0 + ch : n, wid);
+    }
+}
 
 typedef struct {
     uint64_t spins_ok, futex_waits, wakes, safety_to, lost_suspect, forks, fork_sleeps, breaths;
+    double cpu_ms;
 } mm_cnt;
 static __thread mm_cnt *tc;
 
@@ -485,10 +900,12 @@ void k3mm_team_parallel(void *t_, int64_t n, int64_t grain, k3_range_fn fn, void
     T->fn = fn;
     T->ctx = ctx;
     atomic_store_explicit(&T->ndone, 0, memory_order_relaxed);
+    atomic_store_explicit(&T->next, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&T->gen, 1, memory_order_seq_cst);
     if (atomic_load_explicit(&T->nsleep_gen, memory_order_seq_cst) > 0) { fx_wake(&T->gen); tc->wakes++; }
     tc->forks++;
-    {
+    if (g_team_dyn) team_dyn_run(T, 0);
+    else {
         const int64_t u1 = n / T->nw;
         if (u1 > 0) fn(ctx, 0, u1, 0);
     }
@@ -540,8 +957,11 @@ static int team_serve(mm_team *T, int wid, uint32_t tok)
         seen = g;
         if (atomic_load_explicit(&T->close, memory_order_acquire) == tok) { team_leave(T); return 0; }
         const int64_t n = T->n, nw = T->nw;
-        const int64_t u0 = n * wid / nw, u1 = n * (wid + 1) / nw;
-        if (u1 > u0) T->fn(T->ctx, u0, u1, wid);
+        if (g_team_dyn) team_dyn_run(T, wid);
+        else {
+            const int64_t u0 = n * wid / nw, u1 = n * (wid + 1) / nw;
+            if (u1 > u0) T->fn(T->ctx, u0, u1, wid);
+        }
         const uint32_t v = atomic_fetch_add_explicit(&T->ndone, 1, memory_order_seq_cst) + 1;
         if (v == (uint32_t)(nw - 1) && atomic_load_explicit(&T->msleep, memory_order_seq_cst)) fx_wake(&T->ndone);
         rt_breath();
@@ -576,9 +996,9 @@ static void team_close(mm_team *T, uint32_t tok)
 }
 
 /* ---- tables ------------------------------------------------------------------------------------------ */
-typedef struct { char name[32]; int model; double period_ms, deadline_ms; } mm_node;
+typedef struct { char name[32]; int model, lane; double period_ms, deadline_ms; } mm_node;
 typedef struct {
-    int id, node, inst, group, job, u0, u1, root, ncpu, npred, team, kind;
+    int id, node, inst, group, job, u0, u1, root, ncpu, npred, team, kind, model;
     int cpus[MM_MAXH];
     int pred[MM_MAXPRED], eoff[MM_MAXPRED];
     double start_ms, dur_ms, rem_ms, rel_ms, dl_ms;
@@ -591,12 +1011,12 @@ typedef struct {
     int epochs, warm, nnodes, njobs, nent, nteams;
     mm_node *nodes;
     mm_entry *ent;
-    mm_item *list[MM_MAXH];
-    int nlist[MM_MAXH];
+    mm_item *list[MM_MAXW];       /* per walker slot (S8: slot MM_LANE0 + h = CPU hart h's lane walker) */
+    int nlist[MM_MAXW];
     mm_team *teams;
     /* run state */
     _Atomic uint32_t *done;      /* done[e] = epoch + 1 */
-    _Atomic uint32_t *wmask;     /* harts waiting on entry e */
+    _Atomic uint64_t *wmask;     /* walker slots waiting on entry e */
     _Atomic uint32_t *drop;      /* drop[job] = epoch + 1 */
     int64_t t0;
 } mm_table;
@@ -625,7 +1045,7 @@ static void load_table(mm_table *T, const char *path)
     FILE *f = fmemopen(txt, len + 1, "r");
     char key[64];
     int ver;
-    if (fscanf(f, "%63s %d", key, &ver) != 2 || strcmp(key, "MMTABLE")) die("not a table", path);
+    if (fscanf(f, "%63s %d", key, &ver) != 2 || strcmp(key, "MMTABLE") || ver < 1 || ver > 2) die("not a table", path);
     if (fscanf(f, " hyper_ms %lf epochs %d warm %d dur_s %lf", &T->hyper_ms, &T->epochs, &T->warm, &T->dur_s) != 4)
         die("bad header", path);
     if (fscanf(f, " nodes %d", &T->nnodes) != 1) die("nodes", path);
@@ -635,7 +1055,9 @@ static void load_table(mm_table *T, const char *path)
         if (fscanf(f, " node %31s %31s %lf %lf", T->nodes[i].name, mn, &T->nodes[i].period_ms,
                    &T->nodes[i].deadline_ms) != 4)
             die("node line", path);
-        T->nodes[i].model = model_index(mn);
+        /* MMTABLE 2 (A16a): a fifth field per node, the S8 lane boost (0 = shared walker) */
+        if (ver >= 2 && (fscanf(f, "%d", &T->nodes[i].lane) != 1 || T->nodes[i].lane < 0)) die("node lane", path);
+        T->nodes[i].model = model_index_any(mn);
     }
     if (fscanf(f, " jobs %d entries %d", &T->njobs, &T->nent) != 2) die("jobs/entries", path);
     T->ent = calloc((size_t)T->nent, sizeof(mm_entry));
@@ -650,30 +1072,56 @@ static void load_table(mm_table *T, const char *path)
         if (fscanf(f, "%d", &e->npred) != 1 || e->npred > MM_MAXPRED) die("entry preds", path);
         for (int p = 0; p < e->npred; p++)
             if (fscanf(f, "%d %d", &e->pred[p], &e->eoff[p]) != 2) die("entry pred", path);
-        e->kind = e->cpus[0] >= 8;
+        e->kind = hart_kind(e->cpus[0]);
         for (int c = 1; c < e->ncpu; c++)
-            if ((e->cpus[c] >= 8) != e->kind) die("entry spans both clusters", path);
-        mm_model *m = &g_models[T->nodes[e->node].model];
+            if (hart_kind(e->cpus[c]) != e->kind) die("entry spans two kinds", path);
+        if (e->kind >= KIND_HTP && e->ncpu != 1) die("accelerator entry wider than one lane", path);
+        {   /* MODEL@K for this kind if loaded, else MODEL */
+            char nm[48];
+            snprintf(nm, sizeof nm, "%s", g_models[T->nodes[e->node].model].name);
+            if (strchr(nm, '@')) *strchr(nm, '@') = 0;
+            snprintf(nm + strlen(nm), sizeof nm - strlen(nm), "@%c", kind_letter(e->kind));
+            e->model = T->nodes[e->node].model;
+            for (int q = 0; q < g_nmodels; q++)
+                if (!strcmp(g_models[q].name, nm)) e->model = q;
+        }
+        mm_model *m = &g_models[e->model];
+        if (m->qkind ? m->qkind != e->kind : e->kind >= KIND_HTP) die("entry kind has no implementation of its model", path);
         if (e->u0 < 0 || e->u1 > m->nu || e->u0 >= e->u1) die("entry unit range", path);
+        (void)m;
     }
     int nl;
     if (fscanf(f, " lists %d", &nl) != 1) die("lists", path);
     for (int i = 0; i < nl; i++) {
-        int h, n;
-        if (fscanf(f, " l %d %d", &h, &n) != 2 || h < 0 || h >= MM_MAXH) die("list line", path);
-        T->list[h] = calloc((size_t)n + 1, sizeof(mm_item));
-        T->nlist[h] = n;
+        int lab, n;
+        if (fscanf(f, " l %d %d", &lab, &n) != 2 || n < 0) die("list line", path);
+        int *ids = calloc((size_t)n + 1, sizeof(int));
+        for (int k = 0; k < n; k++)
+            if (fscanf(f, "%d", &ids[k]) != 1 || ids[k] < 0 || ids[k] >= T->nent) die("list entry", path);
+        /* S8 lane lists (A16a): label 32 + h; in a version-2 table, label 16 + h holding lane-node entries is the
+         * deployed A16a form (proxy-hart lists hold no lane-node entries) */
+        int h = lab, lane = 0;
+        if (lab >= MM_LANE_FILE0 && lab < MM_LANE_FILE0 + 16) { h = lab - MM_LANE_FILE0; lane = 1; }
+        else if (ver >= 2 && lab >= 16 && lab < 32 && n > 0 && T->nodes[T->ent[ids[0]].node].lane) { h = lab - 16; lane = 1; }
+        else if (lab < 0 || lab >= MM_MAXH) die("list line", path);
+        const int slot = lane ? MM_LANE0 + h : h;
+        if (T->list[slot]) die("two lists for one walker", path);
+        T->list[slot] = calloc((size_t)n + 1, sizeof(mm_item));
+        T->nlist[slot] = n;
         for (int k = 0; k < n; k++) {
-            int e;
-            if (fscanf(f, "%d", &e) != 1 || e < 0 || e >= T->nent) die("list entry", path);
-            T->list[h][k].entry = e;
-            T->list[h][k].role = T->ent[e].cpus[0] != h;
+            const int e = ids[k];
+            /* S8c: a lane walker runs only width-1 entries of lane nodes (no gang slices in a lane) */
+            if (lane && (T->ent[e].ncpu != 1 || !T->nodes[T->ent[e].node].lane)) die("lane list entry", path);
+            if (!lane && T->nodes[T->ent[e].node].lane) die("lane node entry in a shared list", path);
+            T->list[slot][k].entry = e;
+            T->list[slot][k].role = T->ent[e].cpus[0] != h;
             int w = -1;
             for (int c = 0; c < T->ent[e].ncpu; c++)
                 if (T->ent[e].cpus[c] == h) w = c;
             if (w < 0) die("hart not in entry", path);
-            T->list[h][k].wid = w;
+            T->list[slot][k].wid = w;
         }
+        free(ids);
     }
     fclose(f);
     free(txt);
@@ -693,13 +1141,13 @@ static void load_table(mm_table *T, const char *path)
         }
     }
     T->done = calloc((size_t)T->nent, sizeof(uint32_t));
-    T->wmask = calloc((size_t)T->nent, sizeof(uint32_t));
+    T->wmask = calloc((size_t)T->nent, sizeof(uint64_t));
     T->drop = calloc((size_t)T->njobs + 1, sizeof(uint32_t));
 }
 
 /* ---- walker threads ------------------------------------------------------------------------------- */
 typedef struct {
-    int hart;
+    int hart, slot, lane;                     /* slot = hart (shared / proxy walker) or MM_LANE0 + hart (S8 lane) */
     mm_team solo;                             /* width-1 team: the hart's default k3_cur_team */
     _Alignas(64) _Atomic uint32_t wword;      /* own futex word */
     mm_cnt cnt;
@@ -707,8 +1155,8 @@ typedef struct {
     int nrec, caprec;
     int ok;
 } mm_hart;
-static mm_hart g_h[MM_MAXH];
-static int g_used[MM_MAXH], g_fifo, g_shed;
+static mm_hart g_h[MM_MAXW];
+static int g_used[MM_MAXW], g_shed, g_lane_boost = 1;
 static pthread_barrier_t g_bar;
 static _Atomic uint32_t g_fin;            /* walkers finished with the current table (futex word of main) */
 static _Atomic uint32_t g_t0_word;
@@ -717,9 +1165,9 @@ static int64_t g_t0_ns;
 static void publish(mm_table *T, int e, uint32_t v)
 {
     atomic_store_explicit(&T->done[e], v, memory_order_seq_cst);
-    uint32_t m = atomic_load_explicit(&T->wmask[e], memory_order_seq_cst);
+    uint64_t m = atomic_load_explicit(&T->wmask[e], memory_order_seq_cst);
     while (m) {
-        const int h = __builtin_ctz(m);
+        const int h = __builtin_ctzll(m);
         m &= m - 1;
         atomic_fetch_add_explicit(&g_h[h].wword, 1, memory_order_seq_cst);
         fx_wake(&g_h[h].wword);
@@ -733,7 +1181,7 @@ static void wait_done(mm_table *T, mm_hart *me, int e, uint32_t need)
     const int64_t t0 = mm_now();
     while (mm_now() - t0 < g_spin_ns)
         if (atomic_load_explicit(&T->done[e], memory_order_acquire) >= need) { me->cnt.spins_ok++; return; }
-    atomic_fetch_or_explicit(&T->wmask[e], 1u << me->hart, memory_order_seq_cst);
+    atomic_fetch_or_explicit(&T->wmask[e], 1ull << me->slot, memory_order_seq_cst);
     for (;;) {
         const uint32_t w = atomic_load_explicit(&me->wword, memory_order_seq_cst);
         if (atomic_load_explicit(&T->done[e], memory_order_seq_cst) >= need) break;
@@ -743,7 +1191,7 @@ static void wait_done(mm_table *T, mm_hart *me, int e, uint32_t need)
             if (atomic_load_explicit(&T->done[e], memory_order_seq_cst) >= need) me->cnt.lost_suspect++;
         }
     }
-    atomic_fetch_and_explicit(&T->wmask[e], ~(1u << me->hart), memory_order_seq_cst);
+    atomic_fetch_and_explicit(&T->wmask[e], ~(1ull << me->slot), memory_order_seq_cst);
 }
 
 static void record(mm_hart *me, int e, int ep, int64_t st, int64_t en, int status)
@@ -757,7 +1205,7 @@ static void record(mm_hart *me, int e, int ep, int64_t st, int64_t en, int statu
 
 static void walk(mm_table *T, mm_hart *me)
 {
-    const int h = me->hart, n = T->nlist[h];
+    const int h = me->slot, n = T->nlist[h];
     const int64_t H = (int64_t)(T->hyper_ms * 1e6);
     const int64_t t0 = T->t0;
     for (int ep = 0; ep < T->epochs; ep++) {
@@ -771,7 +1219,7 @@ static void walk(mm_table *T, mm_hart *me)
                 team_serve(tm, it->wid, tok);
                 continue;
             }
-            mm_model *m = &g_models[T->nodes[e->node].model];
+            mm_model *m = &g_models[e->model];
             for (int p = 0; p < e->npred; p++) {
                 const int ne = ep - e->eoff[p];
                 if (ne >= 0) wait_done(T, me, e->pred[p], (uint32_t)ne + 1);
@@ -821,21 +1269,26 @@ static void walker_body(mm_hart *me)
     me->solo.nw = 1;
     me->solo.harts[0] = me->hart;
     k3_cur_team = &me->solo;      /* never the classic pools (not started in mm mode) */
-    /* prepare: the first used hart of each kind prepares every model for that kind (serialised) */
+    /* prepare: the first used walker of each CPU kind (a hart's shared walker, else its S8 lane walker) prepares
+     * every model for that kind (serialised) */
     {
-        const int kind = me->hart >= 8;
+        const int kind = hart_kind(me->hart);
         int first = -1;
-        for (int c = kind ? 8 : 0; c < (kind ? 16 : 8) && first < 0; c++)
-            if (g_used[c]) first = c;
-        if (first == me->hart)
+        for (int c = 0; c < MM_MAXW && first < 0; c++)
+            if (g_used[c] && (c < 16 || c >= MM_LANE0) && hart_kind(c >= MM_LANE0 ? c - MM_LANE0 : c) == kind) first = c;
+        if (kind < KIND_HTP && first == me->slot)
             for (int i = 0; i < g_nmodels; i++)
                 if (g_models[i].ng) prepare_model(&g_models[i], kind);
     }
     pthread_barrier_wait(&g_bar);           /* prepared */
     if (g_fifo > 0) {   /* after preparation: packing weights is long compute with no blocking call (RLIMIT_RTTIME) */
-        struct sched_param sp = {.sched_priority = g_fifo};
+        /* S8 (A16a): a lane walker runs g_lane_boost levels above its hart's shared walker; it preempts it at a
+         * gate, and every wait of either thread is bounded spin -> futex, so neither can starve the other.
+         * Proxy harts and shared walkers keep g_fifo. */
+        const int prio = g_fifo + (me->lane ? g_lane_boost : 0);
+        struct sched_param sp = {.sched_priority = prio};
         if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp))
-            fprintf(stderr, "k3mm: hart %d: SCHED_FIFO %d refused (%s)\n", me->hart, g_fifo, strerror(errno));
+            fprintf(stderr, "k3mm: hart %d: SCHED_FIFO %d refused (%s)\n", me->hart, prio, strerror(errno));
     }
     for (int t = 0; t < g_ntab; t++) {
         pthread_barrier_wait(&g_bar);       /* main publishes t0 after this */
@@ -844,7 +1297,11 @@ static void walker_body(mm_hart *me)
         g_tab[t].t0 = g_t0_ns;
         t_last_block = mm_now();
         t_breaths = 0;
+        struct timespec c0, c1;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
         walk(&g_tab[t], me);
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+        me->cnt.cpu_ms = (c1.tv_sec - c0.tv_sec) * 1e3 + (c1.tv_nsec - c0.tv_nsec) / 1e6;
         me->cnt.breaths = t_breaths;
         atomic_fetch_add_explicit(&g_fin, 1, memory_order_seq_cst);
         fx_wake(&g_fin);
@@ -854,7 +1311,17 @@ static void *walker_entry(void *arg)
 {
     mm_hart *me = arg;
     /* placement first, before any frame with RVV spill slots (see k3ir.c main_thread) */
-    if (mb_place_current_thread(me->hart)) {
+    if (me->hart >= 16) {
+        if (g_proxy_cpu[me->hart] >= 0) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            CPU_SET(g_proxy_cpu[me->hart], &cs);
+            if (pthread_setaffinity_np(pthread_self(), sizeof cs, &cs)) {
+                fprintf(stderr, "k3mm: proxy hart %d: cannot pin to CPU %d\n", me->hart, g_proxy_cpu[me->hart]);
+                _exit(4);
+            }
+        }
+    } else if (mb_place_current_thread(me->hart)) {
         fprintf(stderr, "k3mm: hart %d could not be placed\n", me->hart);
         _exit(4);
     }
@@ -879,7 +1346,7 @@ static void write_trace(mm_table *T, const char *path)
     FILE *f = fopen(path, "w");
     if (!f) { fprintf(stderr, "k3mm: cannot write %s\n", path); return; }
     fprintf(f, "entry,epoch,node,inst,group,job,start_ns,end_ns,cpu,status,t0_ns\n");
-    for (int h = 0; h < MM_MAXH; h++)
+    for (int h = 0; h < MM_MAXW; h++)
         for (int r = 0; r < g_h[h].nrec; r++) {
             const mm_rec *x = &g_h[h].rec[r];
             const mm_entry *e = &T->ent[x->entry];
@@ -899,8 +1366,28 @@ int k3mm_main(int argc, char **argv)
     const char *mf = k3x_argval(argc, argv, "--models", NULL), *tf = k3x_argval(argc, argv, "--tables", NULL);
     const char *out = k3x_argval(argc, argv, "--out", "mm");
     if (!mf) { fprintf(stderr, "k3mm: --models\n"); return 2; }
+    g_vq = !strcmp(k3x_argval(argc, argv, "--platform", "k3"), "vq");
+    for (int h = 0; h < MM_MAXH; h++) g_proxy_cpu[h] = -1;
+    g_proxy_cpu[16] = 3; g_proxy_cpu[17] = 2; g_proxy_cpu[18] = 1;
+    {
+        char pb[256];
+        snprintf(pb, sizeof pb, "%s", k3x_argval(argc, argv, "--proxy-cpu", ""));
+        for (char *sv, *c = strtok_r(pb, ",", &sv); c; c = strtok_r(NULL, ",", &sv)) {
+            int h, cpu;
+            if (sscanf(c, "%d:%d", &h, &cpu) == 2 && h >= 16 && h < MM_MAXH) g_proxy_cpu[h] = cpu;
+        }
+    }
+#ifdef XK_QNN
+    g_qperf = k3x_argval(argc, argv, "--qnn-perf", "burst");
+    g_qpoll = atoi(k3x_argval(argc, argv, "--qnn-poll-us", "9999"));
+#endif
+    g_team_dyn = atoi(k3x_argval(argc, argv, "--team-dyn", g_vq ? "1" : "0"));
     g_fifo = atoi(k3x_argval(argc, argv, "--fifo", "0"));
     g_shed = atoi(k3x_argval(argc, argv, "--shed", "0"));
+#ifdef XK_HTP
+    g_fb_cpu = atoi(k3x_argval(argc, argv, "--htp-fb-cpu", "-1"));
+    if (g_fb_cpu >= 0) { pthread_t ft; pthread_create(&ft, NULL, fb_thread, NULL); pthread_detach(ft); }
+#endif
     g_ddpm_hoist = atoi(k3x_argval(argc, argv, "--ddpm-hoist", "1"));
     g_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--spin-us", "20")) * 1e3);
     g_team_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--team-spin-us", "200")) * 1e3);
@@ -913,6 +1400,9 @@ int k3mm_main(int argc, char **argv)
         FILE *f = fopen(mf, "r");
         if (!f) die("cannot open", mf);
         char line[4096];
+        while (fgets(line, sizeof line, f))
+            if (!strncmp(line, "model ", 6) && strstr(line, " qrun htp ")) g_htp_share = 1;
+        rewind(f);
         while (fgets(line, sizeof line, f)) {
             if (strncmp(line, "model ", 6)) continue;
             if (g_nmodels == MM_MAXM) die("too many models", mf);
@@ -931,25 +1421,35 @@ int k3mm_main(int argc, char **argv)
     /* harts: every CPU of any table, plus the first CPU of each kind any model is prepared for (--kinds) */
     for (int t = 0; t < g_ntab; t++)
         for (int e = 0; e < g_tab[t].nent; e++)
-            for (int c = 0; c < g_tab[t].ent[e].ncpu; c++) g_used[g_tab[t].ent[e].cpus[c]] = 1;
+            for (int c = 0; c < g_tab[t].ent[e].ncpu; c++)
+                if (!g_tab[t].nodes[g_tab[t].ent[e].node].lane) g_used[g_tab[t].ent[e].cpus[c]] = 1;
+    for (int t = 0; t < g_ntab; t++)      /* S8 lane walkers: every lane list of any table */
+        for (int sl = MM_LANE0; sl < MM_MAXW; sl++)
+            if (g_tab[t].nlist[sl] > 0) g_used[sl] = 1;
+    /* the lane boost stays below the watchdog main thread (g_fifo + 10) */
+    g_lane_boost = atoi(k3x_argval(argc, argv, "--lane-boost", "1"));
+    if (g_lane_boost < 1 || g_lane_boost > 9) { fprintf(stderr, "k3mm: --lane-boost must be 1-9\n"); return 2; }
     {
         const char *kinds = k3x_argval(argc, argv, "--kinds", "");
         if (strchr(kinds, 'X')) { int any = 0; for (int c = 0; c < 8; c++) any |= g_used[c]; if (!any) g_used[0] = 1; }
         if (strchr(kinds, 'A')) { int any = 0; for (int c = 8; c < 16; c++) any |= g_used[c]; if (!any) g_used[8] = 1; }
+        if (strchr(kinds, 'H') && !g_used[17]) g_used[16] = 1;
     }
 #if defined(K3_NO_IME) || !defined(__riscv)
     /* host / Spike: no A100 cluster; CPUs >= 8 are logical harts (no placement) */
 #endif
-    for (int c = 0; c < MM_MAXH; c++) g_nwalkers += g_used[c];
+    for (int c = 0; c < MM_MAXW; c++) g_nwalkers += g_used[c];
     if (!g_nwalkers) { fprintf(stderr, "k3mm: no harts\n"); return 2; }
     pthread_barrier_init(&g_bar, NULL, (unsigned)g_nwalkers + 1);
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, 64u << 20);
-    pthread_t th[MM_MAXH];
-    for (int c = 0; c < MM_MAXH; c++) {
+    pthread_t th[MM_MAXW];
+    for (int c = 0; c < MM_MAXW; c++) {
         if (!g_used[c]) continue;
-        g_h[c].hart = c;
+        g_h[c].hart = c >= MM_LANE0 ? c - MM_LANE0 : c;
+        g_h[c].slot = c;
+        g_h[c].lane = c >= MM_LANE0;
         pthread_create(&th[c], &at, walker_entry, &g_h[c]);
     }
     pthread_barrier_wait(&g_bar);           /* every model prepared */
@@ -973,7 +1473,7 @@ int k3mm_main(int argc, char **argv)
                 const mm_unit *x = &m->u[u];
                 const int iX = x->type == U_OP && m->prepared[0] ? m->g[x->graph][0].ops[x->op].impl : -1;
                 const int iA = x->type == U_OP && m->prepared[1] ? m->g[x->graph][1].ops[x->op].impl : -1;
-                printf("UNIT %s %d %s %d %d %s %d %d %d\n", m->name, u, x->type == U_OP ? "op" : "glue", x->graph,
+                printf("UNIT %s %d %s %d %d %s %d %d %d\n", m->name, u, x->type == U_OP ? "op" : x->type == U_XOP ? "xop" : x->type == U_ORT ? "ort" : "glue", x->graph,
                        x->op, x->type == U_OP ? k3_kind_names[m->g[x->graph][0].ops[x->op].kind] : "-", iX, iA,
                        !m->unsafe[u]);
             }
@@ -982,7 +1482,7 @@ int k3mm_main(int argc, char **argv)
         mm_table *T = &g_tab[t];
         for (int e = 0; e < T->nent; e++) {
             const mm_entry *x = &T->ent[e];
-            if (x->u0 > 0 && g_models[T->nodes[x->node].model].unsafe[x->u0]) {
+            if (x->u0 > 0 && g_models[x->model].unsafe[x->u0]) {
                 fprintf(stderr, "k3mm: table %s entry %d starts at unsafe cut %d\n", T->path, e, x->u0);
                 _exit(2);
             }
@@ -1026,7 +1526,7 @@ int k3mm_main(int argc, char **argv)
         snprintf(p, sizeof p, "%s.%d.csv", out, t);
         write_trace(T, p);
         uint64_t nrun = 0, nskip = 0, ndrop = 0, nstop = 0;
-        for (int h = 0; h < MM_MAXH; h++)
+        for (int h = 0; h < MM_MAXW; h++)
             for (int r = 0; r < g_h[h].nrec; r++) {
                 const int s = g_h[h].rec[r].status;
                 nrun += s == 0; nskip += s == 1; ndrop += s == 2; nstop += s == 3;
@@ -1038,19 +1538,19 @@ int k3mm_main(int argc, char **argv)
         for (int i = 0; i < g_nmodels; i++)
             if (g_models[i].type == MT_SYNTH)
                 printf("SYNTH %s bad_items=%ld\n", g_models[i].name, (long)atomic_exchange(&g_models[i].synth_bad, 0));
-        for (int h = 0; h < MM_MAXH; h++) {
+        for (int h = 0; h < MM_MAXW; h++) {
             if (!g_used[h]) continue;
             const mm_cnt *c = &g_h[h].cnt;
-            printf("MMSTAT hart=%d spins_ok=%llu futex_waits=%llu wakes=%llu safety_timeouts=%llu lost_wake_suspects=%llu "
-                   "forks=%llu fork_sleeps=%llu breaths=%llu\n", h, (unsigned long long)c->spins_ok,
+            printf("MMSTAT hart=%d lane=%d spins_ok=%llu futex_waits=%llu wakes=%llu safety_timeouts=%llu lost_wake_suspects=%llu "
+                   "forks=%llu fork_sleeps=%llu breaths=%llu cpu_ms=%.1f\n", g_h[h].hart, g_h[h].lane, (unsigned long long)c->spins_ok,
                    (unsigned long long)c->futex_waits, (unsigned long long)c->wakes, (unsigned long long)c->safety_to,
                    (unsigned long long)c->lost_suspect, (unsigned long long)c->forks,
-                   (unsigned long long)c->fork_sleeps, (unsigned long long)c->breaths);
+                   (unsigned long long)c->fork_sleeps, (unsigned long long)c->breaths, c->cpu_ms);
             memset(&g_h[h].cnt, 0, sizeof g_h[h].cnt);
             g_h[h].nrec = 0;
         }
     }
-    for (int c = 0; c < MM_MAXH; c++)
+    for (int c = 0; c < MM_MAXW; c++)
         if (g_used[c]) pthread_join(th[c], NULL);
     if (k3x_argval(argc, argv, "--dump", NULL)) {    /* the output of each model's last completed job */
         for (int i = 0; i < g_nmodels; i++) {
@@ -1060,8 +1560,27 @@ int k3mm_main(int argc, char **argv)
             snprintf(p, sizeof p, "%s.%s.out", k3x_argval(argc, argv, "--dump", NULL), m->name);
             FILE *f = fopen(p, "wb");
             if (!f) continue;
-            if (m->type == MT_DDPM) fwrite(m->x, 4, m->n, f);
+            if (m->type == MT_DDPM || m->type == MT_QDDPM) fwrite(m->x, 4, m->n, f);
+#ifdef XK_QNN
+            else if (m->type == MT_QRUN || m->type == MT_QSEQ) {
+                xk_qnn_graph *q = m->qg[m->nq - 1];
+                for (int o = 0; o < xk_qnn_nio(q, 1); o++) fwrite(xk_qnn_buf(q, 1, o), 1, xk_qnn_io_bytes(q, 1, o), f);
+            }
+#endif
             else if (m->type == MT_CHUNK) fwrite(m->x, 1, m->noise, f);
+            else if (m->type == MT_HRUN || m->type == MT_GRUN) {
+                for (int o = 0; o < m->xn_out; o++) {
+                    void *b = malloc(m->xout_b[o]);
+#ifdef XK_HTP
+                    if (m->type == MT_HRUN) htp_get_output((htp_graph *)m->xg, o, b);
+#endif
+#ifdef XK_AOCL
+                    if (m->type == MT_GRUN) xk_aocl_get_output((xk_aocl_graph *)m->xg, o, b);
+#endif
+                    fwrite(b, 1, m->xout_b[o], f);
+                    free(b);
+                }
+            }
             else {
                 k3_graph *G = &m->g[0][0];
                 for (int o = 0; o < G->n_out; o++) fwrite(G->t[G->outputs[o]].data, 1, tb(G, G->outputs[o]), f);
@@ -1073,10 +1592,10 @@ int k3mm_main(int argc, char **argv)
         for (int i = 0; i < g_nmodels; i++)
             for (int k = 0; k < 2; k++) {
                 mm_model *m = &g_models[i];
-                if (!m->prepared[k]) continue;
+                if (!m->prepared[k] && !(m->qkind && k == (m->qkind & 1))) continue;
                 for (int u = 0; u < m->nu; u++)
                     if (m->opcount[k][u])
-                        printf("OPTIME %s %c %d %.3f %u\n", m->name, k ? 'A' : 'X', u,
+                        printf("OPTIME %s %c %d %.3f %u\n", m->name, m->qkind ? kind_letter(m->qkind) : kind_letter(k), u,
                                m->optime[k][u] / (double)m->opcount[k][u] / 1e3, m->opcount[k][u]);
             }
     return 0;

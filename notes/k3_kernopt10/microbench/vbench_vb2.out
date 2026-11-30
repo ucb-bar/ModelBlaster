@@ -1,0 +1,30 @@
+cpu 8 vlmax e32m8 192
+vle32 m8                     vl=192 20.35 ns 36.6 cyc/insn 5.24 elem/cyc
+vfmul.vf e32 m8              vl=192 8.94 ns 16.1 cyc/insn 11.94 elem/cyc
+vfncvt.x.f.w e16 m4          vl=192 8.91 ns 16.0 cyc/insn 11.98 elem/cyc
+vmax.vx e16 m4               vl=192 4.45 ns 8.0 cyc/insn 23.95 elem/cyc
+vnclip.wi e8 m2              vl=192 4.46 ns 8.0 cyc/insn 23.89 elem/cyc
+vmax.vx e8 m2                vl=192 2.24 ns 4.0 cyc/insn 47.59 elem/cyc
+vse8 m2                      vl=192 87.34 ns 157.2 cyc/insn 1.22 elem/cyc
+vse8 m2 4 addrs              vl=192 22.12 ns 39.8 cyc/insn 4.82 elem/cyc
+vse64 m2 (same bytes)        vl=24 22.05 ns 39.7 cyc/insn (192 bytes)
+vse32 m2 (same bytes)        vl=48 22.13 ns 39.8 cyc/insn (192 bytes)
+vse32 m8                     vl=192 13.37 ns 24.1 cyc/insn 7.98 elem/cyc
+fsrmi4+fsrmi0 (x2)           vl=192 7.26 ns 13.1 cyc/insn 14.69 elem/cyc
+vfmul m8 + fsrm pair (x4)    vl=192 13.28 ns 23.9 cyc/insn 8.03 elem/cyc
+fdiv.s chain x4              vl=192 7.24 ns 13.0 cyc/insn 14.73 elem/cyc
+cpu 0 vlmax e32m8 64
+vle32 m8                     vl=64 5.91 ns 13.0 cyc/insn 4.92 elem/cyc
+vfmul.vf e32 m8              vl=64 3.65 ns 8.0 cyc/insn 7.97 elem/cyc
+vfncvt.x.f.w e16 m4          vl=64 7.29 ns 16.0 cyc/insn 3.99 elem/cyc
+vmax.vx e16 m4               vl=64 1.82 ns 4.0 cyc/insn 16.00 elem/cyc
+vnclip.wi e8 m2              vl=64 3.64 ns 8.0 cyc/insn 7.99 elem/cyc
+vmax.vx e8 m2                vl=64 0.92 ns 2.0 cyc/insn 31.47 elem/cyc
+vse8 m2                      vl=64 1.82 ns 4.0 cyc/insn 16.00 elem/cyc
+vse8 m2 4 addrs              vl=64 1.84 ns 4.0 cyc/insn 15.82 elem/cyc
+vse64 m2 (same bytes)        vl=8 1.99 ns 4.4 cyc/insn (64 bytes)
+vse32 m2 (same bytes)        vl=16 1.99 ns 4.4 cyc/insn (64 bytes)
+vse32 m8                     vl=64 7.97 ns 17.5 cyc/insn 3.65 elem/cyc
+fsrmi4+fsrmi0 (x2)           vl=64 8.21 ns 18.1 cyc/insn 3.55 elem/cyc
+vfmul m8 + fsrm pair (x4)    vl=64 8.78 ns 19.3 cyc/insn 3.31 elem/cyc
+fdiv.s chain x4              vl=64 4.56 ns 10.0 cyc/insn 6.38 elem/cyc
