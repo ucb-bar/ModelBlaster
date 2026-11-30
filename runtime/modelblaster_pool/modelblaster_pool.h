@@ -137,6 +137,10 @@ void modelblaster_pool_set_helper_prio(int prio);
 void modelblaster_pool_set_irq_guard(modelblaster_pool_t pool, int on);
 int modelblaster_pool_helper_prio(modelblaster_pool_t pool);
 
+/* Slices the helpers (not the master) have run since create: nonzero is the
+ * evidence that a pool of width > 1 really spread work. */
+unsigned modelblaster_pool_helper_slices(modelblaster_pool_t pool);
+
 /* Last pthread_create / pthread_attr error seen by a pool create on this
  * build (0 if none). Lets a caller print the rc in its FATAL line. */
 int modelblaster_pool_last_error(void);
