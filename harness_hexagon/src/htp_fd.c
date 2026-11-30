@@ -185,6 +185,7 @@ int htp_fd_fuse(htp_graph *G)
         memset(t, 0, sizeof *t);
         t->kind = MBH_FDSTEM; t->flags = MBH_F_OUT16; t->ip[0] = (int)ip[1]; t->ip[1] = (int)ip[2]; t->ip[2] = act;
         t->in0 = htp_off(G, g->ops[cst].in[0]); t->w = w; t->bank = bk; t->out0 = out0;
+        t->n0 = getenv("HTP_FD_STEMR") ? atoi(getenv("HTP_FD_STEMR")) : 0;   /* pipelined stem: output rows per band */
         memset(&G->tab[m], 0, sizeof(mbh_op)); G->oi[m].npu = 2; G->oi[m].impl = "fused";
         memset(&G->tab[cst], 0, sizeof(mbh_op)); G->oi[cst].npu = 2; G->oi[cst].impl = "fused";
         G->oi[i].impl = "hmx_fd_stem";
@@ -302,6 +303,57 @@ int htp_fd_fuse(htp_graph *G)
         G->oi[i].impl = f->ip[17] ? "hmx_exp+hvx_dw+hmx_pw+skip" : "hmx_exp+hvx_dw+hmx_pw";
         nex++;
     }
+    /* the output cast (binary16 -> binary32, exact) of a fused head into its epilogue: ip[14] = 2, out0 = the f32 tensor */
+    int ncast = 0;
+    for (int i = 0; i < g->n_ops && !getenv("HTP_FD_NOCASTF"); i++) {
+        mbh_op *f = &G->tab[i];
+        if (G->oi[i].npu != 1 || f->kind != MBH_FDWP || f->ip[14] != 1) continue;
+        int c = -1, nrd = 0;
+        for (int q = 0; q < g->n_ops; q++)
+            for (int x = 0; x < g->ops[q].nin; x++)
+                if (g->t[g->ops[q].in[x]].kind == TK_BUF && htp_off(G, g->ops[q].in[x]) == f->out0) { nrd++; c = q; }
+        int ok = nrd == 1 && c > i && g->ops[c].kind == K_CAST && G->oi[c].npu == 1 && g->t[g->ops[c].out[0]].dtype == DT_F32 &&
+                 g->t[g->ops[c].in[0]].dtype == DT_F16 && g->t[g->ops[c].out[0]].kind == TK_BUF;
+        for (int o = 0; o < g->n_out && ok; o++) ok &= htp_off(G, g->outputs[o]) != f->out0;
+        if (!ok) continue;
+        f->ip[14] = 2;
+        f->out0 = htp_off(G, g->ops[c].out[0]);
+        memset(&G->tab[c], 0, sizeof(mbh_op)); G->oi[c].npu = 2; G->oi[c].impl = "fused";
+        G->oi[i].impl = "hvx_dw+hmx_pw+head+f32";
+        ncast++;
+    }
+    /* pipeline knobs of the fused kernels (dsp/mbhtp_fd.c fdwp_op): n0 = minimum bands | band-0 rows << 8, n1 = depthwise
+     * x segment (pixels); schedule only, the arithmetic per element is unchanged */
+    const char *knb = getenv("HTP_FD_NB"), *kr0 = getenv("HTP_FD_R0"), *ksg = getenv("HTP_FD_SEG");
+    for (int i = 0; i < g->n_ops; i++) {
+        mbh_op *f = &G->tab[i];
+        if (G->oi[i].npu != 1 || f->kind != MBH_FDWP) continue;
+        f->n0 = (knb ? atoi(knb) : 0) & 255;
+        f->n0 |= ((kr0 ? atoi(kr0) : 0) & 255) << 8;
+        f->n1 = ksg ? atoi(ksg) : 0;
+        f->n2 = (getenv("HTP_FD_EPU") ? atoi(getenv("HTP_FD_EPU")) & 255 : 0) | (getenv("HTP_FD_PKU") ? (atoi(getenv("HTP_FD_PKU")) & 255) << 8 : 0);
+    }
     if (getenv("HTP_VERBOSE")) printf("HTP_FD_FUSE %s relu6=%d dwpw=%d head=%d skip=%d expand=%d\n", G->tag, n, nf, nh, nsk, nex);
     return n;                                          /* relu6 ops left the CPU list */
+}
+
+void htp_fd_lstat(int print)
+{
+    int64_t st[1];
+    static uint8_t buf[8 + 32 * 14 * 8] __attribute__((aligned(8)));
+    if (htp_probe(25, buf, 0, buf, (int)sizeof buf, st, 1)) return;
+    if (!print) return;
+    int n;
+    memcpy(&n, buf, 4);
+    const uint64_t (*x)[14] = (const void *)(buf + 8);
+    double s[12] = {0};
+    for (int i = 0; i < n && i < 32; i++) {
+        const double q = 19.2;
+        printf("FDX %2d C %4d OH %3d nb %2d | tot %6.1f setup %5.1f exp %6.1f (hmx %5.1f) pro %5.1f band %6.1f hmx %6.1f join %6.1f | wk dw %6.1f ep %6.1f pk %5.1f es %6.1f\n",
+               i, (int)(x[i][13] & 0xffff), (int)(x[i][13] >> 16), (int)x[i][12], x[i][0] / q, x[i][1] / q, x[i][2] / q, x[i][3] / q,
+               x[i][4] / q, x[i][5] / q, x[i][6] / q, x[i][7] / q, x[i][8] / q, x[i][9] / q, x[i][10] / q, x[i][11] / q);
+        for (int k = 0; k < 12; k++) s[k] += x[i][k] / q;
+    }
+    printf("FDX sum n %d | tot %.1f setup %.1f exp %.1f (hmx %.1f) pro %.1f band %.1f hmx %.1f join %.1f | wk dw %.1f ep %.1f pk %.1f es %.1f\n", n,
+           s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]);
 }

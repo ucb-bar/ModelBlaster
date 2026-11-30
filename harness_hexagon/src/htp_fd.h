@@ -11,4 +11,5 @@ size_t htp_fd_size(htp_graph *G, int idx);
 int htp_fd_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff);
 void htp_fd_ref(htp_graph *G, int idx);
 int htp_fd_fuse(htp_graph *G);          /* prepare pass: relu6 (ewise1 clip 0..6) into the fp16 HMX linear epilogue */
+void htp_fd_lstat(int print);            /* HTP_LSTAT: per MBH_FDWP call counters (probe 25), reset (0) / print (1) */
 #endif
