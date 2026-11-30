@@ -1168,8 +1168,10 @@ static int q8_fc(const mbh_op *op, uint8_t *base)
     return 0;
 }
 
+int mbh_cnn(const mbh_op *op, uint8_t *base);                     /* q8 subkinds >= 32: VTCM-resident CNN kinds (mbhtp_cnn.c) */
 int mbh_q8(const mbh_op *op, uint8_t *base)
 {
+    if (op->ip[0] >= 32) return mbh_cnn(op, base);
     switch (op->ip[0]) {
     case 1: return q8_in(op, base);
     case 2: return q8_conv(op, base);

@@ -105,7 +105,7 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     t->fp[0] = (float)op->fp[0];
     t->flags = (uint32_t)op->ip[24] & 1u;                          /* conv: fused 3x3 s2 maxpool (stem) */
     static const char *nm[] = {"?", "q8_in", "q8_conv", "q8_pool", "q8_dconv", "q8_fc"};
-    oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : "?";
+    oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : IP(0) >= 32 ? "cnn" : "?";      /* >= 32: cnn kinds (mbhtp_cnn.c) */
     switch (IP(0)) {
     case Q8_CONV: oi->macs = (double)IP(10) * IP(11) * IP(12) * IP(16); break;
     case Q8_DCONV: oi->macs = (double)IP(9) * IP(10) * IP(11) * IP(12) * (IP(1) ? 2 : 1); break;
@@ -331,7 +331,7 @@ void htp_q8_ref(htp_graph *G, int idx)
     case Q8_POOL: ref_pool(G, op); break;
     case Q8_DCONV: ref_dconv(G, op); break;
     case Q8_FC: ref_fc(G, op); break;
-    default: fprintf(stderr, "htp: q8 subkind %d unknown\n", IP(0)); exit(4);
+    default: fprintf(stderr, "htp: q8 subkind %d has no CPU reference (cnn kinds: compare with cnn/cnn_q.py)\n", IP(0)); exit(4);
     }
 }
 
