@@ -29,6 +29,7 @@ DECL(depthwise_conv2d_f16, (const _Float16 *, const _Float16 *, const _Float16 *
 DECL(add_f16, (const _Float16 *, const _Float16 *, _Float16 *, int))
 DECL(relu_f16, (const _Float16 *, _Float16 *, int))
 void kernel_cast_i8_to_f16_rvv(const int8_t *, _Float16 *, int, float);
+void kernel_add_s8_int(const int8_t *, const int8_t *, int8_t *, int, float, float, float, int, int);
 DECL(relu6_s8, (const int8_t *, int8_t *, int, int))
 DECL(maxpool2d_f16, (const _Float16 *, _Float16 *, int, int, int, int, int, int, int, int, int, int, int, int))
 
@@ -390,6 +391,37 @@ int main(int argc, char **argv) {
             }
         }
         end("cast_i8_to_f16_rvv");
+    }
+    /* ---- add_s8 rvv_int_exact: every (a, b) pair x IR, random and tie-heavy scales ---- */
+    {
+        static const float tie[][3] = {
+            {1.0f, 0.5f, 1.0f}, {0.5f, 0.5f, 1.0f}, {0.25f, 0.75f, 0.5f}, {3.0f, 1.0f, 2.0f},
+            {0.03125f, 0.015625f, 0.0625f}, {1.0f, 1.0f, 2.0f}, {0.1f, 0.1f, 0.2f}, {0.7f, 0.35f, 0.7f},
+            {0.0123f, 0.0123f, 0.0246f}, {1.5f, 0.5f, 1.0f}, {0.2f, 0.6f, 0.4f}, {0.05f, 0.025f, 0.1f},
+        };
+        int nt = (int)(sizeof tie / sizeof tie[0]);
+        begin();
+        for (int k = 0; k < N_ADD + nt + 300; k++) {
+            float sa, sb, so; int lo = -128, hi = 127;
+            if (k < N_ADD) { sa = ADD_P[k][0]; sb = ADD_P[k][1]; so = ADD_P[k][2]; lo = (int)ADD_P[k][3]; hi = (int)ADD_P[k][4]; }
+            else if (k < N_ADD + nt) { sa = tie[k - N_ADD][0]; sb = tie[k - N_ADD][1]; so = tie[k - N_ADD][2]; }
+            else {
+                int m = k % 3;
+                sa = rnd_logu(1e-3f, 2.0f); sb = rnd_logu(1e-3f, 2.0f); so = rnd_logu(1e-3f, 2.0f);
+                if (m == 1) { so = sa; sb = sa * (float)(1 + rnd() % 4) * 0.25f; }   /* tie-prone */
+                if (m == 2) { sa = so * (float)(1 + rnd() % 8) / 8.0f; sb = so / (float)(1 << (rnd() % 6)); }
+                if (k & 4) lo = 0;
+            }
+            kernel_add_s8_int(ba, bb, bc, NALL, sa, sb, so, lo, hi);
+            ref_kernel_add_s8(ba, bb, br, NALL, sa, sb, so, lo, hi);
+            cmp8(bc, br, NALL);
+        }
+        for (int n = 0; n < 200; n++) {
+            kernel_add_s8_int(ba + n, bb + 3 * n, bc, n, 0.02f, 0.03f, 0.04f, -128, 127);
+            ref_kernel_add_s8(ba + n, bb + 3 * n, br, n, 0.02f, 0.03f, 0.04f, -128, 127);
+            cmp8(bc, br, n);
+        }
+        end("add_s8_int");
     }
     printf("DONE\n");
     return 0;
