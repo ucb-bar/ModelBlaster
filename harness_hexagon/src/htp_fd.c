@@ -470,9 +470,8 @@ void htp_fd_lstat(int print)
     double s[12] = {0};
     for (int i = 0; i < n && i < 32; i++) {
         const double q = 19.2;
-        printf("FDX %2d C %4d OH %3d nb %2d%s | tot %6.1f setup %5.1f exp %6.1f (hmx %5.1f) pro %5.1f band %6.1f hmx %6.1f join %6.1f | wk dw %6.1f ep %6.1f pk %5.1f es %6.1f\n",
-               i, (int)(x[i][13] & 0xffff), (int)((x[i][13] >> 16) & 0xffff), (int)(x[i][12] & 0xffff),
-               (x[i][12] >> 32 & 3) == 3 ? " P>" : (x[i][12] >> 32 & 1) ? " P " : (x[i][12] >> 33 & 1) ? "  >" : "   ", x[i][0] / q, x[i][1] / q, x[i][2] / q, x[i][3] / q,
+        printf("FDX %2d C %4d OH %3d nb %2d | tot %6.1f setup %5.1f exp %6.1f (hmx %5.1f) pro %5.1f band %6.1f hmx %6.1f join %6.1f | wk dw %6.1f ep %6.1f pk %5.1f es %6.1f\n",
+               i, (int)(x[i][13] & 0xffff), (int)(x[i][13] >> 16), (int)x[i][12], x[i][0] / q, x[i][1] / q, x[i][2] / q, x[i][3] / q,
                x[i][4] / q, x[i][5] / q, x[i][6] / q, x[i][7] / q, x[i][8] / q, x[i][9] / q, x[i][10] / q, x[i][11] / q);
         for (int k = 0; k < 12; k++) s[k] += x[i][k] / q;
     }
