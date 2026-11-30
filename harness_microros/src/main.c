@@ -1115,6 +1115,15 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 	printk("[%s] starting on hart %d, session_idx=%d, %d network(s)\n",
 	       g->node_name, arch_proc_id(), g->session_idx, g->n_nets);
 
+	/* vsros_sweep fig510 (lazy-V gap): the Saturn-fork CONFIG_RISCV_V_DECOUPLED_LAZY trap handler enables VS only on an
+	 * illegal OP-V (0x57) instruction, so a thread whose first vector-unit access is a vector CSR read (csrr vlenb/vl/vtype,
+	 * SYSTEM opcode) takes a fatal illegal-instruction trap (mlp_control_sd's fp32 rvv kernels begin with csrr vlenb).
+	 * Execute one OP-V instruction here, before the start barrier and outside every measured window, so the lazy trap
+	 * enables VS for this thread. Timing-neutral for the run window. */
+#if defined(CONFIG_RISCV_ISA_EXT_V) || defined(CONFIG_RISCV_V_DECOUPLED_LAZY)
+	__asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 0, e8, m1, ta, ma\n.option pop" ::: "memory");
+#endif
+
 	/* Wait our turn in the bring-up chain. */
 	while (atomic_get(&mb_groups_ready) < g->session_idx) {
 		k_msleep(1);
@@ -2241,7 +2250,10 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
 	}
 
 	direct_htif_puts("=== HARNESS_FATAL_END ===\n");
-	/* Loop forever — firesim_runner's fault detector ends the workload. */
+	/* vsros_sweep fig510: end the run with a failing HTIF exit (code 3) instead of hanging to the runner timeout (as the
+	 * A28 walker FATAL path does); FireSim then reports FAILED. */
+	while (tohost != 0) { }
+	tohost = ((uint64_t)3 << 1) | 1;
 	for (;;) {
 		__asm__ volatile ("wfi");
 	}
