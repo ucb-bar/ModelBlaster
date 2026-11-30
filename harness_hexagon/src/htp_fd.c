@@ -23,12 +23,28 @@ static int fd_ok(htp_graph *G, k3_op *op)
     if (getenv("HTP_FD_CPU")) return 0;
     return 1;
 }
+/* tile-layout output buffer of the fused pointwise (htp_fd_tiles): [ceil32(M)][nt * 32] binary16 in HMX tile order, after
+ * the depthwise weights in the op's own arena region (encoder depthwise only; 0 = none) */
+static size_t fd_tile_bytes(htp_graph *G, k3_op *op)
+{
+    k3_graph *g = &G->g;
+    if (P(16) != 1 || getenv("HTP_FD_NOTILE")) return 0;
+    const int64_t M = P(5) * P(6);
+    int j = -1, nr = 0;
+    for (int q = 0; q < g->n_ops; q++)
+        for (int x = 0; x < g->ops[q].nin; x++) if (g->ops[q].in[x] == op->out[0]) { nr++; j = q; }
+    if (nr != 1 || !g->ops[j].nout) return 0;
+    const int64_t N = g->t[g->ops[j].out[0]].nelem / M;
+    if (N <= 0 || N * M != g->t[g->ops[j].out[0]].nelem) return 0;
+    const int64_t nt = (((N + 31) / 32) + 1) & ~1;
+    return (size_t)((M + 31) & ~31) * (size_t)nt * 64 + 2048;
+}
 size_t htp_fd_size(htp_graph *G, int idx)
 {
     k3_op *op = &G->g.ops[idx];
     if (!fd_ok(G, op)) return 0;
     const size_t ncv = (size_t)(P(1) + 63) / 64, KK = (size_t)(P(7) * P(8)), nwv = P(16) == 2 ? 36 : KK;
-    return ncv * (nwv + 1) * 128 + 4096;
+    return ncv * (nwv + 1) * 128 + 4096 + fd_tile_bytes(G, op);
 }
 int htp_fd_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
 {
@@ -74,6 +90,7 @@ int htp_fd_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     t->ip[11] = getenv("HTP_FD_ACC") && atoi(getenv("HTP_FD_ACC")) ? 0 : 1;   /* 1: separate vmpy / vadd (faster than vmpyacc: 249 vs 305 us on dec5) */
     t->w = doff;
     t->bank = doff + (uint32_t)((size_t)ncv * nwv * 128);
+    t->nout = fd_tile_bytes(G, op) ? (int32_t)((doff + (uint32_t)((size_t)ncv * (nwv + 1) * 128) + 4096 + 2047) & ~2047u) : 0;
     G->oi[idx].impl = u == 2 ? "hvx_fd_dw+up" : "hvx_fd_dw";
     G->oi[idx].macs = (double)C * KK * P(5) * P(6);
     G->oi[idx].bytes = (double)htp_tbytes(G, op->in[0]) + (double)htp_tbytes(G, op->out[0]);
@@ -185,7 +202,7 @@ int htp_fd_fuse(htp_graph *G)
         memset(t, 0, sizeof *t);
         t->kind = MBH_FDSTEM; t->flags = MBH_F_OUT16; t->ip[0] = (int)ip[1]; t->ip[1] = (int)ip[2]; t->ip[2] = act;
         t->in0 = htp_off(G, g->ops[cst].in[0]); t->w = w; t->bank = bk; t->out0 = out0;
-        t->n0 = getenv("HTP_FD_STEMR") ? atoi(getenv("HTP_FD_STEMR")) : 0;   /* pipelined stem: output rows per band */
+        t->n0 = getenv("HTP_FD_STEMR") ? atoi(getenv("HTP_FD_STEMR")) : 16;  /* pipelined stem: output rows per band (0: serial) */
         memset(&G->tab[m], 0, sizeof(mbh_op)); G->oi[m].npu = 2; G->oi[m].impl = "fused";
         memset(&G->tab[cst], 0, sizeof(mbh_op)); G->oi[cst].npu = 2; G->oi[cst].impl = "fused";
         G->oi[i].impl = "hmx_fd_stem";
@@ -219,6 +236,7 @@ int htp_fd_fuse(htp_graph *G)
         }
         mbh_op f = *t;
         f.kind = MBH_FDWP;
+        f.nout = d->nout;                                 /* tile-layout output buffer (or 0) */
         f.in0 = d->in0;
         for (int q = 0; q < 12; q++) f.ip[q] = d->ip[q];
         f.ip[12] = (int32_t)d->w; f.ip[13] = (int32_t)d->bank; f.ip[14] = 0; f.ip[15] = 0;
@@ -328,12 +346,67 @@ int htp_fd_fuse(htp_graph *G)
     for (int i = 0; i < g->n_ops; i++) {
         mbh_op *f = &G->tab[i];
         if (G->oi[i].npu != 1 || f->kind != MBH_FDWP) continue;
-        f->n0 = (knb ? atoi(knb) : 0) & 255;
+        f->n0 = (knb ? atoi(knb) : 4) & 255;            /* defaults = the best measured schedule (r3 sweeps s1-s3) */
         f->n0 |= ((kr0 ? atoi(kr0) : 0) & 255) << 8;
         f->n1 = ksg ? atoi(ksg) : 0;
-        f->n2 = (getenv("HTP_FD_EPU") ? atoi(getenv("HTP_FD_EPU")) & 255 : 0) | (getenv("HTP_FD_PKU") ? (atoi(getenv("HTP_FD_PKU")) & 255) << 8 : 0);
+        f->n2 = (getenv("HTP_FD_EPU") ? atoi(getenv("HTP_FD_EPU")) & 255 : 16) | (getenv("HTP_FD_PKU") ? (atoi(getenv("HTP_FD_PKU")) & 255) << 8 : 16 << 8) |
+                (getenv("HTP_FD_KTRIM") ? (atoi(getenv("HTP_FD_KTRIM")) ? 1 << 16 : 0) : 1 << 16);
     }
-    if (getenv("HTP_VERBOSE")) printf("HTP_FD_FUSE %s relu6=%d dwpw=%d head=%d skip=%d expand=%d\n", G->tag, n, nf, nh, nsk, nex);
+    /* HMX tile layout between fused kernels (n2 bits 17-20): an encoder FDWP output read only as expand input, residual
+     * addend (the reader's output tile-layout too) or skip input (reader bands on 32-pixel boundaries) is written in the
+     * HMX activation tile order into the op's tile buffer; the readers DMA tiles instead of packing rows. Same values. */
+    int ntile = 0;
+    {
+        static signed char el[4096];
+        const int no = g->n_ops < 4096 ? g->n_ops : 4096;
+        for (int i = 0; i < no; i++) {
+            const mbh_op *P = &G->tab[i];
+            el[i] = G->oi[i].npu == 1 && P->kind == MBH_FDWP && !P->ip[14] && !P->ip[17] && P->ip[8] == 1 && P->nout > 1;
+            for (int o = 0; o < g->n_out && el[i]; o++) el[i] &= htp_off(G, g->outputs[o]) != P->out0;
+        }
+        for (int ch = 1; ch;) {
+            ch = 0;
+            for (int i = 0; i < no; i++) {
+                if (!el[i]) continue;
+                const mbh_op *P = &G->tab[i];
+                const uint32_t T = P->out0;
+                int ok = 1, nr = 0;
+                for (int q = 0; q < no && ok; q++) {
+                    if (q == i) continue;
+                    if (G->oi[q].npu == 0)
+                        for (int x = 0; x < g->ops[q].nin; x++) ok &= !(g->t[g->ops[q].in[x]].kind == TK_BUF && htp_off(G, g->ops[q].in[x]) == T);
+                    if (G->oi[q].npu != 1) continue;
+                    const mbh_op *Q = &G->tab[q];
+                    if (Q->kind != MBH_FDWP) { ok &= Q->in0 != T && Q->in1 != T && Q->in2 != T; continue; }
+                    if (Q->in0 == T) ok = 0;
+                    if (Q->ip[23] && Q->out1 == T) { nr++; ok &= (Q->ip[22] >> 16) == P->nt; }
+                    if ((Q->flags & MBH_F_ADD) && Q->in2 == T) { nr++; ok &= Q->nt == P->nt && el[q]; }
+                    if (Q->ip[17] && Q->in1 == T) {
+                        const int OW = Q->ip[4], lb = OW & -OW;
+                        nr++;
+                        ok &= Q->ip[19] == P->nt && 32 / (lb > 32 ? 32 : lb) <= 8;
+                    }
+                }
+                if (!ok || !nr) { el[i] = 0; ch = 1; }
+            }
+        }
+        for (int i = 0; i < no; i++) {
+            if (!el[i]) continue;
+            mbh_op *P = &G->tab[i];
+            const uint32_t T = P->out0, Tt = (uint32_t)P->nout;
+            for (int q = 0; q < no; q++) {
+                mbh_op *Q = &G->tab[q];
+                if (q == i || G->oi[q].npu != 1 || Q->kind != MBH_FDWP) continue;
+                if (Q->ip[23] && Q->out1 == T) { Q->out1 = Tt; Q->n2 |= 1 << 18; }
+                if ((Q->flags & MBH_F_ADD) && Q->in2 == T) { Q->in2 = Tt; Q->n2 |= 1 << 20; }
+                if (Q->ip[17] && Q->in1 == T) { Q->in1 = Tt; Q->n2 |= 1 << 19; }
+            }
+            P->out0 = Tt;
+            P->n2 |= 1 << 17;
+            ntile++;
+        }
+    }
+    if (getenv("HTP_VERBOSE")) printf("HTP_FD_FUSE %s relu6=%d dwpw=%d head=%d skip=%d expand=%d tiles=%d\n", G->tag, n, nf, nh, nsk, nex, ntile);
     return n;                                          /* relu6 ops left the CPU list */
 }
 
