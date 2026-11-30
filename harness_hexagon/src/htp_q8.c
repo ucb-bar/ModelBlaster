@@ -189,7 +189,7 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     if (getenv("HTP_Q8STAT") && atoi(getenv("HTP_Q8STAT")) == 2) t->flags |= 1u << 31;          /* per-op stage counters */
     if (getenv("HTP_Q8DIRONLY") && atoi(getenv("HTP_Q8DIRONLY")) != idx) t->flags |= 4u << 4;   /* debug: direct read on one op */
     static const char *nm[] = {"?", "q8_in", "q8_conv", "q8_pool", "q8_dconv", "q8_fc"};
-    oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : "?";
+    oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : IP(0) >= 32 ? "cnn" : "?";      /* >= 32: cnn kinds (mbhtp_cnn.c) */
     switch (IP(0)) {
     case Q8_CONV: oi->macs = (double)IP(10) * IP(11) * IP(12) * IP(16); break;
     case Q8_DCONV: oi->macs = (double)IP(9) * IP(10) * IP(11) * IP(12) * (IP(1) ? 2 : 1); break;
@@ -415,7 +415,7 @@ void htp_q8_ref(htp_graph *G, int idx)
     case Q8_POOL: ref_pool(G, op); break;
     case Q8_DCONV: ref_dconv(G, op); break;
     case Q8_FC: ref_fc(G, op); break;
-    default: fprintf(stderr, "htp: q8 subkind %d unknown\n", IP(0)); exit(4);
+    default: fprintf(stderr, "htp: q8 subkind %d has no CPU reference (cnn kinds: compare with cnn/cnn_q.py)\n", IP(0)); exit(4);
     }
 }
 
@@ -429,6 +429,10 @@ void htp_q8_stat_print(int iters)
     printf("Q8STAT per run (ms):");
     for (int i = 0; i < 6; i++) printf(" %s %.3f", nm[i], st[i] / 19200.0 / iters);
     printf(" %s %.1f wpf_in %.1f wpf_next %.1f wpf_clean %.1f\n", nm[6], (double)st[6] / iters, (double)st[7] / iters, (double)st[8] / iters, (double)st[9] / iters);
+    printf("Q8STAT_CNN");
+    printf(" st7 %.1f | cnn us: 8 %.1f 9 %.1f 10 %.1f 11 %.1f 12 %.1f 13 %.1f 14 %.1f 15 %.1f\n", (double)st[7] / iters, st[8] / 19.2 / iters, st[9] / 19.2 / iters,
+           st[10] / 19.2 / iters, st[11] / 19.2 / iters, st[12] / 19.2 / iters, st[13] / 19.2 / iters, st[14] / 19.2 / iters,
+           st[15] / 19.2 / iters);      /* cnn kinds (mbhtp_cnn.c): counters 8..15 */
 }
 /* HTP_Q8STAT=2: per-op stage table (probe 30, n = 1), us per run */
 void htp_q8_opstat_print(htp_graph *G, int iters)

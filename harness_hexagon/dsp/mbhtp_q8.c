@@ -1374,8 +1374,10 @@ static int q8_fc(const mbh_op *op, uint8_t *base)
     return 0;
 }
 
+int mbh_cnn(const mbh_op *op, uint8_t *base);                     /* q8 subkinds >= 32: VTCM-resident CNN kinds (mbhtp_cnn.c) */
 static int q8_dispatch(const mbh_op *op, uint8_t *base)
 {
+    if (op->ip[0] >= 32) return mbh_cnn(op, base);
     switch (op->ip[0]) {
     case 1: return q8_in(op, base);
     case 2: return q8_conv(op, base);
@@ -1387,6 +1389,7 @@ static int q8_dispatch(const mbh_op *op, uint8_t *base)
 }
 int mbh_q8(const mbh_op *op, uint8_t *base)
 {
+    if (op->ip[0] >= 32) return mbh_cnn(op, base);   /* CNN kinds: own fields, none of the ViPlanner options below */
     uint64_t *st = g_q8op[((uintptr_t)op / sizeof(mbh_op)) & 63];
     g_q8x = op->flags >> 4;
     g_q8cur = (g_q8x >> 27 & 1) ? st : NULL;   /* option bit 27: per-op stage counters (HTP_Q8STAT=2) */
