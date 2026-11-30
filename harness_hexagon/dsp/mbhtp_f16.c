@@ -496,6 +496,12 @@ static int mo_out(const mbh_op *op, uint8_t *base, int j, int mw, int rb, int ro
 }
 static int mbh_lin16p(const mbh_op *op, uint8_t *base);
 static int mbh_lin16s(const mbh_op *op, uint8_t *base);
+/* r6-stu pack fusion (dsp/mbhtp_pf.c) */
+int mbh_pk_on(void);
+uint8_t *mbh_pk_slot(uint32_t bytes, int pin, int *slot);
+void mbh_pk_put(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *t, int slot);
+const uint8_t *mbh_pk_get(const void *ddr, uint32_t rowb, uint32_t rows);
+int mbh_pk_want(const mbh_op *op, const void *ddr, uint32_t rowb, uint32_t rows, int pin);
 int mbh_lin16(const mbh_op *op, uint8_t *base)
 {
     { extern int g_stu_flags; if (g_stu_flags & 0x20) { const int e = mbh_lin16s(op, base); if (e != AEE_EUNSUPPORTED) return e; } }   /* r4-stu */
@@ -1851,7 +1857,17 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
  *   N = 1024) are forwarded to the next linear too;
  * - the addend is read from a forwarded VTCM copy when one exists (no UDMA, no drain), else staged and waited for alone;
  * - no VTCM planning loop (fixed layout for one row tile). Anything else falls back to mbh_lin16. */
-typedef struct { ep16 e; int ostr, astr; } ep16s;
+typedef struct { ep16 e; int ostr, astr; uint8_t *pk; int c0; } ep16s;   /* r6-stu: pk = consumer tile layout of the rows
+                                                                        * (out, or lnout with a layer norm) or NULL; c0 = panel column */
+/* r6-stu pack fusion: rows r0, r1 (= row pair rp), 64 columns at column col -> the two HMX activation tiles of a
+ * consumer linear (the stores of pk16_task) */
+static inline __attribute__((always_inline)) void pk_pair(uint8_t *pk, int rp, int col, HVX_Vector r0, HVX_Vector r1)
+{
+    uint8_t *d = pk + (size_t)(col >> 5) * T16 + (size_t)(rp & 15) * 128;
+    const HVX_VectorPair q = Q6_W_vshuff_VVR(r1, r0, -2);
+    vst(d, Q6_V_lo_W(q));
+    vst(d + T16, Q6_V_hi_W(q));
+}
 /* r5-stu: the ln_rows4 first-pass step for one produced 64-element chunk (= ld64 of the stored vector + the adds) */
 static inline __attribute__((always_inline)) void ln_acc(HVX_Vector y, HVX_Vector *s, HVX_Vector *t)
 {
@@ -1864,6 +1880,8 @@ static inline __attribute__((always_inline)) void ep16s_units(ep16s *s, const in
 {
     ep16 *e = &s->e;
     const int ncp = e->pc / 2, ostr = s->ostr, astr = s->astr;
+    uint8_t *const pk = s->pk;                                /* r6-stu pack fusion */
+    uint8_t *const pko = e->lnout ? NULL : pk;                /* the plain output rows go to the tiles as produced */
     if (!e->lnout && (e->npair & 3) && !(ncp & 3)) {
         /* no layer norm, a row-pair count that does not split evenly over 4 workers (M = 17: 9 pairs): work items of
          * one row pair x half the column pairs (same per-element arithmetic, finer balance) */
@@ -1886,6 +1904,10 @@ static inline __attribute__((always_inline)) void ep16s_units(ep16s *s, const in
                 vst(o1, y1);
                 vst(o0 + 64, y2);
                 vst(o1 + 64, y3);
+            }
+            if (pk) {                                           /* r6-stu: the stored rows -> consumer tiles (own pass) */
+                const uint16_t *r0 = e->out + (size_t)(2 * rp) * ostr + h * hc * 64;
+                for (int c = 0; c < hc * 64; c += 64) pk_pair(pk, rp, s->c0 + h * hc * 64 + c, vld(r0 + c), vld(r0 + ostr + c));
             }
         }
         return;
@@ -1928,15 +1950,27 @@ static inline __attribute__((always_inline)) void ep16s_units(ep16s *s, const in
                 if (lnf) { ln_acc(y0, &sa, &ta); ln_acc(y1, &sb, &tb); }
             }
             if (lnf && rp - k < 2) { const int q = 4 * (rp - k); pre[q] = sa; pre[q + 1] = ta; pre[q + 2] = sb; pre[q + 3] = tb; }
+            if (pko) {                                          /* r6-stu: the stored rows -> consumer tiles (own pass) */
+                const uint16_t *r0 = e->out + (size_t)(2 * rp) * ostr;
+                for (int c = 0; c < ncp * 64; c += 64) pk_pair(pko, rp, s->c0 + c, vld(r0 + c), vld(r0 + ostr + c));
+            }
             if (e->lnout && !(e->ln4 && ke - k == 2)) {    /* LN only with one panel = the whole row (ostr = pc * 32) */
                 const size_t r0 = (size_t)(2 * rp) * ostr;
                 ln_row(e, (const uint8_t *)(e->out + r0), (uint8_t *)(e->lnout + r0), ostr);
                 ln_row(e, (const uint8_t *)(e->out + r0 + ostr), (uint8_t *)(e->lnout + r0 + ostr), ostr);
+                if (pk)                                         /* the layer norm rows (one panel: c0 = 0) */
+                    for (int c = 0; c < ostr; c += 64)
+                        pk_pair(pk, rp, c, vld(e->lnout + r0 + c), vld(e->lnout + r0 + ostr + c));
             }
         }
         if (e->lnout && e->ln4 && ke - k == 2) {
             if (lnf) ln_rows4p(e->out + (size_t)(2 * k) * ostr, ostr, e->lnout + (size_t)(2 * k) * ostr, ostr, ostr, e->gam, e->bet, e->eps, pre);
             else (e->ln4 == 2 ? ln_rows4_2p : ln_rows4)(e->out + (size_t)(2 * k) * ostr, ostr, e->lnout + (size_t)(2 * k) * ostr, ostr, ostr, e->gam, e->bet, e->eps);
+            if (pk)                                             /* the four layer norm rows -> two row pairs of tiles */
+                for (int q = 0; q < 2; q++) {
+                    const uint16_t *l0 = e->lnout + (size_t)(2 * (k + q)) * ostr;
+                    for (int c = 0; c < ostr; c += 64) pk_pair(pk, k + q, c, vld(l0 + c), vld(l0 + ostr + c));
+                }
         }
     }
 }
@@ -2025,10 +2059,14 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
     if (fa && (fas & 127)) fa = NULL;
     const int nw = mbh_nworkers(), rows = M, nrt = 1;
     /* ---- input ---- */
+    /* r6-stu pack fusion: the producer left this input in the HMX tile layout (mbhtp_pf.c): no pack */
+    const uint8_t *pkt = (K == Kp && !(K & 63) && mbh_pk_on()) ? mbh_pk_get(Ad, (uint32_t)K * 2, (uint32_t)M) : NULL;
+    const uint8_t *tin = pkt ? pkt : tiles;
     uint32_t fstr = 0;
-    const uint8_t *fw = (K == Kp && !(K & 63)) ? mbh_fwd_get(Ad, (uint32_t)K * 2, (uint32_t)M, &fstr) : NULL;
+    const uint8_t *fw = (!pkt && K == Kp && !(K & 63)) ? mbh_fwd_get(Ad, (uint32_t)K * 2, (uint32_t)M, &fstr) : NULL;
     uint64_t t0 = mbh_qt();
-    if (fw) {
+    if (pkt) mbh_tr(6);
+    else if (fw) {
         mbh_tr(6);
         pk16 p = {fw, fstr, tiles, kt, 0, (rows + 1) / 2, Kp / 64};
         atomic_store(&p.next, 0);
@@ -2051,6 +2089,14 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
         pk16s_run(&p, nw);
     }
     g_f16stat[0] += mbh_qt() - t0;
+    /* r6-stu: our own output rows in a consumer's tile layout too, when a later linear reads them as its A */
+    uint8_t *pko = NULL;
+    int pkslot = -1;
+    const uint16_t *pky = ln ? Y2 : Y;
+    if (!mo && mbh_pk_on()) {
+        const int pin = (op->flags & MBH_F_PIN) != 0;
+        if (mbh_pk_want(op, pky, (uint32_t)N * 2, (uint32_t)rows, pin)) pko = mbh_pk_slot((uint32_t)N * 64, pin, &pkslot);
+    }
     mbh_tr(1);
     mbh_pf_wait_cur();
     mbh_tr(2);
@@ -2069,7 +2115,7 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
         for (int j = 0; j < pcn; j++) {
             hmx_bias(banks + (size_t)(ct + j) * 256);
             for (int rt = 0; rt < nrt; rt++)
-                hmx_tile(tiles + (size_t)rt * wtile, W + (size_t)(ct + j) * wtile, kt, Cb[b] + ((size_t)rt * pcn + j) * T16);
+                hmx_tile(tin + (size_t)rt * wtile, W + (size_t)(ct + j) * wtile, kt, Cb[b] + ((size_t)rt * pcn + j) * T16);
         }
         __asm__ volatile("syncht\n" ::: "memory");
         g_f16stat[1] += mbh_qt() - th;
@@ -2096,6 +2142,7 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
         e->gam = ln && !(op->ip[21] & 1) ? lgam : NULL;
         e->bet = ln && !(op->ip[21] & 2) ? lbet : NULL;
         e->eps = op->fp[4];
+        s->pk = pko; s->c0 = c0;
         atomic_store(&e->next, 0);
         pcol[b] = ct; pcw[b] = pcn;
         mbh_launch(ep16s_task, s, nw);
@@ -2118,6 +2165,7 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
         if (op->flags & MBH_F_PIN) mbh_fwd_pin(Y, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)rowsb, (uint32_t)N * 2);
         else mbh_fwd_put(Y, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)rowsb, (uint32_t)N * 2);
         if (ln) mbh_fwd_put(Y2, (uint32_t)N * 2, (uint32_t)rows, (const uint8_t *)lnb, (uint32_t)N * 2);
+        if (pko) mbh_pk_put(pky, (uint32_t)N * 2, (uint32_t)rows, pko, pkslot);
     }
     mbh_tr(5);
     return 0;

@@ -165,7 +165,8 @@ static uint32_t pf_skip;                   /* htp-qnn252-tf: no pumping before t
 static uint8_t *pf_ho;
 static unsigned pf_hon;                    /* slots handed out (monotonic) */
 static int pf_hodma[PF_NHO];               /* last UDMA reading each slot */
-typedef struct { const uint8_t *ddr; const uint8_t *v; uint32_t rowb, rows, vstr; int slot; } pf_fwd;
+typedef struct { const uint8_t *ddr; const uint8_t *v; uint32_t rowb, rows, vstr; int slot; unsigned seq; } pf_fwd;   /* r6-stu: seq */
+static unsigned pf_fseq;                   /* r6-stu: forwarding entries made (pack fusion validity) */
 #define PF_NFWD 16
 static pf_fwd pf_f[PF_NFWD];
 static int pf_fn;
@@ -201,9 +202,9 @@ void mbh_fwd_kill3(const void *a, const void *b, const void *c)
 void mbh_fwd_put(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v, uint32_t vstr)
 {
     if (!pf_ho || !g_fwd_on || v < pf_ho || v >= pf_ho + PF_HO) return;
-    mbh_fwd_kill(ddr);
+    mbh_fwd_kill(ddr);                                     /* (also drops a tile entry of ddr: register tiles after the rows) */
     if (pf_fn == PF_NFWD) pf_f[0] = pf_f[--pf_fn];
-    pf_f[pf_fn++] = (pf_fwd){(const uint8_t *)ddr, v, rowb, rows, vstr, (int)((v - pf_ho) / PF_HOS)};
+    pf_f[pf_fn++] = (pf_fwd){(const uint8_t *)ddr, v, rowb, rows, vstr, (int)((v - pf_ho) / PF_HOS), ++pf_fseq};
     g_fwdstat[0]++;
 }
 /* pinned forwarded copies (MBH_F_PIN outputs: read again many ops later), two buffers of PF_PIN bytes after the slots */
@@ -219,7 +220,7 @@ void mbh_fwd_pin(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *v
         if (pf_f[i].slot == -2 - k || pf_f[i].ddr == ddr) { pf_f[i] = pf_f[--pf_fn]; i--; }
     for (uint32_t o = 0; o < n; o += 128) *(HVX_Vector *)(d + o) = *(const HVX_Vector *)(v + o);
     if (pf_fn == PF_NFWD) pf_f[0] = pf_f[--pf_fn];
-    pf_f[pf_fn++] = (pf_fwd){(const uint8_t *)ddr, d, rowb, rows, vstr, -2 - k};
+    pf_f[pf_fn++] = (pf_fwd){(const uint8_t *)ddr, d, rowb, rows, vstr, -2 - k, ++pf_fseq};
     g_fwdstat[0]++;
 }
 const uint8_t *mbh_fwd_get(const void *ddr, uint32_t rowb, uint32_t rows, uint32_t *vstr)
@@ -229,6 +230,113 @@ const uint8_t *mbh_fwd_get(const void *ddr, uint32_t rowb, uint32_t rows, uint32
             if (pf_f[i].ddr == ddr && pf_f[i].rowb == rowb && pf_f[i].rows >= rows) { *vstr = pf_f[i].vstr; g_fwdstat[1]++; return pf_f[i].v; }
     g_fwdstat[2]++;
     return NULL;
+}
+
+/* ---- r6-stu pack fusion (own-mode ranges; g_stu_flags bit 13 = off) ----
+ * A linear's activation pack (rows -> HMX tile layout: row pairs interleaved per binary16 column, 16 pairs x 32 columns
+ * per 2 KB tile) moves into the producer: a kernel whose output rows a later linear reads as its A (mbh_pk_want: the
+ * next consumer in op order, K = the row width, before anything overwrites the tensor) also stores the tile layout of
+ * the rows as it produces them, in a tile slot below the handoff slots, and registers it (mbh_pk_put); the consumer
+ * takes the tiles (mbh_pk_get) and skips its pack. The tiles hold the same bits as the rows (the same stores, shuffled),
+ * so the HMX input and the outputs are unchanged. An entry is used only while the forwarding entry of the same rows
+ * (put just before it) lives, so every kill of the rows ends it; it also dies with its tile slot (round robin; a slot
+ * that holds the running op's input tiles is skipped) and at the range end. No per-op kill work. */
+#define PF_NPK 3
+#define PF_PKS (64u << 10)
+#define PF_PKP (32u << 10)                 /* two slots for MBH_F_PIN outputs (read again many ops later) */
+#define PF_PKV (PF_NPK * PF_PKS + 2 * PF_PKP)
+static uint8_t *pf_pk;                     /* NULL: off for this range */
+static unsigned pf_pkn, pf_pkpn;
+static const uint8_t *pf_pkin;             /* input tiles of the running op (never handed out as an output slot) */
+typedef struct { const uint8_t *ddr, *t; uint32_t rowb, rows; int slot; unsigned seq; } pf_pke;   /* seq: its rows' fwd entry */
+#define PF_NPKE 8
+static pf_pke pf_pe[PF_NPKE];
+static int pf_pen;
+uint64_t g_pkstat[4];                      /* 0 puts, 1 hits, 2 misses (eligible consumer lookups), 3 slots allocated */
+static inline uint8_t *pk_slot_ptr(int k) { return k < PF_NPK ? pf_pk + (size_t)k * PF_PKS : pf_pk + PF_NPK * PF_PKS + (size_t)(k - PF_NPK) * PF_PKP; }
+static void pk_kill_ddr(const void *ddr)
+{
+    for (int i = 0; i < pf_pen; i++)
+        if (pf_pe[i].ddr == ddr) { pf_pe[i] = pf_pe[--pf_pen]; i--; }
+}
+int mbh_pk_on(void) { return pf_pk != NULL; }
+/* a tile slot of >= bytes (pin: one of the two pinned slots); its old entries die */
+uint8_t *mbh_pk_slot(uint32_t bytes, int pin, int *slot)
+{
+    if (!pf_pk || bytes > (pin ? PF_PKP : PF_PKS)) return NULL;
+    int k = -1;
+    for (int t = 0; t < 2 && k < 0; t++) {
+        const int c = pin ? PF_NPK + (int)(pf_pkpn++ & 1) : (int)(pf_pkn++ % PF_NPK);
+        if (pf_pkin && pf_pkin >= pk_slot_ptr(c) && pf_pkin < pk_slot_ptr(c) + (pin ? PF_PKP : PF_PKS)) continue;
+        k = c;
+    }
+    if (k < 0) return NULL;
+    for (int i = 0; i < pf_pen; i++)
+        if (pf_pe[i].slot == k) { pf_pe[i] = pf_pe[--pf_pen]; i--; }
+    g_pkstat[3]++;
+    *slot = k;
+    return pk_slot_ptr(k);
+}
+void mbh_pk_put(const void *ddr, uint32_t rowb, uint32_t rows, const uint8_t *t, int slot)
+{
+    if (!pf_pk) return;
+    unsigned seq = 0;                                      /* the forwarding entry of the same rows (put just before) */
+    for (int f = 0; f < pf_fn; f++)
+        if (pf_f[f].ddr == ddr && pf_f[f].rowb == rowb && pf_f[f].rows >= rows) { seq = pf_f[f].seq; break; }
+    if (!seq) return;
+    pk_kill_ddr(ddr);
+    if (pf_pen == PF_NPKE) pf_pe[0] = pf_pe[--pf_pen];
+    pf_pe[pf_pen++] = (pf_pke){(const uint8_t *)ddr, t, rowb, rows, slot, seq};
+    g_pkstat[0]++;
+}
+const uint8_t *mbh_pk_get(const void *ddr, uint32_t rowb, uint32_t rows)
+{
+    pf_pkin = NULL;
+    if (!pf_pk) return NULL;
+    for (int i = 0; i < pf_pen; i++)
+        if (pf_pe[i].ddr == ddr && pf_pe[i].rowb == rowb && pf_pe[i].rows >= rows) {
+            /* valid only while the forwarding entry it was made with lives (same seq): every kill of the rows (an op
+             * writing the tensor, a new put of it, its slot handed out again, the range end) ends the tiles too */
+            for (int f = 0; f < pf_fn; f++)
+                if (pf_f[f].seq == pf_pe[i].seq && pf_f[f].ddr == ddr) { g_pkstat[1]++; return pf_pkin = pf_pe[i].t; }
+            break;
+        }
+    g_pkstat[2]++;
+    return NULL;
+}
+/* does a later op of the range read rows [rows][rowb] at ddr as a linear's A (fast-linear shape) before an op
+ * overwrites them? Scans up to 16 ops that run (the pinned case: to the range end) */
+/* The answer is only a hint (a wrong one costs time, never bits: consumers match entries by address / shape and the
+ * kills drop overwritten tensors), so it is memoised per op index for the range key (op table, range, arena, map
+ * generation): the op table is cold in the caches (~0.07 us per op looked at; a 16-op scan cost 1.1 us per linear) */
+#define PK_MEMO 1024
+static uint8_t pk_memo[PK_MEMO];           /* 0 unknown, 1 no, 2 yes */
+static const void *pk_mkey[4];
+static void pk_memo_key(const mbh_op *tab, uint32_t i0, uint32_t i1, const uint8_t *base)
+{
+    extern unsigned g_res_gen;
+    const void *key[4] = {tab, (const void *)(uintptr_t)(i0 | i1 << 16), base, (const void *)(uintptr_t)g_res_gen};
+    if (memcmp(key, pk_mkey, sizeof key)) { memcpy(pk_mkey, key, sizeof key); memset(pk_memo, 0, sizeof pk_memo); }
+}
+int mbh_pk_want(const mbh_op *op, const void *ddr, uint32_t rowb, uint32_t rows, int pin)
+{
+    if (!pf_pk || !pf_tab || op < pf_tab || op >= pf_tab + pf_i1) return 0;
+    if ((rowb & 127) || rowb > (pin ? PF_PKP : PF_PKS) / 32 || rows > 32) return 0;
+    const uint32_t i = (uint32_t)(op - pf_tab);
+    if (i < PK_MEMO && pk_memo[i]) return pk_memo[i] - 1;
+    int n = 0, r = 0;
+    for (const mbh_op *o = op + 1; o < pf_tab + pf_i1; o++) {
+        if (o->kind == MBH_NONE) continue;
+        if (o->kind == MBH_LIN16 && pf_base + o->in0 == (const uint8_t *)ddr && (uint32_t)o->K * 2 == rowb &&
+            o->kt * 32 == o->K && (uint32_t)o->M <= rows && (o->flags & MBH_F_WPF) && !(o->flags & MBH_F_PRE) && !(o->ip[22] & 1)) {
+            r = 1;
+            break;
+        }
+        if (pf_base + o->out0 == (const uint8_t *)ddr || pf_base + o->out1 == (const uint8_t *)ddr || pf_base + o->out2 == (const uint8_t *)ddr) break;
+        if (!pin && ++n >= 16) break;
+    }
+    if (i < PK_MEMO) pk_memo[i] = (uint8_t)(r + 1);
+    return r;
 }
 
 static inline uint32_t pf_al(uint32_t x, uint32_t a) { return (x + a - 1) & ~(a - 1); }
@@ -419,6 +527,7 @@ static void pf_own_end(void)
 int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uint32_t ring_kb)
 {
     pf_rs = 0;
+    pf_pk = NULL; pf_pen = 0; pf_pkin = NULL;           /* r6-stu pack fusion: off unless carved below */
     const int noho = (ring_kb >> 31) & 1;                  /* bit 31: no output handoff */
     g_fwd_on = !((ring_kb >> 30) & 1);                     /* bit 30: no forwarding */
     pf_skip = i0 + ((ring_kb >> 16) & 0xff);               /* bits 16-23 (htp-qnn252-tf): first op that pumps */
@@ -451,6 +560,13 @@ int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uin
             res_base = g_vtcm + g_vtcm_size;
             pf_res_plan(tab, i0, i1, base);
         } else res_valid = 0;
+        /* r6-stu pack fusion: tile slots below the resident region (which stays where it was); bit 13 = off */
+        if (!(g_stu_flags & 0x2000) && pf_ho && g_vtcm_size > PF_PKV + (512u << 10)) {
+            g_vtcm_size -= PF_PKV;
+            pf_pk = g_vtcm + g_vtcm_size;
+            pf_pkn = pf_pkpn = 0;
+            pk_memo_key(tab, i0, i1, base);
+        }
         pf_own_begin();
         return 1;
     }
@@ -516,6 +632,7 @@ void mbh_pf_wait_cur(void)
 }
 void mbh_pf_end_op(uint32_t i)
 {
+    pf_pkin = NULL;                                        /* r6-stu */
     if (!pf_rs) return;
     if (pf_om) { pf_own_end_op(); return; }
     if (pf_eh != pf_et && pf_e[pf_et % PF_NENT].op == i) {
@@ -537,6 +654,7 @@ void mbh_pf_end(void)
     g_vtcm_size = pf_vtcm_saved;
     pf_ho = NULL;
     pf_fn = 0;
+    pf_pk = NULL; pf_pen = 0; pf_pkin = NULL;           /* r6-stu */
     pf_rs = 0;
     pf_cur = -1;
 }
