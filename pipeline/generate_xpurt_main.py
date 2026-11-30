@@ -924,7 +924,12 @@ static void xpurt_unlock_entry(const xpurt_sched_entry_t *e)
 }
 #define XPURT_LOCK_ENTRY(e)   xpurt_lock_entry(e)
 #define XPURT_UNLOCK_ENTRY(e) xpurt_unlock_entry(e)
-'''
+/* Composite pools, kept for the after-run report (helper slices per pool). */
+#define XPURT_HAVE_CPOOLS 1
+static void *xpurt_cpools[@UPPER@_N_ENTRIES];
+static const xpurt_sched_entry_t *xpurt_ckeys[@UPPER@_N_ENTRIES];
+static int xpurt_n_cpools;
+'''.replace("@UPPER@", upper)
         composite_setup = f"""\
     /* Hart locks, and one intra-op pool per distinct composite hart set, owned
      * by the set's first hart (the worker that runs those entries). Helpers
@@ -993,6 +998,8 @@ static void xpurt_unlock_entry(const xpurt_sched_entry_t *e)
             }}
         }}
         printf("xpurt: %d composite pools\\n", n_cp_);
+        xpurt_n_cpools = n_cp_;
+        for (int j_ = 0; j_ < n_cp_; j_++) {{ xpurt_cpools[j_] = cpools_[j_]; xpurt_ckeys[j_] = ckeys_[j_]; }}
     }}
 """
     else:
@@ -1510,6 +1517,12 @@ int main(void)
             }}
         }}
         unsigned late_ = modelblaster_pool_late_packs();
+#ifdef XPURT_HAVE_CPOOLS
+        for (int j_ = 0; j_ < xpurt_n_cpools; j_++)
+            printf("modelblaster_pool[block=%d]: width=%d helper_slices=%u\\n", j_,
+                   xpurt_ckeys[j_]->n_harts,
+                   modelblaster_pool_helper_slices((modelblaster_pool_t)xpurt_cpools[j_]));
+#endif
         printf("xpurt: placement check: kernels=%d cpu_mismatch=%d late_weight_repacks=%u "
                "main_prio=%d\\n", n_run_, n_bad_, late_,
 #if defined(__ZEPHYR__)
