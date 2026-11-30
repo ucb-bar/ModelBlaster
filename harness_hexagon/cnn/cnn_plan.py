@@ -12,7 +12,7 @@ the pads and are rewritten with the pad value). Every k-tile of a conv is one (p
 space-to-depth phase planes (S2D op). Concat / split are views; per-channel scales of concat members are folded into
 the consumer weights.
 
-  cnn_plan.py yolo|dronet QM.pkl OUT_PREFIX [--dump]
+  cnn_plan.py yolo|dronet QM.pkl OUT_PREFIX [--dump] [--fold=s2d,...]  (default all folds; --fold= none)
 """
 import json, os, pickle, struct, sys
 import numpy as np
@@ -24,7 +24,9 @@ OPW = 3 + NIN + NOUT + NW + NIP + NFP
 K_Q8 = 100
 SUB_LOAD, SUB_IN, SUB_CONV, SUB_S2D, SUB_ADD, SUB_POOL, SUB_UP2, SUB_OUT, SUB_HEAD = 32, 33, 34, 35, 36, 37, 38, 39, 40
 MODE_U8, MODE_LUT, MODE_V16 = 0, 1, 2
+FOLD_ALL = ()                # opt-in (--fold=s2d,add): measured slower on YOLOv8n (epilogue scatter lengthens the conv critical path)
 VTCM_BYTES = 8 << 20
+CNN_FMT = 3                 # descriptor format (LOAD ip[5]; mbhtp_cnn.c CNN_FMT): 3 = conv d[13] bit 1 phase scatter table
 
 
 def f64bits(x):
@@ -138,8 +140,9 @@ def i32(*v):
 
 
 class Builder:
-    def __init__(self, qm, net, dump=False):
+    def __init__(self, qm, net, dump=False, fold=None):
         self.qm, self.net, self.dump = qm, net, dump
+        self.fold = set(FOLD_ALL if fold is None else fold)    # compile-time layout folds (see emit)
         self.ir = qm.ir
         self.V = VImg()
         self.P = Plan()
@@ -389,11 +392,42 @@ class Builder:
                 for pl in r["pa"]:
                     # pool kernel bounds pads explicitly; nothing needed
                     pass
+        if "add" in self.fold:
+            self.fold_adds()
         outs_r = [r for r in self.recs if r["kind"] == "out"]
         for i, r in enumerate(outs_r):
             r["oi"], r["nout"] = i, len(outs_r)
         self.alloc_all()
         self.emit()
+
+    def fold_adds(self):
+        """residual add whose one operand is a conv output read by nothing else -> computed in that conv's epilogue
+        (format 3, conv d[13] bit 2); the add output planes then take the conv's o-space tile count"""
+        prod = {}
+        for r in self.recs:
+            if r["kind"] == "conv" and r["mode"] in (MODE_U8, MODE_LUT):
+                for j, (lo, hi) in enumerate(r["outs"]):
+                    prod[id(lo)] = (r, j)
+        for r in self.recs:
+            if r["kind"] != "add":
+                continue
+            d = r["d"]
+            for side, planes in (("b", r["pb"]), ("a", r["pa"])):
+                v = d[side]
+                if isinstance(v, tuple) or len(self.cons.get(v, [])) != 1:
+                    continue
+                if not all(id(p) in prod for p in planes):
+                    continue
+                cr = prod[id(planes[0])][0]
+                if any(prod[id(p)][0] is not cr for p in planes) or cr["d"]["out"] != v:
+                    continue
+                cr["adds"] = {}
+                for i, (pa, pb, po) in enumerate(zip(r["pa"], r["pb"], r["outs"])):
+                    j = prod[id(pa if side == "a" else pb)][1]
+                    cr["adds"][j] = (r, i, side == "a")
+                    po.mt = max(po.mt, cr["MT"])
+                r["folded"] = True
+                break
 
     def alloc_all(self):
         V = self.V
@@ -441,6 +475,18 @@ class Builder:
             if pend and (pend[0][1] != sub or (sub != SUB_S2D and pend[0][0] != name)):
                 flush()
             pend.append((name, sub, ws))
+        # layout folds (format 3): S2D of a conv output plane -> scatter in the producer's epilogue
+        prod = {}
+        for r in self.recs:
+            if r["kind"] == "conv" and r["mode"] in (MODE_U8, MODE_LUT):
+                for j, (lo, hi) in enumerate(r["outs"]):
+                    prod[id(lo)] = (r, j)
+        if "s2d" in self.fold:
+            for r in self.recs:
+                if r["kind"] == "s2d" and id(r["src"]) in prod:
+                    cr, j = prod[id(r["src"])]
+                    cr.setdefault("phs", {})[j] = r["src"]
+                    r["folded"] = True
         P_op = P.op
         def collect(*a, **k):
             flush()
@@ -453,6 +499,8 @@ class Builder:
                 desc = i32(S, r["OH"], r["OW"], pl.Wp, pl.A0, self.in_stage, self.in_q, al(S + 2 + 128, 128), pl.mt)
                 P.op("in", SUB_IN, [x_in], [], [], desc)
             elif k == "s2d":
+                if r.get("folded"):
+                    continue
                 src = r["src"]
                 ws = [src.p0, src.Wp, src.rows, src.H, src.W, src.pat_off]
                 for a in (0, 1):
@@ -463,7 +511,8 @@ class Builder:
             elif k == "conv":
                 d = r["d"]
                 hdr = [r["MT"], r["kt"], r["nct"], r["mode"], r["Wpo"], r["OH"], r["OW"], r["wt_off"], r["bk_off"],
-                       r["lut_off"], r["nb"], 1 if "thr" in r else 0, self.scr_off, 0 if self.needs_pads(d["out"]) else 1, 0, 0]
+                       r["lut_off"], r["nb"], 1 if "thr" in r else 0, self.scr_off,
+                       (0 if self.needs_pads(d["out"]) else 1) | (2 if r.get("phs") else 0) | (4 if r.get("adds") else 0), 0, 0]
                 ws = list(hdr)
                 for lo, hi in r["outs"]:
                     ws += [lo.A0, hi.A0 if hi is not None else 0, lo.pat_off, hi.pat_off if hi is not None else 0]
@@ -472,6 +521,20 @@ class Builder:
                     if "thr" in r:
                         thr = self.thr_pattern(r, pl)
                     ws += [src.p0 + shift * 32, thr]
+                if r.get("phs"):
+                    for j in range(r["nct"]):
+                        src = r["phs"].get(j)
+                        ws += [src.ph[(a, b)].p0 for a in (0, 1) for b in (0, 1)] + [src.ph[(0, 0)].Wp] if src is not None else [0] * 5
+                if r.get("adds"):
+                    for j in range(r["nct"]):
+                        if j not in r["adds"]:
+                            ws += [0] * 7
+                            continue
+                        ar, i, conv_is_a = r["adds"][j]
+                        co, S1, S2 = self.add_coef_off(ar, i)
+                        po = ar["outs"][i]
+                        sc = ar["pb"][i] if conv_is_a else ar["pa"][i]
+                        ws += [sc.A0, po.A0, po.pat_off, co, S1, S2, 1 if conv_is_a else 0]
                 P.op(f"conv {d['out']}", SUB_CONV, [], [], [], i32(*ws))
             elif k == "add":
                 d = r["d"]
@@ -484,10 +547,10 @@ class Builder:
                         if pc is pa:
                             Ma[ln], Mb[ln], Cc[ln] = d["Ma"][c], d["Mb"][c], d["C"][c]
                     assert np.abs(Ma).max() < 32768 and np.abs(Mb).max() < 32768
-                    coef = self.add_coef_vectors(Ma, Mb, Cc)
-                    co = V.put(coef, 128)
+                    co = self.add_coef_off(r, i)[0]
                     ws = [pa.A0, pb.A0, po.A0, po.H, po.W, po.Wp, co, S1, S2, po.pat_off]
-                    multi(f"add {d['out']}", SUB_ADD, ws)
+                    if not r.get("folded"):
+                        multi(f"add {d['out']}", SUB_ADD, ws)
             elif k in ("maxpool", "up2"):
                 d = r["d"]
                 for i, (pa, po) in enumerate(zip(r["pa"], r["outs"])):
@@ -562,7 +625,7 @@ class Builder:
         P.op = P_op
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
         plan_id = int(np.random.default_rng(len(V.buf)).integers(1, 2 ** 31 - 1))
-        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf), self.tscr, len(ops), 2], bytes(V.buf))   # ip[5] = descriptor format 2 (mbhtp_cnn.c CNN_FMT)
+        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf), self.tscr, len(ops), CNN_FMT], bytes(V.buf))   # ip[5] = descriptor format (mbhtp_cnn.c CNN_FMT)
         for a, k in ops:
             P.op(*a, **k)
         if self.dump:
@@ -572,6 +635,24 @@ class Builder:
                 outs_t.append(t)
         self.outputs = outs_t
         self.x_in = x_in
+
+    def add_coef_off(self, r, i):
+        """VTCM offset of the coefficient vectors of add item i (+ S1, S2), allocated once"""
+        key = (id(r), i)
+        if not hasattr(self, "_coef"):
+            self._coef = {}
+        if key not in self._coef:
+            d = r["d"]
+            pa = r["pa"][i]
+            Ma = np.zeros(32, np.int64); Mb = np.zeros(32, np.int64); Cc = np.zeros(32, np.int64)
+            for c, (pc, ln) in enumerate(r["ca"]):
+                if pc is pa:
+                    Ma[ln], Mb[ln], Cc[ln] = d["Ma"][c], d["Mb"][c], d["C"][c]
+            assert np.abs(Ma).max() < 32768 and np.abs(Mb).max() < 32768
+            S2 = 7; S1 = d["S"] - S2
+            assert S1 >= 0
+            self._coef[key] = (self.V.put(self.add_coef_vectors(Ma, Mb, Cc), 128), S1, S2)
+        return self._coef[key]
 
     def needs_pads(self, v):
         """True if some consumer reads the pads of v's planes (3x3 / stride-2 convs, through split / concat views)"""
@@ -617,7 +698,11 @@ class Builder:
 def main():
     net, qmp, out = sys.argv[1], sys.argv[2], sys.argv[3]
     qm = pickle.load(open(qmp, "rb"))
-    B = Builder(qm, net, dump="--dump" in sys.argv)
+    fold = None
+    for a in sys.argv:
+        if a.startswith("--fold="):
+            fold = [x for x in a[7:].split(",") if x]
+    B = Builder(qm, net, dump="--dump" in sys.argv, fold=fold)
     B.build()
     B.P.write(out, [B.x_in], B.outputs, {"net": net, "qm": qmp, "vtcm_image": len(B.V.buf)})
     pickle.dump({pl.name: dict(p0=pl.p0, A0=pl.A0, Wp=pl.Wp, rows=pl.rows, H=pl.H, W=pl.W) for pl in B.planes},
