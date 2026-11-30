@@ -204,23 +204,46 @@ static volatile int g_quit;
 static atomic_uint g_gen;
 static atomic_int g_spin;
 static atomic_int g_sleeping[MBH_MAXW];
+/* wake scheme (opt-in, init mode bit 15, htp-qnn252-r3-wake): no spinning between inferences, no semaphore wake-up
+ * inside one. A worker spins (pause) on the generation until a qtimer deadline and sleeps after it: its own deadline
+ * is g_wake_ticks after its last task (consecutive launches of one range find it spinning; a long executor-only
+ * phase, or the gap after the range, puts it back to sleep), the shared one (g_wdl) is set by mbh_wake_window: at
+ * each range start (sleepers posted, so they are spinning by the first launch) and at the time named by the host's
+ * pre-wake packet (cmd 3, sent with the early wakeup before a time-triggered release). */
+static int g_wake;
+static uint64_t g_wake_ticks = 1920;             /* window after a task: mode bits 16-27 (us), default 100 us */
+static atomic_ullong g_wdl;
+static void mbh_wake_window(uint64_t until)
+{
+    if (until > atomic_load(&g_wdl)) atomic_store(&g_wdl, until);
+    for (int i = 1; i < g_nw; i++)
+        if (atomic_load(&g_sleeping[i])) qurt_sem_up(&g_wk[i].go);
+}
+static inline int wake_spinning(uint64_t mydl)
+{
+    if (!g_wake) return 0;
+    const uint64_t t = mbh_qt();
+    return t < mydl || t < atomic_load(&g_wdl);
+}
 static void worker_main(void *arg)
 {
     worker_t *w = arg;
     qurt_hvx_lock(QURT_HVX_MODE_128B);
     unsigned seen = 0;
+    uint64_t mydl = 0;
     for (;;) {
         for (;;) {
             const unsigned gnow = atomic_load(&g_gen);
             if (gnow != seen) { seen = gnow; break; }
-            if (atomic_load(&g_spin)) { __asm__ volatile("pause(#16)"); continue; }
+            if (atomic_load(&g_spin) || wake_spinning(mydl)) { __asm__ volatile("pause(#16)"); continue; }
             atomic_store(&g_sleeping[w->idx], 1);
-            if (atomic_load(&g_gen) == seen && !atomic_load(&g_spin)) qurt_sem_down(&w->go);
+            if (atomic_load(&g_gen) == seen && !atomic_load(&g_spin) && !wake_spinning(0)) qurt_sem_down(&w->go);
             atomic_store(&g_sleeping[w->idx], 0);
         }
         if (g_quit) break;
         if (w->idx < g_fnnw) g_fn(g_fnctx, w->idx, g_fnnw);
         atomic_fetch_add(&g_done, 1);
+        if (g_wake) mydl = mbh_qt() + g_wake_ticks;
     }
     qurt_hvx_unlock();
     atomic_fetch_add(&g_done, 1);
@@ -349,6 +372,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     *hard = 0;
     *t0 = mbh_qt();
     if (!g_nospin) mbh_spin(1);
+    if (g_wake) mbh_wake_window(*t0 + g_wake_ticks);
     const int pf = m->pad ? mbh_pf_begin(tab, m->i0, m->i1, base, m->pad) : 0;
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
@@ -398,20 +422,39 @@ static void vtcm_release(void)
  * it sleeps on the semaphore (dispatch-floor experiment; default off = unchanged behaviour) */
 static int g_xspin;
 static int dq_take(void);
+/* mailbox (init: probe 24 sets g_mb to slot MBH_MB_SLOT) */
+static volatile uint8_t *g_mb;
+static uint32_t g_mb_last;                     /* last seq run */
+static int mb_poll(mbh_msg *out);
+static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, uint64_t t1);
+static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1);
+/* wake scheme: pending pre-wake (qtimer time to open the worker window at, its length); set by a cmd 3 packet */
+static uint64_t g_pw_at, g_pw_len;
 static void exec_wait(void)
 {
-    if (g_xspin) {        /* poll the packet queue itself for up to 2 ms, then sleep on the semaphore */
-        const uint64_t t0 = mbh_qt();
-        while (mbh_qt() - t0 < 38400) {
+    if (g_xspin || g_pw_at) {        /* poll the packet queue itself for up to 2 ms, then sleep on the semaphore */
+        uint64_t t0 = mbh_qt();
+        uint64_t end = t0 + 38400;
+        if (!g_xspin) end = t0;
+        if (g_pw_at && g_pw_at + 38400 > end) end = g_pw_at + 38400;      /* keep polling through the release */
+        for (;;) {
+            const uint64_t t = mbh_qt();
+            if (g_pw_at && t >= g_pw_at) { mbh_wake_window(t + g_pw_len); g_pw_at = 0; }
+            if (t >= end) break;
             if (qurt_sem_try_down(&g_jsem) == 0) return;
             if (dq_take() && qurt_sem_try_down(&g_jsem) == 0) return;
+            mbh_msg mm;
+            if (g_wake && g_mb && !g_share && mb_poll(&mm)) {           /* wake scheme + mailbox: run it here */
+                uint32_t hard;
+                uint64_t a, b;
+                const int st = run_range(&mm, &hard, &a, &b);
+                mb_answer(&mm, st, hard, a, b);
+                end = mbh_qt() + 38400;
+            }
         }
     }
     qurt_sem_down(&g_jsem);
 }
-/* mailbox (init: probe 24 sets g_mb to slot MBH_MB_SLOT) */
-static volatile uint8_t *g_mb;
-static uint32_t g_mb_last;                     /* last seq run */
 void mbh_mb_set(int on) { g_mb = on && g_slot_va[MBH_MB_SLOT] ? g_slot_va[MBH_MB_SLOT] : NULL; g_mb_last = 0; }
 static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, uint64_t t1)
 {
@@ -434,6 +477,16 @@ static int mb_poll(mbh_msg *out)
     out->cmd = 2; out->slot = m->slot; out->tab_off = m->tab_off; out->ts_off = m->ts_off; out->i0 = m->i0; out->i1 = m->i1;
     out->seq = seq; out->pad = m->pad;
     return 1;
+}
+/* cmd 3 (wake scheme pre-wake): tab_off | ts_off << 32 = qtimer time to wake the workers at (the host's cntvct,
+ * same 19.2 MHz counter), i0 = window length (us); a time in the past wakes now, one > 50 ms ahead is ignored */
+static void exec_prewake(const mbh_msg *m)
+{
+    if (!g_wake) return;
+    const uint64_t at = (uint64_t)m->tab_off | (uint64_t)m->ts_off << 32, now = mbh_qt();
+    const uint64_t len = (uint64_t)m->i0 * 192 / 10;
+    if (at <= now) mbh_wake_window(now + len);
+    else if (at - now < 960000) { g_pw_at = at; g_pw_len = len; }
 }
 static void exec_main(void *arg)
 {
@@ -460,6 +513,7 @@ static void exec_main(void *arg)
         exec_wait();
         job_t *j = &g_jobs[g_jtail % NJOB];
         if (j->kind == 3) { g_jtail++; break; }
+        if (j->kind == 1 && j->m.cmd == 3) { exec_prewake(&j->m); g_jtail++; continue; }   /* wake scheme: no response */
         if (j->kind == 1 && j->m.cmd == 2) {            /* mailbox message by its dspqueue doorbell */
             if (g_mb && (int32_t)(j->m.seq - g_mb_last) > 0) {
                 if (g_share) {
@@ -591,6 +645,8 @@ int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoL
     g_xspin = (mode >> 14) & 1;
     g_tsclean = !((mode >> 10) & 1);
     g_execspin = (mode >> 12) & 1;
+    g_wake = (mode >> 15) & 1;
+    if (((mode >> 16) & 0xfff) != 0) g_wake_ticks = (uint64_t)((mode >> 16) & 0xfff) * 192 / 10;
     if ((mode >> 11) & 1) mbh_pf_start();       /* opt-in: cross-op weight prefetch thread */
     int bad = power_set(c, mode & 0xff);
     int e = vtcm_acquire();

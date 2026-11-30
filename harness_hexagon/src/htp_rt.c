@@ -63,6 +63,14 @@ int htp_init(int power_mode)
      * HTP_XSPIN=0 opts out. The matching host side is htp_wait_release (early-wakeup packet before each release). */
     if (!(getenv("HTP_XSPIN") && !atoi(getenv("HTP_XSPIN")))) power_mode |= 0x4000;
     else power_mode &= ~0x4000;
+    /* wake scheme (opt-in, htp-qnn252-r3-wake): HTP_WAKE=1 sets init bit 15 (workers spin only within HTP_WAKE_US,
+     * default 100, after their last task and after each range start; mode bits 16-27 carry HTP_WAKE_US) and turns the
+     * early wakeup of htp_wait_release into a pre-wake packet that also wakes the workers HTP_WAKE_LEAD_US (50) before
+     * the release */
+    if (getenv("HTP_WAKE") && atoi(getenv("HTP_WAKE"))) {
+        const int us = getenv("HTP_WAKE_US") ? atoi(getenv("HTP_WAKE_US")) : 0;
+        power_mode |= 0x8000 | (us > 0 && us < 4096 ? us << 16 : 0);
+    }
     htp_power_mode = power_mode;
     struct remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
     remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um);
@@ -771,6 +779,18 @@ static void send_range(htp_graph *G, int i0, int i1)
 
 /* ovh probe: early wakeup packet to the DSP (dspqueue_write_early_wakeup_noblock) */
 void htp_early_wakeup(uint32_t us) { dspqueue_write_early_wakeup_noblock(Q, us, 0); }
+/* wake scheme: pre-wake packet (cmd 3, no response): the DSP executor polls until release, and opens the worker spin
+ * window lead us before it (absolute 19.2 MHz counter time, the DSP qtimer runs on the same counter) for lead + window */
+static void htp_prewake(uint32_t us, uint32_t lead)
+{
+    static int win = -1;
+    if (win < 0) win = getenv("HTP_WAKE_US") ? atoi(getenv("HTP_WAKE_US")) : 100;
+    uint64_t c;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c));
+    const uint64_t at = c + (uint64_t)(us > lead ? us - lead : 0) * 192 / 10;
+    mbh_msg m = {3u, 0, (uint32_t)at, (uint32_t)(at >> 32), lead + (uint32_t)win, 0, 0, 0};
+    if (dspqueue_write_noblock(Q, 0, 0, NULL, sizeof m, (const uint8_t *)&m)) htp_early_wakeup(us);
+}
 /* Q351 default: wait for a time-triggered release at t_ms (htp_now_ms clock); HTP_EWAKE_US us before it (default 1000;
  * < 0 = off) the DSP gets an early-wakeup packet so the executor is awake and polling when the job arrives */
 void htp_wait_release(double t_ms)
@@ -780,7 +800,8 @@ void htp_wait_release(double t_ms)
     double now = htp_now_ms();
     if (ew > 0 && t_ms - ew / 1000.0 > now) {
         usleep((useconds_t)((t_ms - ew / 1000.0 - now) * 1000));
-        htp_early_wakeup((uint32_t)ew);
+        if (htp_power_mode & 0x8000) htp_prewake((uint32_t)ew, getenv("HTP_WAKE_LEAD_US") ? (uint32_t)atoi(getenv("HTP_WAKE_LEAD_US")) : 50);
+        else htp_early_wakeup((uint32_t)ew);
         now = htp_now_ms();
     }
     if (t_ms > now) usleep((useconds_t)((t_ms - now) * 1000));
