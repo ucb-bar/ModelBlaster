@@ -1199,11 +1199,25 @@ static void lp16_task(void *vc, int w, int nw)
     if (l->p) pk16_task(l->p, w, nw);
     if (l->e) ep16_task(l->e, w, nw);
 }
+/* merged linear in the row-pipelined kernel (htp_tf.c merge): rows r0.. of the staged output (row stride pcb) -> each
+ * sub-linear's own tensor (arena offset ip[j], ip[5] column tiles each) */
+static int mop_out(const mbh_op *op, uint8_t *base, int mo, int r0, int rows, const uint16_t *ob, uint32_t pcb)
+{
+    const uint32_t nj = (uint32_t)op->ip[5] * 32;
+    int d = -1;
+    for (int j = 0; j < mo; j++)
+        d = mbh_dma_2d((uint16_t *)(base + (uint32_t)op->ip[j]) + (size_t)r0 * nj, (const uint8_t *)ob + (size_t)j * nj * 2, nj * 2,
+                       (uint32_t)rows, nj * 2, pcb);
+    return d;
+}
 static int mbh_lin16p(const mbh_op *op, uint8_t *base)
 {
     const int M = op->M, K = op->K, N = op->N, kt = op->kt, nt = op->nt;
     const int Kp = kt * 32;
     if ((nt & 1) || (kt & 1) || Kp < K || nt * 32 < N) return AEE_EBADPARM;
+    const int mo = (op->ip[22] & 0x4000) ? op->ip[4] : 0;
+    if (mo && (mo > 4 || mo * op->ip[5] != nt || N != nt * 32 || op->ip[16] || (op->flags & MBH_F_ADD) || (op->ip[22] & 0x100)))
+        return AEE_EBADPARM;
     const int add = (op->flags & MBH_F_ADD) != 0, act = op->ip[16];
     if (op->ip[19]) return AEE_ENOMEMORY;                   /* debug serial epilogue: the plain kernel */
     g_epi_c = op->fp[2];
@@ -1335,6 +1349,8 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
         g_f16stat[2] += mbh_qt() - th;
         if (c >= 1) {
             const int b = (c - 1) & 1;
+            if (mo) odma[b] = mop_out(op, base, mo, (c - 1) * RC, CROWS(c - 1), ob[b], pcb);
+            else
             odma[b] = mbh_dma_2d(Y + (size_t)(c - 1) * RC * N, ob[b], (uint32_t)N * 2, (uint32_t)CROWS(c - 1), (uint32_t)N * 2, pcb);
             if (lnf) odma[b] = mbh_dma_2d(Yl + (size_t)(c - 1) * RC * N, lb[b], (uint32_t)N * 2, (uint32_t)CROWS(c - 1), (uint32_t)N * 2, pcb);
         }
@@ -1352,6 +1368,8 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
         e->lnout = lnf ? lb[b] : NULL; e->gam = gm; e->bet = bt; e->eps = op->fp[5]; e->ln4 = lnf && !(op->ip[22] & 0x8000) && !(N & 63);
         atomic_store(&e->next, 0);
         mbh_parallel(ep16_task, e, nw);
+        if (mo) mop_out(op, base, mo, (c - 1) * RC, CROWS(c - 1), ob[b], pcb);
+        else
         mbh_dma_2d(Y + (size_t)(c - 1) * RC * N, ob[b], (uint32_t)N * 2, (uint32_t)CROWS(c - 1), (uint32_t)N * 2, pcb);
         if (lnf) mbh_dma_2d(Yl + (size_t)(c - 1) * RC * N, lb[b], (uint32_t)N * 2, (uint32_t)CROWS(c - 1), (uint32_t)N * 2, pcb);
     }
