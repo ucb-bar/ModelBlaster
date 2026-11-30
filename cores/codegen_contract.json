@@ -112,10 +112,12 @@
       "severity": "none",
       "ops": [
         "linear_s8",
-        "matmul_s8"
+        "matmul_s8",
+        "conv2d_f16",
+        "depthwise_conv2d_f16"
       ],
       "statement": "These may take a different width in every instance, and need no codegen annotation.",
-      "why": "Row-major weights are sliced at runtime using the entry's own pool width, so nothing is baked at generation time. Recorded explicitly because the width check was once applied to every dispatch, which refused schedules that generate perfectly well -- `ffn_block` has no convolution at all and was still rejected for varying a linear's width.",
+      "why": "Row-major weights are sliced at runtime using the entry's own pool width, so nothing is baked at generation time. Recorded explicitly because the width check was once applied to every dispatch, which refused schedules that generate perfectly well -- `ffn_block` has no convolution at all and was still rejected for varying a linear's width. conv2d_f16 and depthwise_conv2d_f16 (C569, k1a27 shard mode) slice their OIHW weights by output channel at runtime the same way: parallel_conv2d_f16 / parallel_depthwise_conv2d_f16 in pipeline/generate_skeleton.py.",
       "enforced_by": "pipeline/schedule_shards.py (absent from _PACKED_WEIGHT_SHARD_OPS)",
       "checkable_from": "schedule"
     },
@@ -183,7 +185,9 @@
         "conv2d",
         "conv2d_batchnorm2d_s8",
         "conv2d_batchnorm2d_silu_s8",
+        "conv2d_f16",
         "conv2d_s8",
+        "depthwise_conv2d_f16",
         "elu_s8",
         "linear",
         "linear_s8",

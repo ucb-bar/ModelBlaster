@@ -1372,6 +1372,105 @@ _SHARD_MACHINERY_END = "/* MB_SHARD_MACHINERY_END */"
 _OC_WEIGHT_SLICING_OPS = {"conv2d", "conv2d_s8"}
 
 
+#: fp16 convolutions with an output-channel pool path (C569 / k1a27 shard mode). Their weights
+#: are OIHW on every backend that has them (_OIHW_ALWAYS_CONV_OPS; depthwise is [C, 1, KH, KW]),
+#: so a shard's slice is a pointer offset: no per-shard packing, any width, any remainder.
+#: Every output channel is computed independently of how channels are grouped (bias, then
+#: ic, kh, kw in order in all rvv_f16 kernels), so the split is bit-exact by construction.
+_F16_POOL_OPS = {"conv2d_f16", "depthwise_conv2d_f16"}
+
+_F16_CONV_POOL_WRAPPERS = {
+    "conv2d_f16": """
+/* ---- conv2d_f16: split OC across the pool, N==1 only (C569) ---------------- */
+typedef struct {{
+    const _Float16 *in; const _Float16 *w; const _Float16 *b; _Float16 *out;
+    int N, IC, IH, IW, OC_total, KH, KW, SH, SW, PH, PW, DH, DW, OH, OW, chunks;
+}} parallel_conv2d_f16_ctx_t;
+
+static void parallel_conv2d_f16_fn(void *ctx_, size_t i) {{
+    parallel_conv2d_f16_ctx_t *c = (parallel_conv2d_f16_ctx_t *)ctx_;
+    int oc_per = (c->OC_total + c->chunks - 1) / c->chunks;
+    int oc0 = (int)i * oc_per, oc1 = oc0 + oc_per;
+    if (oc1 > c->OC_total) oc1 = c->OC_total;
+    if (oc0 >= oc1) return;
+    kernel_conv2d_f16_{mid}(c->in, c->w + (size_t)oc0 * c->IC * c->KH * c->KW,
+                            c->b ? c->b + oc0 : NULL,
+                            c->out + (size_t)oc0 * c->OH * c->OW,
+                            c->N, c->IC, c->IH, c->IW, oc1 - oc0, c->KH, c->KW,
+                            c->SH, c->SW, c->PH, c->PW, c->DH, c->DW);
+}}
+
+static inline void parallel_conv2d_f16(void *pool_, const _Float16 *in, const _Float16 *w,
+                                       const _Float16 *b, _Float16 *out,
+                                       int N, int IC, int IH, int IW, int OC, int KH, int KW,
+                                       int SH, int SW, int PH, int PW, int DH, int DW) {{
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    size_t T = pool ? modelblaster_pool_get_threads_count(pool) : 1;
+    if (N == 1 && T > 1 && (size_t)OC >= T) {{
+        parallel_conv2d_f16_ctx_t ctx = {{
+            .in = in, .w = w, .b = b, .out = out, .N = N, .IC = IC, .IH = IH, .IW = IW,
+            .OC_total = OC, .KH = KH, .KW = KW, .SH = SH, .SW = SW, .PH = PH, .PW = PW,
+            .DH = DH, .DW = DW,
+            .OH = (IH + 2 * PH - DH * (KH - 1) - 1) / SH + 1,
+            .OW = (IW + 2 * PW - DW * (KW - 1) - 1) / SW + 1,
+            .chunks = (int)T,
+        }};
+        modelblaster_pool_parallelize_1d(pool, parallel_conv2d_f16_fn, &ctx, T, 0);
+        return;
+    }}
+#endif
+    (void)pool_;
+    kernel_conv2d_f16_{mid}(in, w, b, out, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW, DH, DW);
+}}
+""",
+    "depthwise_conv2d_f16": """
+/* ---- depthwise_conv2d_f16: split channels across the pool, N==1 only (C569) ---- */
+typedef struct {{
+    const _Float16 *in; const _Float16 *w; const _Float16 *b; _Float16 *out;
+    int N, C, IH, IW, KH, KW, SH, SW, PH, PW, OH, OW, chunks;
+}} parallel_depthwise_conv2d_f16_ctx_t;
+
+static void parallel_depthwise_conv2d_f16_fn(void *ctx_, size_t i) {{
+    parallel_depthwise_conv2d_f16_ctx_t *c = (parallel_depthwise_conv2d_f16_ctx_t *)ctx_;
+    int c_per = (c->C + c->chunks - 1) / c->chunks;
+    int c0 = (int)i * c_per, c1 = c0 + c_per;
+    if (c1 > c->C) c1 = c->C;
+    if (c0 >= c1) return;
+    kernel_depthwise_conv2d_f16_{mid}(c->in + (size_t)c0 * c->IH * c->IW,
+                                      c->w + (size_t)c0 * c->KH * c->KW,
+                                      c->b ? c->b + c0 : NULL,
+                                      c->out + (size_t)c0 * c->OH * c->OW,
+                                      c->N, c1 - c0, c->IH, c->IW, c1 - c0, c->KH, c->KW,
+                                      c->SH, c->SW, c->PH, c->PW);
+}}
+
+static inline void parallel_depthwise_conv2d_f16(void *pool_, const _Float16 *in,
+                                                 const _Float16 *w, const _Float16 *b,
+                                                 _Float16 *out, int N, int IC, int IH, int IW,
+                                                 int OC, int KH, int KW, int SH, int SW,
+                                                 int PH, int PW) {{
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    size_t T = pool ? modelblaster_pool_get_threads_count(pool) : 1;
+    if (N == 1 && IC == OC && T > 1 && (size_t)OC >= T) {{
+        parallel_depthwise_conv2d_f16_ctx_t ctx = {{
+            .in = in, .w = w, .b = b, .out = out, .N = N, .C = OC, .IH = IH, .IW = IW,
+            .KH = KH, .KW = KW, .SH = SH, .SW = SW, .PH = PH, .PW = PW,
+            .OH = (IH + 2 * PH - KH) / SH + 1, .OW = (IW + 2 * PW - KW) / SW + 1,
+            .chunks = (int)T,
+        }};
+        modelblaster_pool_parallelize_1d(pool, parallel_depthwise_conv2d_f16_fn, &ctx, T, 0);
+        return;
+    }}
+#endif
+    (void)pool_;
+    kernel_depthwise_conv2d_f16_{mid}(in, w, b, out, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW);
+}}
+""",
+}
+
+
 def _emit_parallel_wrappers(mid: str, used_ops: set[str],
                             backend: Optional[str] = None,
                             sharded: bool = False,
@@ -1458,6 +1557,9 @@ def _emit_parallel_wrappers(mid: str, used_ops: set[str],
             parts.append(_serial_only_wrapper(op, mid))
             continue
         parts.append(_PARALLEL_WRAPPER_TEMPLATES[op].format(mid=mid))
+    for op in sorted(_F16_POOL_OPS & used_ops):
+        if _conv_weight_layout_for_op(op, backend) in (None, "oihw"):
+            parts.append(_F16_CONV_POOL_WRAPPERS[op].format(mid=mid))
     return "\n".join(parts)
 
 
@@ -2380,7 +2482,7 @@ def shareable_ops() -> list[str]:
     cores/codegen_contract.json rules.shareable_ops (a test keeps the two
     equal), and XPU-RT gives no other op a multi-core option: anything else
     runs on the first core of its group while the rest wait."""
-    return sorted(_PARALLELIZED_OPS | _SHARDED_FUSED_CONV_OPS | _k3_pool_ops.OPS)
+    return sorted(_PARALLELIZED_OPS | _SHARDED_FUSED_CONV_OPS | _F16_POOL_OPS | _k3_pool_ops.OPS)
 
 
 def shareable_op_backends() -> dict[str, list[str]]:
@@ -5369,6 +5471,12 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
             call = call.replace(
                 f"kernel_{op['op']}(", f"kernel_{op['op']}{_ksfx}_{mid}(", 1
             )
+        # fp16 convs: through their OC/channel pool wrapper (_F16_POOL_OPS), which calls the
+        # same kernel serially unless the build has a multi-thread pool. Graph-split tiles
+        # (split_from) and suffixed kernels keep the plain call.
+        if (op["op"] in _F16_POOL_OPS and not _ksfx and not (op.get("split_from") or {})
+                and _conv_weight_layout_for_op(op["op"], backend) in (None, "oihw")):
+            call = call.replace(f"kernel_{op['op']}_{mid}(", f"parallel_{op['op']}(pool, ", 1)
         # K3 simple layers: through their pool wrapper (pipeline/k3_pool_ops.py),
         # which splits over the dispatch's pool and calls the same kernel -- only
         # when the layer was given a width (its shard_factor from schedule_shards,
