@@ -557,6 +557,7 @@ int htp_fuse16(htp_graph *G)
     if (!getenv("HTP_NOCONVRES")) printf("HTP_FUSE16 %s convres=%d\n", G->tag, pass_convres(G));
     if (!getenv("HTP_NOLNF")) printf("HTP_FUSE16 %s lnf=%d\n", G->tag, pass_lnf(G));
     printf("HTP_FUSE16 %s linp=%d\n", G->tag, nlp);
+    nlp += htp_fuse_tf(G);                                   /* src/htp_tf.c (transformers agent) */
     printf("HTP_FUSE16 %s rszh=%d sdpaio=%d lsadd=%d pwc=%d patch=%d convt16=%d convk=%d mmw=%d\n", G->tag, nr, ns, nl, np, npt, nct, nck, nmm);
     return nr + ns + nl + np + npt + nct + nck + nmm;
 }

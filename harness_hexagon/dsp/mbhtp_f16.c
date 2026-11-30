@@ -327,7 +327,7 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
 {
     if (op->ip[22] & 1) {                                    /* row-chunk pipelined variant (htp-dav2): resident weights */
         const int e = mbh_lin16p(op, base);
-        if (e != AEE_ENOMEMORY) return e;
+        if (e != AEE_ENOMEMORY || (op->ip[22] & 0x100)) return e;   /* a fused layer norm exists only in the pipelined kernel */
     }
     const int M = op->M, K = op->K, N = op->N, kt = op->kt, nt = op->nt;      /* nt even, kt even (Kp % 64 == 0) */
     const int Kp = kt * 32;
@@ -1129,7 +1129,7 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
     float *lng = NULL, *lnb = NULL;
     /* fused layer norm of the output (ip[22] bit 8; out2 = its output, in1 = gamma | beta f32 [N] each, fp[5] eps,
      * ip[22] bits 9 / 10 = no gamma / no beta; htp-student's MBH_F_LN is the same idea on other fields, 16e): only with a full-row epilogue (EPI_LSADD, all columns per unit) */
-    const int lnf = (op->ip[22] & 0x100) && act == EPI_LSADD && N == nt * 32;
+    const int lnf = (op->ip[22] & 0x100) && (act == EPI_LSADD || (act == 0 && add && !(N & 63))) && N == nt * 32;   /* act 0 + add: htp_tf.c lnfa */
     uint32_t off;
     for (;;) {
         off = 0;
@@ -1174,9 +1174,22 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
     if (nch > 1) sdma[1] = STAGE(1);
     int wl = mbh_dma_1d(banks, base + op->bank, (uint32_t)nt * 256);
     if (lsv) { if (!addd) return AEE_EBADPARM; wl = mbh_dma_1d(lsv, base + op->cs, (uint32_t)N * 2); }
+    /* ip[22] bit 12 (htp_tf.c wes): weights in pieces of whole column tiles, chunk 0's HMX waits per piece (scheduling only) */
+    const int wes = (op->ip[22] & 0x1000) != 0;
+    int wpc[33], wps = (nt + 31) / 32;
+    if (wes) {
+        if (add) adma[0] = ADDEND(0);
+        if (lnf) { mbh_dma_1d(lng, base + op->in1, (uint32_t)N * 4); wl = mbh_dma_1d(lnb, base + op->in1 + (uint32_t)N * 4, (uint32_t)N * 4); }
+        if (wps < 1) wps = 1;
+        for (int p = 0; p * wps < nt; p++) {
+            const int c1 = (p + 1) * wps < nt ? (p + 1) * wps : nt;
+            wpc[p] = mbh_dma_1d(Wr + (size_t)p * wps * wtile, base + op->w + (size_t)p * wps * wtile, (uint32_t)(c1 - p * wps) * wtile);
+        }
+    } else {
     wl = mbh_dma_1d(Wr, base + op->w, wall);
     if (add) adma[0] = ADDEND(0);
     if (lnf) { mbh_dma_1d(lng, base + op->in1, (uint32_t)N * 4); wl = mbh_dma_1d(lnb, base + op->in1 + (uint32_t)N * 4, (uint32_t)N * 4); }
+    }
     uint16_t *Yl = lnf ? (uint16_t *)(base + op->out2) : NULL;
     const float *gm = lnf && !(op->ip[22] & 0x200) ? lng : NULL, *bt = lnf && !(op->ip[22] & 0x400) ? lnb : NULL;
     const int nw = mbh_nworkers();
@@ -1221,6 +1234,7 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
             const uint8_t *Tl = tiles[c & 1];
             uint8_t *Cc = Cb[c & 1];
             for (int ct = 0; ct < nt; ct++) {
+                if (wes && c == 0 && ct % wps == 0) mbh_dma_wait(wpc[ct / wps]);
                 hmx_bias(banks + (size_t)ct * 256);
                 for (int rt = 0; rt < nrt; rt++)
                     hmx_tile(Tl + (size_t)rt * wtile, Wr + (size_t)ct * wtile, kt, Cc + ((size_t)rt * nt + ct) * T16);

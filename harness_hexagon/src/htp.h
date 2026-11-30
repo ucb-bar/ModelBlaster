@@ -75,6 +75,7 @@ size_t htp_kern_size(htp_graph *G, int idx);                    /* arena bytes o
 int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t dst_off);    /* fills G->tab[idx]; 1 = taken */
 uint32_t htp_off(htp_graph *G, int tid);
 int htp_fuse16(htp_graph *G);
+int htp_fuse_tf(htp_graph *G);                                                      /* src/htp_tf.c */
 size_t htp_kern_glue_bytes(htp_graph *G, int idx);                                   /* src/htp_fuse16.c (HTP_F16HMX=1) */
 uint32_t htp_kern_linear_perm(htp_graph *G, int idx, const float *ci, int IC, int KH, int KW);                        /* arena offset of a tensor */
 #endif

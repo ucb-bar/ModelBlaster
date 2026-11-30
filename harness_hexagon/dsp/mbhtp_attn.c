@@ -836,6 +836,7 @@ typedef struct {
     HVX_Vector *tb;
     atomic_int next;
     int wt;                                /* htp-dav2 (ip[17] bit 1, Dp = 64): Q^T / V^T tiles by direct word transposes */
+    uint32_t vaoff;                        /* htp-qnn252-tf (mbh_attn16c): second V^T tile buffer of odd groups */
 } ab_ctx;
 /* 32 rows of 64 binary16 (one vector each, row stride rs halves) -> the 32 x 32 transpose of their 32-bit words (five
  * perfect-shuffle rounds, as vtrans64): result vector p = d-pair p of the 32 rows = row pair p%16 of the HMX tile p/16
@@ -866,7 +867,7 @@ static void ab_prep_task(void *vc, int w, int nw)
         uint16_t *Qs = (uint16_t *)(B + L->Qs), *Ks = (uint16_t *)(B + L->Ks), *Vs = (uint16_t *)(B + L->Vs);
         uint16_t *Qt = (uint16_t *)(B + L->Qt), *Vt = (uint16_t *)(B + L->Vt), *Kc = (uint16_t *)(B + L->Kc);
         float *kmean = (float *)(B + L->km);
-        uint8_t *Ka = B + L->Ka, *Qw = B + L->Qw, *Va = B + L->Va;
+        uint8_t *Ka = B + L->Ka, *Qw = B + L->Qw, *Va = B + L->Va + a->vaoff;
         const int Dp = a->Dp, kd = a->kd, kc = a->kc;
         uint64_t q0 = mbh_qt();
         if (a->wt) {                                       /* Q^T -> Qw [cq][kc] (first kd tiles), V^T -> Va [dt][nkt] */
@@ -987,8 +988,13 @@ static void sm4_task(void *vc, int w, int nw)
         else sm2_one(&s->ac[s->jh[t]], s->jc[t]);
     }
 }
+static int mbh_attn16c(const mbh_op *op, uint8_t *base);
 int mbh_attn16b(const mbh_op *op, uint8_t *base)
 {
+    if ((op->ip[17] & 4) && mbh_nworkers() >= 2) {          /* htp-qnn252-tf: cross-group pipelined variant */
+        const int e = mbh_attn16c(op, base);
+        if (e != AEE_ENOMEMORY) return e;
+    }
     const int BH = op->ip[0], Sq = op->ip[1], D = op->ip[2], Sk = op->ip[14] ? op->ip[14] : op->ip[1];
     const int Sqp = (Sq + 63) & ~63, Skp = (Sk + 63) & ~63, Dp = (D + 63) & ~63;
     if (Sqp > 1024 || Skp > 1024 || Dp > 128 || mbh_nworkers() < 2) return AEE_EUNSUPPORTED;
@@ -1034,6 +1040,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
     A.L = &L; A.ac = ac; A.Sq = Sq; A.Sk = Sk; A.Sqp = Sqp; A.Skp = Skp; A.Dp = Dp; A.kd = kd; A.kc = kc; A.nkt = nkt; A.nqt = nqt;
     A.ndt = ndt; A.tb = tb;
     A.wt = (op->ip[17] & 2) && Dp == 64;
+    A.vaoff = 0;
     for (int h = 0; h < G; h++) {
         uint8_t *hb = V + off + (size_t)h * L.size;
         A.hb[h] = hb;
@@ -1116,5 +1123,164 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
         mbh_dma_wait(last);
         g_astat[3] += mbh_qt() - t3;
     }
+    return 0;
+}
+
+/* htp-qnn252-tf (ip[17] bit 2, set by src/htp_tf.c attf): mbh_attn16b with the head groups software-pipelined. The q / k / v
+ * rows of group g+1 are UDMA'd as soon as the prep of group g has consumed Qs / Ks / Vs; the prep (transposes, key
+ * centring, packs) of group g+1 runs on the workers while the executor issues HMX pass 3 of group g (V^T tiles
+ * double-buffered by group parity); the output UDMA of group g is waited for only before group g+1's unpack reuses Os.
+ * Same tiles, same HMX passes, same worker arithmetic as mbh_attn16b: byte-identical outputs. */
+static int mbh_attn16c(const mbh_op *op, uint8_t *base)
+{
+    const int BH = op->ip[0], Sq = op->ip[1], D = op->ip[2], Sk = op->ip[14] ? op->ip[14] : op->ip[1];
+    const int Sqp = (Sq + 63) & ~63, Skp = (Sk + 63) & ~63, Dp = (D + 63) & ~63;
+    if (Sqp > 1024 || Skp > 1024 || Dp > 128) return AEE_EUNSUPPORTED;
+    const int nkt = Skp / 32, nqt = Sqp / 32, kd = Dp / 32, ndt = Dp / 32;
+    const int kc = getenv_kc(op) ? 2 * kd : kd;
+    const int wt = (op->ip[17] & 2) && Dp == 64;
+    const uint32_t matq = al((uint32_t)Sqp * Dp * 2, 2048), matk = al((uint32_t)Skp * Dp * 2, 2048);
+    ab_lay L;
+    uint32_t o = 0;
+    L.Qs = o; o += matq; L.Ks = o; o += matk; L.Vs = o; o += matk;
+    if (wt) { L.Qt = L.Vt = L.Ot = 0; } else { L.Qt = o; o += matq; L.Vt = o; o += matk; L.Ot = o; o += matq; }
+    L.Os = o; o += matq;
+    if (kc != kd) { L.Kc = o; o += 2 * matk; } else L.Kc = 0;
+    L.km = o; o += 2048;
+    L.Ka = o; o += (uint32_t)nkt * kc * T16; L.Qw = o; o += (uint32_t)nqt * kc * T16;
+    L.Va = o; o += 2 * (uint32_t)ndt * nkt * T16;                 /* two V^T buffers (group parity) */
+    L.P = o; o += (uint32_t)nqt * nkt * T16; L.Oa = o; o += (uint32_t)ndt * nqt * T16;
+    L.B2s = o; o += (uint32_t)nqt * 256; L.B3s = o; o += (uint32_t)nqt * 256;
+    L.size = al(o, 2048);
+    const uint32_t vab = (uint32_t)ndt * nkt * T16;
+    uint8_t *V = g_vtcm;
+    uint32_t off = 0;
+    uint8_t *Mt = NULL;
+    if (op->ip[15]) { Mt = V + off; off += (uint32_t)nqt * nkt * T16; }
+    uint8_t *B1 = V + off; off += 2048;
+    HVX_Vector *tb = (HVX_Vector *)(V + off); off += 128u * 128 * MBH_MAXW;
+    const uint32_t avail = g_vtcm_size > off ? g_vtcm_size - off : 0;
+    int G = (int)(avail / L.size);
+    if (G > AB_MAXG) G = AB_MAXG;
+    if (G * nqt > 64) G = 64 / nqt;
+    if (G > BH) G = BH;
+    if (G < 1) return AEE_ENOMEMORY;
+    if (G >= BH) return AEE_ENOMEMORY;                           /* one group: nothing to pipeline (mbh_attn16b) */
+    const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
+                   *v = (const uint16_t *)(base + op->in2);
+    uint16_t *y = (uint16_t *)(base + op->out0);
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
+                   yrs = op->ip[9] ? op->ip[9] : D;
+    const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
+                 vhs = op->ip[7] ? op->ip[8] : (size_t)Sk * D, yhs = op->ip[9] ? op->ip[10] : (size_t)Sq * D;
+    int last = -1;
+    if (Mt) last = mbh_dma_1d(Mt, base + op->cs, (uint32_t)nqt * nkt * T16);
+    for (int i = 0; i < 64; i++) ((uint16_t *)B1)[i] = (i & 1) ? 0 : hscale;
+    for (int i = 64; i < 128; i++) ((uint16_t *)B1)[i] = 0;
+    ab_ctx A, U;
+    at_ctx ac[AB_MAXG];
+    sm4_ctx S4;
+    A.L = &L; A.ac = ac; A.Sq = Sq; A.Sk = Sk; A.Sqp = Sqp; A.Skp = Skp; A.Dp = Dp; A.kd = kd; A.kc = kc; A.nkt = nkt; A.nqt = nqt;
+    A.ndt = ndt; A.tb = tb; A.wt = wt; A.vaoff = 0;
+    for (int h = 0; h < G; h++) {
+        uint8_t *hb = V + off + (size_t)h * L.size;
+        A.hb[h] = hb;
+        for (uint32_t i = 0; i < matq + 2 * matk; i += 128) vst(hb + L.Qs + i, Q6_V_vzero());
+        if (kc != kd) for (uint32_t i = 0; i < 2 * matk; i += 128) vst(hb + L.Kc + i, Q6_V_vzero());
+        at_ctx *c = &ac[h];
+        memset(c, 0, sizeof *c);
+        c->P = hb + L.P; c->S = Sk; c->Sp = Sqp; c->Dp = Dp; c->nkt = nkt; c->kd = kd; c->ndt = ndt;
+        c->B2s = hb + L.B2s; c->B3s = hb + L.B3s; c->hscale = hscale; c->hexp = op->ip[13] == 0 || Mt != NULL; c->Mt = Mt;
+    }
+    U = A;
+    mbh_dma_wait(last);
+    const int nw = mbh_nworkers();
+    #define QKV_IN(h0_, g_) for (int h = 0; h < (g_); h++) { \
+            uint8_t *hb = A.hb[h]; const int b = (h0_) + h; \
+            mbh_dma_2d(hb + L.Qs, q + b * qhs, (uint32_t)D * 2, (uint32_t)Sq, (uint32_t)Dp * 2, qrs * 2); \
+            mbh_dma_2d(hb + L.Ks, k + b * khs, (uint32_t)D * 2, (uint32_t)Sk, (uint32_t)Dp * 2, krs * 2); \
+            last = mbh_dma_2d(hb + L.Vs, v + b * vhs, (uint32_t)D * 2, (uint32_t)Sk, (uint32_t)Dp * 2, vrs * 2); }
+    uint64_t t0 = mbh_qt();
+    {
+        const int g = BH < G ? BH : G;
+        QKV_IN(0, g);
+        mbh_dma_wait(last);
+        g_lstat[23] += mbh_qt() - t0;
+        A.G = g; A.vaoff = 0;
+        atomic_store(&A.next, 0);
+        mbh_parallel(ab_prep_task, &A, nw);
+    }
+    g_astat[0] += mbh_qt() - t0;
+    int inl = -1, outl = -1;
+    for (int h0 = 0, gi = 0; h0 < BH; h0 += G, gi++) {
+        const int g = BH - h0 < G ? BH - h0 : G;
+        const int h1 = h0 + G, g1 = h1 < BH ? (BH - h1 < G ? BH - h1 : G) : 0;
+        uint64_t t1 = mbh_qt();
+        if (g1) { QKV_IN(h1, g1); inl = last; }                   /* Qs / Ks / Vs are free: prep(g) is done */
+        S4.ac = ac; S4.G = g; S4.nqt = nqt;
+        for (int h = 0, t = 0; h < g; h++)
+            for (int cq = 0; cq < nqt; cq++, t++) { S4.jh[t] = (uint8_t)h; S4.jc[t] = (uint8_t)cq; }
+        for (int h = 0; h < g; h++) {
+            atomic_store(&ac[h].ready, 0);
+            atomic_store(&ac[h].ready1, 0);
+            for (int cq = 0; cq < nqt; cq++) atomic_store(&ac[h].maxdone[cq], 0);
+        }
+        atomic_store(&S4.next, 0);
+        mbh_launch(sm4_task, &S4, nw);
+        hmx_bias(B1);
+        const int kc1 = (op->ip[17] & 1) ? kd : kc;
+        for (int h = 0; h < g; h++) {
+            uint8_t *hb = A.hb[h];
+            for (int cq = 0; cq < nqt; cq++) {
+                for (int rk = 0; rk < nkt; rk++)
+                    hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
+                __asm__ volatile("syncht\n" ::: "memory");
+                atomic_store(&ac[h].ready1, cq + 1);
+            }
+        }
+        for (int h = 0; h < g; h++) {
+            uint8_t *hb = A.hb[h];
+            for (int cq = 0; cq < nqt; cq++) {
+                while (!atomic_load(&ac[h].maxdone[cq])) { }
+                hmx_bias(hb + L.B2s + (size_t)cq * 256);
+                for (int rk = 0; rk < nkt; rk++)
+                    hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
+                __asm__ volatile("syncht\n" ::: "memory");
+                atomic_store(&ac[h].ready, cq + 1);
+            }
+        }
+        uint64_t t2 = mbh_qt();
+        g_astat[1] += t2 - t1;
+        mbh_join(sm4_task, &S4);
+        uint64_t t3 = mbh_qt();
+        g_astat[2] += t3 - t2;
+        const uint32_t vcur = (gi & 1) ? vab : 0;
+        if (g1) {                                                  /* prep(g+1) on the workers during pass 3 of g */
+            mbh_dma_wait(inl);
+            A.G = g1; A.vaoff = vcur ^ vab;
+            atomic_store(&A.next, 0);
+            mbh_launch(ab_prep_task, &A, nw);
+        }
+        for (int h = 0; h < g; h++) {
+            uint8_t *hb = A.hb[h];
+            for (int cq = 0; cq < nqt; cq++) {
+                hmx_bias(hb + L.B3s + (size_t)cq * 256);
+                for (int dt = 0; dt < ndt; dt++)
+                    hmx_tile(hb + L.Va + vcur + (size_t)dt * nkt * T16, hb + L.P + (size_t)cq * nkt * T16, nkt, hb + L.Oa + ((size_t)dt * nqt + cq) * T16);
+            }
+        }
+        __asm__ volatile("syncht\n" ::: "memory");
+        if (g1) mbh_join(ab_prep_task, &A);
+        mbh_dma_wait(outl);                                        /* Os of the previous group drained */
+        U.G = g;
+        atomic_store(&U.next, 0);
+        mbh_parallel(ab_unpack_task, &U, nw);
+        for (int h = 0; h < g; h++)
+            outl = mbh_dma_2d(y + (h0 + h) * yhs, A.hb[h] + L.Os, (uint32_t)D * 2, (uint32_t)Sq, yrs * 2, (uint32_t)Dp * 2);
+        g_astat[3] += mbh_qt() - t3;
+    }
+    #undef QKV_IN
+    mbh_dma_wait(outl);
     return 0;
 }
