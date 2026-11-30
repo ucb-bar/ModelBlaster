@@ -17,6 +17,7 @@
 #include <math.h>
 
 #include "htp.h"
+#include "htp_fd.h"
 #include "htp_q8.h"
 
 static const char *argval(int argc, char **argv, const char *k, const char *def)
@@ -340,6 +341,7 @@ static int cmd_run(int argc, char **argv)
         htp_probe(9, ls, 0, ls, 192, st1, 1);
         uint64_t fs[8];
         htp_probe(17, fs, 0, fs, 64, st1, 1);
+        htp_fd_lstat(0);
         if (getenv("HTP_LSTAT_OP")) {          /* one op alone (its inputs from the run above) */
             const int o = atoi(getenv("HTP_LSTAT_OP"));
             htp_enqueue_ops(G, o, o + 1);
@@ -349,6 +351,7 @@ static int cmd_run(int argc, char **argv)
         htp_probe(17, fs, 0, fs, 64, st1, 1);
         printf("LSTAT5 f16 us: stage+pack %.1f hmx %.1f epi_join %.1f wwait %.1f calls %llu phase %.1f x5 %.1f x6 %.1f\n", fs[0] / 19.2,
                fs[1] / 19.2, fs[2] / 19.2, fs[3] / 19.2, (unsigned long long)fs[4], fs[5] / 19.2, fs[6] / 19.2, fs[7] / 19.2);
+        htp_fd_lstat(1);
         printf("LSTAT4 quant_div_us(thread sum) %.1f | sdpa stage+pack %.1f hmx12+max %.1f softmax %.1f pass3+out %.1f\n", ls[13] / 19.2,
                ls[16] / 19.2, ls[17] / 19.2, ls[18] / 19.2, ls[19] / 19.2);
         if (getenv("HTP_TF_ADSTAT"))           /* r3 mbh_attn16d counters (they reuse the linear slots) */

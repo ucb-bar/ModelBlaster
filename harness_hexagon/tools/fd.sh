@@ -11,4 +11,4 @@ case $mode in
   prof)  timeout 300 ./run.sh run $P --in $IN --iters 5 --warm 2 --prof "$@" ;;
   check) timeout 600 ./run.sh run $P --in $IN --iters 1 --warm 0 --check "$@" ;;
   acc)   timeout 600 ./run.sh run $P --in val_all.bin --iters 1 --warm 0 --out out/${TAG:-fd16}_val.bin "$@" ;;
-esac 2>&1 | grep -vE "^\s*$" | grep -E "${GREP:-RESULT|htp:|HTP_|PROF|CHECK|check|mismatch|err|LSTAT}"
+esac 2>&1 | grep -vE "^\s*$" | grep -E "${GREP:-RESULT|htp:|HTP_|PROF|CHECK|check|mismatch|err|LSTAT|FDX}"

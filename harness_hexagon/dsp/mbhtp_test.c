@@ -436,6 +436,7 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         if (n >= 8) { extern uint32_t g_pf_cap; memcpy(&c, src + 4, 4); if (c) g_pf_cap = c; }
         break;
     }
+    case 25: { extern int mbh_fd_stat(uint8_t *, int); if (mbh_fd_stat(dst, m)) return AEE_EBADPARM; break; }   /* fd per-call counters */
     case 17: {                   /* fp16 HMX kind counters (read and reset) */
         extern uint64_t g_f16stat[8];
         if (m < 64) return AEE_EBADPARM;
