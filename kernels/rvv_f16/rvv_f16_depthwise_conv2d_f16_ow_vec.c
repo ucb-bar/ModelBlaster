@@ -15,11 +15,174 @@
  *   Bit-exact against the reference: per output pixel the fp32 accumulator starts at the bias and
  *   adds the taps in the reference's (kh, kw) order; each product of two fp16 values is exact in
  *   fp32 (22 significant bits), so the fused vfwmacc equals the reference's multiply-then-add; one
- *   rounding to fp16 at the store. Any N, C, IH, IW, K, S, P, VLEN. */
+ *   rounding to fp16 at the store. Any N, C, IH, IW, K, S, P, VLEN.
+ *
+ *   Short rows (K1 A/B of 5693dcd1: 7x7 planes ran 0.7x of oc_vec, vl = 7 of 64 lanes):
+ *   - packed-rows path (SH = SW = 1, OH = IH, OW = IW, i.e. "same" stride-1 layers, and
+ *     2*OW <= VLMAX(e32m8)): one vector holds R = VLMAX / OW whole output rows. For a tap
+ *     (kh, kw) the R input row segments are contiguous (row pitch IW = OW), so the tap is
+ *     one unit-stride load of R*OW elements; padding columns use a per-kw lane mask
+ *     (precomputed once, kept in memory with vsm/vlm) and padding rows a row mask computed
+ *     only in the top/bottom chunks. Same per-pixel (kh, kw) order and masked skip.
+ *   - otherwise OW < 8 falls back to the channel-vectorised oc_vec kernel (embedded below),
+ *     which was faster for those shapes on the K1. */
 
 #include <stddef.h>
 #include <stdint.h>
 #include <riscv_vector.h>
+
+static void mb_dw_oc_vec(const _Float16 *input, const _Float16 *weight,
+                                 const _Float16 *bias, _Float16 *output,
+                                 int N, int IC, int IH, int IW, int OC,
+                                 int KH, int KW, int SH, int SW,
+                                 int PH, int PW)
+{
+    (void)IC;   /* depthwise: IC == OC by definition; weight has IC=1 dim. */
+    const int OH = (IH + 2*PH - KH) / SH + 1;
+    const int OW = (IW + 2*PW - KW) / SW + 1;
+    const ptrdiff_t in_c_stride_bytes  = (ptrdiff_t)IH * IW * sizeof(_Float16);
+    const ptrdiff_t w_c_stride_bytes   = (ptrdiff_t)KH * KW * sizeof(_Float16);
+    const ptrdiff_t out_c_stride_bytes = (ptrdiff_t)OH * OW * sizeof(_Float16);
+
+    for (int n = 0; n < N; n++) {
+        for (int oh = 0; oh < OH; oh++) {
+            for (int ow = 0; ow < OW; ow++) {
+                int oc_base = 0;
+                while (oc_base < OC) {
+                    size_t vl = __riscv_vsetvl_e16m2((size_t)(OC - oc_base));
+
+                    /* Seed the fp32 accumulator with the bias (widened
+                     * from fp16) so we don't need a separate add at the
+                     * end. NULL bias → zero. */
+                    vfloat32m4_t vacc;
+                    if (bias != NULL) {
+                        vfloat16m2_t vb16 = __riscv_vle16_v_f16m2(
+                            bias + oc_base, vl);
+                        vacc = __riscv_vfwcvt_f_f_v_f32m4(vb16, vl);
+                    } else {
+                        vacc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                    }
+
+                    for (int kh = 0; kh < KH; kh++) {
+                        int ih = oh * SH - PH + kh;
+                        if (ih < 0 || ih >= IH) continue;
+                        for (int kw = 0; kw < KW; kw++) {
+                            int iw = ow * SW - PW + kw;
+                            if (iw < 0 || iw >= IW) continue;
+
+                            /* input[n, oc_base..oc_base+vl, ih, iw],
+                             * stride IH*IW elements per OC. */
+                            const _Float16 *in_p = input
+                                + ((size_t)n * OC + oc_base) * IH * IW
+                                + (size_t)ih * IW + iw;
+                            vfloat16m2_t va = __riscv_vlse16_v_f16m2(
+                                in_p, in_c_stride_bytes, vl);
+
+                            /* weight[oc_base..oc_base+vl, 0, kh, kw],
+                             * stride KH*KW per OC. (depthwise weight
+                             * shape is (OC, 1, KH, KW).) */
+                            const _Float16 *w_p = weight
+                                + (size_t)oc_base * KH * KW
+                                + (size_t)kh * KW + kw;
+                            vfloat16m2_t vw = __riscv_vlse16_v_f16m2(
+                                w_p, w_c_stride_bytes, vl);
+
+                            vacc = __riscv_vfwmacc_vv_f32m4(vacc, va, vw, vl);
+                        }
+                    }
+
+                    /* Narrow fp32 → fp16 and store with OC stride. */
+                    vfloat16m2_t vout = __riscv_vfncvt_f_f_w_f16m2(vacc, vl);
+                    _Float16 *out_p = output
+                        + ((size_t)n * OC + oc_base) * OH * OW
+                        + (size_t)oh * OW + ow;
+                    __riscv_vsse16_v_f16m2(out_p, out_c_stride_bytes, vout, vl);
+
+                    oc_base += (int)vl;
+                }
+            }
+        }
+    }
+}
+
+#define MB_DW_MAXKW 16
+#define MB_DW_MASKB 256   /* bytes per stored mask: VLMAX(e32m8) <= 2048 lanes */
+
+/* Returns 1 when it handled the call. */
+static int mb_dw_packed_rows(const _Float16 *input, const _Float16 *weight,
+                             const _Float16 *bias, _Float16 *output,
+                             int N, int C, int H, int W, int KH, int KW, int PH, int PW)
+{
+    const size_t vlmax = __riscv_vsetvlmax_e32m8();
+    if (KW > MB_DW_MAXKW || vlmax > 8 * MB_DW_MASKB || (size_t)W * 2 > vlmax) return 0;
+    const int R = (int)(vlmax / (size_t)W);
+    const size_t vfull = (size_t)R * (size_t)W;
+    uint8_t cmask[MB_DW_MAXKW][MB_DW_MASKB];
+    int cfull[MB_DW_MAXKW];
+    vuint32m8_t lane = __riscv_vid_v_u32m8(vfull);
+    vuint32m8_t rowv = __riscv_vdivu_vx_u32m8(lane, (uint32_t)W, vfull);
+    vuint32m8_t colv = __riscv_vremu_vx_u32m8(lane, (uint32_t)W, vfull);
+    for (int kw = 0; kw < KW; kw++) {
+        /* valid: 0 <= col + kw - PW < W  <=>  PW - kw <= col <= W - 1 + PW - kw */
+        const int lo = PW - kw, hi = W - 1 + PW - kw;
+        cfull[kw] = (lo <= 0 && hi >= W - 1);
+        vbool4_t m;
+        if (hi < 0 || lo > W - 1) {
+            m = __riscv_vmclr_m_b4(vfull);
+            cfull[kw] = -1;               /* tap never valid */
+        } else {
+            m = __riscv_vmand_mm_b4(
+                __riscv_vmsgeu_vx_u32m8_b4(colv, (uint32_t)(lo < 0 ? 0 : lo), vfull),
+                __riscv_vmsleu_vx_u32m8_b4(colv, (uint32_t)hi, vfull), vfull);
+        }
+        __riscv_vsm_v_b4(cmask[kw], m, vfull);
+    }
+    const ptrdiff_t plane_sz = (ptrdiff_t)H * W;
+    for (int n = 0; n < N; n++) {
+        for (int c = 0; c < C; c++) {
+            const _Float16 *plane = input + ((size_t)n * C + c) * (size_t)plane_sz;
+            const _Float16 *wc = weight + (size_t)c * KH * KW;
+            const float b = bias ? (float)bias[c] : 0.0f;
+            _Float16 *oplane = output + ((size_t)n * C + c) * (size_t)plane_sz;
+            for (int oh0 = 0; oh0 < H; oh0 += R) {
+                const int rows = (H - oh0 < R) ? H - oh0 : R;
+                const size_t vl = (size_t)rows * (size_t)W;
+                vfloat32m8_t acc = __riscv_vfmv_v_f_f32m8(b, vl);
+                for (int kh = 0; kh < KH; kh++) {
+                    const int ih0 = oh0 + kh - PH;          /* input row of lane-row 0 */
+                    if (ih0 + rows - 1 < 0 || ih0 > H - 1) continue;
+                    const int rfull = (ih0 >= 0 && ih0 + rows - 1 <= H - 1);
+                    vbool4_t rm = __riscv_vmclr_m_b4(vl);
+                    if (!rfull) {
+                        /* valid lane-rows r: 0 <= ih0 + r <= H - 1 */
+                        const int rlo = ih0 < 0 ? -ih0 : 0, rhi = H - 1 - ih0;
+                        rm = __riscv_vmand_mm_b4(
+                            __riscv_vmsgeu_vx_u32m8_b4(rowv, (uint32_t)rlo, vl),
+                            __riscv_vmsleu_vx_u32m8_b4(rowv, (uint32_t)rhi, vl), vl);
+                    }
+                    const ptrdiff_t roff = (ptrdiff_t)ih0 * W;
+                    for (int kw = 0; kw < KW; kw++) {
+                        if (cfull[kw] < 0) continue;
+                        const _Float16 wv = wc[kh * KW + kw];
+                        const _Float16 *base = plane + (roff + kw - PW);
+                        if (rfull && cfull[kw]) {
+                            vfloat16m4_t x = __riscv_vle16_v_f16m4(base, vl);
+                            acc = __riscv_vfwmacc_vf_f32m8(acc, wv, x, vl);
+                        } else {
+                            vbool4_t m = __riscv_vlm_v_b4(cmask[kw], vl);
+                            if (!rfull) m = __riscv_vmand_mm_b4(m, rm, vl);
+                            vfloat16m4_t x = __riscv_vle16_v_f16m4_m(m, base, vl);
+                            acc = __riscv_vfwmacc_vf_f32m8_mu(m, acc, wv, x, vl);
+                        }
+                    }
+                }
+                __riscv_vse16_v_f16m4(oplane + (size_t)oh0 * W,
+                                      __riscv_vfncvt_f_f_w_f16m4(acc, vl), vl);
+            }
+        }
+    }
+    return 1;
+}
 
 void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                  const _Float16 *bias, _Float16 *output,
@@ -31,6 +194,13 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     const int OH = (IH + 2 * PH - KH) / SH + 1;
     const int OW = (IW + 2 * PW - KW) / SW + 1;
     if (OH <= 0 || OW <= 0) return;
+    if (SH == 1 && SW == 1 && OH == IH && OW == IW &&
+        mb_dw_packed_rows(input, weight, bias, output, N, OC, IH, IW, KH, KW, PH, PW))
+        return;
+    if (OW < 8) {
+        mb_dw_oc_vec(input, weight, bias, output, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW);
+        return;
+    }
     const ptrdiff_t sstride = (ptrdiff_t)SW * (ptrdiff_t)sizeof(_Float16);
 
     for (int n = 0; n < N; n++) {

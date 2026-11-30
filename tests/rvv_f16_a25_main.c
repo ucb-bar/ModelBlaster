@@ -363,10 +363,17 @@ int main(int argc, char **argv) {
         }
         end("conv2d_f16");
         begin();
-        for (int k = 0; k < 60; k++) {
+        for (int k = 0; k < 140; k++) {
             int C = 1 + rnd() % 200, IH = 1 + rnd() % 30, IW = 1 + rnd() % 30, K = 1 + 2 * (rnd() % 3), S = 1 + rnd() % 2, P = rnd() % (K / 2 + 1);
+            if (k >= 60) { S = 1; P = K / 2; }   /* "same" stride-1: packed-rows path of ow_vec */
             if (k == 0) { C = 32; IH = IW = 112; K = 3; S = 1; P = 1; }
             if (k == 1) { C = 960; IH = IW = 7; K = 3; S = 1; P = 1; }
+            if (k == 2) { C = 576; IH = IW = 14; K = 3; S = 2; P = 1; }
+            if (k == 3) { C = 600; IH = IW = 14; K = 5; S = 1; P = 2; }
+            if (k == 4) { C = 160; IH = IW = 28; K = 5; S = 1; P = 2; }
+            if (k == 5) { C = 33; IH = 9; IW = 13; K = 5; S = 1; P = 2; }
+            if (k == 6) { C = 17; IH = 30; IW = 3; K = 5; S = 1; P = 2; }
+            if (k == 7) { C = 5; IH = 2; IW = 1; K = 5; S = 1; P = 2; }
             int OH = (IH + 2 * P - K) / S + 1, OW = (IW + 2 * P - K) / S + 1;
             if (OH <= 0 || OW <= 0 || (long)C * IH * IW > (1 << 17) || C > 2048) continue;
             for (int i = 0; i < C * IH * IW; i++) x[i] = (_Float16)(((int)(rnd() % 4001) - 2000) / 997.0f);
