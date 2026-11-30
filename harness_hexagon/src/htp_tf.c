@@ -160,3 +160,24 @@ int htp_fuse_tf(htp_graph *G)
     printf("HTP_FUSE_TF %s attf=%d linx=%d lnfa=%d wes=%d band=%d convnb=%d\n", G->tag, na, nx, nl, nw, nb, nc);
     return na + nl;
 }
+
+/* pfskip: the cross-op weight prefetch of a range starts after the range-start input copies (the student's window / cond
+ * packing: tiny UDMA copies otherwise queue behind the first 1 MB weight burst, 5-10 us each). Default: the op after the
+ * last MBH_COPY2D before the second MBH_F_WPF linear (student: op 6; 0.569 -> 0.541 ms per step); HTP_TF_PFSKIP = n sets
+ * the offset, 0 = off. ring_kb bits 16-23 of the range message. */
+uint32_t htp_tf_wpf_bits(htp_graph *G)
+{
+    int n = 0;
+    if (getenv("HTP_TF_PFSKIP")) n = atoi(getenv("HTP_TF_PFSKIP"));
+    else {
+        int nl = 0, last = -1;
+        for (int i = 0; i < G->g.n_ops && nl < 2; i++) {
+            const mbh_op *t = &G->tab[i];
+            if (G->oi[i].npu != 1) continue;
+            if (t->kind == MBH_LIN16 && (t->flags & MBH_F_WPF)) nl++;
+            else if (t->kind == MBH_COPY2D) last = i;
+        }
+        n = last + 1;
+    }
+    return (uint32_t)(n < 0 ? 0 : n > 255 ? 255 : n) << 16;
+}
