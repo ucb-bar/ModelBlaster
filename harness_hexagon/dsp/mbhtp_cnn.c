@@ -28,6 +28,7 @@ static inline int imax(int a, int b) { return a > b ? a : b; }
 
 /* ---------------- LOAD (and debug dump) ---------------- */
 static int32_t g_cnn_id;
+#define CNN_FMT 2
 static uint32_t g_cnn_tscr;
 static uint64_t g_cnn_t0;                /* LOAD time stamp: counter 14 = LOAD start -> end of the last output op */              /* per-thread VTCM scratch: g_cnn_tscr + w * CNN_TSCR (set by LOAD, ip[3]) */
 #define CNN_TSCR 32768u
@@ -46,6 +47,9 @@ static int cnn_load(const mbh_op *op, uint8_t *base)
         mbh_dma_drain();
         return 0;
     }
+    /* descriptor format (LOAD ip[5]): 2 = conv output entries of 4 words (d13de4bc). Plans built before that carry 0
+     * and would be misread op by op: refuse them instead of producing wrong outputs */
+    if (op->ip[5] != CNN_FMT) { FARF(ERROR, "mbhtp cnn: plan format %d, need %d: rebuild the plan", op->ip[5], CNN_FMT); return AEE_EVERSIONNOTSUPPORT; }
     g_cnn_tscr = (uint32_t)op->ip[3];
     g_cnn_t0 = mbh_qt();
     /* L2 prefetch of the following ops' table entries and descriptors (DDR; a cold miss per op costs ~0.3 us) */

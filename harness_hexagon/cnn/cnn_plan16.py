@@ -267,7 +267,7 @@ class B16:
                 ops.append(("head16", SUB_HEAD16, [], tens, data))
                 outs_t += tens
         assert len(V.buf) <= VTCM_BYTES - (64 << 10)
-        P.op("load", SUB_LOAD, [], [], [0, 4242 + len(V.buf) % 100000, len(V.buf), self.tscr, len(ops)], bytes(V.buf))
+        P.op("load", SUB_LOAD, [], [], [0, 4242 + len(V.buf) % 100000, len(V.buf), self.tscr, len(ops), 2], bytes(V.buf))   # ip[5] = descriptor format 2 (mbhtp_cnn.c CNN_FMT)
         for name, sub, ins, outs, data in ops:
             P.op(name, sub, ins, outs, [], data)
         if self.dump:

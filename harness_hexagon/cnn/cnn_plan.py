@@ -562,7 +562,7 @@ class Builder:
         P.op = P_op
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
         plan_id = int(np.random.default_rng(len(V.buf)).integers(1, 2 ** 31 - 1))
-        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf), self.tscr, len(ops)], bytes(V.buf))
+        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf), self.tscr, len(ops), 2], bytes(V.buf))   # ip[5] = descriptor format 2 (mbhtp_cnn.c CNN_FMT)
         for a, k in ops:
             P.op(*a, **k)
         if self.dump:
