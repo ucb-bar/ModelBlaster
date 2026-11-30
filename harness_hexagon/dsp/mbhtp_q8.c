@@ -57,6 +57,9 @@ static uint32_t g_q8v;
 #define Q8V_RAMPRT (1u << 20)           /* RT convs: small first / last row blocks */
 #define Q8V_DSF (1u << 21)
 #define Q8V_FRT (1u << 24)              /* host + DSP: flat RT planes (row pitch P = 64 m + 32 px, tiles across rows), layer 2 on RT; mbh_op M bit 5: fused ds output as HMX tiles in place, bit 6: mode-3 skip is such tiles */
+#define Q8V_FNX (1u << 26)              /* flat RT convs: next flat conv's weights + block-0 phase buffer issued by the previous one */
+#define Q8V_EAL (1u << 28)              /* RT mode-2 epilogue (rt_epi2): aligned skip loads when the skip rows are 128-aligned */
+#define Q8V_S2F (1u << 27)              /* host + DSP: layer-1 output as parity flat planes, the layer-2 stride-2 conv as UDMA taps + one :deep (M bits 7, 8, 9) */
 #define Q8V_STD (1u << 25)              /* RT stem (C = 4): packed tiles column-tile-major, the 7 kh tiles of an output tile in one :deep */
 #define Q8V_RTNX (1u << 23)             /* RT convs: the next RT conv's first phase buffer is DMA'd during this conv's last HMX step */
 #define Q8V_ST2 (1u << 22)              /* host + DSP, RT stem with C = 1: two k-tiles of (kw, 4 kh) instead of 7 of (kw) */              /* host: downsample 1x1 s2 conv fused into the preceding 3x3 s2 conv (centre tap) */
@@ -1011,6 +1014,8 @@ typedef struct {
     uint32_t PS, PSk, RSk;              /* mode 3: int16 skip planes */
     HVX_Vector mL, mR;                  /* keep-masks of the output pad-column vectors */
     int vL, vR;                         /* their vector index (column / 4) */
+    int s2P;                            /* Q8V_S2F: output as parity flat planes of pitch s2P px, plane stride s2PS */
+    uint32_t s2PS;
     atomic_int next;
 } rt_ctx;
 
@@ -1090,6 +1095,7 @@ static void rt_epi2(void *vc, int w, int nw)
     const int nu = x->rows * Tpr, oy0 = x->oy0, outrt = x->outrt, OW = x->OW, phout = x->phout, vL = x->vL, vR = x->vR;
     const uint8_t *otl = x->otl, *Sk = x->Sk;
     uint8_t *Y = x->Y;
+    const int A = (g_q8v & Q8V_EAL) && !(so & 127) && !((uintptr_t)Sk & 127);   /* aligned skip loads */
     const uint64_t tq = g_q8cur ? mbh_qt() : 0;
     for (;;) {
         const int u = atomic_fetch_add(&x->next, 1);
@@ -1103,7 +1109,7 @@ static void rt_epi2(void *vc, int w, int nw)
             for (int v = 0; v < 16; v++) {
                 const HVX_VectorPair P0 = Q6_W_vshuff_VVR(vld(t0 + TILE + v * 128), vld(t0 + v * 128), -1);
                 const HVX_VectorPair P1 = Q6_W_vshuff_VVR(vld(t1 + TILE + v * 128), vld(t1 + v * 128), -1);
-                const HVX_VectorPair X0 = Q6_W_vshuff_VVR(z, vldu(s0p + v * 128), -1), X1 = Q6_W_vshuff_VVR(z, vldu(s1p + v * 128), -1);
+                const HVX_VectorPair X0 = Q6_W_vshuff_VVR(z, (A ? vld(s0p + v * 128) : vldu(s0p + v * 128)), -1), X1 = Q6_W_vshuff_VVR(z, (A ? vld(s1p + v * 128) : vldu(s1p + v * 128)), -1);
                 const HVX_Vector a0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X0), pre), RR);
                 const HVX_Vector a1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(X0), pre), RR);
                 const HVX_Vector b0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X1), pre), RR);
@@ -1127,7 +1133,7 @@ static void rt_epi2(void *vc, int w, int nw)
                 if (x0 < 0 || x0 + 4 > OW) continue;
                 const HVX_VectorPair P0 = Q6_W_vshuff_VVR(vld(t0 + TILE + v * 128), vld(t0 + v * 128), -1);
                 const HVX_VectorPair P1 = Q6_W_vshuff_VVR(vld(t1 + TILE + v * 128), vld(t1 + v * 128), -1);
-                const HVX_VectorPair X0 = Q6_W_vshuff_VVR(z, vldu(s0p + v * 128), -1), X1 = Q6_W_vshuff_VVR(z, vldu(s1p + v * 128), -1);
+                const HVX_VectorPair X0 = Q6_W_vshuff_VVR(z, (A ? vld(s0p + v * 128) : vldu(s0p + v * 128)), -1), X1 = Q6_W_vshuff_VVR(z, (A ? vld(s1p + v * 128) : vldu(s1p + v * 128)), -1);
                 const HVX_Vector a0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X0), pre), RR);
                 const HVX_Vector a1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(X0), pre), RR);
                 const HVX_Vector b0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X1), pre), RR);
@@ -1183,7 +1189,7 @@ typedef struct {
     const mbh_op *op;
     const uint8_t *otl, *Sk;
     uint8_t *Y;
-    int t0, nt, nct, mode, outrt, OW, OH, P, phi;
+    int t0, nt, nct, mode, outrt, OW, OH, P, phi, dsfl;
     uint32_t PS;
     atomic_int next;
 } frt_ctx;
@@ -1211,7 +1217,8 @@ static inline __attribute__((always_inline)) void frt_tile(const frt_ctx *x, int
             HVX_Vector s0, s1;
             if (mode == 3) {                /* int16 skip = the fused downsample's HMX tiles, dense raster [tile][ct][lo, hi] */
                 const int mm = y * OW + xx;
-                const uint8_t *sk = x->Sk + ((size_t)(mm >> 6) * nct + c) * 2 * TILE + ((mm & 63) >> 2) * 128;
+                const uint8_t *sk = x->dsfl ? x->Sk + ((size_t)t * nct + c) * 2 * TILE + v * 128     /* flat tiles (Q8V_S2F) */
+                                            : x->Sk + ((size_t)(mm >> 6) * nct + c) * 2 * TILE + ((mm & 63) >> 2) * 128;
                 const HVX_VectorPair S = Q6_W_vshuff_VVR(vld(sk + TILE), vld(sk), -1);
                 s0 = Q6_V_lo_W(S); s1 = Q6_V_hi_W(S);
             } else {
@@ -1256,6 +1263,8 @@ static void frt_epi(void *vc, int w, int nw)
 
 static int q8_conv_frt(const mbh_op *op, uint8_t *base)
 {
+    const int rtpre = g_rtnext == op, pfin = g_pfop == op;      /* handed over by the previous flat conv (Q8V_FNX) */
+    const uint32_t pfo = g_pfofs;
     g_rtnext = NULL;
     const uint64_t tE = g_q8cur ? mbh_qt() : 0;
     const int mode = op->ip[1], OH = op->ip[10], OW = op->ip[11], N = op->ip[12], C = op->ip[4], CB = C >> 5, nct = N >> 5;
@@ -1269,14 +1278,20 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
     const uint8_t *X = q8a(base, op->in0, op->n0), *Sk = q8a(base, op->in1, op->n1);
     uint8_t *Y = q8a(base, op->out0, op->n2);
     const uint32_t PS = q8_fps(OH, P);
+    /* Q8V_FNX: two weight slots of WR bytes (banks sized for 2), the rest of the layout at 2 WR, so consecutive flat convs
+     * of one geometry share it: this conv prefetches the next one's weights into the other slot and, in its last HMX
+     * step, issues the next one's block-0 phase buffer (it reads rows written by blocks 0, 1 here) into PA[0] / PB[0] */
+    const int fnx = (g_q8v & Q8V_FNX) != 0;
+    const uint32_t WR = al((uint32_t)nct * kt * WT8, 2048) + al((uint32_t)nct * 2 * BANK, 2048), wofs = fnx && pfin ? pfo : 0;
 #define TS(oy_) ((((oy_) + 1) * P + phi) >> 6)
     const int tend = (OH * P + phi + OW + 63) >> 6;
     int R = (g_q8v >> 11 & 15) ? 4 * (int)(g_q8v >> 11 & 15) : 8;
     if (R & 1) R++;
     uint8_t *V = g_vtcm;
     const uint32_t wb = (uint32_t)nct * kt * WT8, bb = (uint32_t)nct * nbank * BANK;
-    uint8_t *Wv = V; uint32_t off = al(wb, 2048);
+    uint8_t *Wv = V + wofs; uint32_t off = wofs + al(wb, 2048);
     uint8_t *Bv = V + off; off = al(off + bb, 2048);
+    if (fnx) off = 2 * WR;
     /* row blocks: ramp 4, 6, 8, 12 (block b + 1's phase DMA, ~0.8 us / row, stays under block b's HMX, ~1.1 us / row),
      * then R, then an even block and the last one (short epilogue drain); every block but the last has an even row count */
     int bo[33], nblk = 0, Rmax = 0;
@@ -1294,7 +1309,7 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
     uint32_t otb, pa, pb;
     for (;;) {
         const int ntb = R * P / 64 + 1;
-        otb = mode == 0 ? 0 : (uint32_t)ntb * nct * 2 * TILE; pa = (uint32_t)ntb * NP * TILE; pb = (uint32_t)(ntb + 2 * m + 1) * NP * TILE;
+        otb = mode == 0 && !fnx ? 0 : (uint32_t)ntb * nct * 2 * TILE; pa = (uint32_t)ntb * NP * TILE; pb = (uint32_t)(ntb + 2 * m + 1) * NP * TILE;
         break;
     }
     if (off + 2 * (otb + pa + pb) > g_vtcm_size) return 0x70000017;
@@ -1303,9 +1318,15 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
     uint8_t *PB[2] = {V + off, V + off + pb}; off += 2 * pb;
 #define BT0(b_) TS(bo[b_])
 #define BT1(b_) ((b_) == nblk - 1 ? tend : TS(bo[(b_) + 1]))
-    int ld = mbh_dma_1d(Wv, base + op->w, wb);
-    ld = mbh_dma_1d(Bv, base + op->bank, bb);
+    int ld = -1, ldw = -1;
+    if (fnx && pfin) { ldw = g_pfw[0]; ld = g_pfbk; }
+    else { ldw = mbh_dma_1d(Wv, base + op->w, wb); ld = mbh_dma_1d(Bv, base + op->bank, bb); }
     int phd[2] = {-1, -1};
+    const mbh_op *nxo = op + 1;
+    if (nxo->kind == MBH_NONE) nxo++;
+    const int nxf = fnx && nxo->kind == MBH_Q8 && nxo->ip[0] == 2 && (nxo->M & 1) && nxo->N == op->N && nxo->ip[4] == C && nxo->ip[12] == N &&
+                    nxo->ip[17] == kt && nxo->ip[10] == OH && nxo->ip[11] == OW && (nxo->K >> 16 & 255) == phi;
+    const int nxph = nxf && outrt && !(nblk & 1) && nblk >= 4 && nxo->n0 == op->n2;
 #define FRT_PHASE(b_) do { \
         const int ta_ = BT0(b_), nt_ = BT1(b_) - ta_; \
         uint8_t *pa_ = PA[(b_) & 1], *pb_ = PB[(b_) & 1]; \
@@ -1316,15 +1337,17 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
                                        TILE, (uint32_t)(nt_ + 2 * m + 1), (uint32_t)NP * TILE, TILE); \
         } \
     } while (0)
-    FRT_PHASE(0);
+    if (fnx && rtpre) phd[0] = g_rtph;
+    else FRT_PHASE(0);
     if (outrt) for (int c = 0; c < nct; c++) { zfill(Y + c * PS, (uint32_t)TS(0) * TILE); zfill(Y + c * PS + (size_t)tend * TILE, PS - (uint32_t)tend * TILE); }
     else q8_zero_border(Y, OH, OW, 1, N);
-    mbh_dma_wait(ld);
+    mbh_dma_wait(ldw); mbh_dma_wait(ld);
     const uint32_t orng = 0x3Fu << 5, ar = (uint32_t)NP * TILE - 1, wrn = mbh_wt_range(NP * WT8);
     const int nw = mbh_nworkers();
     frt_ctx ex;
     memset(&ex, 0, sizeof ex);
     ex.op = op; ex.Sk = Sk; ex.Y = Y; ex.nct = nct; ex.mode = mode; ex.outrt = outrt; ex.OW = OW; ex.OH = OH; ex.P = P; ex.phi = phi; ex.PS = PS;
+    ex.dsfl = (op->M & 512) != 0;
     uint64_t tA = g_q8cur ? mbh_qt() : 0;
     if (g_q8cur) { g_q8cur[1] += tA - tE; g_q8cur[7] = (uint64_t)nblk; }
     for (int b = 0; b <= nblk; b++) {
@@ -1332,6 +1355,19 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
         if (b < nblk) mbh_dma_wait(phd[b & 1]);
         if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[2] += t - tA; tA = t; }
         if (b + 1 < nblk) FRT_PHASE(b + 1);
+        else if (b + 1 == nblk && nxph) {            /* the next conv's block 0 from our output (blocks 0, 1 are final) */
+            const uint8_t *Xs = X;
+            X = Y;
+            FRT_PHASE(0);
+            X = Xs;
+            g_rtph = phd[0]; g_rtnext = nxo;
+        }
+        if (b + 1 == (nblk > 1 ? nblk : 0) && nxf) { /* the next conv's weights + banks into the other slot (after our last phase DMA) */
+            const uint32_t nofs = wofs ? 0 : WR, nbb = (uint32_t)nct * (nxo->ip[1] == 0 ? 1 : 2) * BANK;
+            g_pfw[0] = mbh_dma_1d(V + nofs, base + nxo->w, wb);
+            g_pfbk = mbh_dma_1d(V + nofs + al(wb, 2048), base + nxo->bank, nbb);
+            g_pfop = nxo; g_pfofs = nofs;
+        }
         if (b > 0 && (mode >= 2 || outrt)) {
             ex.otl = otl[(b - 1) & 1]; ex.t0 = BT0(b - 1); ex.nt = BT1(b - 1) - ex.t0; atomic_init(&ex.next, 0);
             mbh_launch(frt_epi, &ex, nw); launched = 1;
@@ -1372,6 +1408,174 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
         if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[5] += t - tA; tA = t; }
     }
 #undef FRT_PHASE
+#undef BT0
+#undef BT1
+#undef TS
+    mbh_dma_drain();
+    if (g_q8cur) g_q8cur[6] += mbh_qt() - tA;
+    return 0;
+}
+
+/* ---- Q8V_S2F (bit 27, round 4): the stride-2 3x3 conv of layer 2 (C = 64, flat output, fused downsample) reads its input
+ * as four parity flat planes written by the layer-1 RT conv before it: plane (rp, cp, cb) pixel (i, j) = X[2 i + rp]
+ * [2 j + cp][32 cb ..], at (i + 1) P + 32 + j (P, rows = the output's flat geometry). Tap (kh, kw) of output (oy, ox)
+ * is plane (kh != 1, kw != 1) at (oy - (kh == 0), ox - (kw == 0)): a flat shift of -P (kh = 0) and -1 (kw = 0), so the
+ * im2col of a block is 9 x CB VTCM->VTCM 2D UDMA descriptors into [tile][kh][kw][cb] and one 18-tile :deep per output
+ * tile; the downsample is its centre tap (tiles 8, 9), written in place as flat HMX tiles. No HVX pack or assemble. */
+static void rt_epi_s2(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    rt_ctx *x = vc;
+    const mbh_op *op = x->op;
+    const int R = op->ip[20], q = op->ip[21], Tpr = x->Tpr;
+    const int RR = (R << 16) | (R & 0xffff), pre = 15 - q, so = (x->phsk - x->phout) * 32;
+    const uint32_t RS = (uint32_t)Tpr * TILE, PS = x->PS, P2 = (uint32_t)x->s2P, PS2 = x->s2PS;
+    const HVX_Vector rnd = Q6_Vh_vsplat_R(1 << (KV - 1)), z = Q6_V_vzero();
+    const int nu = x->rows * Tpr, oy0 = x->oy0, OW = x->OW;
+    const uint8_t *otl = x->otl, *Sk = x->Sk;
+    uint8_t *S = x->Y;
+    const int A = !(so & 127) && !((uintptr_t)Sk & 127);
+    const uint64_t tq = g_q8cur ? mbh_qt() : 0;
+    for (;;) {
+        const int u = atomic_fetch_add(&x->next, 1);
+        if (u >= nu) break;
+        const int r = u / Tpr, j = u - r * Tpr, oy = oy0 + r, rp = oy & 1, ii = oy >> 1;
+        const uint8_t *tj = otl + (size_t)(r * Tpr + j) * 2 * 2 * TILE;
+        const uint8_t *s0p = Sk + (size_t)(oy + 1) * RS + j * TILE + so, *s1p = s0p + PS;
+        uint8_t *d00 = S + (size_t)((rp * 2 + 0) * 2 + 0) * PS2 + ((size_t)(ii + 1) * P2 + 32) * 32;
+        uint8_t *d01 = d00 + PS2, *d10 = d00 + 2 * PS2, *d11 = d00 + 3 * PS2;   /* (cp, cb) = (0, 1), (1, 0), (1, 1) */
+        for (int p = 0; p < 8; p++) {
+            const int x0 = 64 * j + 8 * p, jj = x0 >> 1;
+            if (x0 >= OW) { vst(d00 + jj * 32, z); vst(d01 + jj * 32, z); vst(d10 + jj * 32, z); vst(d11 + jj * 32, z); continue; }
+            HVX_Vector e[2][2];                                   /* [vector a / b][cb] */
+            for (int k = 0; k < 2; k++) {
+                const int v = 2 * p + 1 + k;
+                const uint8_t *t0 = v < 16 ? tj + v * 128 : tj + 2 * 2 * TILE, *t1 = t0 + 2 * TILE;
+                const HVX_VectorPair P0 = Q6_W_vshuff_VVR(vld(t0 + TILE), vld(t0), -1), P1 = Q6_W_vshuff_VVR(vld(t1 + TILE), vld(t1), -1);
+                const HVX_VectorPair X0 = Q6_W_vshuff_VVR(z, A ? vld(s0p + v * 128) : vldu(s0p + v * 128), -1);
+                const HVX_VectorPair X1 = Q6_W_vshuff_VVR(z, A ? vld(s1p + v * 128) : vldu(s1p + v * 128), -1);
+                const HVX_Vector a0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X0), pre), RR);
+                const HVX_Vector a1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(X0), pre), RR);
+                const HVX_Vector b0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(X1), pre), RR);
+                const HVX_Vector b1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(X1), pre), RR);
+                HVX_Vector c0 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_lo_W(P0), a0), rnd), KV);
+                HVX_Vector c1 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_hi_W(P0), a1), rnd), KV);
+                HVX_Vector f0 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_lo_W(P1), b0), rnd), KV);
+                HVX_Vector f1 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(Q6_Vh_vadd_VhVh_sat(Q6_V_hi_W(P1), b1), rnd), KV);
+                e[k][0] = Q6_Vub_vpack_VhVh_sat(c1, c0);
+                e[k][1] = Q6_Vub_vpack_VhVh_sat(f1, f0);
+            }
+            const HVX_VectorPair D0 = Q6_W_vdeal_VVR(e[1][0], e[0][0], -32), D1 = Q6_W_vdeal_VVR(e[1][1], e[0][1], -32);
+            vst(d00 + jj * 32, Q6_V_lo_W(D0)); vst(d10 + jj * 32, Q6_V_hi_W(D0));
+            vst(d01 + jj * 32, Q6_V_lo_W(D1)); vst(d11 + jj * 32, Q6_V_hi_W(D1));
+        }
+    }
+    if (g_q8cur) __atomic_fetch_add(&g_q8cur[10], mbh_qt() - tq, __ATOMIC_RELAXED);
+}
+
+static int q8_conv_s2f(const mbh_op *op, uint8_t *base)
+{
+    g_rtnext = NULL; g_pfop = NULL;
+    const uint64_t tE = g_q8cur ? mbh_qt() : 0;
+    const int mode = op->ip[1], C = op->ip[4], CB = C >> 5, OH = op->ip[10], OW = op->ip[11], N = op->ip[12], nct = N >> 5;
+    const int kt = op->ip[17], dsk = op->nout, P = op->N & 0xffff, phi = (op->K >> 16) & 255, m = P >> 6;
+    (void)m;
+    if (mode || op->ip[6] != 3 || op->ip[7] != 3 || op->ip[8] != 2 || kt != 9 * CB || 9 * CB > 32 || (nct != 2 && nct != 4)) return 0x70000031;
+    if (!(op->N & 0x10000) || (P & 63) != 32 || phi != 32 || P < OW + 2 || !op->n0 || !op->n2 || (OW & 3)) return 0x70000032;
+    if (dsk && (dsk != CB || !(op->M & 32))) return 0x70000033;
+    const uint8_t *X = q8a(base, op->in0, op->n0);
+    uint8_t *Y = q8a(base, op->out0, op->n2), *dsY = dsk ? g_q8top - op->kt : NULL;
+    const uint32_t PS = q8_fps(OH, P);
+#define TS(oy_) ((((oy_) + 1) * P + phi) >> 6)
+    const int tend = (OH * P + phi + OW + 63) >> 6;
+    int R = (g_q8v >> 11 & 15) ? 4 * (int)(g_q8v >> 11 & 15) : 8;
+    if (R & 1) R++;
+    int bo[33], nblk = 0, Rmax = 0;
+    {
+        static const int up[4] = {4, 6, 8, 12};
+        int y = 0;
+        for (int i = 0; i < 4 && nblk < 30; i++) { const int a = up[i] < R ? up[i] : R; if (OH - y - a >= 8) { bo[nblk++] = y; y += a; } }
+        while (OH - y > R + 8 && nblk < 30) { bo[nblk++] = y; y += R; }
+        const int rem = OH - y;
+        if (rem > 8) { bo[nblk++] = y; y += (rem - 6) & ~1; }
+        bo[nblk++] = y; bo[nblk] = OH;
+        for (int b = 0; b < nblk; b++) if (bo[b + 1] - bo[b] > Rmax) Rmax = bo[b + 1] - bo[b];
+    }
+    const int ntb = ((Rmax + 1) & ~1) * P / 64 + 1, KT = 9 * CB;
+    uint8_t *V = g_vtcm;
+    const uint32_t wb = (uint32_t)nct * kt * WT8, bb = (uint32_t)nct * BANK, dwb = (uint32_t)nct * dsk * WT8, dbb = (uint32_t)nct * 2 * BANK;
+    uint32_t off = 0;
+    uint8_t *Wv = V + off; off = al(off + wb, 2048);
+    uint8_t *Bv = V + off; off = al(off + bb, 2048);
+    uint8_t *dW = V + off; off = al(off + dwb, 2048);
+    uint8_t *dB = V + off; off = al(off + dbb, 2048);
+    const uint32_t phb = (uint32_t)ntb * KT * TILE;
+    uint8_t *PH[2] = {V + off, V + off + phb}; off += 2 * phb;
+    if (off > g_vtcm_size) return 0x70000034;
+#define BT0(b_) TS(bo[b_])
+#define BT1(b_) ((b_) == nblk - 1 ? tend : TS(bo[(b_) + 1]))
+    int ld = mbh_dma_1d(Wv, base + op->w, wb);
+    ld = mbh_dma_1d(Bv, base + op->bank, bb);
+    if (dsk) { ld = mbh_dma_1d(dW, base + op->in2, dwb); ld = mbh_dma_1d(dB, base + op->cs, dbb); }
+    int phd[2] = {-1, -1};
+#define S2_PHASE(b_) do { \
+        const int ta_ = BT0(b_), nt_ = BT1(b_) - ta_; \
+        uint8_t *ph_ = PH[(b_) & 1]; \
+        for (int kh = 0; kh < 3; kh++) for (int kw = 0; kw < 3; kw++) for (int cb = 0; cb < CB; cb++) { \
+            const int rp_ = kh != 1, cp_ = kw != 1, d_ = (kh == 0 ? -P : 0) + (kw == 0 ? -1 : 0); \
+            phd[(b_) & 1] = mbh_dma_2d(ph_ + (size_t)((kh * 3 + kw) * CB + cb) * TILE, \
+                                       X + (size_t)((rp_ * 2 + cp_) * CB + cb) * PS + ((size_t)64 * ta_ + d_) * 32, TILE, (uint32_t)nt_, \
+                                       (uint32_t)KT * TILE, TILE); \
+        } \
+    } while (0)
+    S2_PHASE(0);
+    for (int c = 0; c < nct; c++) { zfill(Y + c * PS, (uint32_t)TS(0) * TILE); zfill(Y + c * PS + (size_t)tend * TILE, PS - (uint32_t)tend * TILE); }
+    mbh_dma_wait(ld);
+    const uint32_t orng = 0x3Fu << 5, ar = (uint32_t)KT * TILE - 1, wrn = mbh_wt_range(KT * WT8), ard = (uint32_t)dsk * TILE - 1, wrd = mbh_wt_range(dsk * WT8);
+    const int nw = mbh_nworkers();
+    frt_ctx ex;
+    memset(&ex, 0, sizeof ex);
+    ex.op = op; ex.Y = Y; ex.nct = nct; ex.mode = 0; ex.outrt = 1; ex.OW = OW; ex.OH = OH; ex.P = P; ex.phi = phi; ex.PS = PS;
+    uint64_t tA = g_q8cur ? mbh_qt() : 0;
+    if (g_q8cur) { g_q8cur[1] += tA - tE; g_q8cur[7] = (uint64_t)nblk; }
+    for (int b = 0; b <= nblk; b++) {
+        int launched = 0;
+        if (b < nblk) mbh_dma_wait(phd[b & 1]);
+        if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[2] += t - tA; tA = t; }
+        if (b + 1 < nblk) S2_PHASE(b + 1);
+        if (b > 0) { ex.t0 = BT0(b - 1); ex.nt = BT1(b - 1) - ex.t0; atomic_init(&ex.next, 0); mbh_launch(frt_epi, &ex, nw); launched = 1; }
+        if (b < nblk) {
+            const int ta = BT0(b), tb = BT1(b);
+            const uint8_t *ph = PH[b & 1];
+            for (int t = ta; t < tb; t++) {
+                const uint8_t *a = ph + (size_t)(t - ta) * KT * TILE;
+                for (int c = 0; c < nct; c++) {
+                    __asm__ volatile("mxclracc\n" ::: "memory");
+                    __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a), "r"(ar), "r"(Wv + (size_t)c * kt * WT8), "r"(wrn) : "memory");
+                    mbh_bias_bank(Bv + (size_t)c * BANK);
+                    __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_SAT) : "memory");
+                    __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(Y + c * PS + (size_t)t * TILE), "r"(orng) : "memory");
+                }
+                if (dsk)
+                    for (int c = 0; c < nct; c++) {
+                        uint8_t *o = dsY + ((size_t)t * nct + c) * 2 * TILE;
+                        __asm__ volatile("mxclracc\n" ::: "memory");
+                        __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a + (size_t)4 * CB * TILE), "r"(ard), "r"(dW + (size_t)c * dsk * WT8), "r"(wrd) : "memory");
+                        mbh_bias_bank(dB + (size_t)c * 2 * BANK);
+                        __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_WRAPK) : "memory");
+                        __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(o), "r"(orng) : "memory");
+                        mbh_bias_bank(dB + (size_t)c * 2 * BANK + BANK);
+                        __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_WRAP) : "memory");
+                        __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(o + TILE), "r"(orng) : "memory");
+                    }
+            }
+            __asm__ volatile("syncht\n" ::: "memory");
+        }
+        if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[3] += t - tA; tA = t; }
+        if (launched) mbh_join(frt_epi, &ex);
+        if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[5] += t - tA; tA = t; }
+    }
+#undef S2_PHASE
 #undef BT0
 #undef BT1
 #undef TS
@@ -1431,7 +1635,15 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
     const int rtnx = (g_q8v & Q8V_RTNX) && !(g_q8v & Q8V_RAMPRT) && nblk >= 4 && !(nblk & 1) && R < OH && nxo->kind == MBH_Q8 && nxo->ip[0] == 2 &&
                      (nxo->M & 1) && nxo->N == Tpr && nxo->ip[10] == OH && nxo->ip[11] == OW && nxo->ip[4] == C && nxo->ip[12] == N &&
                      nxo->ip[17] == kt && op->n2 && nxo->n0 == op->n2 && (nxo->K & 255) == phout && (op->M & 4);
-    if (outrt) for (int cb = 0; cb < nct; cb++) { zfill(Y + cb * PS, RS); zfill(Y + cb * PS + (size_t)(OH + 1) * RS, RS); }
+    const int s2o = (op->M & 128) != 0;                          /* Q8V_S2F: write parity flat planes */
+    const int s2P = (OW / 2 + 2 + 31) / 32 * 32;
+    const uint32_t s2PS = q8_fps(OH / 2, s2P);
+    if (s2o && (mode != 2 || nct != 2 || outrt || phout != 4 || (s2P & 63) != 32 || (OH & 1) || (OW & 7) || !(g_q8v & Q8V_EPI))) return 0x70000035;
+    if (s2o) for (int pl = 0; pl < 4 * nct; pl++) {
+        const uint32_t h0 = (uint32_t)(((s2P + 32) >> 6)) * TILE, t0 = (uint32_t)((OH / 2 + 1) * s2P + 32) * 32;
+        zfill(Y + pl * s2PS, h0); zfill(Y + pl * s2PS + t0, s2PS - t0);
+    }
+    else if (outrt) for (int cb = 0; cb < nct; cb++) { zfill(Y + cb * PS, RS); zfill(Y + cb * PS + (size_t)(OH + 1) * RS, RS); }
     else q8_zero_border(Y, OH, OW, 1, N);
     const int cL = phout - 1, cR = OW + phout;
     const HVX_Vector mL = rt_keepmask(cL), mR = rt_keepmask(cR);
@@ -1442,7 +1654,8 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
     memset(&ex, 0, sizeof ex);
     ex.op = op; ex.Sk = Sk; ex.Y = Y; ex.Tpr = Tpr; ex.nct = nct; ex.outrt = outrt; ex.OW = OW; ex.phout = phout; ex.phsk = phsk;
     ex.PS = PS; ex.mL = mL; ex.mR = mR; ex.vL = cL / 4; ex.vR = cR / 4; ex.mode = mode; ex.RSk = 2 * RS; ex.PSk = 2 * PS;
-    mbh_task_fn epi = (g_q8v & Q8V_EPI) && mode == 2 && nct == 2 ? rt_epi2 : rt_epi;
+    mbh_task_fn epi = s2o ? rt_epi_s2 : (g_q8v & Q8V_EPI) && mode == 2 && nct == 2 ? rt_epi2 : rt_epi;
+    ex.s2P = s2P; ex.s2PS = s2PS;
     rtz_ctx zx;
     memset(&zx, 0, sizeof zx);
     zx.Y = Y; zx.PS = PS; zx.RS = (int)RS; zx.CB = nct; zx.vL = cL / 4; zx.vR = cR / 4; zx.mL = mL; zx.mR = mR;
@@ -1689,6 +1902,7 @@ static int q8_conv(const mbh_op *op, uint8_t *base)
 {
     if (op->M & 1) return q8_conv_rt(op, base);
     if ((op->M & 8) && (g_q8x & 0x80)) return q8_stem_rt(op, base);
+    if (op->M & 256) return q8_conv_s2f(op, base);                /* Q8V_S2F: input as parity flat planes */
     g_ststr = 0;
     const uint64_t tq0 = g_q8cur ? mbh_qt() : 0;
     const int mode = op->ip[1], IW = op->ip[3], C = op->ip[4], pin = op->ip[5], KH = op->ip[6], S = op->ip[8], P = op->ip[9];
