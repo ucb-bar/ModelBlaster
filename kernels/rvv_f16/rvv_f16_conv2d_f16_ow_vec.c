@@ -277,6 +277,74 @@ static void mb_cf16_oc_blocked(const _Float16 *input, const _Float16 *weight,
         if (noc > 3) a3 = __riscv_vfwmacc_vf_f32m4_mu((M), a3, (WT)[3 * (WSTR)], (X), vl); \
     } while (0)
 
+/* Flat 1x1/s1/p0 tiles (K1 board bench, gemm1x1 round 2 "w6_pf4"): T output channels share each
+ * input vector; prefetch.r of the input row 4 planes ahead hides the in-order X60's load-use
+ * latency (the plain loop stalled on every ic: 1.6 GMAC/s against a 10.6 GMAC/s FMA peak).
+ * 6-wide main tiles, 4-wide remainder tiles. Per output: acc = bias, ic = 0..IC-1 in order. */
+static inline __attribute__((always_inline)) void mb_cf16_flat_t6(const _Float16*in,const _Float16*weight,const _Float16*bias,_Float16*out,int IC,size_t P,size_t p0,size_t vl,size_t vlh,int oc0,int noc){
+ const int c0=oc0+(0<noc?0:noc-1); vfloat32m4_t a0=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c0]:0.0f,vl); const _Float16*q0=weight+(size_t)c0*IC;
+ const int c1=oc0+(1<noc?1:noc-1); vfloat32m4_t a1=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c1]:0.0f,vl); const _Float16*q1=weight+(size_t)c1*IC;
+ const int c2=oc0+(2<noc?2:noc-1); vfloat32m4_t a2=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c2]:0.0f,vl); const _Float16*q2=weight+(size_t)c2*IC;
+ const int c3=oc0+(3<noc?3:noc-1); vfloat32m4_t a3=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c3]:0.0f,vl); const _Float16*q3=weight+(size_t)c3*IC;
+ const int c4=oc0+(4<noc?4:noc-1); vfloat32m4_t a4=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c4]:0.0f,vl); const _Float16*q4=weight+(size_t)c4*IC;
+ const int c5=oc0+(5<noc?5:noc-1); vfloat32m4_t a5=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c5]:0.0f,vl); const _Float16*q5=weight+(size_t)c5*IC;
+ const _Float16*xp=in+p0; int ic=0;
+ for(;ic<IC;ic++){ if(ic+0+4<IC) __builtin_prefetch(xp+(size_t)(4+0)*P,0,3); vfloat16m2_t x=__riscv_vle16_v_f16m2(xp,vlh); a0=__riscv_vfwmacc_vf_f32m4(a0,q0[ic+0],x,vl); a1=__riscv_vfwmacc_vf_f32m4(a1,q1[ic+0],x,vl); a2=__riscv_vfwmacc_vf_f32m4(a2,q2[ic+0],x,vl); a3=__riscv_vfwmacc_vf_f32m4(a3,q3[ic+0],x,vl); a4=__riscv_vfwmacc_vf_f32m4(a4,q4[ic+0],x,vl); a5=__riscv_vfwmacc_vf_f32m4(a5,q5[ic+0],x,vl); xp+=P; }
+ _Float16*op=out+(size_t)oc0*P+p0;
+ if(0<noc) __riscv_vse16_v_f16m2(op+(size_t)0*P,__riscv_vfncvt_f_f_w_f16m2(a0,vlh),vlh);
+ if(1<noc) __riscv_vse16_v_f16m2(op+(size_t)1*P,__riscv_vfncvt_f_f_w_f16m2(a1,vlh),vlh);
+ if(2<noc) __riscv_vse16_v_f16m2(op+(size_t)2*P,__riscv_vfncvt_f_f_w_f16m2(a2,vlh),vlh);
+ if(3<noc) __riscv_vse16_v_f16m2(op+(size_t)3*P,__riscv_vfncvt_f_f_w_f16m2(a3,vlh),vlh);
+ if(4<noc) __riscv_vse16_v_f16m2(op+(size_t)4*P,__riscv_vfncvt_f_f_w_f16m2(a4,vlh),vlh);
+ if(5<noc) __riscv_vse16_v_f16m2(op+(size_t)5*P,__riscv_vfncvt_f_f_w_f16m2(a5,vlh),vlh);
+}
+static inline __attribute__((always_inline)) void mb_cf16_flat_t4(const _Float16*in,const _Float16*weight,const _Float16*bias,_Float16*out,int IC,size_t P,size_t p0,size_t vl,size_t vlh,int oc0,int noc){
+ const int c0=oc0+(0<noc?0:noc-1); vfloat32m4_t a0=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c0]:0.0f,vl); const _Float16*q0=weight+(size_t)c0*IC;
+ const int c1=oc0+(1<noc?1:noc-1); vfloat32m4_t a1=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c1]:0.0f,vl); const _Float16*q1=weight+(size_t)c1*IC;
+ const int c2=oc0+(2<noc?2:noc-1); vfloat32m4_t a2=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c2]:0.0f,vl); const _Float16*q2=weight+(size_t)c2*IC;
+ const int c3=oc0+(3<noc?3:noc-1); vfloat32m4_t a3=__riscv_vfmv_v_f_f32m4(bias?(float)bias[c3]:0.0f,vl); const _Float16*q3=weight+(size_t)c3*IC;
+ const _Float16*xp=in+p0; int ic=0;
+ for(;ic<IC;ic++){ if(ic+0+4<IC) __builtin_prefetch(xp+(size_t)(4+0)*P,0,3); vfloat16m2_t x=__riscv_vle16_v_f16m2(xp,vlh); a0=__riscv_vfwmacc_vf_f32m4(a0,q0[ic+0],x,vl); a1=__riscv_vfwmacc_vf_f32m4(a1,q1[ic+0],x,vl); a2=__riscv_vfwmacc_vf_f32m4(a2,q2[ic+0],x,vl); a3=__riscv_vfwmacc_vf_f32m4(a3,q3[ic+0],x,vl); xp+=P; }
+ _Float16*op=out+(size_t)oc0*P+p0;
+ if(0<noc) __riscv_vse16_v_f16m2(op+(size_t)0*P,__riscv_vfncvt_f_f_w_f16m2(a0,vlh),vlh);
+ if(1<noc) __riscv_vse16_v_f16m2(op+(size_t)1*P,__riscv_vfncvt_f_f_w_f16m2(a1,vlh),vlh);
+ if(2<noc) __riscv_vse16_v_f16m2(op+(size_t)2*P,__riscv_vfncvt_f_f_w_f16m2(a2,vlh),vlh);
+ if(3<noc) __riscv_vse16_v_f16m2(op+(size_t)3*P,__riscv_vfncvt_f_f_w_f16m2(a3,vlh),vlh);
+}
+
+/* Packed rows for "same" stride-1 KxK layers (OH = IH, OW = IW, 2*OW <= VLMAX e32m8): R = VLMAX/OW
+ * whole output rows per e32m8 vector, 2 output channels per tile, one unit-stride load of R*OW
+ * input elements per (ic, kh, kw) shared by both channels. Padding columns use per-kw lane masks
+ * (vsm/vlm), padding rows a row mask in the edge chunks. K1 board bench c3bench "pk2": 1.3-3.7x
+ * the row kernel on yolov8 nano's 3x3 layers (OW 6-28). Per output: acc = bias, then (ic, kh, kw)
+ * in the reference's order, out-of-range taps skipped: bit-exact. Returns 0 if not applicable. */
+static int mb_cf16_packed2(const _Float16*input,const _Float16*weight,const _Float16*bias,_Float16*output,int IC,int H,int W,int OC,int K,int P){
+ const size_t vlmax=__riscv_vsetvlmax_e32m8(); if(K>16||vlmax>2048||(size_t)W*2>vlmax) return 0;
+ const int R=(int)(vlmax/(size_t)W); const size_t vfull=(size_t)R*W, plane=(size_t)H*W; const int KK=K*K;
+ uint8_t cmask[16][256]; int cfull[16];
+ vuint32m8_t lane=__riscv_vid_v_u32m8(vfull); vuint32m8_t rowv=__riscv_vdivu_vx_u32m8(lane,(uint32_t)W,vfull); vuint32m8_t colv=__riscv_vremu_vx_u32m8(lane,(uint32_t)W,vfull);
+ for(int kw=0;kw<K;kw++){ const int lo=P-kw, hi=W-1+P-kw; cfull[kw]=(lo<=0&&hi>=W-1); vbool4_t m;
+  if(hi<0||lo>W-1){ m=__riscv_vmclr_m_b4(vfull); cfull[kw]=-1; } else m=__riscv_vmand_mm_b4(__riscv_vmsgeu_vx_u32m8_b4(colv,(uint32_t)(lo<0?0:lo),vfull),__riscv_vmsleu_vx_u32m8_b4(colv,(uint32_t)hi,vfull),vfull);
+  __riscv_vsm_v_b4(cmask[kw],m,vfull); }
+ for(int oc0=0;oc0<OC;oc0+=2){ const int noc=OC-oc0<2?OC-oc0:2;
+  const int c0=oc0+(0<noc?0:noc-1); const _Float16*w0=weight+(size_t)c0*IC*KK; const float b0=bias?(float)bias[c0]:0.0f;
+  const int c1=oc0+(1<noc?1:noc-1); const _Float16*w1=weight+(size_t)c1*IC*KK; const float b1=bias?(float)bias[c1]:0.0f;
+  for(int oh0=0;oh0<H;oh0+=R){ const int rows=H-oh0<R?H-oh0:R; const size_t vl=(size_t)rows*W;
+   vfloat32m8_t a0=__riscv_vfmv_v_f_f32m8(b0,vl);
+   vfloat32m8_t a1=__riscv_vfmv_v_f_f32m8(b1,vl);
+   for(int ic=0;ic<IC;ic++){ const _Float16*pl=input+(size_t)ic*plane;
+    for(int kh=0;kh<K;kh++){ const int ih0=oh0+kh-P; if(ih0+rows-1<0||ih0>H-1) continue; const int rfull=(ih0>=0&&ih0+rows-1<=H-1);
+     vbool4_t rm=__riscv_vmclr_m_b4(vl); if(!rfull){ const int rlo=ih0<0?-ih0:0, rhi=H-1-ih0; rm=__riscv_vmand_mm_b4(__riscv_vmsgeu_vx_u32m8_b4(rowv,(uint32_t)rlo,vl),__riscv_vmsleu_vx_u32m8_b4(rowv,(uint32_t)rhi,vl),vl); }
+     const ptrdiff_t roff=(ptrdiff_t)ih0*W;
+     for(int kw=0;kw<K;kw++){ if(cfull[kw]<0) continue; const int t=kh*K+kw; const _Float16*base=pl+(roff+kw-P);
+      if(rfull&&cfull[kw]){ vfloat16m4_t x=__riscv_vle16_v_f16m4(base,vl); a0=__riscv_vfwmacc_vf_f32m8(a0,w0[(size_t)ic*KK+t],x,vl); a1=__riscv_vfwmacc_vf_f32m8(a1,w1[(size_t)ic*KK+t],x,vl); }
+      else { vbool4_t m=__riscv_vlm_v_b4(cmask[kw],vl); if(!rfull) m=__riscv_vmand_mm_b4(m,rm,vl); vfloat16m4_t x=__riscv_vle16_v_f16m4_m(m,base,vl); a0=__riscv_vfwmacc_vf_f32m8_mu(m,a0,w0[(size_t)ic*KK+t],x,vl); a1=__riscv_vfwmacc_vf_f32m8_mu(m,a1,w1[(size_t)ic*KK+t],x,vl); }
+   }}}
+   _Float16*op=output+(size_t)oh0*W;
+   if(0<noc) __riscv_vse16_v_f16m4(op+(size_t)(oc0+0)*plane,__riscv_vfncvt_f_f_w_f16m4(a0,vl),vl);
+   if(1<noc) __riscv_vse16_v_f16m4(op+(size_t)(oc0+1)*plane,__riscv_vfncvt_f_f_w_f16m4(a1,vl),vl);
+ }} return 1; }
+
 void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                        const _Float16 *bias, _Float16 *output,
                        int N, int IC, int IH, int IW, int OC,
@@ -286,6 +354,14 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     const int OH = (IH + 2 * PH - DH * (KH - 1) - 1) / SH + 1;
     const int OW = (IW + 2 * PW - DW * (KW - 1) - 1) / SW + 1;
     if (OH <= 0 || OW <= 0) return;
+    if (KH == KW && KH > 1 && PH == PW && SH == 1 && SW == 1 && DH == 1 && DW == 1 &&
+        OH == IH && OW == IW) {
+        int done = 1;
+        for (int n = 0; n < N && done; n++)
+            done = mb_cf16_packed2(input + (size_t)n * IC * IH * IW, weight, bias,
+                                   output + (size_t)n * OC * OH * OW, IC, IH, IW, OC, KH, PH);
+        if (done) return;
+    }
     {
         const long plane = (long)OH * OW;
         const int is_flat = (KH == 1 && KW == 1 && SH == 1 && SW == 1 && PH == 0 && PW == 0);
@@ -318,14 +394,14 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
 
     if (flat) {
         /* 1x1 / s1 / p0, cache-blocked: output channels in groups whose weights fit
-         * MB_CF16_L1W bytes; per group, the pixel chunk loop is outside the 4-OC tile loop, so
+         * MB_CF16_L1W bytes; per group, the pixel chunk loop is outside the OC tile loop, so
          * the chunk's IC input vectors are read from DRAM once per group and then hit cache
-         * for the group's other tiles (the plain order re-streamed every input plane once per
-         * 4-OC tile: 0.3-0.45x oc_blocked on FastDepth's large-plane 1x1s). Per output the
-         * accumulation is still ic = 0..IC-1 in order: bit-exact. */
+         * for the group's other tiles. Tiles are 6 channels wide (4 for the remainder) with a
+         * prefetch 4 input planes ahead (mb_cf16_flat_t6/t4). Per output the accumulation is
+         * still ic = 0..IC-1 in order: bit-exact. */
         int G = (int)(MB_CF16_L1W / ((size_t)IC * sizeof(_Float16)));
-        G = (G / MB_CF16_OCT) * MB_CF16_OCT;
-        if (G < MB_CF16_OCT) G = MB_CF16_OCT;
+        G = (G / 6) * 6;
+        if (G < 6) G = 6;
         for (int n = 0; n < N; n++) {
             const _Float16 *in_n = input + (size_t)n * IC * in_plane;
             _Float16 *out_n = output + (size_t)n * OC * out_plane;
@@ -333,42 +409,14 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                 const int g1 = (g0 + G < OC) ? g0 + G : OC;
                 size_t vl;
                 for (size_t p0 = 0; p0 < out_plane; p0 += vl) {
-                    const size_t n_elem = out_plane - p0;
-                    vl = __riscv_vsetvl_e32m4(n_elem);
-                    size_t vlh = __riscv_vsetvl_e16m2(n_elem);
-                    for (int oc0 = g0; oc0 < g1; oc0 += MB_CF16_OCT) {
-                        const int noc = (g1 - oc0) < MB_CF16_OCT ? (g1 - oc0) : MB_CF16_OCT;
-                        const _Float16 *w0 = weight + (size_t)oc0 * wstr;
-                        vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(bias ? (float)bias[oc0] : 0.0f, vl);
-                        vfloat32m4_t a1 = __riscv_vfmv_v_f_f32m4((bias && noc > 1) ? (float)bias[oc0 + 1] : 0.0f, vl);
-                        vfloat32m4_t a2 = __riscv_vfmv_v_f_f32m4((bias && noc > 2) ? (float)bias[oc0 + 2] : 0.0f, vl);
-                        vfloat32m4_t a3 = __riscv_vfmv_v_f_f32m4((bias && noc > 3) ? (float)bias[oc0 + 3] : 0.0f, vl);
-                        const _Float16 *xp = in_n + p0;
-                        if (noc == 4) {
-                            const _Float16 *q0 = w0, *q1 = w0 + wstr, *q2 = w0 + 2 * wstr, *q3 = w0 + 3 * wstr;
-                            const _Float16 *const qe = w0 + IC;
-                            while (q0 < qe) {
-                                vfloat16m2_t x = __riscv_vle16_v_f16m2(xp, vlh);
-                                a0 = __riscv_vfwmacc_vf_f32m4(a0, *q0++, x, vl);
-                                a1 = __riscv_vfwmacc_vf_f32m4(a1, *q1++, x, vl);
-                                a2 = __riscv_vfwmacc_vf_f32m4(a2, *q2++, x, vl);
-                                a3 = __riscv_vfwmacc_vf_f32m4(a3, *q3++, x, vl);
-                                xp += in_plane;
-                            }
-                        } else {
-                            const _Float16 *wp = w0;
-                            for (int ic = 0; ic < IC; ic++) {
-                                vfloat16m2_t x = __riscv_vle16_v_f16m2(xp, vlh);
-                                MB_CF16_ACC4(x, wp, wstr);
-                                xp += in_plane; wp++;
-                            }
-                        }
-                        _Float16 *op = out_n + (size_t)oc0 * out_plane + p0;
-                        __riscv_vse16_v_f16m2(op, __riscv_vfncvt_f_f_w_f16m2(a0, vlh), vlh);
-                        if (noc > 1) __riscv_vse16_v_f16m2(op + out_plane, __riscv_vfncvt_f_f_w_f16m2(a1, vlh), vlh);
-                        if (noc > 2) __riscv_vse16_v_f16m2(op + 2 * out_plane, __riscv_vfncvt_f_f_w_f16m2(a2, vlh), vlh);
-                        if (noc > 3) __riscv_vse16_v_f16m2(op + 3 * out_plane, __riscv_vfncvt_f_f_w_f16m2(a3, vlh), vlh);
-                    }
+                    vl = __riscv_vsetvl_e32m4(out_plane - p0);
+                    const size_t vlh = __riscv_vsetvl_e16m2(out_plane - p0);
+                    int oc0 = g0;
+                    for (; oc0 + 6 <= g1; oc0 += 6)
+                        mb_cf16_flat_t6(in_n, weight, bias, out_n, IC, out_plane, p0, vl, vlh, oc0, 6);
+                    for (; oc0 < g1; oc0 += 4)
+                        mb_cf16_flat_t4(in_n, weight, bias, out_n, IC, out_plane, p0, vl, vlh, oc0,
+                                        g1 - oc0 < 4 ? g1 - oc0 : 4);
                 }
             }
         }
