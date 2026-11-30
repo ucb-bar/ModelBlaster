@@ -43,6 +43,8 @@ static int g_pfw[16], g_pfbk;
 static uint32_t g_q8v;
 #define Q8V_EPI 1u                      /* RT mode-2 epilogue: branch-free, software-pipelined row-tile loop (N = 64) */
 #define Q8V_OUTF 2u                     /* generic conv residual epilogue fused with the int16 tile reassembly */
+#define Q8V_INDIR 512u                  /* input quantize writes the VTCM output rows in place (no per-row DMA) */
+#define Q8V_AL2 256u                    /* aligned loads / stores in the input quantize and the fused residual epilogue */
 #define Q8V_POOLF 128u                  /* RT stem fused maxpool: hoisted row pointers, straight tile loop */
 #define Q8V_STAL 64u                    /* stem32 pack: the 4 shifted windows of a unit from 2 / 5 loads + valign */
 #define Q8V_ALGN 32u                    /* encoder im2col / phase packs: aligned loads when every address is 128-aligned */
@@ -567,19 +569,21 @@ static inline __attribute__((always_inline)) void res_pair(HVX_Vector v0, HVX_Ve
                                                             uint8_t *o8, int RR, int pre, HVX_Vector rnd)
 {
     HVX_Vector s0, s1;
+    const int A = (g_q8v & Q8V_AL2) && !(((uintptr_t)(sb + (mode == 2 ? e : 2 * e)) | (uintptr_t)(o8 + e)) & 127);   /* aligned access */
     if (mode == 2) {
-        const HVX_Vector sx = vldu(sb + e);
+        const HVX_Vector sx = A ? vld(sb + e) : vldu(sb + e);
         HVX_VectorPair xw = Q6_W_vshuff_VVR(Q6_V_vzero(), sx, -1);
         s0 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_lo_W(xw), pre), RR);
         s1 = Q6_Vh_vmpy_VhRh_s1_rnd_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(xw), pre), RR);
     } else {
         const int16_t *sv = (const int16_t *)sb;
-        s0 = vldu(sv + e); s1 = vldu(sv + e + 64);
+        if (A) { s0 = vld(sv + e); s1 = vld(sv + e + 64); } else { s0 = vldu(sv + e); s1 = vldu(sv + e + 64); }
     }
     HVX_Vector t0 = Q6_Vh_vadd_VhVh_sat(v0, s0), t1 = Q6_Vh_vadd_VhVh_sat(v1, s1);
     t0 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(t0, rnd), KV);
     t1 = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(t1, rnd), KV);
-    vstu(o8 + e, Q6_Vub_vpack_VhVh_sat(t1, t0));
+    if (A) vst(o8 + e, Q6_Vub_vpack_VhVh_sat(t1, t0));
+    else vstu(o8 + e, Q6_Vub_vpack_VhVh_sat(t1, t0));
 }
 static inline __attribute__((always_inline)) void out_res_fused(const mbh_op *op, const uint8_t *T, int nct, int rt, int gi,
                                                                  const uint8_t *sb, uint8_t *o8)
@@ -1667,14 +1671,17 @@ typedef struct {
     uint8_t *ost;                        /* VTCM [rows][(W + 1) * Cs + 128] */
     int rows, C, Cs, W, ostr;
     float inv;
+    uint8_t *yd;                         /* Q8V_INDIR: first interior byte of the block's first row in the VTCM output */
+    int ydstr;                           /* its row stride */
     atomic_int next;
 } in_ctx;
 
 static inline HVX_Vector q8v(const float *x, HVX_Vector inv, HVX_Vector half, HVX_Vector lo, HVX_Vector hi)
 {
     HVX_Vector w[4];
+    const int A = (g_q8v & Q8V_AL2) && !((uintptr_t)x & 127);
     for (int j = 0; j < 4; j++) {
-        HVX_Vector t = Q6_Vsf_vmpy_VsfVsf(vldu(x + 32 * j), inv);
+        HVX_Vector t = Q6_Vsf_vmpy_VsfVsf(A ? vld(x + 32 * j) : vldu(x + 32 * j), inv);
         t = Q6_Vsf_vadd_VsfVsf(t, half);
         t = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(t, lo), hi);
         w[j] = Q6_Vw_equals_Vsf(t);
@@ -1693,6 +1700,23 @@ static void in_task(void *vc, int w, int nw)
         const int r = atomic_fetch_add(&x->next, 1);
         if (r >= x->rows) break;
         uint8_t *o = x->ost + (size_t)r * x->ostr;
+        if (x->yd && !(W & 127)) {        /* rows written in place (unaligned stores, exactly W * Cs bytes per row) */
+            uint8_t *d = x->yd + (size_t)r * x->ydstr;
+            if (x->Cs == 1) {
+                for (int v = 0; v < nv; v++) vstu(d + v * 128, q8v(x->src + (size_t)r * W + v * 128, inv, half, lo, hi));
+                continue;
+            }
+            for (int v = 0; v < nv; v++) {
+                HVX_Vector p[4];
+                for (int c = 0; c < 4; c++)
+                    p[c] = c < x->C ? q8v(x->src + ((size_t)c * x->rows + r) * W + v * 128, inv, half, lo, hi) : Q6_V_vzero();
+                HVX_VectorPair a = Q6_W_vshuff_VVR(p[1], p[0], -1), b = Q6_W_vshuff_VVR(p[3], p[2], -1);
+                HVX_VectorPair l = Q6_W_vshuff_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -2), h = Q6_W_vshuff_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -2);
+                vstu(d + v * 512, Q6_V_lo_W(l)); vstu(d + v * 512 + 128, Q6_V_hi_W(l));
+                vstu(d + v * 512 + 256, Q6_V_lo_W(h)); vstu(d + v * 512 + 384, Q6_V_hi_W(h));
+            }
+            continue;
+        }
         if (x->Cs == 1) {
             for (int v = 0; v < nv; v++) vst(o + v * 128, q8v(x->src + (size_t)r * W + v * 128, inv, half, lo, hi));
             continue;
@@ -1737,8 +1761,11 @@ static int q8_in(const mbh_op *op, uint8_t *base)
             mbh_dma_wait(ldi[i & 1]);                 /* also covers the output DMAs of block i - 2 (issued before it) */
             if (i + 1 < nb) IN_LOAD(i + 1);
             in_ctx ic = {.src = sr[i & 1], .ost = os[i & 1], .rows = Rb, .C = C, .Cs = Cs, .W = W, .ostr = (int)ostr, .inv = op->fp[0]};
+            const int indir = (g_q8v & Q8V_INDIR) && op->n2 && !(W & 127);
+            if (indir) { ic.yd = Y + ((size_t)(r0 + p) * Wp + p) * Cs; ic.ydstr = Wp * Cs; }
             atomic_init(&ic.next, 0);
             mbh_parallel(in_task, &ic, mbh_nworkers());
+            if (!indir)
             for (int r = 0; r < Rb; r++)
                 mbh_dma_1d(Y + ((size_t)(r0 + r + p) * Wp + p) * Cs, os[i & 1] + (size_t)r * ostr, (uint32_t)W * Cs);
         }
