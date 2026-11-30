@@ -26,6 +26,7 @@ typedef struct {
     void (*ufn)(const void *c, int r, int cv);
     uint8_t *tiles;                       /* MBH_FDWP: outputs go straight into HMX activation tiles [rt][kt] (NULL: ob) */
     int kt;
+    uint32_t ips;                         /* input pixel stride in the slots (ps, or C * 2: compact rows, unaligned loads) */
     atomic_int next;
 } fdw_ctx;
 #define T16 2048u
@@ -58,17 +59,18 @@ static inline const uint8_t *fd_row(const fdw_ctx *c, int iy)
 
 static inline __attribute__((always_inline)) HVX_Vector fd_act(HVX_Vector a, const int ACT)
 {
-    if (ACT >= 1) a = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(a, Q6_V_vzero()), a, Q6_V_vzero());
+    if (ACT >= 1) a = Q6_Vhf_vmax_VhfVhf(a, Q6_V_vzero());           /* max(x, +0): -0 / NaN cases aside = relu */
     if (ACT == 2) a = Q6_Vhf_vmin_VhfVhf(a, Q6_Vh_vsplat_R(0x4600));
     return a;
 }
 #define FMA(A, V, W) (ACC ? Q6_Vhf_vmpyacc_VhfVhfVhf(A, V, W) : hadd(A, hmul(V, W)))
 
+#define LDV(p) (CPT ? *(const HVX_UVector *)(p) : vld(p))
 static inline __attribute__((always_inline)) void fd_unit(const fdw_ctx *c, int r, int cv, const int K, const int S, const int ACT,
-                                                          const int ACC)
+                                                          const int ACC, const int CPT)
 {
     const int oy = c->y0 + r;
-    const uint32_t ps = c->ps;
+    const uint32_t ps = c->ps, ips = CPT ? c->ips : c->ps;
     const uint8_t *rp[5];
 #pragma clang loop unroll(full)
     for (int kh = 0; kh < K; kh++) rp[kh] = fd_row(c, oy * S - c->P + kh) + (size_t)cv * 128;
@@ -81,10 +83,10 @@ static inline __attribute__((always_inline)) void fd_unit(const fdw_ctx *c, int 
         HVX_Vector a0 = b, a1 = b, a2 = b, a3 = b;
 #pragma clang loop unroll(full)
         for (int kh = 0; kh < K; kh++) {
-            const uint8_t *p = rp[kh] + (size_t)x * S * ps;
+            const uint8_t *p = rp[kh] + (size_t)x * S * ips;
             HVX_Vector v[12];
 #pragma clang loop unroll(full)
-            for (int j = 0; j < K + 3 * S; j++) v[j] = vld(p + (size_t)j * ps);
+            for (int j = 0; j < K + 3 * S; j++) v[j] = LDV(p + (size_t)j * ips);
 #pragma clang loop unroll(full)
             for (int kw = 0; kw < K; kw++) {
                 const HVX_Vector wk = w[kh * K + kw];
@@ -101,11 +103,11 @@ static inline __attribute__((always_inline)) void fd_unit(const fdw_ctx *c, int 
             HVX_Vector a0 = b, a1 = b;
 #pragma clang loop unroll(full)
             for (int kh = 0; kh < K; kh++) {
-                const uint8_t *p = rp[kh] + (size_t)x * S * ps;
+                const uint8_t *p = rp[kh] + (size_t)x * S * ips;
 #pragma clang loop unroll(full)
                 for (int kw = 0; kw < K; kw++) {
-                    a0 = FMA(a0, vld(p + (size_t)kw * ps), w[kh * K + kw]);
-                    a1 = FMA(a1, vld(p + (size_t)(kw + S) * ps), w[kh * K + kw]);
+                    a0 = FMA(a0, LDV(p + (size_t)kw * ips), w[kh * K + kw]);
+                    a1 = FMA(a1, LDV(p + (size_t)(kw + S) * ips), w[kh * K + kw]);
                 }
             }
             fd_st2(c, o + (size_t)x * ps, r * OW + x, cv, fd_act(a0, ACT), fd_act(a1, ACT));
@@ -114,9 +116,9 @@ static inline __attribute__((always_inline)) void fd_unit(const fdw_ctx *c, int 
         HVX_Vector a0 = b;
 #pragma clang loop unroll(full)
         for (int kh = 0; kh < K; kh++) {
-            const uint8_t *p = rp[kh] + (size_t)x * S * ps;
+            const uint8_t *p = rp[kh] + (size_t)x * S * ips;
 #pragma clang loop unroll(full)
-            for (int kw = 0; kw < K; kw++) a0 = FMA(a0, vld(p + (size_t)kw * ps), w[kh * K + kw]);
+            for (int kw = 0; kw < K; kw++) a0 = FMA(a0, LDV(p + (size_t)kw * ips), w[kh * K + kw]);
         }
         vst(o + (size_t)x * ps, fd_act(a0, ACT));
     }
@@ -168,7 +170,7 @@ static inline __attribute__((always_inline)) void fd_unit_up(const fdw_ctx *c, i
     static void NAME(const void *vc, int r, int cv)                                                 \
     {                                                                                               \
         if (K == 0) fd_unit_up(vc, r, cv, ACT, ACC);                                                \
-        else fd_unit(vc, r, cv, K, S, ACT, ACC);                                                    \
+        else fd_unit(vc, r, cv, K, S, ACT, ACC, 0);                                                 \
     }
 #define FD_SET(A)                                                                                   \
     FD_UNIT(fd_t31##A, 3, 1, A, 1) FD_UNIT(fd_t32##A, 3, 2, A, 1) FD_UNIT(fd_t51##A, 5, 1, A, 1)   \
@@ -177,6 +179,9 @@ static inline __attribute__((always_inline)) void fd_unit_up(const fdw_ctx *c, i
     FD_UNIT(fd_s52##A, 5, 2, A, 0) FD_UNIT(fd_su##A, 0, 1, A, 0)
 FD_SET(0) FD_SET(1) FD_SET(2)
 typedef void (*fdu_fn)(const void *c, int r, int cv);
+#define FD_UNITC(NAME, S, ACT) static void NAME(const void *vc, int r, int cv) { fd_unit(vc, r, cv, 3, S, ACT, 0, 1); }
+FD_UNITC(fd_c10, 1, 0) FD_UNITC(fd_c11, 1, 1) FD_UNITC(fd_c12, 1, 2) FD_UNITC(fd_c20, 2, 0) FD_UNITC(fd_c21, 2, 1) FD_UNITC(fd_c22, 2, 2)
+static fdu_fn const g_fd_units_c[2][3] = {{fd_c10, fd_c11, fd_c12}, {fd_c20, fd_c21, fd_c22}};   /* K 3, compact input rows */
 /* [acc 0 / 1][kernel: 3s1 3s2 5s1 5s2 up][act] */
 static fdu_fn const g_fd_units[2][5][3] = {
     {{fd_s310, fd_s311, fd_s312}, {fd_s320, fd_s321, fd_s322}, {fd_s510, fd_s511, fd_s512}, {fd_s520, fd_s521, fd_s522}, {fd_su0, fd_su1, fd_su2}},
@@ -382,25 +387,43 @@ static void fdpk_task(void *vc, int w, int nw)
         }
     }
 }
-typedef struct { const uint8_t *C; uint8_t *out; const uint8_t *add; int nt, npair, act; uint32_t ostr; HVX_Vector hw, hb; atomic_int next; } fdep_ctx;
+typedef struct { const uint8_t *C; uint8_t *out; const uint8_t *add; int nt, npair, act; uint32_t ostr; HVX_Vector hw, hb; atomic_int next; const uint8_t *Cs;
+                 int cmp; } fdep_ctx;      /* cmp: out / addend rows compact (ostr = N * 2 < nt * 64): masked unaligned stores */
+/* store bytes [0, len) of v at p (any alignment, 1 <= len <= 128): two predicated aligned stores */
+static inline __attribute__((always_inline)) void fd_stb(uint8_t *p, HVX_Vector v, int len)
+{
+    const int off = (int)((uintptr_t)p & 127);
+    uint8_t *b = p - off;
+    const HVX_Vector r = Q6_V_vror_VR(v, 128 - off);
+    const int e = off + len;
+    Q6_vmem_QRIV(Q6_Q_and_QQn(Q6_Q_vsetq2_R(e < 128 ? e : 128), Q6_Q_vsetq_R(off)), (HVX_Vector *)b, r);
+    if (e > 128) Q6_vmem_QRIV(Q6_Q_vsetq_R(e - 128), (HVX_Vector *)(b + 128), r);
+}
 static inline __attribute__((always_inline)) HVX_Vector fdep_act(HVX_Vector h, const int act)
 {
-    if (act == 6) return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(h, Q6_V_vzero()), h, Q6_V_vzero());
-    if (act == 56) return Q6_Vhf_vmin_VhfVhf(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(h, Q6_V_vzero()), h, Q6_V_vzero()), Q6_Vh_vsplat_R(0x4600));
+    if (act == 6) return Q6_Vhf_vmax_VhfVhf(h, Q6_V_vzero());
+    if (act == 56) return Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(h, Q6_V_vzero()), Q6_Vh_vsplat_R(0x4600));
     return h;
 }
 static inline __attribute__((always_inline)) void fdep_rows(fdep_ctx *e, int k, const int ACT, const int ADD)
 {
+    /* ADD 1: + addend rows; ADD 2: + the skip GEMM's tiles Cs (same tile layout as C) */
     const int ncp = e->nt / 2;
     const int ke = k + 4 < e->npair ? k + 4 : e->npair;
     for (int rp = k; rp < ke; rp++) {
-        const uint8_t *c = e->C + (size_t)(rp >> 4) * e->nt * T16 + (rp & 15) * 128;
+        const size_t to = (size_t)(rp >> 4) * e->nt * T16 + (rp & 15) * 128;
+        const uint8_t *c = e->C + to, *cs = ADD == 2 ? e->Cs + to : NULL;
         uint8_t *o0 = e->out + (size_t)(2 * rp) * e->ostr, *o1 = o0 + e->ostr;
-        const uint8_t *a0 = ADD ? e->add + (size_t)(2 * rp) * e->ostr : NULL, *a1 = ADD ? a0 + e->ostr : NULL;
+        const uint8_t *a0 = ADD == 1 ? e->add + (size_t)(2 * rp) * e->ostr : NULL, *a1 = ADD == 1 ? a0 + e->ostr : NULL;
         for (int cp = 0; cp < ncp; cp++, c += 2 * T16) {
             const HVX_VectorPair d = Q6_W_vdeal_VVR(vld(c + T16), vld(c), -2);
             HVX_Vector y0 = fdep_act(Q6_V_lo_W(d), ACT), y1 = fdep_act(Q6_V_hi_W(d), ACT);
-            if (ADD) { y0 = hadd(y0, vld(a0 + cp * 128)); y1 = hadd(y1, vld(a1 + cp * 128)); }
+            if (ADD == 1) { y0 = hadd(y0, vld(a0 + cp * 128)); y1 = hadd(y1, vld(a1 + cp * 128)); }
+            if (ADD == 2) {
+                const HVX_VectorPair q = Q6_W_vdeal_VVR(vld(cs + T16), vld(cs), -2);
+                cs += 2 * T16;
+                y0 = hadd(y0, Q6_V_lo_W(q)); y1 = hadd(y1, Q6_V_hi_W(q));
+            }
             vst(o0 + cp * 128, y0);
             vst(o1 + cp * 128, y1);
         }
@@ -411,11 +434,17 @@ static void fdeph_grp(fdep_ctx *e, int gi);
 static void fdep_one(fdep_ctx *e, int unit, int head)
 {
     if (head) { fdeph_grp(e, unit); return; }
-    const int ad = e->add != NULL, k = unit * 4;
-    switch (e->act) {
-    case 6: if (ad) fdep_rows(e, k, 6, 1); else fdep_rows(e, k, 6, 0); break;
-    case 56: if (ad) fdep_rows(e, k, 56, 1); else fdep_rows(e, k, 56, 0); break;
-    default: if (ad) fdep_rows(e, k, 0, 1); else fdep_rows(e, k, 0, 0); break;
+    const int ad = e->Cs ? 2 : e->add != NULL, k = unit * 4;
+    switch (e->act * 4 + ad) {
+    case 24: fdep_rows(e, k, 6, 0); break;
+    case 25: fdep_rows(e, k, 6, 1); break;
+    case 26: fdep_rows(e, k, 6, 2); break;
+    case 224: fdep_rows(e, k, 56, 0); break;
+    case 225: fdep_rows(e, k, 56, 1); break;
+    case 226: fdep_rows(e, k, 56, 2); break;
+    case 1: fdep_rows(e, k, 0, 1); break;
+    case 2: fdep_rows(e, k, 0, 2); break;
+    default: fdep_rows(e, k, 0, 0); break;
     }
 }
 /* head epilogue: groups of 64 rows (32 row pairs) of N = 32 (nt = 2: columns 32..63 of the unpacked rows are padding):
@@ -447,7 +476,7 @@ extern void mbh_launch(mbh_task_fn fn, void *ctx, int nw);
 extern void mbh_join(mbh_task_fn fn, void *ctx);
 uint64_t g_fdwpstat[6];                  /* 0 dw-only prologue, 1 pack, 2 hmx (executor), 3 join wait, 4 waits */
 /* one worker job of the pipeline: depthwise units of band b + 1 (into tiles), then epilogue units of band b - 1 */
-typedef struct { fdw_ctx *dw; fdep_ctx *ep; int nd, ne, head; atomic_int next; } fdcombo;
+typedef struct { fdw_ctx *dw; fdep_ctx *ep; int nd, ne, head; atomic_int next; fdpk_ctx *pk; int np; } fdcombo;
 static void fdcombo_task(void *vc, int w, int nw)
 {
     (void)w; (void)nw;
@@ -459,6 +488,23 @@ static void fdcombo_task(void *vc, int w, int nw)
             x->dw->ufn(x->dw, r, u - r * x->dw->ncv);
         } else if (u < x->nd + x->ne) {
             fdep_one(x->ep, u - x->nd, x->head);
+        } else if (u < x->nd + x->ne + x->np) {                   /* skip-input pack: 8 row pairs per unit */
+            fdpk_ctx *p = x->pk;                                     /* compact rows of sstr bytes (= Ks * 2), any alignment */
+            const int k = (u - x->nd - x->ne) * 8, ke = k + 8 < p->npair ? k + 8 : p->npair;
+            const uint32_t rb = p->sstr;
+            for (int pr = k; pr < ke; pr++) {
+                const uint8_t *r0 = p->src + (size_t)(2 * pr) * rb, *r1 = r0 + rb;
+                uint8_t *d = p->tiles + (size_t)(pr >> 4) * p->kt * T16 + (pr & 15) * 128;
+                for (int sg = 0; sg < p->nseg; sg++) {
+                    const int nb = (int)rb - 128 * sg;                 /* valid bytes of this 64-column segment */
+                    const HVX_VectorPred q = Q6_Q_vsetq2_R(nb < 128 ? nb : 128);
+                    const HVX_Vector a0 = Q6_V_vmux_QVV(q, *(const HVX_UVector *)(r0 + 128 * sg), Q6_V_vzero());
+                    const HVX_Vector a1 = Q6_V_vmux_QVV(q, *(const HVX_UVector *)(r1 + 128 * sg), Q6_V_vzero());
+                    HVX_VectorPair qq = Q6_W_vshuff_VVR(a1, a0, -2);
+                    vst(d + (size_t)(2 * sg) * T16, Q6_V_lo_W(qq));
+                    vst(d + (size_t)(2 * sg + 1) * T16, Q6_V_hi_W(qq));
+                }
+            }
         } else break;
     }
 }
@@ -473,11 +519,20 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     const int N = op->N, kt = op->kt, nt = op->nt, pact = op->ip[16], head = op->ip[14], add = (op->flags & MBH_F_ADD) != 0;
     if (kt * 32 != Cp || (nt & 1) || nt * 32 < N || (head && (N != 32 || nt != 2 || pact != 6 || add))) return AEE_EBADPARM;
     const int direct = !(OW & 1) && !(op->ip[10] & 4);            /* depthwise stores straight into the tiles */
-    const uint32_t ps = (uint32_t)Cp * 2, sbytes = (uint32_t)(IW + 2 * P) * ps;
-    const uint32_t wbytes = (uint32_t)ncv * (nwv + 1) * 128, pwb = (uint32_t)nt * kt * T16, ostr = (uint32_t)nt * 64, nrow = (uint32_t)N * 2;
+    /* fused skip projection (ip[17]): y = act(pw) + skip_in x Ws (a second HMX GEMM, K = ip[18], kt ip[19], tiles ip[20],
+     * banks ip[21], skip input in1 [OH*OW][Ks]) */
+    const int skip = op->ip[17], Ks = op->ip[18], kts = op->ip[19];
+    if (skip && (add || head || (kts & 1) || kts * 32 < Ks)) return AEE_EBADPARM;
+    const uint32_t ksb = (uint32_t)kts * 64, wsb = skip ? (uint32_t)nt * kts * T16 : 0;
+    const int cpt = C != Cp && direct && K == 3 && !up && !(op->ip[10] & 64);  /* compact input rows (1D DMA, unaligned loads) */
+    const uint32_t ps = (uint32_t)Cp * 2, ips = cpt ? (uint32_t)C * 2 : ps;
+    const uint32_t sbytes = cpt ? al((uint32_t)(IW + 2 * P) * ips + 256, 128) : (uint32_t)(IW + 2 * P) * ps;
+    const uint32_t wbytes = (uint32_t)ncv * (nwv + 1) * 128, pwb = (uint32_t)nt * kt * T16, nrow = (uint32_t)N * 2, ostr = (uint32_t)nt * 64;
+    const int cmpo = 0;          /* compact output / addend rows: measured slower (masked stores cost HVX time, 2026-11-29) */
     /* per output pixel: [ob (Cp)] + tiles x2 (Cp) + C x2 (nt*32) + out x2 + addend x2 */
-    const uint32_t perpx = (direct ? 0 : ps) + 2 * ps + 2 * (uint32_t)nt * 64 + (head ? 4 : 2 * ostr) + (add ? 2 * ostr : 0);
-    const uint32_t fixed = al(wbytes, 2048) + al(sbytes, 2048) + al(pwb, 2048) + al((uint32_t)nt * 256, 2048) + 256 + 12 * 4096;
+    const uint32_t perpx = (direct ? 0 : ps) + 2 * ps + 2 * (uint32_t)nt * 64 + (head ? 4 : 2 * ostr) + (add ? 2 * ostr : 0) +
+                           (skip ? 4 * ksb + 2 * (uint32_t)nt * 64 : 0);
+    const uint32_t fixed = al(wbytes, 2048) + al(sbytes, 2048) + al(pwb, 2048) + 2 * al((uint32_t)nt * 256, 2048) + 256 + al(wsb, 2048) + 16 * 4096;
     if (fixed > g_vtcm_size) return AEE_ENOMEMORY;
     int R = (int)((768u << 10) / (perpx * (uint32_t)OW));
     if (R < 1) R = 1;
@@ -513,7 +568,24 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         os[j] = V + off; off = al(off + osz, 2048);
         if (add) { ad[j] = V + off; off = al(off + MBp * ostr, 2048); }
     }
+    #define BROWS(b) (OH - (b) * R < R ? OH - (b) * R : R)
+    uint8_t *sst[2] = {NULL, NULL}, *stl[2] = {NULL, NULL}, *Csb[2] = {NULL, NULL}, *Wsv = NULL, *bks = NULL;
+    if (skip) {
+        for (int j = 0; j < 2; j++) {
+            sst[j] = V + off; off = al(off + (MBp + 2) * ksb, 2048);
+            stl[j] = V + off; off = al(off + MBp * ksb, 2048);
+            Csb[j] = V + off; off = al(off + MBp * (uint32_t)nt * 64, 2048);
+        }
+        Wsv = V + off; off = al(off + wsb, 2048);
+        bks = V + off; off = al(off + (uint32_t)nt * 256, 2048);
+    }
     if (off > g_vtcm_size) return AEE_ENOMEMORY;
+    const uint8_t *SK = skip ? base + op->in1 : NULL;
+    if (skip) {
+        mbh_dma_1d(Wsv, base + op->ip[20], wsb);
+        mbh_dma_1d(bks, base + op->ip[21], (uint32_t)nt * 256);
+    }
+    #define SKDMA(b) mbh_dma_1d(sst[(b) & 1], SK + (size_t)(b) * R * OW * Ks * 2, (uint32_t)(BROWS(b) * OW) * Ks * 2)
     mbh_dma_1d(wv, base + op->ip[12], (uint32_t)ncv * nwv * 128);
     mbh_dma_1d(wv + (size_t)ncv * nwv * 128, base + op->ip[13], (uint32_t)ncv * 128);
     mbh_dma_1d(Wr, base + op->w, pwb);
@@ -538,26 +610,27 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
                      int _h = up ? (_y >> 1) + 1 : _y * SE - P + KE - 1; _h >= IH ? IH - 1 : _h; })
     #define ISSUE(hi) ({ int _l = -1;                                                                               \
         for (; loaded <= (hi); loaded++) {                                                                          \
-            uint8_t *d = slots + (size_t)(loaded % NS) * sbytes + (uint32_t)P * ps;                                  \
+            uint8_t *d = slots + (size_t)(loaded % NS) * sbytes + (uint32_t)P * ips;                                 \
             const uint8_t *s = X + (size_t)loaded * xrow;                                                           \
-            _l = C == Cp ? mbh_dma_1d(d, s, xrow) : mbh_dma_2d(d, s, (uint32_t)C * 2, (uint32_t)IW, ps, (uint32_t)C * 2); \
+            _l = C == Cp || cpt ? mbh_dma_1d(d, s, xrow) : mbh_dma_2d(d, s, (uint32_t)C * 2, (uint32_t)IW, ps, (uint32_t)C * 2); \
         } _l; })
-    #define BROWS(b) (OH - (b) * R < R ? OH - (b) * R : R)
     const int nb = (OH + R - 1) / R;
-    int insl[3] = {-1, -1, -1}, odma[2] = {-1, -1}, adl[2] = {-1, -1};
+    int insl[3] = {-1, -1, -1}, odma[2] = {-1, -1}, adl[2] = {-1, -1}, skl[2] = {-1, -1};
     insl[0] = ISSUE(HI(0));
     mbh_dma_drain();
     HVX_Vector hw = z, hb = z;
     if (head) { hw = vld(hwv); hb = Q6_Vh_vsplat_R(*(const uint16_t *)(hwv + 128)); }
-    const fdu_fn ufn = g_fd_units[op->ip[11] ? 0 : 1][up ? 4 : (K == 5) * 2 + (S == 2)][act];
+    const fdu_fn ufn = cpt ? g_fd_units_c[S == 2][act] : g_fd_units[op->ip[11] ? 0 : 1][up ? 4 : (K == 5) * 2 + (S == 2)][act];
     const int nw = mbh_nworkers();
     fdw_ctx dc[2];
     fdep_ctx ec[2];
     for (int j = 0; j < 2; j++) {
         fdw_ctx c = {wv, wv + (size_t)ncv * nwv * 128, zrow, slots, obv, sbytes, ps, NS, IH, P, OW, ncv, nwv, 0, 0, 0, ufn,
-                     direct ? tiles[j] : NULL, kt};
+                     direct ? tiles[j] : NULL, kt, ips};
         dc[j] = c;
-        fdep_ctx e = {Cb[j], os[j], add ? ad[j] : NULL, nt, 0, pact, ostr, hw, hb};
+        fdep_ctx e = {Cb[j], os[j], add ? ad[j] : NULL, nt, 0, pact, cmpo ? nrow : ostr, hw, hb};
+        e.cmp = cmpo;
+        e.Cs = skip ? Csb[j] : NULL;
         ec[j] = e;
     }
     /* prologue: depthwise of band 0 (+ pack when not direct) */
@@ -567,9 +640,18 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         atomic_store(&dc[0].next, 0);
         if (insl[0] >= 0) mbh_dma_wait(insl[0]);
         insl[1] = nb > 1 ? ISSUE(HI(1)) : -1;
-        if (add) adl[0] = mbh_dma_2d(ad[0], A, nrow, (uint32_t)(rows * OW), ostr, nrow);
+        if (add) adl[0] = cmpo ? mbh_dma_1d(ad[0], A, nrow * (uint32_t)(rows * OW)) : mbh_dma_2d(ad[0], A, nrow, (uint32_t)(rows * OW), ostr, nrow);
+        if (skip) { skl[0] = SKDMA(0); if (nb > 1) skl[1] = SKDMA(1); }
         uint64_t t0 = mbh_qt();
         mbh_parallel(fd_task, &dc[0], nw);
+        if (skip) {
+            mbh_dma_wait(skl[0]);
+            fdpk_ctx pk = {sst[0], (uint32_t)Ks * 2, stl[0], kts, (rows * OW + 1) / 2, kts / 2};
+            fdcombo c0 = {NULL, NULL, 0, 0, 0};
+            c0.pk = &pk; c0.np = (pk.npair + 7) / 8;
+            atomic_store(&c0.next, 0);
+            mbh_parallel(fdcombo_task, &c0, nw);
+        }
         if (!direct) {
             fdpk_ctx pk = {obv, ps, tiles[0], kt, (rows * OW + 1) / 2, ncv};
             atomic_store(&pk.next, 0);
@@ -581,6 +663,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         /* HMX of band b (executor) while the workers run the depthwise of band b + 1 and the epilogue of band b - 1 */
         const int j = b & 1;
         fdcombo cb = {NULL, NULL, 0, 0, head};
+        fdpk_ctx skp;
         if (b + 1 < nb) {
             const int rows = BROWS(b + 1);
             if (insl[(b + 1) % 3] >= 0) mbh_dma_wait(insl[(b + 1) % 3]);
@@ -588,6 +671,12 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             fdw_ctx *d = &dc[j ^ 1];
             d->y0 = (b + 1) * R; d->R = rows; d->nunits = rows * ncv;
             if (direct && !(op->ip[10] & 16)) { cb.dw = d; cb.nd = d->nunits; }
+            if (skip) {
+                mbh_dma_wait(skl[(b + 1) & 1]);
+                fdpk_ctx t = {sst[(b + 1) & 1], (uint32_t)Ks * 2, stl[(b + 1) & 1], kts, (rows * OW + 1) / 2, kts / 2};
+                skp = t;
+                cb.pk = &skp; cb.np = (skp.npair + 7) / 8;
+            }
         }
         if (b >= 1) {
             const int rows = BROWS(b - 1), Mb = rows * OW;
@@ -599,7 +688,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             cb.ne = op->ip[10] & 32 ? 0 : head ? (e->npair + 31) / 32 : (e->npair + 3) / 4;
         }
         atomic_store(&cb.next, 0);
-        if (cb.nd + cb.ne) mbh_launch(fdcombo_task, &cb, nw);
+        if (cb.nd + cb.ne + cb.np) mbh_launch(fdcombo_task, &cb, nw);
         uint64_t t0 = mbh_qt();
         if (b < nb && !(op->ip[10] & 8)) {
             const int nrt = (BROWS(b) * OW + 31) / 32;
@@ -608,10 +697,17 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
                 for (int rt = 0; rt < nrt; rt++)
                     fd_hmx_tile(tiles[j] + (size_t)rt * kt * T16, Wr + (size_t)ct * kt * T16, kt, Cb[j] + ((size_t)rt * nt + ct) * T16);
             }
+            if (skip)
+                for (int ct = 0; ct < nt; ct++) {
+                    fd_hmx_bias(bks + (size_t)ct * 256);
+                    for (int rt = 0; rt < nrt; rt++)
+                        fd_hmx_tile(stl[j] + (size_t)rt * kts * T16, Wsv + (size_t)ct * kts * T16, kts, Csb[j] + ((size_t)rt * nt + ct) * T16);
+                }
             __asm__ volatile("syncht\n" ::: "memory");
         }
         uint64_t t1 = mbh_qt();
-        if (cb.nd + cb.ne) mbh_join(fdcombo_task, &cb);
+        if (cb.nd + cb.ne + cb.np) mbh_join(fdcombo_task, &cb);
+        if (skip && b + 2 < nb) skl[b & 1] = SKDMA(b + 2);           /* staging b & 1 was packed in iteration b - 1 */
         uint64_t t2 = mbh_qt();
         if (!direct && b + 1 < nb) {                               /* ob path: depthwise + pack after the join */
             fdw_ctx *d = &dc[j ^ 1];
@@ -622,18 +718,21 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
             mbh_parallel(fdpk_task, &pk, nw);
         }
         if (add && b + 1 < nb)                                     /* ad[(b + 1) & 1] is free once epilogue b - 1 is done */
-            adl[j ^ 1] = mbh_dma_2d(ad[j ^ 1], A + (size_t)(b + 1) * R * OW * nrow, nrow, (uint32_t)(BROWS(b + 1) * OW), ostr, nrow);
+            adl[j ^ 1] = cmpo ? mbh_dma_1d(ad[j ^ 1], A + (size_t)(b + 1) * R * OW * nrow, nrow * (uint32_t)(BROWS(b + 1) * OW))
+                              : mbh_dma_2d(ad[j ^ 1], A + (size_t)(b + 1) * R * OW * nrow, nrow, (uint32_t)(BROWS(b + 1) * OW), ostr, nrow);
         g_fdwpstat[2] += t1 - t0; g_fdwpstat[3] += t2 - t1;
         g_f16stat[5] += t2 - t0; g_f16stat[7] += t1 - t0;          /* HTP_LSTAT: x5 = band step, x6 = hmx */
         if (b >= 1) {
             const int y0 = (b - 1) * R, Mb = BROWS(b - 1) * OW;
             odma[j ^ 1] = head ? mbh_dma_1d(Y + (size_t)y0 * OW * 2, os[j ^ 1], (uint32_t)Mb * 2)
-                               : mbh_dma_2d(Y + (size_t)y0 * OW * nrow, os[j ^ 1], nrow, (uint32_t)Mb, nrow, ostr);
+                               : cmpo ? mbh_dma_1d(Y + (size_t)y0 * OW * nrow, os[j ^ 1], (uint32_t)Mb * nrow)
+                                      : mbh_dma_2d(Y + (size_t)y0 * OW * nrow, os[j ^ 1], nrow, (uint32_t)Mb, nrow, ostr);
         }
     }
     #undef HI
     #undef ISSUE
     #undef BROWS
+    #undef SKDMA
     mbh_dma_drain();
     return 0;
 }

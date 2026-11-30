@@ -242,6 +242,37 @@ int htp_fd_fuse(htp_graph *G)
         G->oi[i].macs += (double)f.M * f.N * f.K;
         nf++;
     }
-    if (getenv("HTP_VERBOSE")) printf("HTP_FD_FUSE %s relu6=%d dwpw=%d head=%d\n", G->tag, n, nf, nh);
+    /* skip projection into a fused depthwise -> pointwise (decoder): an fp16 HMX linear (no act, no bias needed) whose
+     * addend is the fused op's output, that output read by nothing else: y = act(pw) + skip_in x Ws in the epilogue */
+    int nsk = 0;
+    for (int i = 0; i < g->n_ops && !getenv("HTP_FD_NOSKIP"); i++) {
+        mbh_op *f = &G->tab[i];
+        if (G->oi[i].npu != 1 || f->kind != MBH_FDWP || f->ip[14] || f->ip[17] || (f->flags & MBH_F_ADD)) continue;
+        int L = -1, nrd = 0, ok = 1;
+        for (int o = 0; o < g->n_out; o++) ok &= htp_off(G, g->outputs[o]) != f->out0;
+        for (int q = i + 1; q < g->n_ops && ok; q++) {
+            const mbh_op *c = &G->tab[q];
+            if (G->oi[q].npu != 1) continue;
+            if (c->in0 == f->out0 || c->in1 == f->out0 || c->in2 == f->out0) { nrd++; L = q; }
+        }
+        if (!ok || nrd != 1) continue;
+        mbh_op *l = &G->tab[L];
+        if (l->kind != MBH_LIN16 || !(l->flags & MBH_F_ADD) || l->in2 != f->out0 || l->ip[16] || l->nt != f->nt || l->N != f->N ||
+            (l->kt & 1) || l->kt > 8 || (l->flags & ~(MBH_F_OUT16 | MBH_F_IN16 | MBH_F_ADD | MBH_F_ADD16)))
+            continue;
+        int prod = -1;                                     /* the skip input exists before the fused op runs */
+        for (int q = 0; q < g->n_ops; q++)
+            for (int y = 0; y < g->ops[q].nout; y++)
+                if (g->t[g->ops[q].out[y]].kind == TK_BUF && htp_off(G, g->ops[q].out[y]) == l->in0) prod = q;
+        if (prod < 0 || prod >= i) continue;
+        f->ip[17] = 1; f->ip[18] = l->K; f->ip[19] = l->kt; f->ip[20] = (int32_t)l->w; f->ip[21] = (int32_t)l->bank;
+        f->in1 = l->in0;
+        f->out0 = l->out0;
+        memset(l, 0, sizeof *l);
+        G->oi[L].npu = 2; G->oi[L].impl = "fused";
+        G->oi[i].impl = "hvx_dw+hmx_pw+skip";
+        nsk++;
+    }
+    if (getenv("HTP_VERBOSE")) printf("HTP_FD_FUSE %s relu6=%d dwpw=%d head=%d skip=%d\n", G->tag, n, nf, nh, nsk);
     return n;                                          /* relu6 ops left the CPU list */
 }
