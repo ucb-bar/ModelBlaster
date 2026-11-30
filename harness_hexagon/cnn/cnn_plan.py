@@ -389,6 +389,9 @@ class Builder:
                 for pl in r["pa"]:
                     # pool kernel bounds pads explicitly; nothing needed
                     pass
+        outs_r = [r for r in self.recs if r["kind"] == "out"]
+        for i, r in enumerate(outs_r):
+            r["oi"], r["nout"] = i, len(outs_r)
         self.alloc_all()
         self.emit()
 
@@ -406,10 +409,12 @@ class Builder:
         self.scr_off = V.alloc(max(self.scr_need, 1 << 16) + 65536, 2048)
         # input staging for the stem: fp32 image + quantized padded channels
         S = self.recs[0]["S"]
-        self.in_stage = V.alloc(3 * S * S * 4, 2048)
-        self.in_q = V.alloc(3 * (S + 2) * al(S + 2 + 128, 128), 2048)
-        oc = [len(r["cm"]) * r["d"]["shape"][2] * r["d"]["shape"][3] * 4 for r in self.recs if r["kind"] == "out"]
-        self.out_stage = V.alloc(max(oc + [4096]), 2048)
+        in_bytes = 3 * S * S * 4
+        q_bytes = 3 * (S + 2) * al(S + 2 + 128, 128)
+        oc0 = [len(r["cm"]) * r["d"]["shape"][2] * 128 for r in self.recs if r["kind"] == "out"]
+        self.in_stage = V.alloc(max(al(in_bytes, 2048) + q_bytes, oc0[0] if oc0 else 0), 2048)   # also output 0 stage
+        self.in_q = self.in_stage + al(in_bytes, 2048)
+        self.out_stages = [self.in_stage] + [V.alloc(n, 2048) for n in oc0[1:]]
         self.tscr = V.alloc(4 * 32768, 2048)                  # per-thread VTCM scratch (transposes)
         V.alloc(65536, 2048)                                 # slack: reads past the last plane stay inside VTCM
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
@@ -421,8 +426,26 @@ class Builder:
         x_in = P.tensor("input", nf32=3 * S * S)
         outs_t = []
         ops = []
+        pend = []
+
+        def flush():
+            if pend:
+                name, sub = pend[0][0], pend[0][1]
+                ws = [len(pend)]
+                for _, _, w in pend:
+                    ws += w
+                ops.append(((name + (f" x{len(pend)}" if len(pend) > 1 else ""), sub, [], [], [], i32(*ws)), {}))
+                pend.clear()
+
+        def multi(name, sub, ws):
+            if pend and (pend[0][1] != sub or (sub != SUB_S2D and pend[0][0] != name)):
+                flush()
+            pend.append((name, sub, ws))
         P_op = P.op
-        P.op = lambda *a, **k: ops.append((a, k))          # collect: constants put into V while emitting go into the image
+        def collect(*a, **k):
+            flush()
+            ops.append((a, k))
+        P.op = collect                                       # collect: constants put into V while emitting go into the image
         for r in self.recs:
             k = r["kind"]
             if k == "in":
@@ -436,7 +459,7 @@ class Builder:
                     for b in (0, 1):
                         ph = src.ph[(a, b)]
                         ws += [ph.p0, ph.Wp, ph.rows + 1]
-                P.op(f"s2d {src.name}", SUB_S2D, [], [], [], i32(*ws))
+                multi(f"s2d {src.name}", SUB_S2D, ws)
             elif k == "conv":
                 d = r["d"]
                 hdr = [r["MT"], r["kt"], r["nct"], r["mode"], r["Wpo"], r["OH"], r["OW"], r["wt_off"], r["bk_off"],
@@ -464,17 +487,17 @@ class Builder:
                     coef = self.add_coef_vectors(Ma, Mb, Cc)
                     co = V.put(coef, 128)
                     ws = [pa.A0, pb.A0, po.A0, po.H, po.W, po.Wp, co, S1, S2, po.pat_off]
-                    P.op(f"add {d['out']}#{i}", SUB_ADD, [], [], [], i32(*ws))
+                    multi(f"add {d['out']}", SUB_ADD, ws)
             elif k in ("maxpool", "up2"):
                 d = r["d"]
                 for i, (pa, po) in enumerate(zip(r["pa"], r["outs"])):
                     if k == "maxpool":
                         ws = [pa.p0, pa.H, pa.W, pa.Wp, po.A0, po.H, po.W, po.Wp, d["k"], d["s"], d["p"], self.scr_off,
                               po.pat_off]
-                        P.op(f"pool {d['out']}#{i}", SUB_POOL, [], [], [], i32(*ws))
+                        multi(f"pool {d['out']}", SUB_POOL, ws)
                     else:
                         ws = [pa.A0, pa.H, pa.W, pa.Wp, po.A0, po.Wp, po.pat_off, po.H, po.W]
-                        P.op(f"up2 {d['out']}#{i}", SUB_UP2, [], [], [], i32(*ws))
+                        multi(f"up2 {d['out']}", SUB_UP2, ws)
             elif k == "out":
                 d = r["d"]
                 cm = r["cm"]
@@ -482,7 +505,7 @@ class Builder:
                 C = len(cm)
                 t = P.tensor(d["out"], nf32=C * OH * OW)
                 outs_t.append(t)
-                ws = [OH, OW, OH * OW, self.out_stage]
+                ws = [OH, OW, OH * OW, self.out_stages[r["oi"]]]
                 items = []
                 c = 0
                 while c < C:
@@ -494,9 +517,10 @@ class Builder:
                     items.append([pl.A0, hi.A0, pl.Wp, c, ln, n, pl.s.astype(np.float32)])
                     c += n
                 ws += [len(items)]
-                base_w = len(ws) + 7 * len(items)
+                base_w = len(ws) + 7 * len(items) + 1
                 for k_, it in enumerate(items):
                     ws += it[:6] + [base_w + 32 * k_]
+                ws += [1 if r["oi"] == r["nout"] - 1 else 0]
                 for it in items:
                     ws += list(it[6].view(np.int32))
                 P.op(f"out {d['out']}", SUB_OUT, [], [t], [], i32(*ws))
@@ -534,6 +558,7 @@ class Builder:
                 data += b"\0" * (woff - len(data)) + bytes(blob)
                 P.op("head", SUB_HEAD, [], tens, [], data)
                 outs_t += tens
+        flush()
         P.op = P_op
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
         plan_id = int(np.random.default_rng(len(V.buf)).integers(1, 2 ** 31 - 1))

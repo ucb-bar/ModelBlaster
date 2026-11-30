@@ -124,6 +124,30 @@ static inline void cnn_tr32x128(HVX_Vector *x, HVX_Vector *out)
     for (int j = 0; j < 32; j++) out[j] = a[j];
 }
 
+/* same transpose in two memory passes (rounds 1-2 on register groups {j, j+8, j+16, j+24}, rounds 3-5 on groups of 8
+ * consecutive vectors); result in x, t is scratch */
+static inline void cnn_tr32x128_2p(HVX_Vector *restrict x, HVX_Vector *restrict t)
+{
+    for (int j = 0; j < 8; j++) {
+        HVX_Vector a = x[j], b = x[j + 8], c = x[j + 16], d = x[j + 24];
+        HVX_VectorPair p0 = Q6_W_vshuff_VVR(c, a, -1), p1 = Q6_W_vshuff_VVR(d, b, -1);
+        HVX_VectorPair q0 = Q6_W_vshuff_VVR(Q6_V_lo_W(p1), Q6_V_lo_W(p0), -1);
+        HVX_VectorPair q1 = Q6_W_vshuff_VVR(Q6_V_hi_W(p1), Q6_V_hi_W(p0), -1);
+        t[j] = Q6_V_lo_W(q0); t[j + 8] = Q6_V_hi_W(q0); t[j + 16] = Q6_V_lo_W(q1); t[j + 24] = Q6_V_hi_W(q1);
+    }
+    for (int g = 0; g < 32; g += 8) {
+        HVX_Vector v[8];
+        for (int k = 0; k < 8; k++) v[k] = t[g + k];
+        for (int h = 4; h >= 1; h >>= 1)
+            for (int k = 0; k < 8; k++) {
+                if (k & h) continue;
+                HVX_VectorPair p = Q6_W_vshuff_VVR(v[k + h], v[k], -1);
+                v[k] = Q6_V_lo_W(p); v[k + h] = Q6_V_hi_W(p);
+            }
+        for (int k = 0; k < 8; k++) x[g + k] = v[k];
+    }
+}
+
 /* 32 x 32 word transpose: in[px][w] (32 vectors of 32 words) -> out[w][px]; buffers as cnn_tr32x128p */
 static inline HVX_Vector *cnn_tr32wp(HVX_Vector *x, HVX_Vector *t)
 {

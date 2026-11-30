@@ -90,6 +90,17 @@ int main(void)
             fails++;
         }
     }
+    {
+        static uint8_t in[32][128] __attribute__((aligned(128))), o1[32][128] __attribute__((aligned(128)));
+        static HVX_Vector xs[32], ts[32];
+        for (int k = 0; k < 32; k++) for (int p = 0; p < 128; p++) in[k][p] = (uint8_t)rnd();
+        for (int k = 0; k < 32; k++) xs[k] = CV(in[k]);
+        cnn_tr32x128_2p(xs, ts);
+        for (int g = 0; g < 32; g++) CV(o1[g]) = xs[g];
+        int bad = 0;
+        for (int k = 0; k < 32; k++) for (int p = 0; p < 128; p++) if (o1[p >> 2][(p & 3) * 32 + k] != in[k][p]) bad++;
+        if (bad) { printf("tr32x128_2p bad %d\n", bad); fails++; }
+    }
     printf("tr32x128 done fails=%d\n", fails);
     /* 5. word transpose 32 x 32 */
     {

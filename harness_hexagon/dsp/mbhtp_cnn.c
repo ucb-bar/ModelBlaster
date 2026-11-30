@@ -60,20 +60,30 @@ static int cnn_load(const mbh_op *op, uint8_t *base)
 
 /* ---------------- IN: fp32 NCHW input -> quantized padded channels -> stem im2col plane ----------------
  * d: S OH OW Wp A0 stage qbuf qpitch mt */
-typedef struct { const int32_t *d; int c; } in_t;
+typedef struct { const int32_t *d; int c; int sl[3]; atomic_int ready; } in_t;
 static void in_quant_task(void *vc, int w, int nw)
 {
     const in_t *t = vc;
     const int32_t *d = t->d;
-    const int S = d[0], qp = d[7], c = t->c;
-    const float *src = (const float *)VT(d[5]) + (size_t)c * S * S;
-    uint8_t *Q = VT(d[6]) + (size_t)c * (S + 2) * qp;
+    const int S = d[0], qp = d[7];
+    in_t *tm = (in_t *)vc;
+    if (w == 0) {
+        /* zero pad rows 0 and S + 1 of each channel (the region doubles as the output-0 stage) */
+        for (int c = 0; c < 3; c++)
+            for (int rr = 0; rr < 2; rr++) {
+                uint8_t *z = VT(d[6]) + ((size_t)c * (S + 2) + (rr ? S + 1 : 0)) * qp;
+                for (int i = 0; i < qp; i += 128) CV(z + i) = Q6_V_vzero();
+            }
+        for (int c = 0; c < 3; c++) { mbh_dma_wait(tm->sl[c]); atomic_store_explicit(&tm->ready, c + 1, memory_order_release); }
+    }
     const HVX_Vector k255 = Q6_V_vsplat_R(0x437f0000), khalf = Q6_V_vsplat_R(0x3f000000);
     const HVX_Vector zero = Q6_V_vzero(), lo = Q6_V_vzero(), hi = Q6_V_vsplat_R(255);
     const int nv = (S + 2 + 127) / 128;
-    for (int r = w; r < S; r += nw) {
-        const float *row = src + (size_t)r * S;
-        uint8_t *qr = Q + (size_t)(r + 1) * qp;
+    for (int rr = w; rr < 3 * S; rr += nw) {
+        const int c = rr / S, r = rr - c * S;
+        while (atomic_load_explicit(&tm->ready, memory_order_acquire) <= c) __asm__ volatile("pause(#4)");
+        const float *row = (const float *)VT(d[5]) + ((size_t)c * S + r) * S;
+        uint8_t *qr = VT(d[6]) + ((size_t)c * (S + 2) + r + 1) * qp;
         HVX_Vector prev = zero;
         for (int k = 0; k < nv; k++) {
             HVX_Vector wv[4];
@@ -116,7 +126,8 @@ static void in_i2c_task(void *vc, int w, int nw)
                 x[(kh * 3 + 1) * 3 + c] = O;
                 x[(kh * 3 + 2) * 3 + c] = Q6_V_valign_VVR(zero, E, 1);
             }
-        const HVX_Vector *y = cnn_tr32x128p(x, tb);
+        cnn_tr32x128_2p(x, tb);
+        const HVX_Vector *y = x;
         uint8_t *dst = A0 + (size_t)oy * Wp * 32;
         const int nb = Wp * 32;
         int g = 0;
@@ -129,19 +140,16 @@ static int cnn_in(const mbh_op *op, uint8_t *base)
 {
     const int32_t *d = (const int32_t *)(base + op->w);
     const int S = d[0];
-    int sl[3];
+    in_t t;
+    t.d = d; t.c = 0;
+    atomic_store(&t.ready, 0);
+    int *sl = t.sl;
     for (int c = 0; c < 3; c++)
         sl[c] = mbh_dma_1d(VT(d[5]) + (size_t)c * S * S * 4, base + op->in0 + (size_t)c * S * S * 4, (uint32_t)(S * S * 4));
-    in_t t = {d, 0};
-    for (int c = 0; c < 3; c++) {
-        uint64_t a = mbh_qt();
-        mbh_dma_wait(sl[c]);
-        ST(8, a); a = mbh_qt();
-        t.c = c;
-        mbh_parallel(in_quant_task, &t, mbh_nworkers());
-        ST(9, a);
-    }
     uint64_t a = mbh_qt();
+    mbh_parallel(in_quant_task, &t, mbh_nworkers());
+    ST(9, a);
+    a = mbh_qt();
     mbh_parallel(in_i2c_task, &t, mbh_nworkers());
     ST(10, a);
     return 0;
@@ -156,7 +164,7 @@ typedef struct {
     uint8_t *wt, *bk, *pk;
     HVX_Vector t0, t1;
     int gen;
-    atomic_int pnext, lnext, hdone;
+    atomic_int pnext, lnext, hdone, ldone, fnext;
 } cv_t;
 static cv_t g_cv;
 static atomic_int g_cvflag[CV_MAXU];
@@ -207,6 +215,21 @@ static int cv_try_pack(cv_t *c)
     STA(1, a);
     return 1;
 }
+/* pads of output tile r (pixels [64 r, 64 r + 64) of the o-space): the 2 garbage pixels per image row and the tail */
+static inline void cnn_fixtile(uint8_t *A0, HVX_Vector pat, int H, int W, int Wp, int r)
+{
+    const int lo = 64 * r, hi = lo + 64;
+    int y = (lo - W - 1) / Wp;
+    if (y < 0) y = 0;
+    for (; y < H; y++) {
+        const int g = y * Wp + W;
+        if (g >= hi) break;
+        const int a = imax(g, lo), b = imin(g + 2, hi);
+        if (b > a) cnn_vstn(A0 + (size_t)a * 32, pat, (b - a) * 32);
+    }
+    const int t0 = imax(H * Wp, lo);
+    if (hi > t0) cnn_fill(A0 + (size_t)t0 * 32, pat, (hi - t0) * 32);
+}
 /* after HMX of row tile r: restore the pixel row order (cnn_unperm8) of every output tile, with the LUT for silu */
 static void cv_lut_units(cv_t *c)
 {
@@ -238,6 +261,29 @@ static void cv_lut_units(cv_t *c)
                 }
             }
         STA(3, a);
+        atomic_fetch_add(&c->ldone, 1);
+    }
+}
+/* pad fix units, once every output tile has been restored: (plane j, block of 8 image rows) + one tail unit per plane */
+#define FX_R 8
+static void cv_fix_units(cv_t *c)
+{
+    if (c->mode == 2) return;
+    const int nb = (c->H + FX_R - 1) / FX_R + 1, nu = nb * c->nct;
+    for (;;) {
+        const int u = atomic_fetch_add(&c->fnext, 1);
+        if (u >= nu) return;
+        while (atomic_load_explicit(&c->ldone, memory_order_acquire) < c->MT) __asm__ volatile("pause(#4)");
+        const int j = u / nb, b = u - j * nb;
+        uint8_t *A0 = VT(c->outs[3 * j]);
+        const HVX_Vector pat = CV(VT(c->outs[3 * j + 2]));
+        if (b == nb - 1) {
+            const int t0 = c->H * c->Wp, n = c->MT * 64 - t0;
+            if (n > 0) cnn_fill(A0 + (size_t)t0 * 32, pat, n * 32);
+        } else {
+            const int y1 = imin(c->H, (b + 1) * FX_R);
+            for (int y = b * FX_R; y < y1; y++) cnn_vstn(A0 + ((size_t)y * c->Wp + c->W) * 32, pat, 64);
+        }
     }
 }
 static void cv_hmx(cv_t *c)
@@ -287,6 +333,7 @@ static void cv_task(void *vc, int w, int nw)
     if (w == 0) { uint64_t a = mbh_qt(); cv_hmx(c); STA(2, a); }
     else { uint64_t a = mbh_qt(); while (cv_try_pack(c)) { } STA(5, a); }
     cv_lut_units(c);
+    cv_fix_units(c);
 }
 /* rewrite the pads an o-space write covered: per image row the 2 garbage pixels, then everything after the last row */
 static void cnn_fixpads(uint8_t *A0, HVX_Vector pat, int H, int W, int Wp, int nwritten)
@@ -313,24 +360,27 @@ static int cnn_conv(const mbh_op *op, uint8_t *base)
     g_q8stat[6]++;
     atomic_store(&c->pnext, 0);
     atomic_store(&c->lnext, 0);
+    atomic_store(&c->ldone, 0);
+    atomic_store(&c->fnext, 0);
     atomic_store(&c->hdone, 0);
     uint64_t a = mbh_qt();
     mbh_parallel(cv_task, c, mbh_nworkers());
     ST(13, a); a = mbh_qt();
-    if (c->mode != 2)
-        for (int j = 0; j < c->nct; j++)
-            cnn_fixpads(VT(c->outs[3 * j]), CV(VT(c->outs[3 * j + 2])), c->H, c->W, c->Wp, c->MT * 64);
     ST(14, a);
     return 0;
 }
 
 /* ---------------- S2D: padded plane -> 4 space-to-depth phase planes ----------------
  * d: src_p0 src_Wp src_rows H W src_pat {ph_p0 ph_Wp ph_rows} x 4 (order (0,0) (0,1) (1,0) (1,1)) */
+typedef struct { const int32_t *d; int n, tot; } multi_t;
 static void s2d_task(void *vc, int w, int nw)
 {
-    const int32_t *d = vc;
-    const int Wp = d[1], rows = d[2], pWp = d[7];
-    for (int Y = w; Y < rows; Y += nw) {
+    const multi_t *m = vc;
+    int pl = 0, base_y = 0;
+    for (int u = w; u < m->tot; u += nw) {
+        while (u - base_y >= m->d[1 + 18 * pl + 2]) { base_y += m->d[1 + 18 * pl + 2]; pl++; }
+        const int32_t *d = m->d + 1 + 18 * pl;
+        const int Wp = d[1], pWp = d[7], Y = u - base_y;
         const int a = Y & 1, i = Y >> 1;
         const uint8_t *src = VT(d[0]) + (size_t)Y * Wp * 32;
         uint8_t *d0 = VT(d[6 + 3 * (2 * a)]) + (size_t)i * pWp * 32;
@@ -347,45 +397,58 @@ static void s2d_task(void *vc, int w, int nw)
 static int cnn_s2d(const mbh_op *op, uint8_t *base)
 {
     const int32_t *d = (const int32_t *)(base + op->w);
-    mbh_parallel(s2d_task, (void *)d, mbh_nworkers());
+    multi_t m = {d, d[0], 0};
+    for (int i = 0; i < m.n; i++) m.tot += d[1 + 18 * i + 2];
+    mbh_parallel(s2d_task, &m, mbh_nworkers());
     return 0;
 }
 
 /* ---------------- ADD ----------------
  * d: A0a A0b A0o H W Wp coef S1 S2 pat */
-typedef struct { const int32_t *d; cnn_addc c; int nv; } add_t;
+typedef struct { const int32_t *d; int n, nv[16], tot; } add_t;
 static void add_task(void *vc, int w, int nw)
 {
     const add_t *t = vc;
-    const uint8_t *a = VT(t->d[0]), *b = VT(t->d[1]);
-    uint8_t *o = VT(t->d[2]);
-    const int per = (t->nv + nw - 1) / nw, v0 = w * per, v1 = imin(t->nv, v0 + per);
-    for (int v = v0; v < v1; v++) CV(o + 128 * v) = cnn_add(CV(a + 128 * v), CV(b + 128 * v), &t->c);
+    const int per = (t->tot + nw - 1) / nw, u0 = w * per, u1 = imin(t->tot, u0 + per);
+    int pl = 0, base_v = 0;
+    cnn_addc c;
+    int cur = -1;
+    for (int u = u0; u < u1; u++) {
+        while (u - base_v >= t->nv[pl]) { base_v += t->nv[pl]; pl++; }
+        const int32_t *d = t->d + 1 + 10 * pl;
+        if (cur != pl) {
+            const uint8_t *cf = VT(d[6]);
+            c.mae = CV(cf); c.mao = CV(cf + 128); c.mbe = CV(cf + 256); c.mbo = CV(cf + 384);
+            c.cee = CV(cf + 512); c.ceo = CV(cf + 640); c.coe = CV(cf + 768); c.coo = CV(cf + 896);
+            c.s1 = d[7]; c.s2 = d[8];
+            cur = pl;
+        }
+        const int v = u - base_v;
+        CV(VT(d[2]) + 128 * v) = cnn_add(CV(VT(d[0]) + 128 * v), CV(VT(d[1]) + 128 * v), &c);
+    }
 }
 static int cnn_add_op(const mbh_op *op, uint8_t *base)
 {
     const int32_t *d = (const int32_t *)(base + op->w);
     add_t t;
-    t.d = d;
-    const uint8_t *cf = VT(d[6]);
-    t.c.mae = CV(cf); t.c.mao = CV(cf + 128); t.c.mbe = CV(cf + 256); t.c.mbo = CV(cf + 384);
-    t.c.cee = CV(cf + 512); t.c.ceo = CV(cf + 640); t.c.coe = CV(cf + 768); t.c.coo = CV(cf + 896);
-    t.c.s1 = d[7]; t.c.s2 = d[8];
-    const int H = d[3], W = d[4], Wp = d[5];
-    t.nv = (H * Wp + 3) / 4;
+    t.d = d; t.n = d[0]; t.tot = 0;
+    if (t.n > 16) return AEE_EBADPARM;
+    for (int i = 0; i < t.n; i++) { const int32_t *e = d + 1 + 10 * i; t.nv[i] = (e[3] * e[5] + 3) / 4; t.tot += t.nv[i]; }
     mbh_parallel(add_task, &t, mbh_nworkers());
-    cnn_fixpads(VT(d[2]), CV(VT(d[9])), H, W, Wp, t.nv * 4);
+    for (int i = 0; i < t.n; i++) {
+        const int32_t *e = d + 1 + 10 * i;
+        cnn_fixpads(VT(e[2]), CV(VT(e[9])), e[3], e[4], e[5], t.nv[i] * 4);
+    }
     return 0;
 }
 
 /* ---------------- POOL (max, k x k, stride s, pad p; pads never win) ----------------
  * d: src_p0 H W Wp dst_A0 OH OW OWp k s p scr pat */
-static int cnn_pool(const mbh_op *op, uint8_t *base)
+static void pool_one(const int32_t *d, int w)
 {
-    const int32_t *d = (const int32_t *)(base + op->w);
     const int H = d[1], W = d[2], Wp = d[3], OH = d[5], OW = d[6], OWp = d[7], k = d[8], s = d[9], p = d[10];
     const uint8_t *src = VT(d[0]);
-    uint8_t *dst = VT(d[4]), *scr = VT(d[11]);
+    uint8_t *dst = VT(d[4]), *scr = VT(d[11]) + (size_t)w * 65536;
     const int tw = (W + 2 * p + 16) * 32, hs = (OW * 32 + 127) & ~127, nvo = (OW + 3) / 4;
     uint8_t *T = scr, *Hb = scr + ((tw + 127) & ~127);
     const HVX_Vector zero = Q6_V_vzero();
@@ -419,7 +482,16 @@ static int cnn_pool(const mbh_op *op, uint8_t *base)
             cnn_vstn(orow + 128 * g, m, imin(128, OW * 32 - 128 * g));
         }
     }
-    (void)d;
+}
+static void pool_task(void *vc, int w, int nw)
+{
+    const int32_t *d = vc;
+    for (int i = w; i < d[0]; i += nw) pool_one(d + 1 + 13 * i, w);
+}
+static int cnn_pool(const mbh_op *op, uint8_t *base)
+{
+    const int32_t *d = (const int32_t *)(base + op->w);
+    mbh_parallel(pool_task, (void *)d, imin(d[0], mbh_nworkers()));
     return 0;
 }
 
@@ -427,10 +499,12 @@ static int cnn_pool(const mbh_op *op, uint8_t *base)
  * d: src_A0 H W Wp dst_A0 dst_Wp pat OH OW */
 static void up2_task(void *vc, int w, int nw)
 {
-    const int32_t *d = vc;
-    const int H = d[1], W = d[2], Wp = d[3], dWp = d[5];
+    const int32_t *dd = vc;
     uint8_t *tmp = (uint8_t *)tscr(w);
-    for (int y = w; y < H; y += nw) {
+    const int n = dd[0], H0 = dd[2];
+    for (int u = w; u < n * H0; u += nw) {
+        const int32_t *d = dd + 1 + 9 * (u / H0);
+        const int y = u % H0, W = d[2], Wp = d[3], dWp = d[5];
         const uint8_t *s = VT(d[0]) + (size_t)y * Wp * 32;
         for (int g = 0; g * 4 < W; g++) {
             HVX_Vector v = CU(s + 128 * g);
@@ -446,7 +520,7 @@ static void up2_task(void *vc, int w, int nw)
 static int cnn_up2(const mbh_op *op, uint8_t *base)
 {
     const int32_t *d = (const int32_t *)(base + op->w);
-    if (d[2] > 32) return AEE_EBADPARM;
+    if (d[3] > 32) return AEE_EBADPARM;
     mbh_parallel(up2_task, (void *)d, mbh_nworkers());
     return 0;
 }
@@ -459,7 +533,7 @@ static void out_task(void *vc, int w, int nw)
     out_t *t = vc;
     const int32_t *d = t->d;
     (void)nw; (void)w;
-    const int OH = d[0], OW = d[1], HW = d[2], ni = d[4];
+    const int OH = d[0], OW = d[1], ni = d[4];
     float *stage = (float *)VT(d[3]);
     const HVX_Vector zero = Q6_V_vzero();
     for (;;) {
@@ -486,7 +560,7 @@ static void out_task(void *vc, int w, int nw)
                 if (l < lane0 || l >= lane0 + n) continue;
                 union { float f; int32_t i; } u_; u_.f = sc[l];
                 HVX_Vector f = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(wv[k]), Q6_V_vsplat_R(u_.i));
-                cnn_vstn((uint8_t *)(stage + (size_t)(cbase + l - lane0) * HW + (size_t)oy * OW), f, OW * 4);
+                CV(stage + ((size_t)(cbase + l - lane0) * OH + oy) * 32) = f;          /* stage [c][y][32 px] */
             }
         }
     }
@@ -503,8 +577,8 @@ static int cnn_out(const mbh_op *op, uint8_t *base)
     ST(11, a); a = mbh_qt();
     int C = 0;
     for (int i = 0; i < d[4]; i++) C = imax(C, d[5 + 7 * i + 3] + d[5 + 7 * i + 5]);
-    mbh_dma_1d(base + op->out0, VT(d[3]), (uint32_t)(C * d[2] * 4));
-    mbh_dma_drain();
+    mbh_dma_2d(base + op->out0, VT(d[3]), (uint32_t)(d[1] * 4), (uint32_t)(C * d[0]), (uint32_t)(d[1] * 4), 128);
+    if (d[5 + 7 * d[4]]) mbh_dma_drain();          /* last output op: every output DMA done before the range ends */
     ST(12, a);
     return 0;
 }
