@@ -497,7 +497,7 @@ static int cmd_ddpm(int argc, char **argv)
                 const int trl = w >= 0 && tl_step >= 0 && nts >= tl_step && nts < tl_step + 5 && tl_n < 5;   /* htp-qnn252-r4-stu: in-loop trace */
                 if (trl) { int en = 1; int64_t s1[1]; htp_probe(23, &en, 4, tl_buf[tl_n], (int)tl_cap, s1, 1); }
                 run_graph(G);
-                if (trl) { int en = 0; int64_t s1[1]; htp_probe(41, &en, 0, tl_pre[tl_n], 4 + 512 * 16, s1, 1); htp_probe(23, &en, 4, tl_buf[tl_n], (int)tl_cap, s1, 1); tl_us[tl_n++] = htp_last_range_us; }
+                if (trl) { int en = 0; int64_t s1[1]; htp_probe(43, &en, 0, tl_pre[tl_n], 4 + 512 * 16, s1, 1); htp_probe(23, &en, 4, tl_buf[tl_n], (int)tl_cap, s1, 1); tl_us[tl_n++] = htp_last_range_us; }
                 htp_get_output(G, 0, eps);
                 if (w >= 0) {
                     ts[nts] = htp_now_ms() - s0;

@@ -90,10 +90,10 @@ int htp_init(int power_mode)
     if (!e) e = dspqueue_export(Q, &qid);
     if (!e) e = mbhtp_dq_start(H, qid);
     if (e) DIE("dspqueue setup failed 0x%x", e);
-    if (getenv("HTP_STU")) {                                   /* r4-stu: student fast-path flags (probe 40, hex) */
+    if (getenv("HTP_STU")) {                                   /* r4-stu: student fast-path flags (probe 42, hex) */
         uint32_t f = (uint32_t)strtoul(getenv("HTP_STU"), NULL, 16);
         int64_t s1[1];
-        mbhtp_test(H, 40, (const unsigned char *)&f, 4, (unsigned char *)&f, 4, (int64 *)s1, 1);
+        mbhtp_test(H, 42, (const unsigned char *)&f, 4, (unsigned char *)&f, 4, (int64 *)s1, 1);
     }
     if (getenv("HTP_WPF_CHUNK") || getenv("HTP_WPF_CAP")) {      /* prefetch descriptor chunk / bytes in flight */
         uint32_t c[2] = {getenv("HTP_WPF_CHUNK") ? (uint32_t)atoi(getenv("HTP_WPF_CHUNK")) : 0,
