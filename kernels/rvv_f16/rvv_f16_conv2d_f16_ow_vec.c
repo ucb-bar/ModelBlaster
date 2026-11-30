@@ -33,6 +33,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <riscv_vector.h>
+#include <stdlib.h>
 
 #ifndef MB_CF16_OCT
 #define MB_CF16_OCT 4
@@ -345,6 +346,131 @@ static int mb_cf16_packed2(const _Float16*input,const _Float16*weight,const _Flo
    if(1<noc) __riscv_vse16_v_f16m4(op+(size_t)(oc0+1)*plane,__riscv_vfncvt_f_f_w_f16m4(a1,vl),vl);
  }} return 1; }
 
+/* Generalised packed rows (K1 fp16 round 5), used for "same" stride-2 KxK layers with OW <= 10
+ * (K1 board bench c3bench2: 128->256 14->7 s2 29.2 -> 8.3 ms; wider stride-2 rows lose).
+ * Output plane H x W (= OH x OW). Each tap (kh, kw) reads plane src[tap] at row offset ro[tap] and
+ * column offset co[tap] relative to the output pixel:
+ *   stride 1, "same":   src = the input plane, ro = kh - P, co = kw - P;
+ *   stride 2, "same", IH = 2*OH, IW = 2*OW: the input plane is first split into its four
+ *     (row parity, column parity) planes, each OH x OW; tap (kh, kw) reads parity plane
+ *     ((kh-P) & 1, (kw-P) & 1) at ro = (kh-P) >> 1, co = (kw-P) >> 1 (floor).
+ * R = VLMAX(e32m8) / W whole output rows per vector (R >= 1), T = 2 output channels per tile.
+ * Per output: acc = bias, then (ic, kh, kw) in the reference's order, out-of-range taps skipped:
+ * bit-exact (the parity split moves data, it does no arithmetic). */
+#define GPK_MAXT 25
+#define GPK_MAXC 8
+static int mb_cf16_gpk2(const _Float16 *input, const _Float16 *weight, const _Float16 *bias, _Float16 *output,
+         int IC, int IH, int IW, int OC, int K, int S, int P, int minR)
+{
+    const size_t vlmax = __riscv_vsetvlmax_e32m8();
+    if (K * K > GPK_MAXT || vlmax > 2048 || P != K / 2 || !(K & 1)) return 0;
+    int H, W;
+    if (S == 1) { H = IH; W = IW; }
+    else if (S == 2) { if ((IH & 1) || (IW & 1)) return 0; H = IH / 2; W = IW / 2; }
+    else return 0;
+    if ((size_t)W * (size_t)minR > vlmax) return 0;
+    const int R = (int)(vlmax / (size_t)W);
+    const size_t vfull = (size_t)R * W, plane = (size_t)H * W, iplane = (size_t)IH * IW;
+    const int KK = K * K;
+    int t_src[GPK_MAXT], t_ro[GPK_MAXT], t_ci[GPK_MAXT];
+    int cofs[GPK_MAXC], nco = 0;
+    for (int kh = 0; kh < K; kh++)
+        for (int kw = 0; kw < K; kw++) {
+            const int t = kh * K + kw, dr = kh - P, dc = kw - P;
+            int co;
+            if (S == 1) { t_src[t] = 0; t_ro[t] = dr; co = dc; }
+            else { t_src[t] = ((dr & 1) << 1) | (dc & 1); t_ro[t] = dr >> 1; co = dc >> 1; }
+            int ci = -1;
+            for (int q = 0; q < nco; q++) if (cofs[q] == co) ci = q;
+            if (ci < 0) { if (nco == GPK_MAXC) return 0; cofs[nco] = co; ci = nco++; }
+            t_ci[t] = ci;
+        }
+    _Float16 *ph = NULL;
+    if (S == 2) {
+        ph = (_Float16 *)malloc((size_t)IC * 4 * plane * sizeof(_Float16));
+        if (!ph) return 0;
+        for (int ic = 0; ic < IC; ic++) {
+            const _Float16 *src = input + (size_t)ic * iplane;
+            _Float16 *dst = ph + (size_t)ic * 4 * plane;
+            for (int y = 0; y < IH; y++) {
+                const int pr = y & 1;
+                _Float16 *d0 = dst + (size_t)(pr * 2 + 0) * plane + (size_t)(y >> 1) * W;
+                _Float16 *d1 = dst + (size_t)(pr * 2 + 1) * plane + (size_t)(y >> 1) * W;
+                const _Float16 *row = src + (size_t)y * IW;
+                size_t vl;
+                for (int x = 0; x < W; x += (int)vl) {
+                    vl = __riscv_vsetvl_e16m4((size_t)(W - x));
+                    vfloat16m4_t e = __riscv_vlse16_v_f16m4(row + 2 * x, 4, vl);
+                    vfloat16m4_t o = __riscv_vlse16_v_f16m4(row + 2 * x + 1, 4, vl);
+                    __riscv_vse16_v_f16m4(d0 + x, e, vl);
+                    __riscv_vse16_v_f16m4(d1 + x, o, vl);
+                }
+            }
+        }
+    }
+    uint8_t cmask[GPK_MAXC][256]; int cfull[GPK_MAXC];
+    vuint32m8_t lane = __riscv_vid_v_u32m8(vfull);
+    vuint32m8_t rowv = __riscv_vdivu_vx_u32m8(lane, (uint32_t)W, vfull);
+    vuint32m8_t colv = __riscv_vremu_vx_u32m8(lane, (uint32_t)W, vfull);
+    for (int q = 0; q < nco; q++) {
+        /* valid columns: 0 <= ow + co <= W-1 */
+        const int lo = -cofs[q], hi = W - 1 - cofs[q];
+        vbool4_t m;
+        if (hi < 0 || lo > W - 1) { m = __riscv_vmclr_m_b4(vfull); cfull[q] = -1; }
+        else {
+            cfull[q] = (lo <= 0 && hi >= W - 1);
+            m = __riscv_vmand_mm_b4(__riscv_vmsgeu_vx_u32m8_b4(colv, (uint32_t)(lo < 0 ? 0 : lo), vfull),
+                                    __riscv_vmsleu_vx_u32m8_b4(colv, (uint32_t)hi, vfull), vfull);
+        }
+        __riscv_vsm_v_b4(cmask[q], m, vfull);
+    }
+    const _Float16 *srcbase = S == 1 ? input : ph;
+    const size_t icstride = S == 1 ? iplane : 4 * plane;
+    for (int oc0 = 0; oc0 < OC; oc0 += 2) {
+        const int c1 = oc0 + 1 < OC ? oc0 + 1 : oc0;
+        const _Float16 *w0 = weight + (size_t)oc0 * IC * KK, *w1 = weight + (size_t)c1 * IC * KK;
+        const float b0 = bias ? (float)bias[oc0] : 0.0f, b1 = bias ? (float)bias[c1] : 0.0f;
+        for (int oh0 = 0; oh0 < H; oh0 += R) {
+            const int rows = H - oh0 < R ? H - oh0 : R;
+            const size_t vl = (size_t)rows * W;
+            vfloat32m8_t a0 = __riscv_vfmv_v_f_f32m8(b0, vl), a1 = __riscv_vfmv_v_f_f32m8(b1, vl);
+            for (int ic = 0; ic < IC; ic++) {
+                const _Float16 *pl = srcbase + (size_t)ic * icstride;
+                const _Float16 *wi0 = w0 + (size_t)ic * KK, *wi1 = w1 + (size_t)ic * KK;
+                for (int t = 0; t < KK; t++) {
+                    const int q = t_ci[t];
+                    if (cfull[q] < 0) continue;
+                    const int r0 = oh0 + t_ro[t];          /* source row of lane-row 0 */
+                    if (r0 + rows - 1 < 0 || r0 > H - 1) continue;
+                    const int rfull = (r0 >= 0 && r0 + rows - 1 <= H - 1);
+                    const _Float16 *base = pl + (size_t)t_src[t] * plane + ((ptrdiff_t)r0 * W + cofs[q]);
+                    if (rfull && cfull[q]) {
+                        vfloat16m4_t x = __riscv_vle16_v_f16m4(base, vl);
+                        a0 = __riscv_vfwmacc_vf_f32m8(a0, wi0[t], x, vl);
+                        a1 = __riscv_vfwmacc_vf_f32m8(a1, wi1[t], x, vl);
+                    } else {
+                        vbool4_t m = __riscv_vlm_v_b4(cmask[q], vl);
+                        if (!rfull) {
+                            const int rlo = r0 < 0 ? -r0 : 0, rhi = H - 1 - r0;
+                            m = __riscv_vmand_mm_b4(m, __riscv_vmand_mm_b4(
+                                    __riscv_vmsgeu_vx_u32m8_b4(rowv, (uint32_t)rlo, vl),
+                                    __riscv_vmsleu_vx_u32m8_b4(rowv, (uint32_t)rhi, vl), vl), vl);
+                        }
+                        vfloat16m4_t x = __riscv_vle16_v_f16m4_m(m, base, vl);
+                        a0 = __riscv_vfwmacc_vf_f32m8_mu(m, a0, wi0[t], x, vl);
+                        a1 = __riscv_vfwmacc_vf_f32m8_mu(m, a1, wi1[t], x, vl);
+                    }
+                }
+            }
+            _Float16 *op = output + (size_t)oh0 * W;
+            __riscv_vse16_v_f16m4(op + (size_t)oc0 * plane, __riscv_vfncvt_f_f_w_f16m4(a0, vl), vl);
+            if (oc0 + 1 < OC) __riscv_vse16_v_f16m4(op + (size_t)(oc0 + 1) * plane, __riscv_vfncvt_f_f_w_f16m4(a1, vl), vl);
+        }
+    }
+    free(ph);
+    return 1;
+}
+
 void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                        const _Float16 *bias, _Float16 *output,
                        int N, int IC, int IH, int IW, int OC,
@@ -360,6 +486,15 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
         for (int n = 0; n < N && done; n++)
             done = mb_cf16_packed2(input + (size_t)n * IC * IH * IW, weight, bias,
                                    output + (size_t)n * OC * OH * OW, IC, IH, IW, OC, KH, PH);
+        if (done) return;
+    }
+    if (KH == KW && KH > 1 && (KH & 1) && PH == PW && PH == KH / 2 && SH == 2 && SW == 2 &&
+        DH == 1 && DW == 1 && OW <= 10 && !(IH & 1) && !(IW & 1) &&
+        OH == IH / 2 && OW == IW / 2) {
+        int done = 1;
+        for (int n = 0; n < N && done; n++)
+            done = mb_cf16_gpk2(input + (size_t)n * IC * IH * IW, weight, bias,
+                                output + (size_t)n * OC * OH * OW, IC, IH, IW, OC, KH, 2, PH, 1);
         if (done) return;
     }
     {
