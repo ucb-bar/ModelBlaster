@@ -66,6 +66,7 @@ KERNELS = {   # op -> path under kernels/
     "cast_i8_to_f16_rvv": "rvv/rvv_cast_i8_to_f16_direct.c",
     "add_s8_int": "rvv/rvv_add_s8_rvv_int_exact.c",
     "conv2d_s8_pc_ihwoc": "rvv/rvv_conv2d_s8_pc_rvv_vsmul_vnclip_pc.c",
+    "depthwise_conv2d_s8": "rvv/rvv_depthwise_conv2d_s8_rvv_ow_lanes_taps.c",
 }
 # Ops whose curated file is tested under another name (same signature).
 ALIAS = {"cast_i8_to_f16_rvv": "cast_i8_to_f16", "add_s8_int": "add_s8",
