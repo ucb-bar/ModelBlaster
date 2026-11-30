@@ -17,6 +17,7 @@
 #include <math.h>
 
 #include "htp.h"
+#include "htp_q8.h"
 
 static const char *argval(int argc, char **argv, const char *k, const char *def)
 {
@@ -133,7 +134,7 @@ static void print_prof(htp_graph *G, int iters)
     for (int i = 0; i < G->g.n_ops; i++) {
         htp_opinfo *o = &G->oi[i];
         double ms = G->prof_ms[i] / iters;
-        printf("PROFOP %s %d %s %s %.4f %.1f %.2f %.0f %.0f\n", G->tag, i, k3_kind_names[G->g.ops[i].kind],
+        printf("PROFOP %s %d %s %s %.4f %.1f %.2f %.0f %.0f\n", G->tag, i, htp_kind_name(G->g.ops[i].kind),
                o->npu ? (o->impl ? o->impl : "?") : "CPU", ms,
                ms > 0 ? 2 * o->macs / ms / 1e6 : 0, ms > 0 ? o->bytes / ms / 1e6 : 0, 2 * o->macs, o->bytes);
         if (getenv("HTP_SHAPES")) {         /* shape line for per-shape attribution */
@@ -155,7 +156,7 @@ static void run_check(htp_graph *G)
     for (int i = 0; i < g->n_ops; i++) {
         k3_op *op = &g->ops[i];
         if (!G->oi[i].npu) { htp_enqueue_ops(G, i, i + 1); htp_finish(); continue; }
-        if (G->oi[i].npu == 2) { k3_ref_run(g, op); continue; }     /* fused quantize: reference values for the walk */
+        if (G->oi[i].npu == 2) { htp_ref_run(G, i); continue; }     /* fused quantize: reference values for the walk */
         /* an op whose output was redirected to a later fused op's output (epilogue / model-level fusion): the group
          * i .. jl is compared on that tensor, with the reference run over the whole group */
         int jl = i, tgt = op->out[0];
@@ -185,7 +186,7 @@ static void run_check(htp_graph *G)
         }
         for (int j = 0; j < n; j++) memcpy(g->t[ids[j]].data, snap[j], htp_tbytes(G, ids[j]));
         for (int q = i; q <= jl; q++)
-            if (q == i || G->oi[q].npu == 2) k3_ref_run(g, &g->ops[q]);
+            if (q == i || G->oi[q].npu == 2) htp_ref_run(G, q);
         long bad = 0, nb = 0, ndiff = 0;
         int first = -1;
         double maxd = 0, maxr = 0;
@@ -209,9 +210,9 @@ static void run_check(htp_graph *G)
         }
         for (int j = 0; j < n; j++) free(snap[j]);
         const int s8 = op->kind == K_QUANTIZE_ROWS_S8 || op->kind == K_LINEAR_DQ_S8 || op->kind == K_LINEAR3_DQ_S8 ||
-                       op->kind == K_LINEAR_DQ_ADD_S8;
+                       op->kind == K_LINEAR_DQ_ADD_S8 || op->kind == K_Q8;      /* q8: byte-exact vs htp_q8.c */
         printf("CHECK op %d %s %s M=%lld K=%lld N=%lld bytes=%ld mismatches=%ld elem_diff=%ld max_abs=%.3g max_rel=%.3g hard_lanes=%llu%s", i,
-               k3_kind_names[op->kind], G->oi[i].impl ? G->oi[i].impl : "?", (long long)op->ip[0], (long long)op->ip[1],
+               htp_kind_name(op->kind), G->oi[i].impl ? G->oi[i].impl : "?", (long long)op->ip[0], (long long)op->ip[1],
                (long long)op->ip[2], nb, bad, ndiff, maxd, maxr > 0 ? maxd / maxr : 0, (unsigned long long)G->hard,
                bad && s8 ? " FAIL" : "");
         if (jl != i) printf(" group_to=%d", jl);
@@ -322,8 +323,10 @@ static int cmd_run(int argc, char **argv)
     if (pon) {
         htp_prof = 1;
         int pi = iters < 5 ? iters : 5;
+        if (getenv("HTP_Q8STAT")) htp_q8_stat_print(1);       /* reset the q8 counters (timed loop) */
         for (int i = 0; i < pi; i++) { set_inputs(G, in); run_graph(G); }
         print_prof(G, pi);
+        if (getenv("HTP_Q8STAT")) htp_q8_stat_print(pi);
         htp_prof = 0;
     }
     double mn = wall[0], mx = wall[0];
@@ -1062,7 +1065,7 @@ static int cmd_probe(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2") || !strcmp(argv[1], "fprobe") || !strcmp(argv[1], "dmaprobe") || !strcmp(argv[1], "lprobe")))) {
+    if (argc < 5 && !(argc >= 2 && (!strcmp(argv[1], "probe") || !strcmp(argv[1], "vprobe") || !strcmp(argv[1], "hprobe") || !strcmp(argv[1], "dprobe") || !strcmp(argv[1], "hprobe2") || !strcmp(argv[1], "fprobe") || !strcmp(argv[1], "dmaprobe") || !strcmp(argv[1], "q8probe") || !strcmp(argv[1], "q8bw") || !strcmp(argv[1], "lprobe")))) {
         fprintf(stderr, "usage: htp run|feed|ddpm|chunk PLAN WBLOB CBLOB ... | htp probe (see htp_main.c)\n");
         return 2;
     }
@@ -1078,6 +1081,8 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "fprobe")) return cmd_fprobe();
     if (!strcmp(argv[1], "dmaprobe")) return cmd_dmaprobe();
     if (!strcmp(argv[1], "lprobe")) return cmd_lprobe();
+    if (!strcmp(argv[1], "q8probe")) return htp_q8_probe(argc, argv);
+    if (!strcmp(argv[1], "q8bw")) return htp_q8_bw(argc, argv);
     if (!strcmp(argv[1], "dprobe")) return cmd_dprobe();
     if (!strcmp(argv[1], "hprobe2")) return cmd_hprobe2();
     if (!strcmp(argv[1], "lintest")) return cmd_lintest(argc, argv);

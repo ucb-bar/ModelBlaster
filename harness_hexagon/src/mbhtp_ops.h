@@ -26,6 +26,7 @@ enum {
      * dsp/mbhtp_f16x.c) */
     MBH_RSZH = 32,         /* bilinear resize along H (transpose -> matmul -> transpose of a 2-tap matrix), exact */
     MBH_PWC = 33,          /* 1x1 conv2d with OC <= 4 (+ sigmoid, * scalar), fp32 sums in the reference order */
+    MBH_Q8 = 40,           /* opt-in plan variant: static W8A8 kinds (dsp/mbhtp_q8.c, src/htp_q8.c); ip[0] = subkind */
     MBH_NKINDS
 };
 

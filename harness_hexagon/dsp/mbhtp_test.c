@@ -4,6 +4,7 @@
 #include "AEEStdErr.h"
 #include "mbhtp_dsp.h"
 #include "mbhtp_vmath.h"
+#include "mbhtp_q8.h"
 
 int mbh_f16x_dmaprobe(int64_t *st, int ns);
 static inline HVX_Vector ld(const void *p) { return *(const HVX_UVector *)p; }
@@ -302,6 +303,7 @@ int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t 
         stt[1] = ms; stt[2] = mi; stt[3] = nb; stt[4] = first;
         return 0;
     }
+    case 30: case 31: return mbh_q8_test(which, src, n, dst, m, stt, ns);   /* static W8A8 kinds (mbhtp_q8.c) */
     case 9: {                    /* linear debug counters (read and reset) */
         extern uint64_t g_lstat[24];
         if (m < 64) return AEE_EBADPARM;

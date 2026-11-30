@@ -66,6 +66,8 @@ extern uint64_t htp_dsp_ticks;                   /* ovh probe: summed DSP range 
 extern long htp_nmsg;
 size_t htp_tbytes(htp_graph *G, int tid);
 double htp_now_ms(void);
+const char *htp_kind_name(int kind);
+void htp_ref_run(htp_graph *G, int i);
 int htp_probe(int which, const void *src, int n, void *dst, int m, int64_t *st, int ns);
 
 /* host-side preparation of the NPU kinds (htp_kern.c) */
