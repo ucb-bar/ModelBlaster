@@ -5,7 +5,7 @@ cd "$(dirname "$0")"; mkdir -p out
 PL=${PL:-fd16}; P="plans/$PL.plan plans/$PL.wblob plans/$PL.cblob"
 IN=/home/arduino/vq/vsros/a9/models/fastdepth/calib0.bin; V=/home/arduino/vq/vsros/a9/fd
 mode=$1; shift
-export HTP_F16HMX=${HTP_F16HMX:-1}
+export HTP_F16HMX=${HTP_F16HMX:-1} HTP_WPF=${HTP_WPF:-0}   # no cross-op weight prefetch ring: the fused kernels need the whole VTCM
 case $mode in
   lat)   HTP_PWR=${HTP_PWR:-1} timeout 300 ./run.sh run $P --in $IN --iters 50 --warm 5 --power 1 "$@" ;;
   prof)  timeout 300 ./run.sh run $P --in $IN --iters 5 --warm 2 --prof "$@" ;;
