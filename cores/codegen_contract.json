@@ -184,6 +184,7 @@
         "conv2d_batchnorm2d_s8",
         "conv2d_batchnorm2d_silu_s8",
         "conv2d_s8",
+        "conv2d_s8_pc",
         "elu_s8",
         "linear",
         "linear_s8",
@@ -196,9 +197,10 @@
       ],
       "applies_to_backend_prefixes": [
         "rvv_k3",
-        "ime_k3"
+        "ime_k3",
+        "V256D128_rvv"
       ],
-      "statement": "Only these ops can be spread over several cores; every other op runs on the first core of a multi-core group while the rest wait. An op listed under backend_prefixes is shareable only on a backend whose name starts with one of its prefixes (XPU-RT reads the backend in module_name). A scheduler must not offer any other op, or any op on another backend, more than one core. The list applies only on a backend whose name starts with one of applies_to_backend_prefixes (the K3); on any other backend (the K1) every op keeps its multi-core options, as with no list.",
+      "statement": "Only these ops can be spread over several cores; every other op runs on the first core of a multi-core group while the rest wait. An op listed under backend_prefixes is shareable only on a backend whose name starts with one of its prefixes (XPU-RT reads the backend in module_name). A scheduler must not offer any other op, or any op on another backend, more than one core. The list applies only on a backend whose name starts with one of applies_to_backend_prefixes (the K3, and the FireSim Saturn rvv profile hw V256D128_rvv, A28); on any other backend (the K1, FireSim Gemmini) every op keeps its multi-core options, as with no list.",
       "why": "An op spreads only if ModelBlaster has a pool path for it (a parallel_<op> wrapper in pipeline/generate_skeleton.py, or an mbp_<op> wrapper from pipeline/k3_pool_ops.py on the K3 backends, k3-work TASK-017). A multi-core profile of any other op measures the same single-core code, so a 'faster' wider width there is noise, not a gain (k3-work TASK-016).",
       "derived_from": "pipeline/generate_skeleton.py::shareable_ops and ::shareable_op_backends (pipeline/tests/test_conv_row_split.py keeps this rule equal to them)",
       "enforced_by": "xpu-rt/codegen_contract.py::apply_to_workload",
@@ -223,6 +225,9 @@
         "cat4_c1_s8": [
           "rvv_k3",
           "ime_k3"
+        ],
+        "conv2d_s8_pc": [
+          "V256D128_rvv"
         ],
         "elu_s8": [
           "rvv_k3",

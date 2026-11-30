@@ -113,6 +113,44 @@ void modelblaster_pool_parallelize_1d(modelblaster_pool_t pool,
                                 size_t range,
                                 unsigned flags);
 
+/* ---- Zephyr-only controls (A28: composite dispatches on FireSim) ---------
+ * All three are no-ops on hosted Linux / the K1 Linux harness.
+ *
+ * modelblaster_pool_set_helper_prio(prio): Zephyr thread priority every helper
+ *   created after this call runs at. Default: the creating thread's priority
+ *   (pthread INHERIT_SCHED). The XPU-RT walker sets it to its workers'
+ *   priority so a worker spinning in a k_yield release gate on a helper's hart
+ *   cannot starve the helper (k_yield only yields to equal or higher
+ *   priority). Each helper sets its priority itself and reports back before
+ *   create returns, so a pool that exists has every helper running and at
+ *   that priority.
+ *
+ * modelblaster_pool_set_irq_guard(pool, on): each slice runs with interrupts
+ *   locked on the hart that runs it (arch_irq_lock), helpers included, and the
+ *   master WAITS for its helpers by polling (k_sem_take K_NO_WAIT) instead of
+ *   blocking, so it never blocks in the scheduler while its caller holds the
+ *   per-dispatch IRQ guard (XPURT_IRQ_GUARD). Off by default.
+ *
+ * modelblaster_pool_helper_prio(pool): the priority the helpers were set to
+ *   (INT32_MIN if unknown / not Zephyr). */
+void modelblaster_pool_set_helper_prio(int prio);
+void modelblaster_pool_set_irq_guard(modelblaster_pool_t pool, int on);
+int modelblaster_pool_helper_prio(modelblaster_pool_t pool);
+
+/* Last pthread_create / pthread_attr error seen by a pool create on this
+ * build (0 if none). Lets a caller print the rc in its FATAL line. */
+int modelblaster_pool_last_error(void);
+
+/* Count of weight repacks done INSIDE a run (a pool path that found no
+ * pre-packed copy and built one on first use). Generated models bump it;
+ * the walker prints it after the run, and a timed run needs it at 0 (the
+ * repack belongs before t=0: model_<m>_pool_prepare). */
+void modelblaster_pool_note_late_pack(void);
+unsigned modelblaster_pool_late_packs(void);
+/* Set while the walker's timed window is open; late packs are only counted
+ * then. */
+void modelblaster_pool_set_run_window(int open);
+
 #ifdef __cplusplus
 }
 #endif
