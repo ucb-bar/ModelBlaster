@@ -86,14 +86,16 @@ def order_entries(ents):
 
 def write_table(path, hyper_ms, epochs, warm, dur_s, nodes, njobs, ents, comment="", lanes=None):
     """nodes: list of (name, model, period_ms, deadline_ms); ents: Entry list with ids 0..M-1.
-    lanes: {node: boost} (A16a S8 / S8c): MMTABLE 2, those nodes' entries (width 1) go to the lane list 16 + cpu."""
+    lanes: {node: boost} (A16a S8 / S8c): MMTABLE 2, those nodes' entries (width 1, CPU harts 0-15) go to the lane
+    list 32 + cpu (k3mm reads the A16a tables' 16 + cpu labels too; 16-23 are the VENTUNO proxy harts)."""
     order_entries(ents)
     lanes = lanes or {}
     lists = collections.defaultdict(list)
     for e in sorted(ents, key=lambda x: x.key):
         if e.node in lanes:
             assert len(e.cpus) == 1, f"lane entry {e.id} of {e.node} has width {len(e.cpus)} (S8c: single hart)"
-            lists[16 + e.cpus[0]].append(e.id)
+            assert e.cpus[0] < 16, f"lane entry {e.id} of {e.node} on proxy hart {e.cpus[0]} (lanes: CPU harts only)"
+            lists[32 + e.cpus[0]].append(e.id)
             continue
         for c in e.cpus:
             lists[c].append(e.id)
@@ -343,11 +345,11 @@ def group_spec(nodespec, out, rates=None, hyper=None):
 def split_job(name, known):
     best = None
     for k in known:
-        if name.startswith(k) and name[len(k):].isdigit() and (best is None or len(k) > len(best)):
+        if name.startswith(k) and (name[len(k):].isdigit() or name == k) and (best is None or len(k) > len(best)):
             best = k
     if best is None:
         raise SystemExit(f"job {name}: unknown node")
-    return best, int(name[len(best):])
+    return best, int(name[len(best):] or 0)      # an aperiodic network's job has no instance suffix
 
 
 def hw_cpus(hw):

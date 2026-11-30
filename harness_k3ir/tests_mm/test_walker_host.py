@@ -138,6 +138,26 @@ def main():
     if "bad_items=0" not in r.stdout or "bad_items=" in r.stdout.replace("bad_items=0", "") or r.returncode:
         fails.append(f"lane synth results / rc {r.returncode}")
     print([l for l in r.stdout.splitlines() if "lane=1" in l][:2])
+    if not any("lane=1" in l for l in r.stdout.splitlines()):
+        fails.append("no lane walker ran")
+    # 4. the A16a tables as deployed label hart h's lane list 16 + h (now 32 + h, 16-23 being proxy harts); k3mm
+    # still reads them as lane lists
+    tabs = []
+    for s in range(3):
+        p, q = f"{W}/lane{s}.txt", f"{W}/lane16_{s}.txt"
+        txt = open(p).read().splitlines()
+        txt = [f"l {int(l.split()[1]) - 16} " + " ".join(l.split()[2:]) if l.startswith("l ") and int(l.split()[1]) >= 32
+               else l for l in txt]
+        open(q, "w").write("\n".join(txt) + "\n")
+        tabs.append(q)
+    r = run(tabs)
+    for i, t in enumerate(tabs):
+        bad, n = check_trace(t, f"{W}/out.{i}.csv")
+        print(f"lane16_{i}: records={n} order_violations_or_missing={bad}")
+        if bad:
+            fails.append(f"lane16_{i}")
+    if "bad_items=0" not in r.stdout or "bad_items=" in r.stdout.replace("bad_items=0", "") or r.returncode:
+        fails.append(f"lane16 synth results / rc {r.returncode}")
     print("FAILS:", fails if fails else "none")
     sys.exit(1 if fails else 0)
 
