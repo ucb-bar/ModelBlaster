@@ -411,7 +411,7 @@ class Builder:
         S = self.recs[0]["S"]
         in_bytes = 3 * S * S * 4
         q_bytes = 3 * (S + 2) * al(S + 2 + 128, 128)
-        oc0 = [len(r["cm"]) * r["d"]["shape"][2] * 128 for r in self.recs if r["kind"] == "out"]
+        oc0 = [len(r["cm"]) * r["d"]["shape"][2] * (r["d"]["shape"][3] + 2) * 4 + 256 for r in self.recs if r["kind"] == "out"]
         self.in_stage = V.alloc(max(al(in_bytes, 2048) + q_bytes, oc0[0] if oc0 else 0), 2048)   # also output 0 stage
         self.in_q = self.in_stage + al(in_bytes, 2048)
         self.out_stages = [self.in_stage] + [V.alloc(n, 2048) for n in oc0[1:]]

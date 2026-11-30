@@ -34,7 +34,10 @@ def uq(lo, hi):
 class QModel:
     def __init__(self, ir, rng, rngc, opts=None):
         """rng: name -> (lo, hi) per tensor, rngc: name -> (lo[C], hi[C]) per channel (calibration)"""
-        self.ir, self.rng, self.rngc, self.o = ir, rng, rngc, dict(opts or {})
+        self.ir, self.o = ir, dict(opts or {})
+        hr = float(self.o.get("hr", 1.0))
+        self.rng = {k: (lo * hr, hi * hr) for k, (lo, hi) in rng.items()}
+        self.rngc = {k: (lo * hr, hi * hr) for k, (lo, hi) in rngc.items()}
         self.qp = {"input": (np.full(3, 1.0 / 255.0), np.zeros(3, np.int64))}
         self.byo = {d["out"]: d for d in ir if "out" in d}
         for d in ir:
@@ -103,8 +106,9 @@ class QModel:
         Wr = W * s_eff[None, :, None, None] / sp[:, None, None, None]          # output LSB per input LSB
         mx = np.abs(Wr).reshape(N, -1).max(1)
         mx[mx == 0] = 1e-30
-        sh = np.clip(np.floor(np.log2(127.0 / mx)).astype(np.int64), 0, 24)
-        Wq = np.clip(np.round(Wr * (2.0 ** sh)[:, None, None, None]), -127, 127).astype(np.int64)
+        wmax = float(self.o.get("wmax", 127))
+        sh = np.clip(np.floor(np.log2(wmax / mx)).astype(np.int64), 0, 24 if wmax == 127 else 40)
+        Wq = np.clip(np.round(Wr * (2.0 ** sh)[:, None, None, None]), -wmax, wmax).astype(np.int64)
         zsum = (Wq * z_eff[None, :, None, None]).reshape(N, -1).sum(1)
         half = 0.0 if d["mode"] == "v16" else 0.5
         ib = -zsum + np.round((b / sp + zp + half) * 2.0 ** sh).astype(np.int64)

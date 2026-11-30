@@ -569,17 +569,19 @@ static void out_task(void *vc, int w, int nw)
     const int OH = d[0], OW = d[1], ni = d[4];
     float *stage = (float *)VT(d[3]);
     const HVX_Vector zero = Q6_V_vzero();
+    const int Wp0 = d[5 + 2], M = OH * Wp0, nch = (M + 31) / 32;     /* o-space pixels, 32-pixel chunks */
+    (void)OW;
     for (;;) {
         const int u = atomic_fetch_add(&t->next, 1);
-        if (u >= ni * OH) return;
-        const int it = u / OH, oy = u - it * OH;
+        if (u >= ni * nch) return;
+        const int it = u / nch, ck = u - it * nch, p0 = 32 * ck, npx = imin(32, M - p0);
         const int32_t *e = d + 5 + 7 * it;
-        const int Wp = e[2], cbase = e[3], lane0 = e[4], n = e[5];
+        const int cbase = e[3], lane0 = e[4], n = e[5];
         const float *sc = (const float *)(d + e[6]);
-        const uint8_t *lo = VT(e[0]) + (size_t)oy * Wp * 32, *hi = VT(e[1]) + (size_t)oy * Wp * 32;
+        const uint8_t *lo = VT(e[0]) + (size_t)p0 * 32, *hi = VT(e[1]) + (size_t)p0 * 32;
         HVX_Vector L[8], Hh[8];
         for (int g = 0; g < 8; g++) {
-            if (4 * g < OW) { L[g] = CU(lo + 128 * g); Hh[g] = CU(hi + 128 * g); }
+            if (4 * g < npx) { L[g] = CV(lo + 128 * g); Hh[g] = CV(hi + 128 * g); }
             else L[g] = Hh[g] = zero;
         }
         cnn_tr32b(L);
@@ -593,7 +595,8 @@ static void out_task(void *vc, int w, int nw)
                 if (l < lane0 || l >= lane0 + n) continue;
                 union { float f; int32_t i; } u_; u_.f = sc[l];
                 HVX_Vector f = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(wv[k]), Q6_V_vsplat_R(u_.i));
-                CV(stage + ((size_t)(cbase + l - lane0) * OH + oy) * 32) = f;          /* stage [c][y][32 px] */
+                float *dp = stage + (size_t)(cbase + l - lane0) * M + p0;              /* stage [c][o-space] */
+                if (npx == 32) CU(dp) = f; else cnn_vstn((uint8_t *)dp, f, npx * 4);
             }
         }
     }
@@ -610,7 +613,8 @@ static int cnn_out(const mbh_op *op, uint8_t *base)
     a = mbh_qt();
     int C = 0;
     for (int i = 0; i < d[4]; i++) C = imax(C, d[5 + 7 * i + 3] + d[5 + 7 * i + 5]);
-    mbh_dma_2d(base + op->out0, VT(d[3]), (uint32_t)(d[1] * 4), (uint32_t)(C * d[0]), (uint32_t)(d[1] * 4), 128);
+    const int Wp0 = d[5 + 2];
+    mbh_dma_2d(base + op->out0, VT(d[3]), (uint32_t)(d[1] * 4), (uint32_t)(C * d[0]), (uint32_t)(d[1] * 4), (uint32_t)(Wp0 * 4));
     if (d[5 + 7 * d[4]]) { mbh_dma_drain(); g_q8stat[14] += mbh_qt() - g_cnn_t0; }   /* last output op: all output DMA done */
     return 0;
 }
@@ -662,8 +666,11 @@ static void bench_task(void *vc, int w, int nw)
     uint8_t *src = VT(g_cnn_tscr) + (size_t)w * CNN_TSCR, *dst = VT(0x200000) + (size_t)w * 65536;
     uint8_t *s2 = VT(0x100000) + (size_t)w * 65536;
     const HVX_Vector t0 = CV(src), t1 = CV(src + 128);
+    int which = b->which;
+    if (which >= 10) which = w == 0 ? 5 : which - 10;      /* 10..14: executor HMX (5) while workers run kernel which-10 */
+    uint64_t ta = mbh_qt();
     for (int it = 0; it < b->n; it++) {
-        switch (b->which) {
+        switch (which) {
         case 0: for (int k = 0; k < 16; k++) CV(dst + 128 * k) = CV(s2 + 128 * k); break;          /* aligned copy */
         case 1: cv_pack_tile(dst, s2 + 32, NULL); break;                                         /* pack, off 32 */
         case 2: cv_pack_tile(dst, s2, NULL); break;                                              /* pack aligned */
@@ -690,6 +697,7 @@ static void bench_task(void *vc, int w, int nw)
         }
         }
     }
+    if (b->which >= 10) STA(w == 0 ? 12 : 13, ta);
 }
 static int cnn_bench(const mbh_op *op)
 {
