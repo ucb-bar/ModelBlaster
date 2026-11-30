@@ -37,14 +37,23 @@ static size_t fd_tile_bytes(htp_graph *G, k3_op *op)
     const int64_t N = g->t[g->ops[j].out[0]].nelem / M;
     if (N <= 0 || N * M != g->t[g->ops[j].out[0]].nelem) return 0;
     const int64_t nt = (((N + 31) / 32) + 1) & ~1;
-    return (size_t)((M + 31) & ~31) * (size_t)nt * 64 + 2048;
+    return (size_t)((M + 31) & ~31) * (size_t)nt * 64 + 2048;      /* (the layout uses ceil(N / 32) <= nt column tiles) */
+}
+/* opt-in HMX depthwise (u = 2, HTP_FD_HMXDW): per 32-channel tile and tap (py, px, a, b) a diagonal fp16 weight tile
+ * (element (k, n) at half (k % 32 / 2) 64 + (n % 32) 2 + k % 2, k = n = channel), then a bias bank per 32 channels
+ * (word c = {1.0, b_c}); the merged weights are the HVX kernel's (same binary16 values) */
+static size_t fd_hdw_bytes(k3_op *op)
+{
+    if (P(16) != 2) return 0;
+    const size_t nct = (size_t)(P(1) + 63) / 64 * 2;
+    return nct * 36 * 2048 + nct * 256 + 4096;
 }
 size_t htp_fd_size(htp_graph *G, int idx)
 {
     k3_op *op = &G->g.ops[idx];
     if (!fd_ok(G, op)) return 0;
     const size_t ncv = (size_t)(P(1) + 63) / 64, KK = (size_t)(P(7) * P(8)), nwv = P(16) == 2 ? 36 : KK;
-    return ncv * (nwv + 1) * 128 + 4096 + fd_tile_bytes(G, op);
+    return ncv * (nwv + 1) * 128 + 4096 + fd_tile_bytes(G, op) + fd_hdw_bytes(op);
 }
 int htp_fd_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
 {
@@ -90,6 +99,22 @@ int htp_fd_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     t->ip[11] = getenv("HTP_FD_ACC") && atoi(getenv("HTP_FD_ACC")) ? 0 : 1;   /* 1: separate vmpy / vadd (faster than vmpyacc: 249 vs 305 us on dec5) */
     t->w = doff;
     t->bank = doff + (uint32_t)((size_t)ncv * nwv * 128);
+    if (u == 2) {                                         /* diag tiles + banks for the opt-in HMX depthwise */
+        const uint32_t dof = (doff + (uint32_t)((size_t)ncv * (nwv + 1) * 128) + 4096 + 2047) & ~2047u;
+        const int nct = ncv * 2;
+        uint16_t *D = (uint16_t *)(dst + (dof - doff));
+        memset(D, 0, (size_t)nct * 36 * 2048 + (size_t)nct * 256);
+        for (int c = 0; c < C; c++) {
+            const int ct = c / 32, cc = c % 32;
+            for (int tp = 0; tp < 36; tp++)
+                D[((size_t)ct * 36 + tp) * 1024 + (cc / 2) * 64 + cc * 2 + (cc & 1)] = W[((size_t)(c / 64) * 36 + tp) * 64 + c % 64];
+            uint16_t *B = D + (size_t)nct * 36 * 1024 + (size_t)ct * 128;
+            B[2 * cc] = 0x3c00;
+            B[2 * cc + 1] = b[c];
+        }
+        t->out2 = dof;
+        t->cs = dof + (uint32_t)nct * 36 * 2048;
+    }
     t->nout = fd_tile_bytes(G, op) ? (int32_t)((doff + (uint32_t)((size_t)ncv * (nwv + 1) * 128) + 4096 + 2047) & ~2047u) : 0;
     G->oi[idx].impl = u == 2 ? "hvx_fd_dw+up" : "hvx_fd_dw";
     G->oi[idx].macs = (double)C * KK * P(5) * P(6);
@@ -237,6 +262,7 @@ int htp_fd_fuse(htp_graph *G)
         mbh_op f = *t;
         f.kind = MBH_FDWP;
         f.nout = d->nout;                                 /* tile-layout output buffer (or 0) */
+        if (d->ip[8] == 2) { f.out2 = d->out2; f.cs = d->cs; }   /* opt-in HMX depthwise data (u = 2) */
         f.in0 = d->in0;
         for (int q = 0; q < 12; q++) f.ip[q] = d->ip[q];
         f.ip[12] = (int32_t)d->w; f.ip[13] = (int32_t)d->bank; f.ip[14] = 0; f.ip[15] = 0;
@@ -349,7 +375,8 @@ int htp_fd_fuse(htp_graph *G)
         f->n0 = (knb ? atoi(knb) : 4) & 255;            /* defaults = the best measured schedule (r3 sweeps s1-s3) */
         f->n0 |= ((kr0 ? atoi(kr0) : 0) & 255) << 8;
         f->n1 = ksg ? atoi(ksg) : 0;
-        f->n2 = (getenv("HTP_FD_EPU") ? atoi(getenv("HTP_FD_EPU")) & 255 : 16) | (getenv("HTP_FD_PKU") ? (atoi(getenv("HTP_FD_PKU")) & 255) << 8 : 16 << 8) |
+        f->n2 = ((f->ip[8] == 2 && getenv("HTP_FD_HMXDW") ? atoi(getenv("HTP_FD_HMXDW")) & 15 : 0) << 24) |
+                (getenv("HTP_FD_EPU") ? atoi(getenv("HTP_FD_EPU")) & 255 : 16) | (getenv("HTP_FD_PKU") ? (atoi(getenv("HTP_FD_PKU")) & 255) << 8 : 16 << 8) |
                 (getenv("HTP_FD_KTRIM") ? (atoi(getenv("HTP_FD_KTRIM")) ? 1 << 16 : 0) : 1 << 16);
     }
     /* HMX tile layout between fused kernels (n2 bits 17-20): an encoder FDWP output read only as expand input, residual
@@ -379,12 +406,13 @@ int htp_fd_fuse(htp_graph *G)
                     const mbh_op *Q = &G->tab[q];
                     if (Q->kind != MBH_FDWP) { ok &= Q->in0 != T && Q->in1 != T && Q->in2 != T; continue; }
                     if (Q->in0 == T) ok = 0;
-                    if (Q->ip[23] && Q->out1 == T) { nr++; ok &= (Q->ip[22] >> 16) == P->nt; }
-                    if ((Q->flags & MBH_F_ADD) && Q->in2 == T) { nr++; ok &= Q->nt == P->nt && el[q]; }
+                    ok &= ((Q->n2 >> 16) & 1) != 0;              /* readers of tile tensors read ceil(K / 32) tiles (K trim) */
+                    if (Q->ip[23] && Q->out1 == T) { nr++; ok &= (Q->ip[22] & 0xffff) == P->N; }
+                    if ((Q->flags & MBH_F_ADD) && Q->in2 == T) { nr++; ok &= Q->N == P->N && el[q]; }
                     if (Q->ip[17] && Q->in1 == T) {
                         const int OW = Q->ip[4], lb = OW & -OW;
                         nr++;
-                        ok &= Q->ip[19] == P->nt && 32 / (lb > 32 ? 32 : lb) <= 8;
+                        ok &= Q->ip[18] == P->N && 32 / (lb > 32 ? 32 : lb) <= 8;
                     }
                 }
                 if (!ok || !nr) { el[i] = 0; ch = 1; }
