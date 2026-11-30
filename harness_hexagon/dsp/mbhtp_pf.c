@@ -147,6 +147,7 @@ static uint8_t *pf_ring, *pf_base;
 static const mbh_op *pf_tab;
 static uint32_t pf_vtcm_saved;
 static int pf_cur = -1;                    /* entry of the running op (-1: none) */
+static uint32_t pf_skip;                   /* htp-qnn252-tf: no pumping before this op */
 /* output handoff + forwarding (prefetch ranges only): a ring of PF_NHO slots of PF_HOS bytes below the weight ring.
  * A kernel stages its output rows in a slot and returns without waiting for the output UDMA; before a slot is handed
  * out again its last reader UDMA (mbh_handoff_done) is waited for. A slot that holds whole output rows is registered
@@ -227,6 +228,7 @@ int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uin
     pf_rs = 0;
     const int noho = (ring_kb >> 31) & 1;                  /* bit 31: no output handoff */
     g_fwd_on = !((ring_kb >> 30) & 1);                     /* bit 30: no forwarding */
+    pf_skip = i0 + ((ring_kb >> 16) & 0xff);               /* bits 16-23 (htp-qnn252-tf): first op that pumps */
     ring_kb &= 0xffff;
     if (!pf_up || !ring_kb) return 0;
     const uint32_t rs = ring_kb << 10;
@@ -254,6 +256,7 @@ int mbh_pf_begin(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base, uin
 void mbh_pf_pump(uint32_t i)
 {
     if (!pf_rs) return;
+    if (i < pf_skip) { pf_cur = -1; return; }
     if (pf_cursor < i) pf_cursor = i;
     const unsigned dn = atomic_load_explicit(&pf_done, memory_order_acquire);
     if ((int)(pf_ec - pf_et) < 0) pf_ec = pf_et;

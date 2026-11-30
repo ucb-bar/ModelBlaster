@@ -30,6 +30,12 @@
 #include "htp.h"
 #include "xk_qnn.h"
 
+/* as htp_main.c htp_f16_opt: NAME=0/1 if set, else on with HTP_F16HMX=1 */
+static int f16opt(const char *name)
+{
+    if (getenv(name)) return atoi(getenv(name)) != 0;
+    return getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX"));
+}
 static const char *argval(int argc, char **argv, const char *k, const char *d)
 {
     for (int i = 1; i + 1 < argc; i++)
@@ -627,7 +633,9 @@ int main(int argc, char **argv)
     if (need_htp) {
         int spin = getenv("HTP_SPIN") ? atoi(getenv("HTP_SPIN")) : (getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")));
         htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0) | (spin ? 0x200 : 0) |
-                 (getenv("OVH_XSPIN") && atoi(getenv("OVH_XSPIN")) ? 0x4000 : 0));
+                 (getenv("OVH_XSPIN") && atoi(getenv("OVH_XSPIN")) ? 0x4000 : 0) |
+                 (f16opt("HTP_FASTTS") ? 0x400 : 0) | (f16opt("HTP_WPF") ? 0x800 : 0) | (f16opt("HTP_EXECSPIN") ? 0x1000 : 0) |
+                 (f16opt("HTP_MBOX") ? 0x2000 : 0));     /* htp-qnn252: the htp binary's opt-in init bits, same defaults */
     }
     if (need_qnn) {
         g_be = xk_qnn_open(argval(argc, argv, "--backend", "libQnnHtp.so"), argval(argc, argv, "--perf", "burst"),

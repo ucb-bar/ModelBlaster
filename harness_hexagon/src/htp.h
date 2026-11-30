@@ -45,6 +45,7 @@ typedef struct htp_graph {
     int nfallback;
     uint32_t wpf_kb;                    /* opt-in cross-op weight prefetch ring (KB, 0: off; sent in mbh_msg.pad) */
     uint64_t hard;                      /* exact-path lanes of the last runs */
+    uint32_t tf_off, tf_size;           /* src/htp_tf.c: arena region for merged linear weights (0: none) */
 } htp_graph;
 
 extern int htp_prof, htp_verbose;
@@ -61,6 +62,7 @@ void htp_get_output(htp_graph *G, int i, void *dst);
 void htp_enqueue_ops(htp_graph *G, int i0, int i1);
 void htp_finish(void);
 void htp_enqueue_empty(htp_graph *G);
+void htp_wait_release(double t_ms);            /* Q351 default: early wakeup HTP_EWAKE_US (1000) before the release */
 void htp_early_wakeup(uint32_t us);              /* ovh probe */             /* ovh probe */
 extern uint64_t htp_dsp_ticks;                   /* ovh probe: summed DSP range spans */
 extern long htp_nmsg;
@@ -75,6 +77,9 @@ size_t htp_kern_size(htp_graph *G, int idx);                    /* arena bytes o
 int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t dst_off);    /* fills G->tab[idx]; 1 = taken */
 uint32_t htp_off(htp_graph *G, int tid);
 int htp_fuse16(htp_graph *G);
+int htp_fuse_tf(htp_graph *G);
+uint32_t htp_tf_wpf_bits(htp_graph *G);
+size_t htp_tf_reserve(htp_graph *G, size_t off);                                                      /* src/htp_tf.c */
 size_t htp_kern_glue_bytes(htp_graph *G, int idx);                                   /* src/htp_fuse16.c (HTP_F16HMX=1) */
 uint32_t htp_kern_linear_perm(htp_graph *G, int idx, const float *ci, int IC, int KH, int KW);                        /* arena offset of a tensor */
 #endif

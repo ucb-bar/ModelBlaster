@@ -3,11 +3,13 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <time.h>
 
 #include "htp.h"
 #include "htp_q8.h"
+#include "htp_fd.h"
 #include "remote.h"
 #include "rpcmem.h"
 #include "dspqueue.h"
@@ -36,12 +38,13 @@ const char *k3_kind_names[K_NKINDS] = {
 const char *htp_kind_name(int kind)
 {
     if (kind >= 0 && kind < K_NKINDS) return k3_kind_names[kind];
-    return kind == K_Q8 ? "q8" : "?";
+    return kind == K_Q8 ? "q8" : kind == K_FD ? "fd_dw" : "?";
 }
 /* CPU reference of one op (the q8 kinds have their own reference in htp_q8.c) */
 void htp_ref_run(htp_graph *G, int i)
 {
     if (G->g.ops[i].kind == K_Q8) htp_q8_ref(G, i);
+    else if (G->g.ops[i].kind == K_FD) htp_fd_ref(G, i);              /* FastDepth NHWC variant (htp_fd.c) */
     else k3_ref_run(&G->g, &G->g.ops[i]);
 }
 
@@ -56,6 +59,10 @@ double htp_now_ms(void)
 
 int htp_init(int power_mode)
 {
+    /* Q351 (Dima 2026-11-29, adopted): DSP executor polling of the dspqueue (init bit 14) is the default of the htp flow;
+     * HTP_XSPIN=0 opts out. The matching host side is htp_wait_release (early-wakeup packet before each release). */
+    if (!(getenv("HTP_XSPIN") && !atoi(getenv("HTP_XSPIN")))) power_mode |= 0x4000;
+    else power_mode &= ~0x4000;
     htp_power_mode = power_mode;
     struct remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
     remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um);
@@ -225,6 +232,7 @@ void htp_prepare(htp_graph *G)
         poff[i] = n ? off : 0;
         off = (off + n + 4095) & ~(size_t)4095;
     }
+    off = htp_tf_reserve(G, off);                         /* src/htp_tf.c: merged linear weights (fp16 HMX variant) */
     G->asize = (off + 65535) & ~(size_t)65535;
     G->arena = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)G->asize);
     if (!G->arena) DIE("rpcmem_alloc(%zu) failed", G->asize);
@@ -573,7 +581,8 @@ void htp_prepare(htp_graph *G)
             G->oi[f].impl = "hmx16_lin+swiglu";
             nep++;
         }
-    nep += htp_fuse16(G);                               /* fp16 HMX variant: model-level passes (src/htp_fuse16.c) */
+    nep += htp_fuse16(G);
+    { const int f = htp_fd_fuse(G); nep += f; ncpu -= f; }  /* FastDepth NHWC variant: relu6 epilogue (htp_fd.c) */                               /* fp16 HMX variant: model-level passes (src/htp_fuse16.c) */
     /* layer norm into the fp16 HMX linear's epilogue (opt-in kind): a linear with a fused residual add whose output
      * T (M <= 64 rows of N <= 512, N % 64 == 0: one epilogue panel holds whole rows) is the input of a layer_norm
      * over the same rows also writes the norm's output (out1); the norm op is skipped. Same arithmetic as the HVX norm
@@ -647,6 +656,7 @@ void htp_prepare(htp_graph *G)
         if (nwpf) G->wpf_kb = kb | (getenv("HTP_HANDOFF") && !atoi(getenv("HTP_HANDOFF")) ? 0x80000000u : 0) |
                               (getenv("HTP_FWD") && !atoi(getenv("HTP_FWD")) ? 0x40000000u : 0);
     }
+    if (nwpf) G->wpf_kb |= htp_tf_wpf_bits(G);                  /* src/htp_tf.c: prefetch start offset (bits 16-23) */
     if (nwpf && getenv("HTP_VERBOSE")) printf("HTP_WPF %s linears=%d ring_kb=%u\n", G->tag, nwpf, G->wpf_kb);
     int nci1 = 0, nqf = 0;
     for (int j = 0; j < g->n_ops; j++) {
@@ -761,6 +771,20 @@ static void send_range(htp_graph *G, int i0, int i1)
 
 /* ovh probe: early wakeup packet to the DSP (dspqueue_write_early_wakeup_noblock) */
 void htp_early_wakeup(uint32_t us) { dspqueue_write_early_wakeup_noblock(Q, us, 0); }
+/* Q351 default: wait for a time-triggered release at t_ms (htp_now_ms clock); HTP_EWAKE_US us before it (default 1000;
+ * < 0 = off) the DSP gets an early-wakeup packet so the executor is awake and polling when the job arrives */
+void htp_wait_release(double t_ms)
+{
+    static int ew = -2;
+    if (ew == -2) ew = getenv("HTP_EWAKE_US") ? atoi(getenv("HTP_EWAKE_US")) : 1000;
+    double now = htp_now_ms();
+    if (ew > 0 && t_ms - ew / 1000.0 > now) {
+        usleep((useconds_t)((t_ms - ew / 1000.0 - now) * 1000));
+        htp_early_wakeup((uint32_t)ew);
+        now = htp_now_ms();
+    }
+    if (t_ms > now) usleep((useconds_t)((t_ms - now) * 1000));
+}
 /* ovh probe: one dspqueue message for an empty range (the dispatch floor of the htp kind) */
 void htp_enqueue_empty(htp_graph *G) { send_range(G, 0, 0); }
 

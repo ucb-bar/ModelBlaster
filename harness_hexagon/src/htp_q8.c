@@ -14,8 +14,55 @@ static inline uint32_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^
 
 /* q8probe NCALLS SEED OUT [NCONV]: random tiles, per-column random convert words {E << 10 | m, ib}; one record per
  * output element: "acc ib eword ctrl out0 [out1]" (out1: second convert with eword - 8 << 10, same ib) */
+/* q8probe above OUT: HMX activation :above(:cm) / :deep:cm probe (probe 30b) - for weight tile t of nw, which
+ * activation byte lands at (m, k); prints "mode ar nw t m k offset" */
+static int q8_probe_above(const char *out)
+{
+    FILE *f = fopen(out, "w");
+    if (!f) return 2;
+    static uint8_t src[8192 + 16], lo[2048], hi[2048];
+    const uint32_t ars[2] = {4095, 8191};
+    for (uint32_t md = 0; md < 3; md++)
+        for (int a = 0; a < 2; a++)
+            for (uint32_t nw = 3; nw <= 6; nw += 3)
+                for (uint32_t t = 0; t < nw; t++) {
+                    uint32_t prm[4] = {ars[a], nw, t, md};
+                    int64_t st[1];
+                    memcpy(src + 8192, prm, 16);
+                    for (int i = 0; i < 8192; i++) src[i] = (uint8_t)((i & 0x7f) + 1);
+                    if (htp_probe(30, src, 8192 + 16, lo, 2048, st, 1)) { fclose(f); return 3; }
+                    for (int i = 0; i < 8192; i++) src[i] = (uint8_t)(((i >> 7) & 0x7f) + 1);
+                    if (htp_probe(30, src, 8192 + 16, hi, 2048, st, 1)) { fclose(f); return 3; }
+                    for (int mm = 0; mm < 64; mm++)
+                        for (int k = 0; k < 32; k++) {
+                            const int i = mm * 32 + k;
+                            const int p = lo[i] && hi[i] ? ((hi[i] - 1) << 7) + lo[i] - 1 : -1;
+                            fprintf(f, "%u %u %u %u %d %d %d\n", md, ars[a], nw, t, mm, k, p);
+                        }
+                }
+    fclose(f);
+    printf("Q8PROBE_ABOVE done\n");
+    return 0;
+}
+
 int htp_q8_probe(int argc, char **argv)
 {
+    if (argc > 3 && !strcmp(argv[2], "above")) return q8_probe_above(argv[3]);
+    if (argc > 2 && !strcmp(argv[2], "atime")) {            /* q8probe atime: HMX instruction timing per mode */
+        const char *mn[4] = {"above_cm", "deep_cm", "deep", "above"};
+        const uint32_t cfg[][3] = {{0, 4095, 3}, {0, 2047, 3}, {0, 4095, 1}, {0, 4095, 6}, {0, 4095, 12}, {3, 4095, 3}, {1, 2047, 1}, {1, 6143, 3},
+                                   {1, 2047, 3}, {2, 6143, 3}, {2, 65535, 32}, {1, 65535, 32}, {0, 4095, 3}};
+        for (unsigned c = 0; c < sizeof cfg / sizeof cfg[0]; c++)
+            for (uint32_t na = 1; na <= 16; na *= 16) {
+                uint32_t prm[8] = {cfg[c][0], cfg[c][1], cfg[c][2], 20000, na};
+                uint8_t d[4];
+                int64_t st[2] = {0, 0};
+                int e = htp_probe(30, prm, 32, d, 4, st, 2);
+                const double ns = st[1] / 19.2e6 * 1e9 / 20000;
+                printf("Q8ATIME rc=%d %s ar=%u nw=%u nact=%u ns/instr=%.1f ns/weight-tile=%.2f\n", e, mn[cfg[c][0]], cfg[c][1], cfg[c][2], na, ns, ns / cfg[c][2]);
+            }
+        return 0;
+    }
     const int ncalls = argc > 2 ? atoi(argv[2]) : 50;
     g_rs ^= (uint64_t)(argc > 3 ? atoll(argv[3]) : 1) * 0x9E3779B97F4A7C15ull;
     FILE *f = fopen(argc > 4 ? argv[4] : "q8probe.txt", "w");
@@ -86,6 +133,167 @@ size_t htp_q8_size(htp_graph *G, int idx)
 
 static uint32_t toff(htp_graph *G, int tid) { return tid >= 0 ? htp_off(G, tid) : 0; }
 
+/* opt-in VTCM activation arena (HTP_Q8X bit 1): encoder activations produced by q8_in / q8_conv and read only by
+ * q8_conv / q8_dconv live in a region at the top of VTCM instead of the DDR arena (intervals [producer, last reader]
+ * placed first-fit, 2048-aligned, HTP_Q8ARENA_KB budget, default 3584). The DDR copy of such a tensor is not written,
+ * so --check (which feeds each op reference inputs through DDR) runs without this bit. Tensors are placed downward
+ * from the top of VTCM: a tensor at [lo, hi) of the arena sits at vtcm_top - hi. Per op: nt = the highest hi of the
+ * tensors live at that op (the VTCM the kernel must leave alone), n0 / n1 / n2 = hi of in0 / in1 / out0 (0: DDR). */
+static uint32_t *q8rt_bytes;             /* per tensor: RT plane bytes (0: NHWC) */
+static int32_t *q8rt_phi;                /* per tensor: column offset phi of an RT tensor */
+static uint32_t *q8rt_op;                /* per op: M (1 RT conv, 2 skip RT, 4 output RT, 8 stem writes RT), K = phi_in |
+                                          * phi_sk << 8 | phi_out << 16, N = Tpr; packed as M | K << 4 in a table below */
+static int32_t *q8rt_K, *q8rt_N;
+#define Q8RT_PHI0 4
+static int q8_is_rtconv(const k3_op *op)
+{
+    const int64_t *ip = op->ip;
+    const int l2 = getenv("HTP_Q8RT_L2") ? atoi(getenv("HTP_Q8RT_L2")) : 0;   /* layer 2 on RT: measured ~0 gain (Tpr = 2 HMX waste) */
+    return op->kind == K_Q8 && ip[0] == Q8_CONV && ip[8] == 1 && ip[6] == 3 && ip[7] == 3 && ip[9] == 1 && ip[5] == 1 &&
+           (ip[4] == 64 || (l2 && ip[4] == 128)) && ip[12] == ip[4] && ip[23] == 1 && ip[15] == 1 && ip[14] == 0 && ip[13] == ip[12] &&
+           (ip[1] == 0 || ip[1] == 2 || ip[1] == 3);
+}
+static int q8_is_rtgen(const k3_op *op)            /* generic conv that can write its output as RT planes */
+{
+    const int64_t *ip = op->ip;
+    return op->kind == K_Q8 && ip[0] == Q8_CONV && ip[22] != 1 && ((ip[1] == 0 && ip[15] == 1 && ip[13] == ip[12]) ||
+           (ip[1] == 1 && ip[15] == 0 && ip[13] == 2 * ip[12])) && ip[14] == 0 && ip[12] >= 64;
+}
+static int q8_is_rtstem(const k3_op *op)
+{
+    const int64_t *ip = op->ip;
+    return op->kind == K_Q8 && ip[0] == Q8_CONV && ip[22] == 1 && (ip[24] & 1) && ip[12] == 64;
+}
+static void q8_rt_plan(htp_graph *G, const int *prod, const int *last)
+{
+    k3_graph *g = &G->g;
+    const int nt = g->n_tensors, no = g->n_ops;
+    free(q8rt_bytes); free(q8rt_phi); free(q8rt_op); free(q8rt_K); free(q8rt_N);
+    q8rt_bytes = calloc((size_t)nt, sizeof *q8rt_bytes); q8rt_phi = calloc((size_t)nt, sizeof *q8rt_phi);
+    q8rt_op = calloc((size_t)no, sizeof *q8rt_op); q8rt_K = calloc((size_t)no, sizeof *q8rt_K); q8rt_N = calloc((size_t)no, sizeof *q8rt_N);
+    if (!((strtoul(getenv("HTP_Q8X"), NULL, 0) >> 6) & 1)) return;
+    (void)last;
+    /* a tensor is RT when its producer is an RT conv or a fused-pool stem and every reader is an RT conv (in0, or in1 of
+     * a mode-2 conv) */
+    for (int t = 0; t < nt; t++) {
+        if (prod[t] < 0) continue;
+        const k3_op *p = &g->ops[prod[t]];
+        const int gen = !q8_is_rtconv(p) && !q8_is_rtstem(p);
+        if (gen && !q8_is_rtgen(p)) continue;
+        int ok = 1, nr = 0;
+        for (int i = 0; i < no && ok; i++) {
+            const k3_op *op = &g->ops[i];
+            for (int j = 0; j < op->nin; j++)
+                if (op->in[j] == t) {
+                    nr++;
+                    if (!q8_is_rtconv(op) || j > 1) ok = 0;
+                    else if (j == 0 && p->ip[1] == 1) ok = 0;                                  /* int16 only as a mode-3 skip */
+                    else if (j == 1 && (op->ip[1] == 3) != (gen && p->ip[1] == 1)) ok = 0;
+                }
+        }
+        if (ok && nr) { q8rt_bytes[t] = 1; if (gen) { q8rt_phi[t] = Q8RT_PHI0; q8rt_op[prod[t]] = 16; q8rt_K[prod[t]] = Q8RT_PHI0 << 16; } }
+    }
+    /* phi: stem output PHI0, an RT conv's output phi = phi(in0) - 1; mode 2 needs phi(skip) = phi_out + 2; a non-RT output
+     * of an RT conv is written NHWC and needs phi_out % 4 == 0 */
+    for (int i = 0; i < no; i++) {
+        const k3_op *op = &g->ops[i];
+        const int t = op->nout > 0 ? op->out[0] : -1;
+        if (q8_is_rtstem(op) && t >= 0 && q8rt_bytes[t]) { q8rt_phi[t] = Q8RT_PHI0; q8rt_op[i] = 8; q8rt_K[i] = Q8RT_PHI0 << 16; }
+        if (!q8_is_rtconv(op) || !q8rt_bytes[op->in[0]]) continue;
+        const int pin = q8rt_phi[op->in[0]], pout = pin, mode = (int)op->ip[1];
+        int ps = 0, okk = pout >= 1;
+        if (mode >= 2) { ps = q8rt_bytes[op->in[1]] ? q8rt_phi[op->in[1]] : -1; okk = okk && ps == pout; }
+        if (!q8rt_bytes[t]) okk = okk && (pout & 3) == 0;
+        if (!okk) { fprintf(stderr, "htp: q8 RT plan rejected at op %d (phi %d)\n", i, pin); exit(5); }
+        if (q8rt_bytes[t]) q8rt_phi[t] = pout;
+        q8rt_op[i] = 1 | (mode >= 2 ? 2 : 0) | (q8rt_bytes[t] ? 4 : 0);
+        q8rt_K[i] = pin | ps << 8 | pout << 16;
+    }
+    for (int t = 0; t < nt; t++)
+        if (q8rt_bytes[t]) {                 /* geometry of the first reader (all RT convs here are 90 x 160 x 64) */
+            int H = 0, W = 0, C = 0;
+            for (int i = 0; i < no && !H; i++)
+                if (q8_is_rtconv(&g->ops[i]) && (g->ops[i].in[0] == t || (g->ops[i].nin > 1 && g->ops[i].in[1] == t))) {
+                    H = (int)g->ops[i].ip[2]; W = (int)g->ops[i].ip[3]; C = (int)g->ops[i].ip[4];
+                }
+            const int Tpr = (W + Q8RT_PHI0 + 1 + 63) / 64, es = g->ops[prod[t]].ip[1] == 1 && !q8_is_rtconv(&g->ops[prod[t]]) ? 2 : 1;
+            q8rt_bytes[t] = (uint32_t)(C / 32) * (H + 2) * Tpr * 2048 * es + 4096;
+            for (int i = 0; i < no; i++) if (q8rt_op[i] && ((g->ops[i].nin > 0 && g->ops[i].in[0] == t) || (g->ops[i].nout > 0 && g->ops[i].out[0] == t))) q8rt_N[i] = Tpr;
+        }
+}
+static htp_graph *q8a_G;
+static int32_t *q8a_off;                 /* per tensor: hi, or 0 */
+static uint32_t *q8a_res;                /* per op: reserved bytes */
+static uint32_t q8a_bytes;
+static void q8_arena_plan(htp_graph *G)
+{
+    k3_graph *g = &G->g;
+    const int nt = g->n_tensors;
+    free(q8a_off);
+    q8a_off = calloc((size_t)nt, sizeof *q8a_off);
+    free(q8a_res);
+    q8a_res = calloc((size_t)g->n_ops, sizeof *q8a_res);
+    q8a_G = G;
+    q8a_bytes = 0;
+    if (!getenv("HTP_Q8X") || !((strtoul(getenv("HTP_Q8X"), NULL, 0) >> 1) & 1)) return;
+    const int rtbit = (strtoul(getenv("HTP_Q8X"), NULL, 0) >> 6) & 1;   /* RT planes are larger: default budget 5 MB */
+    const uint32_t budget = (getenv("HTP_Q8ARENA_KB") ? (uint32_t)atoi(getenv("HTP_Q8ARENA_KB")) : rtbit ? 5120 : 3584) << 10;
+    int *prod = malloc(sizeof(int) * nt), *last = malloc(sizeof(int) * nt), *ok = malloc(sizeof(int) * nt);
+    for (int t = 0; t < nt; t++) { prod[t] = -1; last[t] = -1; ok[t] = 1; }
+    for (int t = 0; t < g->n_in; t++) ok[g->inputs[t]] = 0;
+    for (int t = 0; t < g->n_out; t++) ok[g->outputs[t]] = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        const k3_op *op = &g->ops[i];
+        const int sub = op->kind == K_Q8 ? (int)op->ip[0] : 0;
+        for (int j = 0; j < op->nout; j++) {
+            const int t = op->out[j];
+            if (t < 0) continue;
+            if (prod[t] < 0) prod[t] = i;
+            if (sub != Q8_IN && sub != Q8_CONV) ok[t] = 0;
+        }
+        for (int j = 0; j < op->nin; j++) {
+            const int t = op->in[j];
+            if (t < 0) continue;
+            if (i > last[t]) last[t] = i;
+            if (sub != Q8_CONV && sub != Q8_DCONV) ok[t] = 0;
+        }
+    }
+    /* opt-in RT layout (HTP_Q8X bit 6, arena plans): the stride-1 3x3 C = N = 64 phase-layout convs (layer 1) keep
+     * their activations in row-tiled "cm" planes [cb][H + 2 rows][Tpr tiles of 64 px][32 ch], pixel x at column
+     * x + phi; HMX reads them with activation:above:cm (kw taps = row shifts) and writes its output tiles into them */
+    q8_rt_plan(G, prod, last);
+    enum { NL = 64 };
+    uint32_t lo[NL], hi[NL];
+    int ll[NL], nl = 0;
+    for (int i = 0; i < g->n_ops; i++)
+        for (int j = 0; j < g->ops[i].nout; j++) {
+            const int t = g->ops[i].out[j];
+            if (t < 0 || prod[t] != i || !ok[t] || last[t] < 0) continue;
+            for (int k = 0; k < nl; k++)
+                if (ll[k] < i) { lo[k] = lo[nl - 1]; hi[k] = hi[nl - 1]; ll[k] = ll[nl - 1]; nl--; k--; }
+            const uint32_t tb = q8rt_bytes && q8rt_bytes[t] ? q8rt_bytes[t] : (uint32_t)htp_tbytes(G, t);
+            const uint32_t sz = (tb + 256 + 2047) & ~2047u;     /* + slack: vector over-reads stay in VTCM */
+            uint32_t at = 0;                                     /* lowest gap that fits */
+            for (int moved = 1; moved;) {
+                moved = 0;
+                for (int k = 0; k < nl; k++)
+                    if (at < hi[k] && at + sz > lo[k]) { at = hi[k]; moved = 1; }
+            }
+            if (at + sz > budget || nl == NL) continue;
+            lo[nl] = at; hi[nl] = at + sz; ll[nl] = last[t]; nl++;
+            q8a_off[t] = (int32_t)(at + sz);
+            if (getenv("HTP_Q8ARENA_DUMP")) printf("Q8ARENA t%d prod %d last %d lo %u hi %u bytes %zu\n", t, i, last[t], at, at + sz, htp_tbytes(G, t));
+            if (at + sz > q8a_bytes) q8a_bytes = at + sz;
+            for (int q = i; q <= last[t]; q++) if (q8a_res[q] < at + sz) q8a_res[q] = at + sz;
+        }
+    if (getenv("HTP_VERBOSE")) {
+        int n = 0;
+        for (int t = 0; t < nt; t++) n += q8a_off[t] != 0;
+        printf("HTP_Q8ARENA tensors=%d bytes=%u\n", n, q8a_bytes);
+    }
+    free(prod); free(last); free(ok);
+}
+
 int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
 {
     k3_op *op = &G->g.ops[idx];
@@ -103,7 +311,22 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     t->w = doff;
     t->bank = t->cs = doff + (uint32_t)op->ip[31];
     t->fp[0] = (float)op->fp[0];
+    if (q8a_G != G) q8_arena_plan(G);
+    if (q8a_bytes) {
+        int32_t v[3] = {op->nin > 0 && op->in[0] >= 0 ? q8a_off[op->in[0]] : 0, op->nin > 1 && op->in[1] >= 0 ? q8a_off[op->in[1]] : 0,
+                        op->nout > 0 && op->out[0] >= 0 ? q8a_off[op->out[0]] : 0};
+        if (v[0] || v[1] || v[2]) { t->nt = (int32_t)q8a_res[idx]; t->n0 = v[0]; t->n1 = v[1]; t->n2 = v[2]; }
+        else if (q8a_res[idx]) t->nt = (int32_t)q8a_res[idx];      /* tensors live across this op */
+        if (IP(0) == Q8_DCONV) t->nt = 0;          /* dconv copies its arena inputs before writing any VTCM (last reader) */
+        if (q8rt_op && q8rt_op[idx]) {
+            t->M = (int32_t)q8rt_op[idx]; t->K = q8rt_K[idx]; t->N = q8rt_N[idx];
+            if (getenv("HTP_Q8ARENA_DUMP")) printf("Q8RT op %d M %d K %x N %d n0 %d n1 %d n2 %d nt %d\n", idx, t->M, t->K, t->N, t->n0, t->n1, t->n2, t->nt);
+        }
+    }
     t->flags = (uint32_t)op->ip[24] & 1u;                          /* conv: fused 3x3 s2 maxpool (stem) */
+    if (getenv("HTP_Q8X")) t->flags |= (uint32_t)strtoul(getenv("HTP_Q8X"), NULL, 0) << 4;   /* opt-in scheduling options */
+    if (getenv("HTP_Q8STAT") && atoi(getenv("HTP_Q8STAT")) == 2) t->flags |= 1u << 31;          /* per-op stage counters */
+    if (getenv("HTP_Q8DIRONLY") && atoi(getenv("HTP_Q8DIRONLY")) != idx) t->flags |= 4u << 4;   /* debug: direct read on one op */
     static const char *nm[] = {"?", "q8_in", "q8_conv", "q8_pool", "q8_dconv", "q8_fc"};
     oi->impl = IP(0) >= 1 && IP(0) <= 5 ? nm[IP(0)] : IP(0) >= 32 ? "cnn" : "?";      /* >= 32: cnn kinds (mbhtp_cnn.c) */
     switch (IP(0)) {
@@ -344,25 +567,44 @@ void htp_q8_stat_print(int iters)
     const char *nm[7] = {"dma_in_wait", "pack", "hmx", "assemble_epi", "dma_out_wait", "weights_wait", "conv_calls"};
     printf("Q8STAT per run (ms):");
     for (int i = 0; i < 6; i++) printf(" %s %.3f", nm[i], st[i] / 19200.0 / iters);
-    printf(" %s %.1f", nm[6], (double)st[6] / iters);
-    printf(" | st7 %.1f | cnn us: 8 %.1f 9 %.1f 10 %.1f 11 %.1f 12 %.1f 13 %.1f 14 %.1f 15 %.1f\n", (double)st[7] / iters, st[8] / 19.2 / iters, st[9] / 19.2 / iters,
+    printf(" %s %.1f wpf_in %.1f wpf_next %.1f wpf_clean %.1f\n", nm[6], (double)st[6] / iters, (double)st[7] / iters, (double)st[8] / iters, (double)st[9] / iters);
+    printf("Q8STAT_CNN");
+    printf(" st7 %.1f | cnn us: 8 %.1f 9 %.1f 10 %.1f 11 %.1f 12 %.1f 13 %.1f 14 %.1f 15 %.1f\n", (double)st[7] / iters, st[8] / 19.2 / iters, st[9] / 19.2 / iters,
            st[10] / 19.2 / iters, st[11] / 19.2 / iters, st[12] / 19.2 / iters, st[13] / 19.2 / iters, st[14] / 19.2 / iters,
            st[15] / 19.2 / iters);      /* cnn kinds (mbhtp_cnn.c): counters 8..15 */
+}
+/* HTP_Q8STAT=2: per-op stage table (probe 30, n = 1), us per run */
+void htp_q8_opstat_print(htp_graph *G, int iters)
+{
+    static uint64_t t[64][16];
+    int64_t s1[1];
+    if (htp_probe(30, t, 1, t, (int)sizeof t, s1, 1)) return;
+    if (iters <= 0) return;
+    for (int i = 0; i < G->g.n_ops; i++) {
+        if (G->tab[i].kind != MBH_Q8) continue;
+        for (int k = 0; k < 64; k++) {
+            if (t[k][8] != G->tab[i].w || !t[k][0]) continue;
+            const double f = 1.0 / 19.2 / iters;
+            printf("Q8OP %2d sub %d total %7.1f pro %6.1f dmaw %6.1f hmx %6.1f wslot %6.1f join %6.1f tail %6.1f nblk %d | pack %6.1f out %6.1f pool %6.1f | pro_dma %5.1f pro_pack %5.1f plan %5.1f issued %5.1f\n", i,
+                   (int)G->tab[i].ip[0], t[k][0] * f, t[k][1] * f, t[k][2] * f, t[k][3] * f, t[k][4] * f, t[k][5] * f, t[k][6] * f, (int)t[k][7], t[k][9] * f, t[k][10] * f, t[k][11] * f, t[k][12] * f, t[k][13] * f, t[k][14] * f, t[k][15] * f);
+        }
+    }
 }
 
 /* q8bw: UDMA DDR -> VTCM read bandwidth with 1 and 2 issuing threads (probe 31) */
 int htp_q8_bw(int argc, char **argv)
 {
     (void)argc; (void)argv;
-    for (int th = 1; th <= 2; th++)
-        for (int kb = 256; kb <= 4096; kb *= 4) {
+    for (int th = 1; th <= 4; th += (th == 2 ? 1 : 1))
+        for (int kb = (th >= 3 ? 2 : 256); kb <= 4096; kb *= 4) {
+            if (th == 2 && kb < 256) continue;
             int32_t a[3] = {th, 16, kb};
             int64_t st[3] = {0};
             uint8_t d[4];
             int e = htp_probe(31, a, 12, d, 4, st, 3);
-            const double s0 = st[1] / 19.2e6, s1 = st[2] / 19.2e6, mb = 16.0 * 1048576 * th;
-            const double t = th == 1 ? s0 : (s0 > s1 ? s0 : s1);
-            printf("Q8BW rc=%d threads=%d chunk_KB=%d MB=%.0f GB/s=%.1f (t0 %.2f ms t1 %.2f ms)\n", e, th, kb, mb / 1048576, mb / t / 1e9, s0 * 1e3, s1 * 1e3);
+            const double s0 = st[1] / 19.2e6, s1 = st[2] / 19.2e6, mb = 16.0 * 1048576 * (th == 2 ? 2 : 1);
+            const double t = th != 2 ? s0 : (s0 > s1 ? s0 : s1);
+            printf("Q8BW rc=%d mode=%d chunk_KB=%d MB=%.0f GB/s=%.1f (t0 %.2f ms t1 %.2f ms)\n", e, th, kb, mb / 1048576, mb / t / 1e9, s0 * 1e3, s1 * 1e3);
         }
     return 0;
 }
