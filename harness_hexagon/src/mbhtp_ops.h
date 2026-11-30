@@ -22,6 +22,10 @@ enum {
     MBH_CONVT = 11,        /* conv_transpose2d fp16, kernel == stride (bounded error) */
     MBH_LIN16 = 15,        /* opt-in: fp16 linear on HMX fp16 (+ fused act / addend), bounded error */
     MBH_CONV16 = 16,       /* opt-in: fp16 conv2d NCHW (stride-1 columns) on HMX fp16, bounded error */
+    /* 32..47: fp16 HMX variant, model-level fusions (htp-dav2; host passes in src/htp_fuse16.c, kernels in
+     * dsp/mbhtp_f16x.c) */
+    MBH_RSZH = 32,         /* bilinear resize along H (transpose -> matmul -> transpose of a 2-tap matrix), exact */
+    MBH_PWC = 33,          /* 1x1 conv2d with OC <= 4 (+ sigmoid, * scalar), fp32 sums in the reference order */
     MBH_NKINDS
 };
 
@@ -32,6 +36,7 @@ enum {
 #define MBH_F_ADD     (1u << 3)   /* linear_dq_add: addend in add */
 #define MBH_F_ADD16   (1u << 4)
 #define MBH_F_QFUSE   (1u << 12)  /* linear: in0 = the quantize op's float input, in1 = its col_inv; rows quantized in VTCM */
+#define MBH_F_PRE     (1u << 5)   /* lin16 (htp-dav2): run the UDMA list at ip[23] (arena offset) first (patch-embedding im2col) */
 #define MBH_F_I2C     (1u << 13)  /* linear (with QFUSE): in0 = the im2col's input (fp16), ip[0..13] = im2col params; rows built in VTCM */
 #define MBH_F_CHECK   (1u << 8)   /* debug: count hard lanes */
 #define MBH_F_V16     (1u << 9)   /* opt-in variant: 16-bit shifted HMX output (not exact; Q222) */

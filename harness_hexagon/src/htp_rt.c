@@ -527,6 +527,7 @@ void htp_prepare(htp_graph *G)
             G->oi[f].impl = "hmx16_lin+swiglu";
             nep++;
         }
+    nep += htp_fuse16(G);                               /* fp16 HMX variant: model-level passes (src/htp_fuse16.c) */
     int nci1 = 0, nqf = 0;
     for (int j = 0; j < g->n_ops; j++) {
         mbh_op *t = &G->tab[j];

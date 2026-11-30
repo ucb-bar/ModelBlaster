@@ -68,6 +68,7 @@ int mbh_quant(const mbh_op *op, uint8_t *base);
 int mbh_lin16(const mbh_op *op, uint8_t *base);
 int mbh_conv16(const mbh_op *op, uint8_t *base);
 int mbh_glue(const mbh_op *op, uint8_t *base);
+int mbh_f16x(const mbh_op *op, uint8_t *base);            /* kinds 32..47 (dsp/mbhtp_f16x.c) */
 uint32_t mbh_i2c_scratch(const mbh_op *op, int MB);
 int mbh_i2c_rows(const mbh_op *op, uint8_t *base, int rb, int rows, uint8_t *xst, uint32_t xstr, uint8_t *scr, int MB);
 void mbh_quant_rows(const uint8_t *x, int xs, const float *ci, int8_t *q, int qs, float *rs, int K, int rows, int in16,

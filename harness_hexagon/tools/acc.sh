@@ -4,7 +4,7 @@
 # idx8 error, svla open-loop action error).
 m=$1; T=$2; O=/scratch/dima/ventuno/hexagon/mbhtp_out; mkdir -p $O
 SSHO="-o BatchMode=yes -p 22624 -i $HOME/.ssh/ventuno_q"
-rsync -a -e "ssh $SSHO" arduino@127.0.0.1:/home/arduino/vq/hexagon/mbhtp/out/$T.bin $O/ || exit 1
+rsync -a -e "ssh $SSHO" arduino@127.0.0.1:${MBHTP_BOARD_DIR:-/home/arduino/vq/hexagon/mbhtp}/out/$T.bin $O/ || exit 1
 PY=/scratch/dima/claude_mb/env311/bin/python
 case $m in
  vipl) MB=/scratch2/dima/k3_stacks/modelblaster $PY /scratch2/dima/k3_stacks/scripts/vipl_acc.py outs $O/$T.bin ;;
