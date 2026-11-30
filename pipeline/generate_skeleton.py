@@ -18,6 +18,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+
+# MB_DATA_ALIGN64K=1: weights and intermediate buffers start on 64 KB boundaries
+# (opt-in; see the weights emitter). Read at import so one build is consistent.
+_DATA_ALIGN64K = os.environ.get("MB_DATA_ALIGN64K") == "1"
 import re
 from typing import Any, Optional
 
@@ -2687,6 +2691,14 @@ def emit_weights(
         if k in k3_tiled:
             _al = max(64, int(_al or 0))
         _attr = f"__attribute__((aligned({int(_al)}))) " if _al else ""
+        if _DATA_ALIGN64K:
+            # MB_DATA_ALIGN64K=1: every weight array of this TU in one input section whose
+            # start is 64 KB aligned (the first array carries the alignment), so the
+            # arrays' addresses no longer move with the size of the code linked before
+            # them. Off by default: it changes every build's data layout.
+            _attr += '__attribute__((section(".rodata.mb_weights"))) '
+            if k == keys[0]:
+                _attr += "__attribute__((aligned(65536))) "
         c_lines.append(f"{_attr}const {c_type} {ident}[{arr_out.size}] = {{")
         if arr_out.dtype == np.float64:
             # repr() round-trips a double exactly
@@ -3330,10 +3342,16 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
     # baked in either way.
     _buf_align = (" __attribute__((aligned(64)))"
                   if os.environ.get("MB_BUF_ALIGN64") == "1" else "")
-    for t in intermediates:
+    for _bi, t in enumerate(intermediates):
         size = _prod(tensors[t]["shape"])
         c_type = _dtype_to_c(tensors[t]["dtype"])
-        buf_defs.append(f"{c_type} {_buf_name(mid, t)}[MB_N_BUF_SETS][{size}]{_buf_align};")
+        _sec = ""
+        if _DATA_ALIGN64K:
+            # see MB_DATA_ALIGN64K in the weights emitter: one 64 KB-aligned .bss block
+            _sec = ' __attribute__((section(".bss.mb_bufs")))'
+            if _bi == 0:
+                _sec += " __attribute__((aligned(65536)))"
+        buf_defs.append(f"{c_type} {_buf_name(mid, t)}[MB_N_BUF_SETS][{size}]{_buf_align}{_sec};")
         buf_externs.append(f"extern {c_type} {_buf_name(mid, t)}[MB_N_BUF_SETS][{size}];")
     # OH row-tile scratch: the pre-padded input window and the tile's own
     # output band, one pair per tile. They live in buffers.c with the
