@@ -1541,6 +1541,32 @@ static inline __attribute__((always_inline)) void ep16s_units(ep16s *s, const in
 {
     ep16 *e = &s->e;
     const int ncp = e->pc / 2, ostr = s->ostr, astr = s->astr;
+    if (!e->lnout && (e->npair & 3) && !(ncp & 3)) {
+        /* no layer norm, a row-pair count that does not split evenly over 4 workers (M = 17: 9 pairs): work items of
+         * one row pair x half the column pairs (same per-element arithmetic, finer balance) */
+        const int hc = ncp / 2;
+        for (;;) {
+            const int k = atomic_fetch_add(&e->next, 1);
+            if (k >= 2 * e->npair) break;
+            const int rp = k >> 1, h = k & 1, pr = rp & 15, rt = rp >> 4;
+            const uint8_t *c = e->C + (size_t)rt * e->pc * T16 + pr * 128 + (size_t)h * hc * 2 * T16;
+            uint16_t *o0 = e->out + (size_t)(2 * rp) * ostr + h * hc * 64, *o1 = o0 + ostr;
+            const uint16_t *a0 = ADD ? e->add + (size_t)(2 * rp) * astr + h * hc * 64 : NULL;
+            for (int cp = 0; cp + 2 <= hc; cp += 2, c += 4 * T16, o0 += 128, o1 += 128) {
+                HVX_VectorPair d = Q6_W_vdeal_VVR(vld(c + T16), vld(c), -2);
+                HVX_VectorPair f = Q6_W_vdeal_VVR(vld(c + 3 * T16), vld(c + 2 * T16), -2);
+                const HVX_Vector y0 = act16(Q6_V_lo_W(d), ADD ? a0 + cp * 64 : NULL, ACT);
+                const HVX_Vector y1 = act16(Q6_V_hi_W(d), ADD ? a0 + astr + cp * 64 : NULL, ACT);
+                const HVX_Vector y2 = act16(Q6_V_lo_W(f), ADD ? a0 + cp * 64 + 64 : NULL, ACT);
+                const HVX_Vector y3 = act16(Q6_V_hi_W(f), ADD ? a0 + astr + cp * 64 + 64 : NULL, ACT);
+                vst(o0, y0);
+                vst(o1, y1);
+                vst(o0 + 64, y2);
+                vst(o1 + 64, y3);
+            }
+        }
+        return;
+    }
     for (;;) {
         const int k = atomic_fetch_add(&e->next, 2);
         if (k >= e->npair) break;

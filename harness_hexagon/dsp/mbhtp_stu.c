@@ -3,11 +3,14 @@
 #include <stdlib.h>
 #include "AEEStdErr.h"
 #include "mbhtp_dsp.h"
-#include "qurt.h"
 
 uint64_t g_trpre[2 * MBH_TRN];          /* [0, TRN): before the pump; [TRN, 2 TRN): after it */                 /* per traced op: qtimer before the executor's per-op bookkeeping (pump, kills) */
 
-int g_stu_flags;                           /* probe 40 (host env HTP_STU, hex): bit 0 long worker / prefetch-thread pause (experiment) */
+/* probe 40 (host env HTP_STU, hex), every bit opt-in and byte-identical: bit 2 the prefetch thread pauses 255 instead
+ * of 8 cycles between polls in own mode, bit 3 own mode (the prefetch thread runs the pump, mbhtp_pf.c), bit 4 the
+ * tiny-attention variant (mbhtp_attn_tiny.c), bit 5 the one-row-block linear (mbh_lin16s, mbhtp_f16.c), bit 6 cross-step
+ * weight residency (own mode only), bits 24-31 its size in 256 KB units (0: 2.5 MB). Student: HTP_STU=7c. */
+int g_stu_flags;
 
 /* probe 40: src[0] = g_stu_flags; probe 41: dst = n | n x pre stamps | n x post-pump stamps of the current trace (read
  * before probe 23 resets it) */
@@ -28,15 +31,4 @@ int mbh_stu_probe(int which, const uint8_t *src, int n, uint8_t *dst, int m, int
         return 0;
     }
     return AEE_EBADPARM;
-}
-
-/* g_stu_flags bit 18 (experiment): the executor runs one priority level above the workers and the prefetch thread, so
- * a preemption by another DSP thread lands on a worker rather than on the critical path (called by run_range) */
-void mbh_stu_prio(void)
-{
-    static int done;
-    if (done || !(g_stu_flags & 0x40000)) return;
-    done = 1;
-    const int p = qurt_thread_get_priority(qurt_thread_get_id());
-    if (p > 1) qurt_thread_set_priority(qurt_thread_get_id(), (unsigned short)(p - 1));
 }

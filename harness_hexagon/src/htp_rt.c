@@ -774,9 +774,7 @@ void htp_finish(void)
 static void send_range(htp_graph *G, int i0, int i1)
 {
     if (g_last != G || (g_mbx && g_inflight)) htp_finish();      /* the mailbox holds one message */
-    static int nots = -1;                                  /* r4-stu: HTP_NOTS=1 = no per-op DSP stamps outside --prof */
-    if (nots < 0) nots = getenv("HTP_NOTS") && atoi(getenv("HTP_NOTS"));
-    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, nots && !htp_prof ? 0u : G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb};
+    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb};
     g_last = G;
     if (g_mbx) {
         volatile mbh_msg *x = (volatile mbh_msg *)g_mbx;

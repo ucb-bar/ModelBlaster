@@ -235,7 +235,7 @@ static void worker_main(void *arg)
         for (;;) {
             const unsigned gnow = atomic_load(&g_gen);
             if (gnow != seen) { seen = gnow; break; }
-            if (atomic_load(&g_spin) || wake_spinning(mydl)) { extern int g_stu_flags; if (g_stu_flags & 1) __asm__ volatile("pause(#255)"); else __asm__ volatile("pause(#16)"); continue; }
+            if (atomic_load(&g_spin) || wake_spinning(mydl)) { __asm__ volatile("pause(#16)"); continue; }
             atomic_store(&g_sleeping[w->idx], 1);
             if (atomic_load(&g_gen) == seen && !atomic_load(&g_spin) && !wake_spinning(0)) qurt_sem_down(&w->go);
             atomic_store(&g_sleeping[w->idx], 0);
@@ -371,10 +371,10 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     int rc = 0;
     *hard = 0;
     *t0 = mbh_qt();
-    { extern void mbh_stu_prio(void); mbh_stu_prio(); }   /* r4-stu experiment (flag bit 18) */
     if (!g_nospin) mbh_spin(1);
     if (g_wake) mbh_wake_window(*t0 + g_wake_ticks);
     const int pf = m->pad ? mbh_pf_begin(tab, m->i0, m->i1, base, m->pad) : 0;
+    if (!pf) { extern void mbh_pf_res_drop(void); mbh_pf_res_drop(); }   /* r4-stu: VTCM not reserved: resident weights die */
     for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
         const mbh_op *op = &tab[i];
         if (op->kind == MBH_NONE) { if (ts) ts[2 * i] = ts[2 * i + 1] = 0; continue; }   /* fused / CPU op */
@@ -417,6 +417,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
 /* share mode (init mode bit 8): VTCM + HMX are acquired per range and released after it, so QNN contexts on the same
  * HTP lane can run between ranges (both need the HMX lock and VTCM) */
 static int g_share;
+int mbh_share_mode(void) { return g_share; }                      /* r4-stu */
 static void vtcm_release(void)
 {
     if (g_rctx) { HAP_compute_res_release(g_rctx); g_rctx = 0; g_vtcm = NULL; }
@@ -691,6 +692,7 @@ int mbhtp_map(remote_handle64 h, int slot, int fd, unsigned int size, int64 *inf
     if (!va || va == (void *)-1) return AEE_EMMAP;
     g_slot_va[slot] = va;
     g_slot_size[slot] = size;
+    { extern unsigned g_res_gen; g_res_gen++; }      /* r4-stu: resident weights are keyed by the map generation */
     if (infoLen > 0) info[0] = (int64)(uintptr_t)va;
     return 0;
 }
