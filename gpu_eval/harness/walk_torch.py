@@ -83,7 +83,8 @@ OPS = {
         stride=(op["shape"]["SH"], op["shape"]["SW"]),
         padding=(op["shape"]["PH"], op["shape"]["PW"]), groups=op["shape"]["C"])],
     # extract_graph drops ceil_mode but records the ceil-mode OH/OW; infer it.
-    "maxpool2d": lambda ir, op, ins, dev: [F.max_pool2d(
+    "maxpool2d": lambda ir, op, ins, dev: [_maxpool_nhwc(ir, op, ins, dev)] if op["shape"].get("layout") == "nhwc"
+    else [F.max_pool2d(
         ins[0], (op["shape"]["KH"], op["shape"]["KW"]),
         (op["shape"]["SH"], op["shape"]["SW"]),
         (op["shape"].get("PH", 0), op["shape"].get("PW", 0)),
@@ -273,6 +274,15 @@ def _conv2d_grouped(ir, op, ins, dev):
                      (sh["SH"], sh["SW"]), (sh["PH"], sh["PW"]), (sh["DH"], sh["DW"]), sh["G"])]
 
 
+def _maxpool_nhwc(ir, op, ins, dev):
+    """maxpool2d on harness_k3ir/nhwc_ir.py's [IH*IW, C] rows -> [OH*OW, C]"""
+    sh = op["shape"]
+    x = ins[0].reshape(1, sh["IH"], sh["IW"], sh["C"]).permute(0, 3, 1, 2)
+    y = F.max_pool2d(x, (sh["KH"], sh["KW"]), (sh["SH"], sh["SW"]), (sh.get("PH", 0), sh.get("PW", 0)),
+                     (sh.get("DH", 1), sh.get("DW", 1)), ceil_mode=_pool_is_ceil(sh))
+    return y[0].permute(1, 2, 0).reshape(-1, sh["C"]).contiguous()
+
+
 def _maxpool2d_ex(ir, op, ins, dev):
     sh = op["shape"]
     y = F.max_pool2d(ins[0], (sh["KH"], sh["KW"]), (sh["SH"], sh["SW"]), (sh["PH"], sh["PW"]),
@@ -448,9 +458,14 @@ OPS["bmm_strided"] = _bmm_strided
 def _im2col(ir, op, ins, dev):
     """pipeline/int8_mixed.conv_as_linear's im2col: [1, IC, IH, IW] -> [OH*OW, IC*KH*KW] (F.unfold order)."""
     sh = op["shape"]
-    c = F.unfold(ins[0].reshape(1, sh["IC"], sh["IH"], sh["IW"]), (sh["KH"], sh["KW"]),
-                 dilation=(sh["DH"], sh["DW"]), padding=(sh["PH"], sh["PW"]), stride=(sh["SH"], sh["SW"]))
-    return [c[0].t().contiguous()]
+    nhwc = sh.get("layout") == "nhwc"          # harness_k3ir/nhwc_ir.py: [IH*IW, IC] source, (kh, kw, ic) columns
+    x = (ins[0].reshape(1, sh["IH"], sh["IW"], sh["IC"]).permute(0, 3, 1, 2) if nhwc
+         else ins[0].reshape(1, sh["IC"], sh["IH"], sh["IW"]))
+    c = F.unfold(x, (sh["KH"], sh["KW"]),
+                 dilation=(sh["DH"], sh["DW"]), padding=(sh["PH"], sh["PW"]), stride=(sh["SH"], sh["SW"]))[0].t()
+    if nhwc:
+        c = c.reshape(-1, sh["IC"], sh["KH"], sh["KW"]).permute(0, 2, 3, 1).reshape(c.shape[0], -1)
+    return [c.contiguous()]
 
 
 OPS["im2col"] = _im2col

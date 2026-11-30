@@ -1,0 +1,45 @@
+VLEN256 10 16 3 rows=100 impl=4 ms=0.0187 check_mismatches=0
+VLEN256 9 16 3 rows=81 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 7 64 3 rows=49 impl=4 ms=0.0104 check_mismatches=0
+VLEN1024 12 64 1 rows=144 impl=4 ms=0.0125 check_mismatches=0
+VLEN1024 10 64 3 rows=100 impl=4 ms=0.0187 check_mismatches=0
+VLEN256 10 16 3 --i2px-b 1 rows=100 impl=4 ms=0.0146 check_mismatches=0
+VLEN256 9 16 3 --i2px-b 1 rows=81 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 7 64 3 --i2px-b 1 rows=49 impl=4 ms=0.0125 check_mismatches=0
+VLEN1024 12 64 1 --i2px-b 1 rows=144 impl=4 ms=0.0125 check_mismatches=0
+VLEN1024 10 64 3 --i2px-b 1 rows=100 impl=4 ms=0.0167 check_mismatches=0
+VLEN1024 12 64 1 --i2px-tcm 2 rows=144 impl=4 ms=0.0125 check_mismatches=0
+VLEN256 9 16 3 --i2px-tcm 2 rows=81 impl=4 ms=0.0146 check_mismatches=0
+VLEN256 10 16 3 --i2px-tcm 2 rows=100 impl=4 ms=0.0187 check_mismatches=0
+VLEN1024 7 64 3 --i2px-tcm 2 rows=49 impl=4 ms=0.0104 check_mismatches=0
+VLEN1024 10 64 3 --i2px-tcm 2 rows=100 impl=4 ms=0.0187 check_mismatches=0
+VLEN256 9 16 3 --i2px-g 0 rows=81 impl=4 ms=0.0146 check_mismatches=0
+VLEN256 10 16 3 --i2px-g 0 rows=100 impl=4 ms=0.0187 check_mismatches=0
+VLEN1024 7 64 3 --i2px-g 0 rows=49 impl=4 ms=0.0104 check_mismatches=0
+VLEN1024 12 64 1 --i2px-g 0 rows=144 impl=4 ms=0.0125 check_mismatches=0
+VLEN1024 10 64 3 --i2px-g 0 rows=100 impl=4 ms=0.0208 check_mismatches=0
+VLEN256 9 16 3 --i2px-b 1 --i2px-tcm 2 rows=81 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 12 64 1 --i2px-b 1 --i2px-tcm 2 rows=144 impl=4 ms=0.0125 check_mismatches=0
+VLEN256 10 16 3 --i2px-b 1 --i2px-tcm 2 rows=100 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 7 64 3 --i2px-b 1 --i2px-tcm 2 rows=49 impl=4 ms=0.0125 check_mismatches=0
+VLEN1024 10 64 3 --i2px-b 1 --i2px-tcm 2 rows=100 impl=4 ms=0.0167 check_mismatches=0
+path check --env K3_I2CQ_DBG=1: px_ok=1 at VLEN256 IC16 and VLEN1024 IC64; negative control --env K3_I2PX_DBG=1 (phase 1 skipped):
+VLEN256 10 16 3 rows=100 impl=4 ms=0.0167 check_mismatches=2
+VLEN1024 10 64 3 rows=100 impl=4 ms=0.0187 check_mismatches=2
+--i2px-il (after build with il):
+VLEN256 10 16 3 --i2px-b 1 rows=100 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 7 64 3 --i2px-b 1 rows=49 impl=4 ms=0.0104 check_mismatches=0
+VLEN1024 10 64 3 --i2px-b 1 rows=100 impl=4 ms=0.0125 check_mismatches=0
+VLEN1024 13 64 3 --i2px-b 1 rows=169 impl=4 ms=0.0208 check_mismatches=0
+VLEN256 10 16 3 --i2px-b 1 --i2px-tcm 2 rows=100 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 7 64 3 --i2px-b 1 --i2px-tcm 2 rows=49 impl=4 ms=0.0104 check_mismatches=0
+VLEN1024 10 64 3 --i2px-b 1 --i2px-tcm 2 rows=100 impl=4 ms=0.0125 check_mismatches=0
+VLEN1024 13 64 3 --i2px-b 1 --i2px-tcm 2 rows=169 impl=4 ms=0.0208 check_mismatches=0
+VLEN256 10 16 3 --i2px-b 1 --i2px-il 0 rows=100 impl=4 ms=0.0146 check_mismatches=0
+VLEN1024 7 64 3 --i2px-b 1 --i2px-il 0 rows=49 impl=4 ms=0.0125 check_mismatches=0
+VLEN1024 10 64 3 --i2px-b 1 --i2px-il 0 rows=100 impl=4 ms=0.0167 check_mismatches=0
+VLEN1024 13 64 3 --i2px-b 1 --i2px-il 0 rows=169 impl=4 ms=0.0292 check_mismatches=0
+VLEN256 10 16 3 --i2px-b 1 --env K3_I2PX_DBG=1 rows=100 impl=4 ms=0.0146 check_mismatches=2
+VLEN1024 7 64 3 --i2px-b 1 --env K3_I2PX_DBG=1 rows=49 impl=4 ms=0.0104 check_mismatches=2
+VLEN1024 10 64 3 --i2px-b 1 --env K3_I2PX_DBG=1 rows=100 impl=4 ms=0.0125 check_mismatches=2
+VLEN1024 13 64 3 --i2px-b 1 --env K3_I2PX_DBG=1 rows=169 impl=4 ms=0.0208 check_mismatches=2

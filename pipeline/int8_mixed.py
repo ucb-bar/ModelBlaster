@@ -308,10 +308,17 @@ def _r_rope_half(ir, op, ins):
 
 def _r_im2col(ir, op, ins):
     sh = op["shape"]
-    x = ins[0].reshape(1, sh["IC"], sh["IH"], sh["IW"]).float()
+    nhwc = sh.get("layout") == "nhwc"          # harness_k3ir/nhwc_ir.py: [IH*IW, IC] source, (kh, kw, ic) columns
+    if nhwc:
+        x = ins[0].reshape(1, sh["IH"], sh["IW"], sh["IC"]).permute(0, 3, 1, 2).float()
+    else:
+        x = ins[0].reshape(1, sh["IC"], sh["IH"], sh["IW"]).float()
     c = torch.nn.functional.unfold(x, (sh["KH"], sh["KW"]), dilation=(sh["DH"], sh["DW"]),
                                    padding=(sh["PH"], sh["PW"]), stride=(sh["SH"], sh["SW"]))
-    return [c[0].t().contiguous()]
+    c = c[0].t()
+    if nhwc:
+        c = c.reshape(-1, sh["IC"], sh["KH"], sh["KW"]).permute(0, 2, 3, 1).reshape(c.shape[0], -1)
+    return [c.contiguous()]
 
 
 def conv_as_linear(ir):

@@ -1,0 +1,685 @@
+/* mbhtp skel: control plane (qaic IDL), executor thread, HVX worker pool, UDMA ring, range execution.
+ *
+ * Threads: one executor thread owns the HMX lock, the VTCM and the UDMA ring and runs op ranges (from the dspqueue
+ * or from a synchronous FastRPC run()); up to 3 HVX worker threads join parallel sections (mbh_parallel). Every
+ * thread that runs HVX code holds an HVX context (qurt_hvx_lock) for its lifetime. */
+#include <stdlib.h>
+#include <stdatomic.h>
+#include "mbhtp.h"
+#include "AEEStdErr.h"
+#include "HAP_power.h"
+#include "HAP_compute_res.h"
+#include "HAP_mem.h"
+#include "qurt_memory.h"
+#include "dspqueue.h"
+#include "mbhtp_dsp.h"
+
+uint8_t *g_vtcm;
+uint32_t g_vtcm_size;
+unsigned int g_rctx;
+uint8_t *g_slot_va[MBH_NSLOT];
+uint32_t g_slot_size[MBH_NSLOT];
+
+struct mbh_ctx {
+    int powered, burst, nworkers;
+    dspqueue_t q;
+};
+mbh_ctx *g_mbh;
+static mbh_ctx g_ctx_storage;
+
+/* ---------------- power ---------------- */
+static int power_set(mbh_ctx *c, int mode)
+{
+    int bad = 0;
+    HAP_power_request_t r;
+    if (!c->powered) {
+        memset(&r, 0, sizeof r);
+        r.type = HAP_power_set_apptype;
+        r.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+        if (HAP_power_set(c, &r)) bad |= 1;
+        memset(&r, 0, sizeof r);
+        r.type = HAP_power_set_HVX;
+        r.hvx.power_up = TRUE;
+        if (HAP_power_set(c, &r)) bad |= 2;
+        memset(&r, 0, sizeof r);
+        r.type = HAP_power_set_HMX_v2;
+        r.hmx_v2.set_power = TRUE;
+        r.hmx_v2.power_up = TRUE;
+        if (HAP_power_set(c, &r)) bad |= 4;
+        c->powered = 1;
+    }
+    if (mode == 1) {
+        memset(&r, 0, sizeof r);
+        r.type = HAP_power_set_DCVS_v3;
+        r.dcvs_v3.set_dcvs_enable = TRUE;
+        r.dcvs_v3.dcvs_enable = FALSE;
+        r.dcvs_v3.set_bus_params = TRUE;
+        r.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.set_core_params = TRUE;
+        r.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.set_sleep_disable = TRUE;
+        r.dcvs_v3.sleep_disable = TRUE;
+        if (HAP_power_set(c, &r)) bad |= 8;
+        memset(&r, 0, sizeof r);
+        r.type = HAP_power_set_HMX_v2;
+        r.hmx_v2.set_power = TRUE;
+        r.hmx_v2.power_up = TRUE;
+        r.hmx_v2.set_clock = TRUE;
+        r.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        r.hmx_v2.min_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        r.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        r.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
+        if (HAP_power_set(c, &r)) bad |= 16;
+        c->burst = 1;
+    }
+    return bad;
+}
+
+static int vtcm_acquire(void)
+{
+    if (g_rctx) return 0;
+    unsigned int sz = 8u << 20, avail = 0;
+    compute_res_vtcm_page_t tl, al;
+    HAP_compute_res_query_VTCM(0, &sz, &tl, &avail, &al);
+    compute_res_attr_t at;
+    HAP_compute_res_attr_init(&at);
+    HAP_compute_res_attr_set_serialize(&at, 0);
+    HAP_compute_res_attr_set_vtcm_param_v2(&at, sz, sz, sz);
+    HAP_compute_res_attr_set_hmx_param(&at, 1);
+    unsigned int r = HAP_compute_res_acquire(&at, 1000000);
+    if (!r) return AEE_ERESOURCENOTFOUND;
+    void *p = NULL;
+    unsigned int got = 0;
+    if (HAP_compute_res_attr_get_vtcm_ptr_v2(&at, &p, &got) || !p) {
+        HAP_compute_res_release(r);
+        return AEE_EFAILED;
+    }
+    g_rctx = r;
+    g_vtcm = p;
+    g_vtcm_size = got;
+    return 0;
+}
+
+/* ---------------- cache maintenance ---------------- */
+void mbh_clean(const void *p, uint32_t n)
+{
+    if (n) qurt_mem_cache_clean((qurt_addr_t)(uintptr_t)p, n, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+}
+void mbh_inval(const void *p, uint32_t n)
+{
+    if (n) qurt_mem_cache_clean((qurt_addr_t)(uintptr_t)p, n, QURT_MEM_CACHE_FLUSH_INVALIDATE, QURT_MEM_DCACHE);
+}
+
+/* ---------------- UDMA ring ---------------- */
+#define NDMA 256
+static mbh_dma2d g_ring[NDMA] __attribute__((aligned(64)));
+static mbh_dma2d g_dummy __attribute__((aligned(64)));
+static void *g_tail;
+static unsigned g_push, g_waited;          /* descriptors pushed / known complete (monotonic) */
+
+static inline void dma_poll_slot(unsigned i)
+{
+    volatile mbh_dma2d *x = &g_ring[i % NDMA];
+    while (!x->done) {
+        unsigned r;
+        __asm__ volatile(" %0 = dmpoll" : "=r"(r) : : "memory");
+    }
+}
+int mbh_dma_2d(void *dst, const void *src, uint32_t row, uint32_t nrows, uint32_t dst_stride, uint32_t src_stride)
+{
+    if (!row || !nrows) return -1;
+    if (nrows == 1) dst_stride = src_stride = row;   /* strides below the row size hang the UDMA (board, 2026-11-29) */
+    else if (src_stride < row || dst_stride < row) {   /* broadcast / overlapping rows: one descriptor per row */
+        int l = -1;
+        for (uint32_t r = 0; r < nrows; r++)
+            l = mbh_dma_2d((uint8_t *)dst + (size_t)r * dst_stride, (const uint8_t *)src + (size_t)r * src_stride, row, 1, row, row);
+        return l;
+    }
+    if (!g_tail) {
+        memset(&g_dummy, 0, sizeof g_dummy);
+        g_dummy.done = 1;
+        g_tail = &g_dummy;
+    }
+    if (g_push - g_waited >= NDMA) {          /* never reuse an in-flight descriptor (12.5: ring overrun crashes the PD) */
+        dma_poll_slot(g_waited);
+        g_waited++;
+    }
+    unsigned i = g_push++;
+    mbh_dma2d *x = &g_ring[i % NDMA];
+    memset(x, 0, sizeof *x);
+    x->desc_size = 1;
+    x->desc_type = 9;
+    x->src_bypass = 1;
+    x->dst_bypass = 1;
+    x->src = (uint32_t)(uintptr_t)src;
+    x->dst = (uint32_t)(uintptr_t)dst;
+    x->row_size = row;
+    x->nrows_lo = nrows & 0xff;
+    x->nrows_hi = nrows >> 8;
+    x->src_stride = src_stride;
+    x->dst_stride = dst_stride;
+    __asm__ volatile(" release(%0):at" ::"r"(x));
+    __asm__ volatile(" dmlink(%0, %1)" ::"r"(g_tail), "r"(x));
+    g_tail = x;
+    return (int)i;
+}
+void mbh_dma_wait(int slot)
+{
+    if (slot < 0) return;
+    unsigned s = (unsigned)slot;
+    if ((int)(s - g_waited) < 0) return;
+    /* descriptors complete in order on the chain */
+    dma_poll_slot(s);
+    g_waited = s + 1;
+}
+void mbh_dma_drain(void)
+{
+    if (g_push) mbh_dma_wait((int)(g_push - 1));
+}
+
+/* ---------------- worker pool ---------------- */
+typedef struct {
+    qurt_thread_t tid;
+    qurt_sem_t go;
+    void *stack;
+    int idx;
+} worker_t;
+static worker_t g_wk[MBH_MAXW];
+static int g_nw = 1;                         /* incl. the executor */
+static volatile mbh_task_fn g_fn;
+static void *volatile g_fnctx;
+static volatile int g_fnnw;
+static atomic_int g_done;
+static volatile int g_quit;
+
+/* wake-up: a task generation counter; workers spin (pause) on it while a range runs (g_spin, set by run_range) and
+ * sleep on their semaphore otherwise. A launch bumps the generation, then posts the semaphores of sleeping workers
+ * (a worker re-checks the generation after flagging itself sleeping, so no wake-up is lost; a surplus post only
+ * causes one extra re-check). Every worker counts into g_done once per generation; the caller waits for all. */
+static atomic_uint g_gen;
+static atomic_int g_spin;
+static atomic_int g_sleeping[MBH_MAXW];
+static void worker_main(void *arg)
+{
+    worker_t *w = arg;
+    qurt_hvx_lock(QURT_HVX_MODE_128B);
+    unsigned seen = 0;
+    for (;;) {
+        for (;;) {
+            const unsigned gnow = atomic_load(&g_gen);
+            if (gnow != seen) { seen = gnow; break; }
+            if (atomic_load(&g_spin)) { __asm__ volatile("pause(#16)"); continue; }
+            atomic_store(&g_sleeping[w->idx], 1);
+            if (atomic_load(&g_gen) == seen && !atomic_load(&g_spin)) qurt_sem_down(&w->go);
+            atomic_store(&g_sleeping[w->idx], 0);
+        }
+        if (g_quit) break;
+        if (w->idx < g_fnnw) g_fn(g_fnctx, w->idx, g_fnnw);
+        atomic_fetch_add(&g_done, 1);
+    }
+    qurt_hvx_unlock();
+    atomic_fetch_add(&g_done, 1);
+}
+static void wake_all(void)
+{
+    atomic_fetch_add(&g_gen, 1);
+    for (int i = 1; i < g_nw; i++)
+        if (atomic_load(&g_sleeping[i])) qurt_sem_up(&g_wk[i].go);
+}
+void mbh_spin(int on) { atomic_store(&g_spin, on); }
+int mbh_nworkers(void) { return g_nw; }
+void mbh_parallel(mbh_task_fn fn, void *ctx, int nw)
+{
+    if (nw > g_nw) nw = g_nw;
+    if (nw <= 1) { fn(ctx, 0, 1); return; }
+    g_fn = fn;
+    g_fnctx = ctx;
+    g_fnnw = nw;
+    atomic_store(&g_done, 0);
+    wake_all();
+    fn(ctx, 0, nw);
+    while (atomic_load(&g_done) < g_nw - 1) { }
+}
+/* asynchronous variant: workers 1..nw-1 start fn now; mbh_join runs fn on the executor too (fn must split its work
+ * through a shared atomic counter) and waits for the workers */
+static int g_lnw;
+void mbh_launch(mbh_task_fn fn, void *ctx, int nw)
+{
+    if (nw > g_nw) nw = g_nw;
+    g_lnw = nw;
+    if (nw <= 1) return;
+    g_fn = fn;
+    g_fnctx = ctx;
+    g_fnnw = nw;
+    atomic_store(&g_done, 0);
+    wake_all();
+}
+void mbh_join(mbh_task_fn fn, void *ctx)
+{
+    const int nw = g_lnw > 1 ? g_lnw : 1;
+    fn(ctx, 0, nw);
+    if (nw > 1) while (atomic_load(&g_done) < g_nw - 1) { }
+    g_lnw = 0;
+}
+static void pool_start(int n)
+{
+    if (n > MBH_MAXW) n = MBH_MAXW;
+    int prio = qurt_thread_get_priority(qurt_thread_get_id());
+    for (int i = 1; i < n; i++) {
+        worker_t *w = &g_wk[i];
+        w->idx = i;
+        qurt_sem_init_val(&w->go, 0);
+        qurt_thread_attr_t a;
+        qurt_thread_attr_init(&a);
+        w->stack = memalign(128, 262144);
+        qurt_thread_attr_set_stack_addr(&a, w->stack);
+        qurt_thread_attr_set_stack_size(&a, 262144);
+        qurt_thread_attr_set_priority(&a, prio > 2 ? prio - 1 : 1);
+        char nm[16] = "mbhw0";
+        nm[4] = '0' + i;
+        qurt_thread_attr_set_name(&a, nm);
+        if (qurt_thread_create(&w->tid, &a, worker_main, w)) break;
+        g_nw = i + 1;
+    }
+}
+static void pool_stop(void)
+{
+    g_quit = 1;
+    atomic_store(&g_spin, 0);
+    atomic_store(&g_done, 0);
+    atomic_fetch_add(&g_gen, 1);
+    for (int i = 1; i < g_nw; i++) qurt_sem_up(&g_wk[i].go);
+    for (int i = 1; i < g_nw; i++) {
+        int st;
+        qurt_thread_join(g_wk[i].tid, &st);
+        free(g_wk[i].stack);
+    }
+    g_nw = 1;
+    g_quit = 0;
+}
+
+/* ---------------- executor ---------------- */
+typedef struct {
+    int kind;                                /* 1 = range, 2 = test, 3 = quit */
+    mbh_msg m;
+    int from_dq;
+    /* results */
+    int status;
+    uint32_t hard;
+    uint64_t t0, t1;
+    /* test */
+    int which, n, mlen, ns;
+    const uint8_t *src;
+    uint8_t *dst;
+    int64_t *st;
+} job_t;
+
+#define NJOB 16
+static job_t g_jobs[NJOB];
+static volatile unsigned g_jhead, g_jtail;
+static qurt_sem_t g_jsem, g_jdone;
+static qurt_mutex_t g_jmx;
+static qurt_thread_t g_exec_tid;
+static void *g_exec_stack;
+static int g_exec_up;
+uint64_t g_acq_ticks;
+
+int g_nospin = 1;                            /* workers sleep between tasks unless init mode bit 9 (spin) is set */
+int g_tron;
+uint32_t g_tr_n, g_tr_op[MBH_TRN];
+uint64_t g_tr[MBH_TRN][8];
+static int g_tsclean = 1;
+/* opt-in (init mode bit 12): after a range the executor and the workers keep polling for the next job for up to
+ * g_execspin_ticks (5 ms) before sleeping, so a step loop's next range starts without a DSP wake-up (measured ~110 us
+ * from the host's dspqueue_write to the range start when every DSP thread sleeps between ranges) */
+static int g_execspin;
+static const uint64_t g_execspin_ticks = 96000;                    /* per-op hang stamps cleaned to DDR; init mode bit 10 (opt-in) turns it off */
+static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t1)
+{
+    if (m->slot >= MBH_NSLOT || !g_slot_va[m->slot]) return AEE_EBADPARM;
+    uint8_t *base = g_slot_va[m->slot];
+    const mbh_op *tab = (const mbh_op *)(base + m->tab_off);
+    uint64_t *ts = m->ts_off ? (uint64_t *)(base + m->ts_off) : NULL;
+    int rc = 0;
+    *hard = 0;
+    *t0 = mbh_qt();
+    if (!g_nospin) mbh_spin(1);
+    const int pf = m->pad ? mbh_pf_begin(tab, m->i0, m->i1, base, m->pad) : 0;
+    for (uint32_t i = m->i0; i < m->i1 && !rc; i++) {
+        const mbh_op *op = &tab[i];
+        if (op->kind == MBH_NONE) { if (ts) ts[2 * i] = ts[2 * i + 1] = 0; continue; }   /* fused / CPU op */
+        if (pf) {
+            mbh_pf_pump(i);
+            mbh_fwd_kill(base + op->out0);           /* forwarded copies of what this op overwrites */
+            mbh_fwd_kill(base + op->out1);
+            mbh_fwd_kill(base + op->out2);
+        }
+        if (g_tron && g_tr_n < MBH_TRN) { memset(g_tr[g_tr_n], 0, 64); g_tr_op[g_tr_n] = i | op->kind << 16; }
+        mbh_tr(0);
+        uint64_t a = mbh_qt();
+        uint32_t h = 0;
+        if (ts) { ts[2 * i] = a; ts[2 * i + 1] = 0; if (g_tsclean) mbh_clean(&ts[2 * i], 16); }     /* hang diagnosis on the host */
+        switch (op->kind) {
+        case MBH_NONE: break;
+        case MBH_LINEAR: rc = mbh_linear(op, base, &h); break;
+        case MBH_QUANT: rc = mbh_quant(op, base); break;
+        case MBH_LIN16: rc = mbh_lin16(op, base); break;
+        case MBH_CONV16: rc = mbh_conv16(op, base); break;
+        default: rc = mbh_glue(op, base); break;
+        }
+        *hard += h;
+        if (pf) mbh_pf_end_op(i);
+        mbh_tr(7);
+        if (g_tron && g_tr_n < MBH_TRN) g_tr_n++;
+        if (ts) { ts[2 * i] = a; ts[2 * i + 1] = mbh_qt(); }
+        if (rc) FARF(ERROR, "mbhtp: op %u kind %u failed %d", i, op->kind, rc);
+    }
+    if (pf) mbh_pf_end();
+    if (!g_execspin) mbh_spin(0);              /* exec spin: the executor stops the workers when its window ends */
+    if (ts) mbh_clean(ts + 2 * m->i0, 16 * (m->i1 - m->i0));
+    *t1 = mbh_qt();
+    return rc;
+}
+
+/* share mode (init mode bit 8): VTCM + HMX are acquired per range and released after it, so QNN contexts on the same
+ * HTP lane can run between ranges (both need the HMX lock and VTCM) */
+static int g_share;
+static void vtcm_release(void)
+{
+    if (g_rctx) { HAP_compute_res_release(g_rctx); g_rctx = 0; g_vtcm = NULL; }
+}
+/* mailbox (init: probe 24 sets g_mb to slot MBH_MB_SLOT) */
+static volatile uint8_t *g_mb;
+static uint32_t g_mb_last;                     /* last seq run */
+void mbh_mb_set(int on) { g_mb = on && g_slot_va[MBH_MB_SLOT] ? g_slot_va[MBH_MB_SLOT] : NULL; g_mb_last = 0; }
+static void mb_answer(const mbh_msg *m, int status, uint32_t hard, uint64_t t0, uint64_t t1)
+{
+    volatile mbh_rsp *r = (volatile mbh_rsp *)(g_mb + MBH_MB_RSP);
+    r->status = (uint32_t)status;
+    r->hard = hard;
+    r->t0 = t0;
+    r->t1 = t1;
+    r->seq = m->seq;
+    mbh_clean((const void *)r, sizeof *r);
+    g_mb_last = m->seq;
+}
+/* a mailbox message not yet run: copy it out (NULL otherwise) */
+static int mb_poll(mbh_msg *out)
+{
+    mbh_inval((const void *)g_mb, 64);
+    const volatile mbh_msg *m = (const volatile mbh_msg *)g_mb;
+    const uint32_t seq = m->seq;
+    if (m->cmd != 2 || (int32_t)(seq - g_mb_last) <= 0) return 0;
+    out->cmd = 2; out->slot = m->slot; out->tab_off = m->tab_off; out->ts_off = m->ts_off; out->i0 = m->i0; out->i1 = m->i1;
+    out->seq = seq; out->pad = m->pad;
+    return 1;
+}
+static void exec_main(void *arg)
+{
+    (void)arg;
+    qurt_hvx_lock(QURT_HVX_MODE_128B);
+    int hl = (g_rctx && !g_share) ? HAP_compute_res_hmx_lock(g_rctx) : -1;
+    for (;;) {
+        if (g_execspin) {
+            uint64_t ts0 = mbh_qt();
+            while (g_jhead == g_jtail && mbh_qt() - ts0 < g_execspin_ticks) {
+                mbh_msg mm;
+                if (g_mb && !g_share && mb_poll(&mm)) {          /* mailbox: run it here, answer in the mailbox */
+                    uint32_t hard;
+                    uint64_t t0, t1;
+                    const int st = run_range(&mm, &hard, &t0, &t1);
+                    mb_answer(&mm, st, hard, t0, t1);
+                    ts0 = mbh_qt();
+                    continue;
+                }
+                __asm__ volatile("pause(#8)");
+            }
+            if (g_jhead == g_jtail) mbh_spin(0);
+        }
+        qurt_sem_down(&g_jsem);
+        job_t *j = &g_jobs[g_jtail % NJOB];
+        if (j->kind == 3) { g_jtail++; break; }
+        if (j->kind == 1 && j->m.cmd == 2) {            /* mailbox message by its dspqueue doorbell */
+            if (g_mb && (int32_t)(j->m.seq - g_mb_last) > 0) {
+                if (g_share) {
+                    int e = vtcm_acquire();
+                    int l = e ? -1 : HAP_compute_res_hmx_lock(g_rctx);
+                    j->status = e ? e : run_range(&j->m, &j->hard, &j->t0, &j->t1);
+                    if (l == 0) HAP_compute_res_hmx_unlock(g_rctx);
+                    vtcm_release();
+                } else j->status = run_range(&j->m, &j->hard, &j->t0, &j->t1);
+                mb_answer(&j->m, j->status, j->hard, j->t0, j->t1);
+            }
+            g_jtail++;                                  /* already run from the mailbox: dropped */
+            continue;
+        }
+        if (j->kind == 1 && g_share) {
+            uint64_t a0 = mbh_qt();
+            int e = vtcm_acquire();
+            int l = e ? -1 : HAP_compute_res_hmx_lock(g_rctx);
+            g_acq_ticks += mbh_qt() - a0;
+            j->status = e ? e : run_range(&j->m, &j->hard, &j->t0, &j->t1);
+            if (l == 0) HAP_compute_res_hmx_unlock(g_rctx);
+            vtcm_release();
+        } else if (j->kind == 1) j->status = run_range(&j->m, &j->hard, &j->t0, &j->t1);
+        else if (j->kind == 2) j->status = mbh_test(j->which, j->src, j->n, j->dst, j->mlen, j->st, j->ns);
+        if (j->from_dq && g_mbh->q) {
+            mbh_rsp r;
+            memset(&r, 0, sizeof r);
+            r.seq = j->m.seq;
+            r.status = (uint32_t)j->status;
+            r.hard = j->hard;
+            r.t0 = j->t0;
+            r.t1 = j->t1;
+            g_jtail++;
+            dspqueue_write(g_mbh->q, 0, 0, NULL, sizeof r, (const uint8_t *)&r, 1000000);
+        } else {
+            g_jtail++;
+            qurt_sem_up(&g_jdone);
+        }
+    }
+    if (hl == 0) HAP_compute_res_hmx_unlock(g_rctx);
+    qurt_hvx_unlock();
+}
+
+static job_t *job_push(void)
+{
+    while (g_jhead - g_jtail >= NJOB) { }
+    return &g_jobs[g_jhead % NJOB];
+}
+static void job_commit(void)
+{
+    g_jhead++;
+    qurt_sem_up(&g_jsem);
+}
+
+static void exec_start(void)
+{
+    if (g_exec_up) return;
+    qurt_sem_init_val(&g_jsem, 0);
+    qurt_sem_init_val(&g_jdone, 0);
+    qurt_mutex_init(&g_jmx);
+    qurt_thread_attr_t a;
+    qurt_thread_attr_init(&a);
+    g_exec_stack = memalign(128, 262144);
+    qurt_thread_attr_set_stack_addr(&a, g_exec_stack);
+    qurt_thread_attr_set_stack_size(&a, 262144);
+    int prio = qurt_thread_get_priority(qurt_thread_get_id());
+    qurt_thread_attr_set_priority(&a, prio > 2 ? prio - 1 : 1);
+    qurt_thread_attr_set_name(&a, "mbhexec");
+    if (qurt_thread_create(&g_exec_tid, &a, exec_main, NULL) == 0) g_exec_up = 1;
+}
+static void exec_stop(void)
+{
+    if (!g_exec_up) return;
+    job_t *j = job_push();
+    j->kind = 3;
+    job_commit();
+    int st;
+    qurt_thread_join(g_exec_tid, &st);
+    free(g_exec_stack);
+    g_exec_up = 0;
+}
+
+/* synchronous job from a FastRPC thread */
+static int job_sync(job_t *tmpl)
+{
+    qurt_mutex_lock(&g_jmx);
+    job_t *j = job_push();
+    *j = *tmpl;
+    j->from_dq = 0;
+    job_commit();
+    qurt_mutex_unlock(&g_jmx);
+    qurt_sem_down(&g_jdone);
+    *tmpl = *j;
+    return tmpl->status;
+}
+
+/* ---------------- IDL ---------------- */
+int mbhtp_open(const char *uri, remote_handle64 *h)
+{
+    (void)uri;
+    if (g_mbh) return AEE_EITEMBUSY;
+    g_mbh = &g_ctx_storage;
+    memset(g_mbh, 0, sizeof *g_mbh);
+    *h = (remote_handle64)(uintptr_t)g_mbh;
+    return 0;
+}
+
+int mbhtp_close(remote_handle64 h)
+{
+    (void)h;
+    if (!g_mbh) return AEE_EBADPARM;
+    if (g_mbh->q) { dspqueue_close(g_mbh->q); g_mbh->q = NULL; }
+    exec_stop();
+    pool_stop();
+    mbh_pf_stop();
+    for (int i = 0; i < MBH_NSLOT; i++)
+        if (g_slot_va[i]) { HAP_munmap2(g_slot_va[i], g_slot_size[i]); g_slot_va[i] = NULL; }
+    if (g_rctx) { HAP_compute_res_release(g_rctx); g_rctx = 0; g_vtcm = NULL; }
+    g_mbh = NULL;
+    return 0;
+}
+
+int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoLen)
+{
+    (void)h;
+    mbh_ctx *c = g_mbh;
+    g_share = (mode >> 8) & 1;
+    g_nospin = !((mode >> 9) & 1);
+    g_tsclean = !((mode >> 10) & 1);
+    g_execspin = (mode >> 12) & 1;
+    if ((mode >> 11) & 1) mbh_pf_start();       /* opt-in: cross-op weight prefetch thread */
+    int bad = power_set(c, mode & 0xff);
+    int e = vtcm_acquire();
+    if (e) return e;
+    if (g_nw == 1 && nworkers > 1) pool_start(nworkers);
+    exec_start();
+    HAP_power_response_t q;
+    memset(&q, 0, sizeof q);
+    q.type = HAP_power_get_clk_Freq;
+    if (infoLen > 0) info[0] = HAP_power_get(c, &q) ? -1 : (int64)q.clkFreqHz;
+    memset(&q, 0, sizeof q);
+    q.type = HAP_power_get_dcvsEnabled;
+    if (infoLen > 1) info[1] = HAP_power_get(c, &q) ? -1 : (int64)q.dcvsEnabled;
+    if (infoLen > 2) info[2] = bad;
+    if (infoLen > 3) info[3] = g_vtcm_size;
+    if (infoLen > 4) info[4] = g_nw;
+    if (g_share) vtcm_release();      /* the executor took the HMX lock at start; share mode re-acquires per range */
+    return 0;
+}
+
+int mbhtp_map(remote_handle64 h, int slot, int fd, unsigned int size, int64 *info, int infoLen)
+{
+    (void)h;
+    if (slot < 0 || slot >= MBH_NSLOT) return AEE_EBADPARM;
+    if (g_slot_va[slot]) { HAP_munmap2(g_slot_va[slot], g_slot_size[slot]); g_slot_va[slot] = NULL; }
+    void *va = HAP_mmap2(NULL, size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
+    if (!va || va == (void *)-1) return AEE_EMMAP;
+    g_slot_va[slot] = va;
+    g_slot_size[slot] = size;
+    if (infoLen > 0) info[0] = (int64)(uintptr_t)va;
+    return 0;
+}
+
+int mbhtp_unmap(remote_handle64 h, int slot)
+{
+    (void)h;
+    if (slot < 0 || slot >= MBH_NSLOT || !g_slot_va[slot]) return AEE_EBADPARM;
+    HAP_munmap2(g_slot_va[slot], g_slot_size[slot]);
+    g_slot_va[slot] = NULL;
+    return 0;
+}
+
+static void dq_packet(dspqueue_t q, int err, void *ctx)
+{
+    (void)err; (void)ctx;
+    mbh_msg m;
+    uint32_t flags, len, nb;
+    struct dspqueue_buffer bufs[1];
+    while (dspqueue_read_noblock(q, &flags, 1, &nb, bufs, sizeof m, &len, (uint8_t *)&m) == 0) {
+        qurt_mutex_lock(&g_jmx);
+        job_t *j = job_push();
+        memset(j, 0, sizeof *j);
+        j->kind = 1;
+        j->m = m;
+        j->from_dq = 1;
+        job_commit();
+        qurt_mutex_unlock(&g_jmx);
+    }
+}
+static void dq_error(dspqueue_t q, int err, void *ctx) { (void)q; (void)err; (void)ctx; }
+
+int mbhtp_dq_start(remote_handle64 h, uint64 qid)
+{
+    (void)h;
+    if (g_mbh->q) return AEE_EITEMBUSY;
+    return dspqueue_import(qid, dq_packet, dq_error, g_mbh, &g_mbh->q);
+}
+int mbhtp_dq_stop(remote_handle64 h)
+{
+    (void)h;
+    int e = 0;
+    if (g_mbh->q) { e = dspqueue_close(g_mbh->q); g_mbh->q = NULL; }
+    return e;
+}
+
+int mbhtp_run(remote_handle64 h, int slot, unsigned int tab_off, int i0, int i1, int64 *stats, int statsLen)
+{
+    (void)h;
+    job_t j;
+    memset(&j, 0, sizeof j);
+    j.kind = 1;
+    j.m.slot = slot;
+    j.m.tab_off = tab_off;
+    j.m.i0 = i0;
+    j.m.i1 = i1;
+    j.m.ts_off = statsLen > 3 ? (uint32_t)stats[3] : 0;
+    int rc = job_sync(&j);
+    if (statsLen > 0) stats[0] = (int64)(j.t1 - j.t0);
+    if (statsLen > 1) stats[1] = j.hard;
+    if (statsLen > 2) stats[2] = rc;
+    return 0;
+}
+
+int mbhtp_test(remote_handle64 h, int which, const unsigned char *src, int srcLen, unsigned char *dst, int dstLen,
+               int64 *stats, int statsLen)
+{
+    (void)h;
+    if (!g_exec_up) return AEE_ENOTINITIALIZED;
+    job_t j;
+    memset(&j, 0, sizeof j);
+    j.kind = 2;
+    j.which = which;
+    j.src = src;
+    j.n = srcLen;
+    j.dst = dst;
+    j.mlen = dstLen;
+    j.st = stats;
+    j.ns = statsLen;
+    return job_sync(&j);
+}
