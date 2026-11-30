@@ -343,6 +343,9 @@ int main(int argc, char **argv) {
             {7, 9, 9, 5, 3, 3, 1, 1, 1, 1, 1},       /* packed rows, odd OC tail */
             {96, 14, 14, 100, 1, 1, 1, 1, 0, 0, 1},  /* flat 1x1: 6-wide tiles + 4-wide tail */
             {40, 10, 10, 17, 1, 1, 1, 1, 0, 0, 1},
+            {128, 14, 14, 40, 3, 3, 2, 2, 1, 1, 1},  /* stride-2 parity-split packed rows (OW 7) */
+            {33, 20, 20, 7, 3, 3, 2, 2, 1, 1, 1},    /* stride-2, OW 10, odd OC */
+            {8, 12, 12, 3, 5, 5, 2, 2, 2, 2, 1},     /* stride-2 5x5 */
         };
         begin();
         int ncs = (int)(sizeof cs / sizeof cs[0]);
