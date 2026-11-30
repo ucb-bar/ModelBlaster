@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <time.h>
 
@@ -58,6 +59,10 @@ double htp_now_ms(void)
 
 int htp_init(int power_mode)
 {
+    /* Q351 (Dima 2026-11-29, adopted): DSP executor polling of the dspqueue (init bit 14) is the default of the htp flow;
+     * HTP_XSPIN=0 opts out. The matching host side is htp_wait_release (early-wakeup packet before each release). */
+    if (!(getenv("HTP_XSPIN") && !atoi(getenv("HTP_XSPIN")))) power_mode |= 0x4000;
+    else power_mode &= ~0x4000;
     htp_power_mode = power_mode;
     struct remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
     remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um);
@@ -766,6 +771,20 @@ static void send_range(htp_graph *G, int i0, int i1)
 
 /* ovh probe: early wakeup packet to the DSP (dspqueue_write_early_wakeup_noblock) */
 void htp_early_wakeup(uint32_t us) { dspqueue_write_early_wakeup_noblock(Q, us, 0); }
+/* Q351 default: wait for a time-triggered release at t_ms (htp_now_ms clock); HTP_EWAKE_US us before it (default 1000;
+ * < 0 = off) the DSP gets an early-wakeup packet so the executor is awake and polling when the job arrives */
+void htp_wait_release(double t_ms)
+{
+    static int ew = -2;
+    if (ew == -2) ew = getenv("HTP_EWAKE_US") ? atoi(getenv("HTP_EWAKE_US")) : 1000;
+    double now = htp_now_ms();
+    if (ew > 0 && t_ms - ew / 1000.0 > now) {
+        usleep((useconds_t)((t_ms - ew / 1000.0 - now) * 1000));
+        htp_early_wakeup((uint32_t)ew);
+        now = htp_now_ms();
+    }
+    if (t_ms > now) usleep((useconds_t)((t_ms - now) * 1000));
+}
 /* ovh probe: one dspqueue message for an empty range (the dispatch floor of the htp kind) */
 void htp_enqueue_empty(htp_graph *G) { send_range(G, 0, 0); }
 

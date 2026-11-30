@@ -62,6 +62,7 @@ void htp_get_output(htp_graph *G, int i, void *dst);
 void htp_enqueue_ops(htp_graph *G, int i0, int i1);
 void htp_finish(void);
 void htp_enqueue_empty(htp_graph *G);
+void htp_wait_release(double t_ms);            /* Q351 default: early wakeup HTP_EWAKE_US (1000) before the release */
 void htp_early_wakeup(uint32_t us);              /* ovh probe */             /* ovh probe */
 extern uint64_t htp_dsp_ticks;                   /* ovh probe: summed DSP range spans */
 extern long htp_nmsg;

@@ -313,7 +313,7 @@ static int cmd_run(int argc, char **argv)
         double t0 = htp_now_ms();
         run_graph(G);
         wall[i] = htp_now_ms() - t0;
-        if (period > 0) { double r = period - (htp_now_ms() - t0); if (r > 0) usleep((useconds_t)(r * 1000)); }
+        if (period > 0) htp_wait_release(t0 + period);    /* early wakeup before the next release (Q351 default) */
     }
     if (pw) {
         const double w = pwr_stop(), med = median(wall, iters);
@@ -1074,7 +1074,7 @@ int main(int argc, char **argv)
     htp_init(atoi(argval(argc, argv, "--power", "1")) | (argflag(argc, argv, "--share") ? 0x100 : 0) |
              (htp_spin_wanted() ? 0x200 : 0) | (htp_f16_opt("HTP_FASTTS") ? 0x400 : 0) | (htp_f16_opt("HTP_WPF") ? 0x800 : 0) |
              (htp_f16_opt("HTP_EXECSPIN") ? 0x1000 : 0) | (htp_f16_opt("HTP_MBOX") ? 0x2000 : 0) |
-             (getenv("HTP_XSPIN") && atoi(getenv("HTP_XSPIN")) ? 0x4000 : 0));   /* O-poll (ovh probe), opt-in */
+             0);   /* executor polling (bit 14): default in htp_init (Q351), HTP_XSPIN=0 opts out */
     if (!strcmp(argv[1], "probe")) return cmd_probe(argc, argv);
     if (!strcmp(argv[1], "vprobe")) return cmd_vprobe();
     if (!strcmp(argv[1], "hprobe")) return cmd_hprobe();
