@@ -30,6 +30,18 @@ static inline __attribute__((always_inline)) void cnn_vstn(uint8_t *p, HVX_Vecto
     }
 }
 
+/* store a full vector at any address as two masked aligned stores (no vmemu) */
+static inline __attribute__((always_inline)) void cnn_vstn2(uint8_t *p, HVX_Vector v)
+{
+    const uint32_t off = (uint32_t)(uintptr_t)p & 127u;
+    uint8_t *b = (uint8_t *)((uintptr_t)p & ~(uintptr_t)127);
+    if (!off) { CV(b) = v; return; }
+    HVX_Vector r = Q6_V_vlalign_VVR(v, v, off);
+    HVX_VectorPred lo = Q6_Q_vsetq_R(off);
+    Q6_vmem_QRIV(Q6_Q_not_Q(lo), b, r);
+    Q6_vmem_QRIV(lo, b + 128, r);
+}
+
 /* copy n bytes (any alignment, n multiple of 1) VTCM -> VTCM with unaligned loads / stores; regions must not overlap */
 static inline void cnn_copy(uint8_t *d, const uint8_t *s, int n)
 {
@@ -157,16 +169,14 @@ static inline void cnn_tr32x128_2p(HVX_Vector *restrict x, HVX_Vector *restrict 
         HVX_VectorPair q1 = Q6_W_vshuff_VVR(Q6_V_hi_W(p1), Q6_V_hi_W(p0), -1);
         t[j] = Q6_V_lo_W(q0); t[j + 8] = Q6_V_hi_W(q0); t[j + 16] = Q6_V_lo_W(q1); t[j + 24] = Q6_V_hi_W(q1);
     }
-    for (int g = 0; g < 32; g += 8) {
-        HVX_Vector v[8];
-        for (int k = 0; k < 8; k++) v[k] = t[g + k];
-        for (int h = 4; h >= 1; h >>= 1)
-            for (int k = 0; k < 8; k++) {
-                if (k & h) continue;
-                HVX_VectorPair p = Q6_W_vshuff_VVR(v[k + h], v[k], -1);
-                v[k] = Q6_V_lo_W(p); v[k + h] = Q6_V_hi_W(p);
-            }
-        for (int k = 0; k < 8; k++) x[g + k] = v[k];
+    for (int g = 0; g < 32; g += 8) {           /* named registers: the array form spills to the (DDR) stack */
+        HVX_Vector v0 = t[g], v1 = t[g + 1], v2 = t[g + 2], v3 = t[g + 3], v4 = t[g + 4], v5 = t[g + 5], v6 = t[g + 6], v7 = t[g + 7];
+#define CNN_SH1(a, b) do { HVX_VectorPair p_ = Q6_W_vshuff_VVR(b, a, -1); a = Q6_V_lo_W(p_); b = Q6_V_hi_W(p_); } while (0)
+        CNN_SH1(v0, v4); CNN_SH1(v1, v5); CNN_SH1(v2, v6); CNN_SH1(v3, v7);
+        CNN_SH1(v0, v2); CNN_SH1(v1, v3); CNN_SH1(v4, v6); CNN_SH1(v5, v7);
+        CNN_SH1(v0, v1); CNN_SH1(v2, v3); CNN_SH1(v4, v5); CNN_SH1(v6, v7);
+#undef CNN_SH1
+        x[g] = v0; x[g + 1] = v1; x[g + 2] = v2; x[g + 3] = v3; x[g + 4] = v4; x[g + 5] = v5; x[g + 6] = v6; x[g + 7] = v7;
     }
 }
 
@@ -207,5 +217,15 @@ static inline __attribute__((always_inline)) void cnn_tr32b(HVX_Vector *v)
         }
     for (int j = 0; j < 8; j++) v[j] = Q6_Vb_vdeal_Vb(Q6_Vb_vdeal_Vb(v[j]));
 }
+
+/* cnn_tr32b on eight named registers (fully unrolled: the array form spills to the stack, which is DDR on the DSP;
+ * hexagon-sim: 1088 -> 259 cycles per output unit) */
+#define CNN_DL4(a, b) do { HVX_VectorPair p_ = Q6_W_vdeal_VVR(b, a, -4); a = Q6_V_lo_W(p_); b = Q6_V_hi_W(p_); } while (0)
+#define CNN_DD(v) v = Q6_Vb_vdeal_Vb(Q6_Vb_vdeal_Vb(v))
+#define CNN_TR32B_R(v0, v1, v2, v3, v4, v5, v6, v7) do { \
+    CNN_DL4(v0, v1); CNN_DL4(v2, v3); CNN_DL4(v4, v5); CNN_DL4(v6, v7); \
+    CNN_DL4(v0, v2); CNN_DL4(v1, v3); CNN_DL4(v4, v6); CNN_DL4(v5, v7); \
+    CNN_DL4(v0, v4); CNN_DL4(v1, v5); CNN_DL4(v2, v6); CNN_DL4(v3, v7); \
+    CNN_DD(v0); CNN_DD(v1); CNN_DD(v2); CNN_DD(v3); CNN_DD(v4); CNN_DD(v5); CNN_DD(v6); CNN_DD(v7); } while (0)
 
 #endif

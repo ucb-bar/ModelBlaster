@@ -6,7 +6,7 @@ CONV mode 3 (16-bit input: two HMX groups + HVX combine), ADD16, HEAD16.
 import os, pickle, struct, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cnn_plan import Plan, Plane, VImg, pack_w, i32, al, VTCM_BYTES, SUB_LOAD, SUB_IN, SUB_CONV, SUB_S2D
+from cnn_plan import Plan, Plane, VImg, pack_w, i32, al, VTCM_BYTES, SUB_LOAD, SUB_IN, SUB_CONV, SUB_S2D, CNN_FMT
 
 SUB_ADD16, SUB_THR16, SUB_POOL16, SUB_HEAD16 = 42, 43, 44, 45
 
@@ -17,8 +17,9 @@ def bytes_pat(v16):
 
 
 class B16:
-    def __init__(self, qm, dump=False):
+    def __init__(self, qm, dump=False, fold=None):
         self.qm, self.ir, self.dump = qm, qm.ir, dump
+        self.fold = set(() if fold is None else fold)       # opt-in (--fold=s2d): measured slower (DroNet spin 0.103 -> 0.119 ms)
         self.V, self.P = VImg(), Plan()
         self.planes, self.blk = [], {}            # value -> list of (lo, hi) plane pairs (32 channels each)
         self.recs, self.scr_need, self.gscr_need = [], 1 << 16, 1 << 12
@@ -186,7 +187,80 @@ class B16:
         self.tscr = V.alloc(4 * 32768, 2048)
         V.alloc(65536, 2048)
 
+    def fold_s2d(self):
+        """format 3: an S2D whose sources are add16 / pool16 output pairs (raw) or their THR16 outputs is computed in the
+        producer's epilogue (thresholded values made there); a THR16 whose planes nobody else reads is dropped"""
+        prod, thr_of = {}, {}
+        for r in self.recs:
+            if r["kind"] in ("add", "pool"):
+                for i, pr in enumerate(r["outs"]):
+                    prod[id(pr[0])] = (r, i)
+            if r["kind"] == "thr":
+                for i, pr in enumerate(r["outs"]):
+                    thr_of[id(pr[0])] = (r, i)
+        direct = set()                              # planes read at full resolution by convs / head
+        for r in self.recs:
+            if r["kind"] == "conv":
+                direct |= {id(sl) for sl, _ in r["items"]}
+            if r["kind"] == "head":
+                direct |= {id(lo) for lo, _ in r["blocks"]} | {id(hi) for _, hi in r["blocks"]}
+        for r in self.recs:
+            if r["kind"] != "s2d":
+                continue
+            plan = []
+            for k in range(0, len(r["srcs"]), 2):
+                lo, hi = r["srcs"][k], r["srcs"][k + 1]
+                if id(lo) in thr_of:
+                    tr, i = thr_of[id(lo)]
+                    raw = tr["src"][i]
+                    if id(raw[0]) not in prod:
+                        break
+                    plan.append((prod[id(raw[0])], "thr", (lo, hi), tr, i))
+                elif id(lo) in prod:
+                    plan.append((prod[id(lo)], "raw", (lo, hi), None, 0))
+                else:
+                    break
+            else:
+                for (pr_, i), kind, pair, tr, ti in plan:
+                    f = pr_.setdefault("fold", {}).setdefault(i, {})
+                    f[kind] = pair
+                    if tr is not None:
+                        f["T"] = tr["T"][32 * ti:32 * ti + 32]
+                        tr.setdefault("folded_planes", set()).add(id(pair[0]))
+                r["folded"] = True
+        for r in self.recs:                         # head16 applies the threshold itself (reads the raw pairs)
+            if r["kind"] == "head" and id(r["blocks"][0][0]) in thr_of:
+                tr = thr_of[id(r["blocks"][0][0])][0]
+                if all(thr_of.get(id(lo), (None,))[0] is tr for lo, _ in r["blocks"]):
+                    r["raw"], r["T"] = tr["src"], tr["T"]
+                    direct -= {id(lo) for lo, _ in r["blocks"]}
+                    tr.setdefault("folded_planes", set()).update(id(lo) for lo, _ in tr["outs"])
+        for r in self.recs:
+            if r["kind"] == "thr" and all(id(lo) in r.get("folded_planes", ()) and id(lo) not in direct for lo, _ in r["outs"]):
+                r["folded"] = True
+
+    def fold_words(self, r, n):
+        """trailing fold section of an add16 / pool16 descriptor: flag, then per item pWp tvec raw lo/hi x4 thr lo/hi x4"""
+        fo = r.get("fold")
+        if not fo:
+            return [0]
+        ws = [1]
+        for i in range(n):
+            f = fo.get(i, {})
+            src = f.get("raw") or f.get("thr")
+            if src is None:
+                ws += [0] * 18
+                continue
+            ws += [src[0].ph[(0, 0)].Wp, self.V.put(np.tile(f["T"].astype(np.uint16), 2), 128) if "T" in f else 0]
+            for kind in ("raw", "thr"):
+                for q in (0, 1):
+                    pr = f.get(kind)
+                    ws += [pr[q].ph[(a, b)].p0 for a in (0, 1) for b in (0, 1)] if pr is not None else [0] * 4
+        return ws
+
     def emit(self):
+        if "s2d" in self.fold:
+            self.fold_s2d()
         P, V, S = self.P, self.V, self.S
         x_in = P.tensor("input", nf32=3 * S * S)
         ops, outs_t = [], []
@@ -197,6 +271,8 @@ class B16:
                 ops.append(("in", SUB_IN, [x_in], [], i32(S, r["OH"], r["OW"], pl.Wp, pl.A0, self.in_stage, self.in_q,
                                                            al(S + 2 + 128, 128), pl.mt)))
             elif k == "s2d":
+                if r.get("folded"):
+                    continue
                 ws = [len(r["srcs"])]
                 for src in r["srcs"]:
                     ws += [src.p0, src.Wp, src.rows, src.H, src.W, src.pat_off]
@@ -219,8 +295,11 @@ class B16:
                 ws = [len(r["src"])]
                 for (sl, sh_), (ol, oh) in zip(r["src"], r["outs"]):
                     ws += [sl.p0, sh_.p0, sl.H, sl.W, sl.Wp, ol.A0, oh.A0, ol.H, ol.W, ol.Wp, d["k"], d["s"], d["p"], self.scr_off]
+                ws += self.fold_words(r, len(r["outs"]))
                 ops.append((f"pool16 {d['out']}", SUB_POOL16, [], [], i32(*ws)))
             elif k == "thr":
+                if r.get("folded"):
+                    continue
                 ws = [len(r["src"])]
                 for i, ((sl, sh_), (ol, oh)) in enumerate(zip(r["src"], r["outs"])):
                     T = r["T"][32 * i:32 * i + 32]
@@ -238,14 +317,15 @@ class B16:
                         np.concatenate([C[(2 * w_) % 32], C[(2 * w_ + 1) % 32]]).astype(np.int32).tobytes()
                     co = V.put(np.frombuffer(coef, np.uint8), 128)
                     ws += [al_.A0, ah.A0, bl.A0, bh.A0, ol.A0, oh.A0, ol.H, ol.W, ol.Wp, co, d["S"], ol.pat_off, oh.pat_off]
+                ws += self.fold_words(r, len(r["outs"]))
                 ops.append((f"add16 {d['out']}", SUB_ADD16, [], [], i32(*ws)))
             elif k == "head":
                 gs, pr = r["gs"], r["blocks"]
                 d0 = [x for x in self.ir if x.get("out") == r["src"]][0]
                 C, H, W = d0["shape"][1:]
                 ws = [len(pr), H, W, pr[0][0].Wp]
-                for lo, hi in pr:
-                    ws += [lo.A0, hi.A0]
+                for i, (lo, hi) in enumerate(r.get("raw", pr)):      # format 3: {lo hi tvec} per block (tvec 0: none)
+                    ws += [lo.A0, hi.A0, V.put(np.tile(r["T"][32 * i:32 * i + 32].astype(np.uint16), 2), 128) if "raw" in r else 0]
                 ws += [len(gs)]
                 woff = al((len(ws) + 6 * len(gs)) * 4, 128)
                 blob, tens = bytearray(), []
@@ -267,7 +347,7 @@ class B16:
                 ops.append(("head16", SUB_HEAD16, [], tens, data))
                 outs_t += tens
         assert len(V.buf) <= VTCM_BYTES - (64 << 10)
-        P.op("load", SUB_LOAD, [], [], [0, 4242 + len(V.buf) % 100000, len(V.buf), self.tscr, len(ops), 2], bytes(V.buf))   # ip[5] = descriptor format 2 (mbhtp_cnn.c CNN_FMT)
+        P.op("load", SUB_LOAD, [], [], [0, 4242 + len(V.buf) % 100000, len(V.buf), self.tscr, len(ops), CNN_FMT], bytes(V.buf))   # ip[5] = descriptor format (mbhtp_cnn.c CNN_FMT)
         for name, sub, ins, outs, data in ops:
             P.op(name, sub, ins, outs, [], data)
         if self.dump:
@@ -280,7 +360,11 @@ class B16:
 
 def main():
     qm = pickle.load(open(sys.argv[1], "rb"))
-    B = B16(qm, dump="--dump" in sys.argv)
+    fold = None
+    for a in sys.argv:
+        if a.startswith("--fold="):
+            fold = [x for x in a[7:].split(",") if x]
+    B = B16(qm, dump="--dump" in sys.argv, fold=fold)
     B.build()
     B.P.write(sys.argv[2], [B.x_in], B.outputs, {"net": "dronet16", "qm": sys.argv[1], "vtcm_image": len(B.V.buf)})
     print(f"plan {sys.argv[2]}: {len(B.P.ops)} ops, VTCM image {len(B.V.buf) / 1e6:.2f} MB, planes {len(B.planes)}")
