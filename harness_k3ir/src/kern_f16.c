@@ -2628,6 +2628,42 @@ static void dq_run(k3_graph *g, k3_op *op)
 
 /* ---- strided_copy of binary16 rows */
 int k3_tseg = -1;
+/* (Q427b) --tseg 2: a transpose (consecutive output rows one source element apart, s4 == 1) as a blocked
+ * transpose for cores where strided / strided-segment LOADS are slow (A100): a block of R output rows (one
+ * d4 group, R <= VLMAX e16m1) is read unit-stride per source column, and 8 columns at a time leave with one
+ * strided segment store (16 B per output row); a column tail with one strided store per column. Same bytes
+ * moved: byte-identical. */
+static void hscopy_blk(const uint16_t *src, uint16_t *o, int64_t R, int64_t d5, int64_t s5, int64_t c0, int64_t c1)
+{
+    const size_t vl = __riscv_vsetvl_e16m1((size_t)R);
+    const ptrdiff_t ost = (ptrdiff_t)d5 * 2;
+    int64_t i = c0;
+    for (; i + 8 <= c1; i += 8) {
+        vuint16m1x8_t t = __riscv_vcreate_v_u16m1x8(
+            __riscv_vle16_v_u16m1(src + (i + 0) * s5, vl), __riscv_vle16_v_u16m1(src + (i + 1) * s5, vl),
+            __riscv_vle16_v_u16m1(src + (i + 2) * s5, vl), __riscv_vle16_v_u16m1(src + (i + 3) * s5, vl),
+            __riscv_vle16_v_u16m1(src + (i + 4) * s5, vl), __riscv_vle16_v_u16m1(src + (i + 5) * s5, vl),
+            __riscv_vle16_v_u16m1(src + (i + 6) * s5, vl), __riscv_vle16_v_u16m1(src + (i + 7) * s5, vl));
+        __riscv_vssseg8e16_v_u16m1x8(o + i, ost, t, vl);
+    }
+    for (; i < c1; i++) __riscv_vsse16_v_u16m1(o + i, ost, __riscv_vle16_v_u16m1(src + i * s5, vl), vl);
+}
+
+/* rows [r, r + n) of the transpose through hscopy_blk, split at d4-group boundaries and VLMAX */
+static void hscopy_blk_rows(const h16 *in, h16 *out, int64_t off, const int64_t *d, const int64_t *s,
+                            int64_t r, int64_t n, int64_t c0, int64_t c1)
+{
+    const int64_t vmax = (int64_t)__riscv_vsetvlmax_e16m1();
+    for (int64_t e = r + n; r < e;) {
+        int64_t R = e - r, g = d[4] - r % d[4];
+        if (R > g) R = g;
+        if (R > vmax) R = vmax;
+        int64_t t = r, b = off;
+        for (int k = 4; k >= 0; k--) { b += (t % d[k]) * s[k]; t /= d[k]; }
+        hscopy_blk((const uint16_t *)in + b, (uint16_t *)out + (size_t)r * d[5], R, d[5], s[5], c0, c1);
+        r += R;
+    }
+}
 static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
 {
     (void)wid;
@@ -2641,7 +2677,8 @@ static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
      * blocks of 8 rows leave with one strided segment load (8 fields = the 8 rows, 16 B contiguous per source row)
      * per 16 source rows and 8 unit-stride stores, instead of 2-byte gathers per element (board: DA-V2 X100
      * interpolation transposes ~46 cycles per element). Same bytes moved: byte-identical. --tseg 0/1 (-1 auto: X100) */
-    const int seg = (k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
+    if (k3_tseg == 2 && s[5] != 1 && s[4] == 1) { hscopy_blk_rows(in, out, off, d, s, r0, r1 - r0, 0, d[5]); return; }
+    const int seg = (k3_tseg == 1 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
                     s[5] * 2 * 16 <= (1 << 20);        /* 16 source rows of a load within 1 MiB (else page-walk bound) */
     for (int64_t r = r0; r < r1; r++) {
         int64_t t = r, b = off;
@@ -2691,6 +2728,11 @@ static void hscopy_trc_range(void *vc, int64_t u0, int64_t u1, int wid)
     for (int64_t u = u0; u < u1; u++) {
         const int64_t rb = u / ncc, c0 = (u % ncc) * 1024, c1 = c0 + 1024 < d[5] ? c0 + 1024 : d[5];
         const int64_t rtot = d[0] * d[1] * d[2] * d[3] * d[4];
+        if (k3_tseg == 2) {
+            const int64_t rr = rb * 8, nn = rr + 8 <= rtot ? 8 : rtot - rr;
+            if (nn > 0) hscopy_blk_rows(in, out, off, d, s, rr, nn, c0, c1);
+            continue;
+        }
         for (int64_t r = rb * 8; r < rb * 8 + 8 && r < rtot; r++) {
             int64_t t = r, b = off;
             for (int k = 4; k >= 0; k--) { b += (t % d[k]) * s[k]; t /= d[k]; }
