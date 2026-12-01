@@ -173,7 +173,10 @@ def build(tmp_path_factory):
         {"dispatch_id": 1, "op": "synth_b", "name": "b"}]}))
     _write(w / "synth_model.h", _model_header())
     _write(w / "synth_test_io.h",
-           "static const float model_synth_test_input[1] = { 0.0f };\n")
+           "static const float model_synth_test_input[1] = { 0.0f };\n"
+           # the walker's full-tensor VERIFY line (d29915d5) reads the golden
+           "#define MODEL_SYNTH_TEST_OUTPUT_LEN 2\n"
+           "static const float model_synth_test_golden[2] = { 0.0f, 0.0f };\n")
     _write(w / "kernels_rvv.c", _kernels("rvv"))
 
     def run(*a):
@@ -341,7 +344,10 @@ def test_a_core_kind_without_a_backend_stops_the_run(tmp_path):
         {"dispatch_id": 1, "op": "synth_b", "name": "b"}]}))
     _write(w / "synth_model.h", _model_header())
     _write(w / "synth_test_io.h",
-           "static const float model_synth_test_input[1] = { 0.0f };\n")
+           "static const float model_synth_test_input[1] = { 0.0f };\n"
+           # the walker's full-tensor VERIFY line (d29915d5) reads the golden
+           "#define MODEL_SYNTH_TEST_OUTPUT_LEN 2\n"
+           "static const float model_synth_test_golden[2] = { 0.0f, 0.0f };\n")
     for bs in ("rvv_x60", "scalar"):
         _write(w / f"kernels_{bs}.c", _kernels(bs))
     for a in (("modelblaster.pipeline.ingest_xpurt_schedule",
@@ -388,7 +394,10 @@ def test_hart_mode_worker_on_an_ai_cpu_registers_its_own_tid(tmp_path):
         {"dispatch_id": 1, "op": "synth_b", "name": "b"}]}))
     _write(w / "synth_model.h", _model_header())
     _write(w / "synth_test_io.h",
-           "static const float model_synth_test_input[1] = { 0.0f };\n")
+           "static const float model_synth_test_input[1] = { 0.0f };\n"
+           # the walker's full-tensor VERIFY line (d29915d5) reads the golden
+           "#define MODEL_SYNTH_TEST_OUTPUT_LEN 2\n"
+           "static const float model_synth_test_golden[2] = { 0.0f, 0.0f };\n")
     _write(w / "kernels_rvv.c", _kernels("rvv"))
     for a in (("modelblaster.pipeline.ingest_xpurt_schedule",
                "--schedule", "schedule.json", "--registry", "registry.json",
@@ -453,7 +462,10 @@ def _build_impl_walker(w: Path, impls: dict[int, str], impl_backends: str) -> Pa
         {"dispatch_id": 1, "op": "synth_b", "name": "b"}]}))
     _write(w / "synth_model.h", _model_header())
     _write(w / "synth_test_io.h",
-           "static const float model_synth_test_input[1] = { 0.0f };\n")
+           "static const float model_synth_test_input[1] = { 0.0f };\n"
+           # the walker's full-tensor VERIFY line (d29915d5) reads the golden
+           "#define MODEL_SYNTH_TEST_OUTPUT_LEN 2\n"
+           "static const float model_synth_test_golden[2] = { 0.0f, 0.0f };\n")
     for bs in ("rvv_vec", "rvv_mac"):
         _write(w / f"kernels_{bs}.c", _impl_kernels(bs))
     for a in (("modelblaster.pipeline.ingest_xpurt_schedule",
@@ -517,7 +529,10 @@ def test_warmup_pass_and_placement_record(tmp_path):
         {"dispatch_id": 1, "op": "synth_b", "name": "b"}]}))
     _write(w / "synth_model.h", _model_header())
     _write(w / "synth_test_io.h",
-           "static const float model_synth_test_input[1] = { 0.0f };\n")
+           "static const float model_synth_test_input[1] = { 0.0f };\n"
+           # the walker's full-tensor VERIFY line (d29915d5) reads the golden
+           "#define MODEL_SYNTH_TEST_OUTPUT_LEN 2\n"
+           "static const float model_synth_test_golden[2] = { 0.0f, 0.0f };\n")
     _write(w / "kernels_rvv.c", _kernels("rvv"))
 
     def run(*a):
@@ -636,7 +651,10 @@ def test_stamps_are_ordered_and_the_core_wait_is_outside_the_run(tmp_path, extra
         {"dispatch_id": 1, "op": "synth_b", "name": "b"}]}))
     _write(w / "synth_model.h", _model_header())
     _write(w / "synth_test_io.h",
-           "static const float model_synth_test_input[1] = { 0.0f };\n")
+           "static const float model_synth_test_input[1] = { 0.0f };\n"
+           # the walker's full-tensor VERIFY line (d29915d5) reads the golden
+           "#define MODEL_SYNTH_TEST_OUTPUT_LEN 2\n"
+           "static const float model_synth_test_golden[2] = { 0.0f, 0.0f };\n")
     _write(w / "kernels_rvv.c", _stamp_kernels("rvv"))
     for a in (("modelblaster.pipeline.ingest_xpurt_schedule",
                "--schedule", "schedule.json", "--registry", "registry.json",
@@ -702,7 +720,10 @@ def test_own_lines_runs_the_same_entries_correctly(tmp_path, mode):
         {"dispatch_id": 1, "op": "synth_b", "name": "b"}]}))
     _write(w / "synth_model.h", _model_header())
     _write(w / "synth_test_io.h",
-           "static const float model_synth_test_input[1] = { 0.0f };\n")
+           "static const float model_synth_test_input[1] = { 0.0f };\n"
+           # the walker's full-tensor VERIFY line (d29915d5) reads the golden
+           "#define MODEL_SYNTH_TEST_OUTPUT_LEN 2\n"
+           "static const float model_synth_test_golden[2] = { 0.0f, 0.0f };\n")
     _write(w / "kernels_rvv.c", _kernels("rvv"))
     for a in (("modelblaster.pipeline.ingest_xpurt_schedule",
                "--schedule", "schedule.json", "--registry", "registry.json",
@@ -778,7 +799,10 @@ def _build_custom(w: Path, schedule: dict, n_harts: int, gen_extra: list[str],
         {"dispatch_id": 1, "op": "synth_b", "name": "b"}]}))
     _write(w / "synth_model.h", _model_header())
     _write(w / "synth_test_io.h",
-           "static const float model_synth_test_input[1] = { 0.0f };\n")
+           "static const float model_synth_test_input[1] = { 0.0f };\n"
+           # the walker's full-tensor VERIFY line (d29915d5) reads the golden
+           "#define MODEL_SYNTH_TEST_OUTPUT_LEN 2\n"
+           "static const float model_synth_test_golden[2] = { 0.0f, 0.0f };\n")
     _write(w / "kernels_rvv.c", _kernels("rvv"))
     for a in (("modelblaster.pipeline.ingest_xpurt_schedule",
                "--schedule", "schedule.json", "--registry", "registry.json",

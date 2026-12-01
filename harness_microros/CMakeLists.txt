@@ -59,9 +59,36 @@ list(LENGTH MODEL_DIRS_BASE _n_bases)
 list(LENGTH MODEL_PIN_BACKENDS _n_pinbs)
 list(LENGTH MODEL_PIN_HARTS _n_pinharts)
 list(LENGTH MODEL_PERIODS_MS _n_periods)
-if(_n_names LESS 2 OR _n_names GREATER 3)
+# Networks beyond 3 are served by the GENERATED per-network table + per-hart
+# executor (see "N-network table" near the bottom of this file and the
+# MICROROS_NET_TABLE block in src/main.c). The ceiling here is now the rmw
+# session/node cap, not the hand-written NET_A/NET_B/NET_C glue: at most
+# LOOPBACK_MAX_SESSIONS (4) DISTINCT HARTS may be used, and the networks are
+# grouped by hart, so 8 networks over <=4 harts is expressible.
+if(NOT DEFINED MICROROS_MAX_NETS)
+    set(MICROROS_MAX_NETS 8)
+endif()
+if(_n_names LESS 2 OR _n_names GREATER ${MICROROS_MAX_NETS})
     message(FATAL_ERROR
-        "harness_microros supports 2 or 3 networks; got ${_n_names}")
+        "harness_microros supports 2..${MICROROS_MAX_NETS} networks; got ${_n_names}")
+endif()
+
+# Decided here, used by the ROS_TRACE_MAX / MICROROS_INSTANCE_WINDOW
+# target_compile_definitions further down; the table itself is generated near
+# the bottom of this file, after the staging dir exists.
+set(_want_net_table 0)
+if(_n_names GREATER 3 OR MICROROS_FORCE_NET_TABLE)
+    set(_want_net_table 1)
+    # A 4+-network family always puts more than one network on some hart, so
+    # the legacy "first network to finish closes the window for everyone" rule
+    # would truncate most of the workload. The table path needs the union rule.
+    set(MICROROS_INSTANCE_WINDOW 1)
+    # Give the trace room: these families dispatch more per run than the 2-3
+    # network ones the 4096 default was sized for, and emit_trace_block() now
+    # declares a run INVALID rather than quietly clamping.
+    if(NOT DEFINED ROS_TRACE_MAX)
+        set(ROS_TRACE_MAX 16384)
+    endif()
 endif()
 foreach(_pair _n_bases _n_pinbs _n_pinharts _n_periods)
     if(NOT ${_pair} EQUAL ${_n_names})
@@ -296,6 +323,84 @@ if(_n_names GREATER_EQUAL 3)
         NET_C_PERIOD_US=${_pu2})
 endif()
 
+# --- OPT-IN: per-network instance counts + a cross-network precedence edge.
+#
+# Both default to unset, in which case main.c falls back to NET_A_MAX_ITERS
+# and MICROROS_EDGE_MODE=0 and the binary is behaviourally identical to what
+# this harness built before. Only the depth families need them.
+#
+#   -DMODEL_INSTANCES=<n1>;<n2>;...   the spec's per-network num_instances.
+#   -DMODEL_EDGE=<from>;<to>          model NAMES (must be in MODEL_NAMES) of
+#                                     a `{"from":..,"to":..}` spec edge.
+#   -DMICROROS_EDGE_MODE=1|2          1 = k_sem rendezvous, 2 = ROS pub/sub
+#                                     on the producer's /<net>/done topic
+#                                     (default when MODEL_EDGE is given).
+if(DEFINED MODEL_INSTANCES)
+    list(LENGTH MODEL_INSTANCES _n_inst)
+    if(NOT _n_inst EQUAL _n_names)
+        message(FATAL_ERROR
+            "MODEL_INSTANCES length ${_n_inst} != MODEL_NAMES length ${_n_names}")
+    endif()
+    list(GET MODEL_INSTANCES 0 _i0)
+    list(GET MODEL_INSTANCES 1 _i1)
+    target_compile_definitions(app PRIVATE
+        NET_A_INSTANCES=${_i0}
+        NET_B_INSTANCES=${_i1})
+    if(_n_names GREATER_EQUAL 3)
+        list(GET MODEL_INSTANCES 2 _i2)
+        target_compile_definitions(app PRIVATE NET_C_INSTANCES=${_i2})
+    endif()
+    message(STATUS "harness_microros: instances=${MODEL_INSTANCES}")
+endif()
+
+set(_uros_instance_window 0)
+if(DEFINED MICROROS_INSTANCE_WINDOW)
+    set(_uros_instance_window ${MICROROS_INSTANCE_WINDOW})
+endif()
+
+if(DEFINED MODEL_EDGE AND NOT "${MODEL_EDGE}" STREQUAL "")
+    list(LENGTH MODEL_EDGE _n_edge)
+    if(NOT _n_edge EQUAL 2)
+        message(FATAL_ERROR "MODEL_EDGE must be '<from>;<to>', got '${MODEL_EDGE}'")
+    endif()
+    list(GET MODEL_EDGE 0 _edge_from)
+    list(GET MODEL_EDGE 1 _edge_to)
+    list(FIND MODEL_NAMES "${_edge_from}" _edge_from_idx)
+    list(FIND MODEL_NAMES "${_edge_to}"   _edge_to_idx)
+    if(_edge_from_idx LESS 0 OR _edge_to_idx LESS 0)
+        message(FATAL_ERROR
+            "MODEL_EDGE '${_edge_from}'->'${_edge_to}' not both in MODEL_NAMES='${MODEL_NAMES}'")
+    endif()
+    if(NOT DEFINED MICROROS_EDGE_MODE)
+        set(MICROROS_EDGE_MODE 2)
+    endif()
+    # An edge under the legacy window rule would let the CONSUMER close the
+    # window and kill its own producer; main.c #errors on the combination.
+    set(_uros_instance_window 1)
+    target_compile_definitions(app PRIVATE
+        MICROROS_EDGE_FROM=${_edge_from_idx}
+        MICROROS_EDGE_TO=${_edge_to_idx}
+        MICROROS_EDGE_MODE=${MICROROS_EDGE_MODE})
+    message(STATUS "harness_microros: edge ${_edge_from}(${_edge_from_idx}) -> "
+                   "${_edge_to}(${_edge_to_idx}) mode=${MICROROS_EDGE_MODE}")
+endif()
+
+target_compile_definitions(app PRIVATE
+    MICROROS_INSTANCE_WINDOW=${_uros_instance_window})
+
+# ROS_TRACE_MAX was reachable only by editing src/main.c, which is why every
+# campaign ran at the 4096 default whatever the workload asked for. It is a
+# build knob now so a workload whose dispatch count exceeds the default can be
+# given room instead of silently losing rows (main.c::emit_trace_block now
+# refuses to call such a run valid).
+foreach(_kv MICROROS_WINDOW_DEADLINE_MS MICROROS_EDGE_WAIT_MS
+            MICROROS_EDGE_SPIN_MS NET_A_MAX_ITERS ROS_TRACE_MAX
+            MB_MAX_RCL_TIMERS MICROROS_COMPACT_TRACE MICROROS_COMPACT_KEEP_FULL MICROROS_COMPACT_APER)
+    if(DEFINED ${_kv})
+        target_compile_definitions(app PRIVATE ${_kv}=${${_kv}})
+    endif()
+endforeach()
+
 if(DEFINED MICROROS_BROKER_HART)
     target_compile_definitions(app PRIVATE
         MICROROS_BROKER_HART=${MICROROS_BROKER_HART})
@@ -318,6 +423,28 @@ foreach(knob MICROROS_MASK_ALL MICROROS_MASK_TIMER MICROROS_MASK_IPI MICROROS_MA
     endif()
 endforeach()
 
+# --- per-model test-input binders -------------------------------------------
+#
+# main.c binds each network's state struct with a single `.input = ...`, which
+# a MULTI-INPUT model's state struct has no member for (fused_full at int8
+# declares input0/input1/input2, and the build dies with "'model_fused_full_
+# state_t' has no member named 'input'"). Arity cannot be inferred from the
+# model name -- it is a property of the (quant, backend) being built, since
+# fused_full has ONE input at fp16 and THREE at int8 -- so it is read from the
+# STAGED model.h above, the header that is actually compiled. Same source of
+# truth the XPU-RT generator uses (generate_xpurt_main._model_input_members).
+execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_REPO_ROOT_ABS}"
+        python -m modelblaster.pipeline.emit_microros_binders
+            --stage-dir "${_STAGE_DIR}"
+            --names "${MODEL_NAMES}"
+            --out "${_STAGE_DIR}/net_input_binders.h"
+    RESULT_VARIABLE _binders_rc
+    ERROR_VARIABLE _binders_err)
+if(NOT _binders_rc EQUAL 0)
+    message(FATAL_ERROR "emit_microros_binders.py failed: ${_binders_err}")
+endif()
+
 # Generate two tiny header shims (net_a_includes.h / net_b_includes.h)
 # that pull in the per-network model.h + test_io.h. We can't do
 # `#include STR(NET_A_NAME_C##_model.h)` directly because token-paste
@@ -329,6 +456,83 @@ file(WRITE  "${_STAGE_DIR}/net_b_includes.h"
 if(_n_names GREATER_EQUAL 3)
     file(WRITE "${_STAGE_DIR}/net_c_includes.h"
          "#include \"${_n2}_model.h\"\n#include \"${_n2}_test_io.h\"\n")
+endif()
+
+# --- N-network table (>3 networks) ------------------------------------------
+#
+# Everything per-network in src/main.c is a distinct C type and symbol
+# (model_<name>_state_t, MODEL_<NAME>_DISPATCH_FNS_<BS>, ...), so there is
+# nothing for C to loop over -- which is exactly why NET_A/NET_B/NET_C were
+# hand-written and 3 was the ceiling. Generate that glue here instead, from the
+# same lists that already produce net_a_includes.h.
+#
+# Only engaged when there are MORE than 3 networks (or when
+# MICROROS_FORCE_NET_TABLE is set, for an A/B comparison against the legacy
+# path at 2-3 networks). At <=3 networks the default build is bit-for-bit the
+# legacy one, so no published cell can move.
+if(_want_net_table)
+    set(_DECLS "${_STAGE_DIR}/net_table_decls.h")
+    set(_BODIES "${_STAGE_DIR}/net_table_bodies.h")
+    set(_CONT "\\")
+
+    file(WRITE "${_DECLS}"
+         "/* @generated by harness_microros/CMakeLists.txt -- do not edit. */\n"
+         "#define MB_NET_COUNT ${_n_names}\n\n")
+    file(WRITE "${_BODIES}"
+         "/* @generated by harness_microros/CMakeLists.txt -- do not edit. */\n\n")
+
+    set(_INIT_LINES "")
+    set(_CB_LIST "")
+    set(_AUDIT_LIST "")
+    math(EXPR _nlast "${_n_names} - 1")
+    foreach(_i RANGE ${_nlast})
+        list(GET MODEL_NAMES        ${_i} _tn)
+        list(GET MODEL_PIN_BACKENDS ${_i} _tb)
+        list(GET MODEL_PIN_HARTS    ${_i} _th)
+        list(GET MODEL_PERIODS_US   ${_i} _tp)
+        if(DEFINED MODEL_INSTANCES)
+            list(GET MODEL_INSTANCES ${_i} _ti)
+        else()
+            set(_ti 30)   # NET_A_MAX_ITERS, the historical global default
+        endif()
+        string(TOUPPER "${_tn}" _TN_UP)
+        string(TOUPPER "${_tb}" _TB_UP)
+
+        file(APPEND "${_DECLS}"
+"/* net ${_i}: ${_tn} on hart ${_th} via ${_tb} (period ${_tp} us, ${_ti} instances) */
+#include \"${_tn}_model.h\"
+#include \"${_tn}_test_io.h\"
+static model_${_tn}_state_t  mb_s_${_i};
+static model_${_tn}_output_t mb_out_${_i}[MODEL_${_TN_UP}_OUTPUT_SIZE];
+extern const model_${_tn}_dispatch_fn
+	MODEL_${_TN_UP}_DISPATCH_FNS_${_TB_UP}[MODEL_${_TN_UP}_OP_COUNT];
+void model_${_tn}_reset_profile_${_tb}(void);
+
+")
+        file(APPEND "${_BODIES}"
+"MB_NET_RUN_GRAPH(${_i}, \"${_tn}\", ${_TN_UP}, ${_TB_UP}, ${_tn}, ${_tb})
+MB_NET_TIMER_CB(${_i})
+
+")
+        string(APPEND _INIT_LINES
+"	MB_NET_INIT(${_i}, \"${_tn}\", ${_tn}, ${_TN_UP}, ${_tb}, ${_th}, ${_tp}, ${_ti}); ${_CONT}\n")
+        string(APPEND _CB_LIST "	mb_timer_cb_${_i},\n")
+        string(APPEND _AUDIT_LIST "&mb_ctx[${_i}], ")
+    endforeach()
+
+    file(APPEND "${_BODIES}"
+"static const rcl_timer_callback_t mb_timer_cbs[MB_NET_COUNT] = {
+${_CB_LIST}};
+
+#define MB_NET_TABLE_INIT do { ${_CONT}
+${_INIT_LINES}} while (0)
+
+#define MB_NET_AUDIT_LIST ${_AUDIT_LIST}
+")
+
+    target_compile_definitions(app PRIVATE MICROROS_NET_TABLE=1)
+    message(STATUS "harness_microros: NET_TABLE path, ${_n_names} networks, "
+                   "ROS_TRACE_MAX=${ROS_TRACE_MAX}")
 endif()
 
 if(DEFINED MODELBLASTER_POOL_THREADS)

@@ -66,9 +66,9 @@ enum { MB_RVV_CONVPC_WS_SLOTS = 1 };
 #define MB_RVV_CONVPC_WS_TLS
 #endif
 
-/* ONE SLOT PER HART. mb_wt holds THIS call's transposed weight matrix,
- * mb_patch THIS call's gathered im2col patches and mb_drain THIS call's
- * accumulator lanes on the way to the requantise loop -- all per-call
+/* ONE SLOT PER HART. mb_wt holds THIS call's transposed weight matrix and
+ * mb_patch THIS call's gathered im2col patches (the accumulator drain used to
+ * have a third buffer; it is on the vector unit now) -- all per-call
  * scratch that merely happens to live in file scope. Two harts in this
  * kernel at once transpose over each other's weights.
  *
@@ -80,7 +80,6 @@ enum { MB_RVV_CONVPC_WS_SLOTS = 1 };
  * reached and cost max_abs_err=89 on yolov8_nano over a gemmini pair. */
 static MB_RVV_CONVPC_WS_TLS int8_t  mb_wt_all   [MB_RVV_CONVPC_WS_SLOTS][MB_CONV_WT_MAX];
 static MB_RVV_CONVPC_WS_TLS int8_t  mb_patch_all[MB_RVV_CONVPC_WS_SLOTS][MB_CONV_TILE * MB_CONV_PATCH_MAX];
-static MB_RVV_CONVPC_WS_TLS int32_t mb_drain_all[MB_RVV_CONVPC_WS_SLOTS][MB_CONV_OC_MAX];
 
 static inline int32_t mb_q31_requant_pc(int32_t x, int32_t mult, int32_t shift) {
     int64_t prod = (int64_t)x * (int64_t)mult;
@@ -93,24 +92,44 @@ static inline int32_t mb_q31_requant_pc(int32_t x, int32_t mult, int32_t shift) 
     return scaled << (-shift);
 }
 
-/* Drain one accumulator vector, per-oc Q0.31 requant, store one output pixel. */
+/* Drain one accumulator vector: per-oc Q0.31 requant ON THE VECTOR UNIT and a
+ * strided store of one output pixel across its OC lanes (A25). It replaces a
+ * scalar drain (store the accumulators, then a per-lane C requant and a byte
+ * store) that cost ~30 scalar instructions per output element; on FireSim
+ * Saturn that tail made per-channel yolov8_nano 1.9x slower than per-tensor.
+ *
+ * Bit-exact against mb_q31_requant_pc / the conv2d_s8_pc reference:
+ *   vsmul.vv (RNU) = (acc * mult + 2^30) >> 31, the reference's first step
+ *     (vsmul saturates only for acc = mult = INT32_MIN; multipliers are >= 0);
+ *   shift > 0: vssra.vv (RNU) = (x + 2^(shift-1)) >> shift, computed without
+ *     the int32 overflow the reference's add could hit only for
+ *     x > INT32_MAX - 2^(shift-1), far outside any int8 conv accumulator;
+ *   shift <= 0: vsll.vv by -shift, as the reference;
+ *   then + output_offset, clamp, narrow (exact: the value is already in int8).
+ * Shift amounts use the low 5 bits, as the reference requires shift in
+ * [-31, 31] for defined behaviour. Gate: tests/test_rvv_f16_a25_kernels.py. */
 static inline void mb_store_pixel(vint32m4_t vacc, size_t vl, int oc_base,
                                   const int32_t *output_multiplier,
                                   const int32_t *output_shift,
                                   int output_offset, int activation_min,
                                   int activation_max, int8_t *out_pix,
                                   size_t pix_stride) {
-    int32_t *const mb_drain = mb_drain_all[MB_RVV_CONVPC_WS_SLOT];
-    __riscv_vse32_v_i32m4(mb_drain, vacc, vl);
-    for (size_t lane = 0; lane < vl; lane++) {
-        int oc = oc_base + (int)lane;
-        int32_t s = mb_q31_requant_pc(mb_drain[lane],
-                                      output_multiplier[oc], output_shift[oc]);
-        s += output_offset;
-        if (s < activation_min) s = activation_min;
-        if (s > activation_max) s = activation_max;
-        out_pix[(size_t)oc * pix_stride] = (int8_t)s;
-    }
+    vint32m4_t vm = __riscv_vle32_v_i32m4(output_multiplier + oc_base, vl);
+    vint32m4_t vs = __riscv_vle32_v_i32m4(output_shift + oc_base, vl);
+    vint32m4_t sc = __riscv_vsmul_vv_i32m4(vacc, vm, __RISCV_VXRM_RNU, vl);
+    vbool8_t right = __riscv_vmsgt_vx_i32m4_b8(vs, 0, vl);
+    vint32m4_t r = __riscv_vssra_vv_i32m4(
+        sc, __riscv_vreinterpret_v_i32m4_u32m4(vs), __RISCV_VXRM_RNU, vl);
+    vint32m4_t l = __riscv_vsll_vv_i32m4(
+        sc, __riscv_vreinterpret_v_i32m4_u32m4(__riscv_vneg_v_i32m4(vs, vl)), vl);
+    vint32m4_t res = __riscv_vmerge_vvm_i32m4(l, r, right, vl);
+    res = __riscv_vadd_vx_i32m4(res, output_offset, vl);
+    res = __riscv_vmax_vx_i32m4(res, activation_min, vl);
+    res = __riscv_vmin_vx_i32m4(res, activation_max, vl);
+    vint16m2_t r16 = __riscv_vncvt_x_x_w_i16m2(res, vl);
+    vint8m1_t r8 = __riscv_vncvt_x_x_w_i8m1(r16, vl);
+    __riscv_vsse8_v_i8m1(out_pix + (size_t)oc_base * pix_stride,
+                         (ptrdiff_t)pix_stride, r8, vl);
 }
 
 void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
