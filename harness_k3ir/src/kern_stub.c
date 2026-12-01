@@ -16,6 +16,7 @@ int k3_silufuse, k3_hew_w, k3_silu_blk, k3_dc, k3_dc_check, k3_dc_sl;
 const char *k3_dc_ops;
 long k3_dc_bad;
 int k3_dc_plan(k3_graph *g) { (void)g; return 0; }
+int k3_dc_span(const k3_graph *g, int i, int *lo, int *hi) { (void)g; (void)i; (void)lo; (void)hi; return 0; }
 void k3_dc_report(k3_graph *g, const char *t) { (void)g; (void)t; }
 void k3_dc_prof_dump(k3_graph *g) { (void)g; }
 void k3_f16_silu_par(void *y, long n) { (void)y; (void)n; }
