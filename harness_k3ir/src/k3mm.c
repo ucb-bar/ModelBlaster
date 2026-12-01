@@ -12,6 +12,11 @@
  *   dc NAME MODE [OPS]   (vsros_sweep A43a) model NAME's A100 copy is prepared with --dc MODE (16: W8A16 direct
  *                        convs, A100 only) and, with OPS ("i,j,..."), only on those linear op indices (--dc-ops);
  *                        the model is pinned to the A100: every entry of it must be an A100 entry with IMPL 1
+ *   args NAME COPIES TOK... (A43d) k3ir flags for one model's preparation only: COPIES is any of X, A, D (the
+ *                        --dc-mix dc copy) or '*'; the tokens are put before the command line when that copy is
+ *                        prepared (first match wins) and the command-line flags are restored after. Only for flags that
+ *                        take effect at preparation (state captured in the prepared ops); a flag the kernels read at
+ *                        run time would leak into every model and is not selectable per model this way.
  * (PLAN_PREFIX.plan / .wblob / .cblob). Every model is loaded once; its graphs are prepared once per core kind that
  * a table uses (X100 and/or A100), the two op arrays sharing the graph's tensors.
  *
@@ -134,6 +139,9 @@ typedef struct {
     char name[32];
     int type, attn, rowq, ng;
     int dc;                         /* A43a: --dc mode of the A100 copy (0 = default path) */
+    char xcopies[8];                /* A43d: copies the args line applies to (X, A, D, *) */
+    int xargc;                      /* A43d: per-model k3ir flags (args line) */
+    char *xargv[64];
     char dc_ops[512];               /* A43a: --dc-ops list for that copy ("" = every eligible chain) */
     k3_graph g[3][3];               /* [graph][copy]: 0 = X100, 1 = A100, 2 = A100 dc (--dc-mix only); all share [.][0]'s
                                        tensors */
@@ -157,6 +165,8 @@ typedef struct {
 } mm_model;
 static mm_model g_models[MM_MAXM];
 static int g_dc_mix;                /* --dc-mix 1 (A43c): third copy per dc model, int8 / dc hand-offs allowed */
+static int g_cli_argc;              /* the command line, for per-model args (A43d) */
+static char **g_cli_argv;
 static int g_poison;                /* --poison 1 (test only): every job of a run model starts with its intermediate
                                        buffers filled with 0xff (NaN / -1), so a read of a tensor no entry wrote shows */
 static int g_nmodels;
@@ -408,9 +418,20 @@ static int model_index(const char *name)
 /* prepare model m for the calling thread's kind; serialised (the fusion switches are process globals) */
 static pthread_mutex_t g_prep_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_ddpm_hoist = 1;        /* --ddpm-hoist (default 1, as the k3ir ddpm driver) */
+static void walker_flags(int argc, char **argv);
 static void prepare_model(mm_model *m, int kind)   /* kind = the copy: 0 X100, 1 A100, 2 A100 dc (--dc-mix) */
 {
     pthread_mutex_lock(&g_prep_mu);
+    const char cc = kind == 2 ? 'D' : kind ? 'A' : 'X';
+    const int xa = m->xargc && (strchr(m->xcopies, cc) || strchr(m->xcopies, '*'));
+    if (xa) {                                       /* A43d: this model's flags first, then the command line */
+        char *mv[64 + 256];
+        int n = 0;
+        mv[n++] = g_cli_argv[0];
+        for (int i = 0; i < m->xargc; i++) mv[n++] = m->xargv[i];
+        for (int i = 1; i < g_cli_argc && n < 64 + 256; i++) mv[n++] = g_cli_argv[i];
+        walker_flags(n, mv);
+    }
     extern int k3_attn_mode, k3_rowq_mode;
     k3_attn_mode = m->attn;
     k3_rowq_mode = m->rowq;
@@ -441,6 +462,12 @@ static void prepare_model(mm_model *m, int kind)   /* kind = the copy: 0 X100, 1
     }
     m->prepared[kind] = 1;
     k3_dc = dc_cli; k3_dc_ops = dc_ops_cli;
+    if (xa) {   /* restore the command-line flags; keep the walker-set state as it is after a plain prepare */
+        const int be = k3_backend, am = k3_attn_mode, rm = k3_rowq_mode;
+        walker_flags(g_cli_argc, g_cli_argv);
+        k3_backend = be; k3_attn_mode = am; k3_rowq_mode = rm;
+        k3_dc = dc_cli; k3_dc_ops = dc_ops_cli;
+    }
     pthread_mutex_unlock(&g_prep_mu);
 }
 
@@ -955,13 +982,18 @@ static void write_trace(mm_table *T, const char *path)
     fclose(f);
 }
 
-int k3mm_main(int argc, char **argv)
+static void walker_flags(int argc, char **argv)
 {
     k3x_setup_flags(argc, argv);
     /* activation layouts: off in the walker by default (a graph is prepared per kind and shares its tensors, so a
      * packed tensor's producer and readers can land on different kinds; hand-offs stay row-major) */
     k3_layout_mode = atoi(k3x_argval(argc, argv, "--layout", "0"));
     { extern int k3_pool_mode; k3_pool_mode = 1; }
+}
+
+int k3mm_main(int argc, char **argv)
+{
+    walker_flags(argc, argv);
     const char *mf = k3x_argval(argc, argv, "--models", NULL), *tf = k3x_argval(argc, argv, "--tables", NULL);
     const char *out = k3x_argval(argc, argv, "--out", "mm");
     if (!mf) { fprintf(stderr, "k3mm: --models\n"); return 2; }
@@ -969,6 +1001,7 @@ int k3mm_main(int argc, char **argv)
     g_shed = atoi(k3x_argval(argc, argv, "--shed", "0"));
     g_ddpm_hoist = atoi(k3x_argval(argc, argv, "--ddpm-hoist", "1"));
     g_dc_mix = atoi(k3x_argval(argc, argv, "--dc-mix", "0"));
+    g_cli_argc = argc; g_cli_argv = argv;
     g_poison = atoi(k3x_argval(argc, argv, "--poison", "0"));
     g_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--spin-us", "20")) * 1e3);
     g_team_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--team-spin-us", "200")) * 1e3);
@@ -982,6 +1015,17 @@ int k3mm_main(int argc, char **argv)
         if (!f) die("cannot open", mf);
         char line[4096];
         while (fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "args ", 5)) {          /* A43d: args NAME COPIES TOK... (after the model line) */
+                char *sv = NULL, *t = strtok_r(line + 5, " \t\n", &sv);
+                if (!t) die("bad args line", mf);
+                mm_model *m = &g_models[model_index(t)];
+                t = strtok_r(NULL, " \t\n", &sv);
+                if (!t || strspn(t, "XAD*") != strlen(t) || strlen(t) >= sizeof m->xcopies) die("bad args copies", mf);
+                snprintf(m->xcopies, sizeof m->xcopies, "%s", t);
+                while ((t = strtok_r(NULL, " \t\n", &sv)) && m->xargc < 64) m->xargv[m->xargc++] = strdup(t);
+                printf("MMARGS %s copies=%s n=%d\n", m->name, m->xcopies, m->xargc);
+                continue;
+            }
             if (!strncmp(line, "dc ", 3)) {            /* A43a: dc NAME MODE [OPS] (after the model line) */
                 char nm[32], ops[512] = "";
                 int mode;
