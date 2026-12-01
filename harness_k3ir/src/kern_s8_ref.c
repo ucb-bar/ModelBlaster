@@ -148,5 +148,5 @@ int k3_s8_prepare(k3_graph *g, k3_op *op) { (void)g; (void)op; return 0; }
 void k3_s8_run(k3_graph *g, k3_op *op) { k3_s8_ref(g, op); }
 void k3_s8_prof_dump(k3_graph *g) { (void)g; }
 void k3_s8_plan(k3_graph *g) { (void)g; }
-int k3_s8_pw, k3_s8;
+int k3_s8_pw, k3_s8, k3_s8_vst;
 #endif

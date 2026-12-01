@@ -220,9 +220,66 @@ static void s8_store(const s8c *d, int8_t *y, const int8_t *hb, int o0, int nb)
                 const int n0 = nb * NT * TN + nt * TN;
                 if (n0 < d->pw[p].n0 || n0 >= d->pw[p].n1) continue;
                 const int cc = n0 + d->pw[p].delta;
-                memcpy(pb + (size_t)(cc / d->TKB) * d->pw[p].sstr + cc % d->TKB, hb + nt * tsz + i * TN, (size_t)TN);
+                uint8_t *dp = pb + (size_t)(TN == 8 ? cc >> 4 : cc >> 3) * d->pw[p].sstr + (TN == 8 ? cc & 15 : cc & 7);
+                if (TN == 8) memcpy(dp, hb + nt * tsz + i * TN, 8);
+                else memcpy(dp, hb + nt * tsz + i * TN, 4);
             }
         }
+    }
+}
+
+/* (--s8-vst 1) the same stores as vector stores: the TM positions of the m-tile split into runs of valid positions
+ * of one image row; per run and n-tile one unit-stride load from hb ([nt][TM][TN]) and one strided store (NHWC rows
+ * at stride ldo; consumer planes at stride TKB, S 2 consumers per column parity: a stride-2 load from hb) */
+int k3_s8_vst = 1;
+static inline void s8_vrun(const int8_t *src, int64_t sstride, uint8_t *dst, int64_t dstride, int n, int TN)
+{
+    if (TN == 8) {
+        size_t vl = __riscv_vsetvl_e64m1((size_t)n);
+        vuint64m1_t v = sstride == 8 ? __riscv_vle64_v_u64m1((const uint64_t *)src, vl)
+                                     : __riscv_vlse64_v_u64m1((const uint64_t *)src, sstride, vl);
+        __riscv_vsse64_v_u64m1((uint64_t *)dst, dstride, v, vl);
+    } else {
+        size_t vl = __riscv_vsetvl_e32m1((size_t)n);
+        vuint32m1_t v = sstride == 4 ? __riscv_vle32_v_u32m1((const uint32_t *)src, vl)
+                                     : __riscv_vlse32_v_u32m1((const uint32_t *)src, sstride, vl);
+        __riscv_vsse32_v_u32m1((uint32_t *)dst, dstride, v, vl);
+    }
+}
+static void s8_store_v(const s8c *d, int8_t *y, const int8_t *hb, int o0, int nb)
+{
+    const int TM = d->TM, TN = d->TN, NT = d->NT, tsz = TM * TN, nl = (d->OC - nb * NT * TN + TN - 1) / TN;
+    const int ntl = nl < NT ? nl : NT;
+    int h = o0 / d->Wq, w = o0 - h * d->Wq;
+    for (int i = 0; i < TM;) {                    /* run: positions i .. i + n - 1, image row h, columns w .. w + n - 1 */
+        if (w >= d->Wq) { w -= d->Wq; h++; }
+        if (h >= d->OH) break;
+        if (w >= d->OW) { const int sk = d->Wq - w; i += sk; w += sk; continue; }
+        int n = d->OW - w;
+        if (n > TM - i) n = TM - i;
+        if (!d->nonhwc) {
+            int8_t *row = y + (size_t)(h * d->OW + w) * d->ldo + d->ooff + nb * NT * TN;
+            for (int nt = 0; nt < ntl; nt++) s8_vrun(hb + nt * tsz + i * TN, TN, (uint8_t *)row + nt * TN, d->ldo, n, TN);
+        }
+        for (int p = 0; p < d->npw; p++) {
+            const int S = d->pw[p].S, py = h + d->pw[p].PH;
+            for (int par = 0; par < S; par++) {   /* S 2: the run's positions of one column parity */
+                const int i0 = S == 1 ? 0 : ((par - (w + d->pw[p].PW)) % 2 + 2) % 2;
+                const int cnt = S == 1 ? n : (n - i0 + 1) / 2;
+                if (cnt <= 0) continue;
+                const int px = w + i0 + d->pw[p].PW;
+                const int pl = S == 1 ? 0 : (py & 1) * 2 + (px & 1), fy = S == 1 ? py : py >> 1, fx = S == 1 ? px : px >> 1;
+                uint8_t *pb = d->pw[p].q + (size_t)pl * d->pw[p].pstr + ((size_t)fy * d->pw[p].Wq + fx) * d->TKB;
+                for (int nt = 0; nt < ntl; nt++) {
+                    const int n0 = nb * NT * TN + nt * TN;
+                    if (n0 < d->pw[p].n0 || n0 >= d->pw[p].n1) continue;
+                    const int cc = n0 + d->pw[p].delta;
+                    uint8_t *dp = pb + (size_t)(TN == 8 ? cc >> 4 : cc >> 3) * d->pw[p].sstr + (TN == 8 ? cc & 15 : cc & 7);
+                    s8_vrun(hb + nt * tsz + (i + i0) * TN, (int64_t)S * TN, dp, d->TKB, cnt, TN);
+                }
+            }
+        }
+        i += n; w += n;
     }
 }
 
@@ -295,8 +352,13 @@ __attribute__((optimize("no-tree-vectorize"))) static void s8_conv_range(void *v
         const int32_t *mp = d->mp + (size_t)nb * tsz, *lp = d->lp + (size_t)nb * tsz, *rp = d->rp + (size_t)nb * tsz;
         int8_t *hb1 = hb + tsz;    /* both m-tiles in one statement: no compiler code between them */
         __asm__ volatile(EPI_ASM(8, 1, 2, hb) EPI_ASM(16, 3, 4, hb1) :: EPI_IN, [hb1] "r"(hb1) : EPI_CL, ACC_CL);
-        s8_store(d, c->y, hb, o0, nb);
-        s8_store(d, c->y, hb1, o0 + TM, nb);
+        if (k3_s8_vst && !d->nchw_out) {
+            s8_store_v(d, c->y, hb, o0, nb);
+            s8_store_v(d, c->y, hb1, o0 + TM, nb);
+        } else {
+            s8_store(d, c->y, hb, o0, nb);
+            s8_store(d, c->y, hb1, o0 + TM, nb);
+        }
     }
 }
 
