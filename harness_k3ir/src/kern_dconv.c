@@ -58,6 +58,10 @@ typedef struct {
     int ldo, ooff;              /* output row stride / channel offset (a catn's buffer when the conv writes its slice
                                    directly, --dc-cat), else N / 0 */
     int nchw;                   /* 1: xt is the NCHW source of a skipped transpose (stems, IC <= 4): read channel planes */
+    int span_lo, span_hi;       /* (A43c, k3mm --dc-mix) ops lo..hi form this conv's chain in the dc copy (skipped stem
+                                   transpose / im2col / quantize, the conv, its fused activation, a catn written in place
+                                   and the C2f slices / readers of that catn buffer): a cut before op j, lo < j <= hi, splits
+                                   it, so an int8 <-> dc hand-off there is unsafe */
     uint64_t t_in, t_cv, ncall; /* K3_DC_PROF: ns in the input pass / the conv + epilogue, calls */
 } dc_d;
 
@@ -172,6 +176,7 @@ int k3_dc_plan(k3_graph *g)
                 d->xt = tp->in[0];
                 d->nchw = 1;
                 tp->impl = 2;
+                d->span_lo = j;
                 break;
             }
         }
@@ -183,6 +188,7 @@ int k3_dc_plan(k3_graph *g)
         d->yt = op->relu_to > 0 ? g->ops[op->relu_to].out[0] : op->out[0];
         d->lin = i + 2;
         d->ldo = d->N; d->ooff = 0; d->ldx = d->IC; d->xoff = 0;
+        d->span_lo = i; d->span_hi = op->relu_to > i + 2 ? op->relu_to : i + 2;
         op->dc = d;
         im->impl = 2;                               /* im2col + quantize skipped */
         qo->impl = 2;
@@ -209,6 +215,7 @@ int k3_dc_plan(k3_graph *g)
             if (other) continue;
             d->yt = ct->out[0]; d->ldo = (int)ctot; d->ooff = (int)coff;
             ct->ip[K3_IP_CATSKIP] |= (int64_t)1 << j;
+            if (d->span_hi < i) d->span_hi = i;
         }
         /* (C2f) the catn's first two inputs are the two row slices (strided copies) of one direct conv's output T, in
          * order and covering T: the conv writes T into the catn's first channels, the first slice (read only by the
@@ -238,6 +245,7 @@ int k3_dc_plan(k3_graph *g)
             for (int q = 0; q < g->n_out; q++) other |= g->outputs[q] == T || g->outputs[q] == sa->out[0] || g->outputs[q] == sb->out[0];
             if (other) continue;
             d->yt = ct->out[0]; d->ldo = (int)ctot; d->ooff = 0;
+            if (d->span_hi < i) d->span_hi = i;
             sb->in[0] = ct->out[0]; sb->ip[7 + 4] = ctot;
             if (a_other) { sa->in[0] = ct->out[0]; sa->ip[7 + 4] = ctot; } else sa->impl = 2;
             ct->ip[K3_IP_CATSKIP] |= 3;
@@ -258,7 +266,15 @@ int k3_dc_plan(k3_graph *g)
             if (b_ok) {
                 for (int k = 0; k + 2 < g->n_ops; k++) {
                     dc_d *dd = g->ops[k + 2].dc;
-                    if (g->ops[k].kind == K_IM2COL && dd && dd->xt == sb->out[0]) { dd->xt = ct->out[0]; dd->ldx = (int)ctot; dd->xoff = (int)c0; }
+                    if (g->ops[k].kind == K_IM2COL && dd && dd->xt == sb->out[0]) {
+                        dd->xt = ct->out[0]; dd->ldx = (int)ctot; dd->xoff = (int)c0;
+                        /* this reader of the catn buffer runs before or after the catn: the whole range from the
+                         * writing conv to the later of the two is one chain */
+                        const int far = k + 2 > i ? k + 2 : i;
+                        if (d->span_hi < far) d->span_hi = far;
+                        if (dd->span_lo > d->span_lo) dd->span_lo = d->span_lo;
+                        if (dd->span_hi < far) dd->span_hi = far;
+                    }
                 }
                 sb->impl = 2;
             }
@@ -702,6 +718,15 @@ void k3_dc_prof_dump(k3_graph *g)
                d->OH, d->OW, d->N, d->t_in / 1e3 / d->ncall, d->t_cv / 1e3 / d->ncall);
     }
 }
+/* (A43c) the chain span of op i's direct conv in this prepared copy: 1 and [*lo, *hi] if op i is a direct conv */
+int k3_dc_span(const k3_graph *g, int i, int *lo, int *hi)
+{
+    const dc_d *d = g->ops[i].dc;
+    if (!d) return 0;
+    *lo = d->span_lo; *hi = d->span_hi;
+    return 1;
+}
+
 void k3_dc_report(k3_graph *g, const char *tag)
 {
     int n8 = 0, n16 = 0;
