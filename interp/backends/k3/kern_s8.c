@@ -558,9 +558,9 @@ static void s8_qin_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
     const s8ectx *c = vc;
-    k3_op *op = c->op;
-    const float *x = k3_ptr(c->g, op->in[0]), sc = (float)op->fp[0];
-    int8_t *y = k3_ptr(c->g, op->out[0]);
+    mbpi_op *op = c->op;
+    const float *x = mbpi_ptr(c->g, op->in[0]), sc = (float)op->fp[0];
+    int8_t *y = mbpi_ptr(c->g, op->out[0]);
     for (int64_t i = i0; i < i1;) {
         size_t vl = __riscv_vsetvl_e32m8((size_t)(i1 - i));
         vint32m8_t v = __riscv_vfcvt_x_f_v_i32m8_rm(__riscv_vfdiv_vf_f32m8(__riscv_vle32_v_f32m8(x + i, vl), sc, vl), __RISCV_FRM_RNE, vl);
@@ -573,9 +573,9 @@ static void s8_dq_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
     const s8ectx *c = vc;
-    k3_op *op = c->op;
-    const int8_t *x = k3_ptr(c->g, op->in[0]);
-    float *y = k3_ptr(c->g, op->out[0]);
+    mbpi_op *op = c->op;
+    const int8_t *x = mbpi_ptr(c->g, op->in[0]);
+    float *y = mbpi_ptr(c->g, op->out[0]);
     const float sc = (float)op->fp[0];
     for (int64_t i = i0; i < i1;) {
         size_t vl = __riscv_vsetvl_e8m2((size_t)(i1 - i));

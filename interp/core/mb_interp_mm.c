@@ -1,4 +1,5 @@
-/* mb_interp_mm.c -- multi-model XPU-RT walker for the plan interpreter (mb-interp mm).
+/* mb_interp_mm.c -- the legacy interpreter walker: multi-model XPU-RT walker of the plan interpreter (`mb-interp mm`;
+ * its successor is the canonical walker, XPU-RT runtime/walker).
  *
  * One process runs several models (nodes) from a static XPU-RT table. Design: /scratch2/dima/k3_mmrt/DESIGN.md.
  *

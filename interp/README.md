@@ -13,8 +13,8 @@ writes into XPU-RT profile trees, and the as-deployed A9 records in `ros2/` and 
 
 ```
 core/            mb_interp.c (loader, prepare, run / feed / chunk / ddpm / bench drivers, thread pools),
-                 mb_interp.h (the mbpi_ API), mb_interp_mm.c (the legacy multi-model walker `mm`; the canonical
-                 walker is XPU-RT runtime/walker), rowinv.c
+                 mb_interp.h (the mbpi_ API), mb_interp_mm.c (the legacy interpreter walker, `mm`; its successor is
+                 the canonical walker, XPU-RT runtime/walker), rowinv.c
 backends/ref/    portable reference kernels (the numerics model), kern_stub.c for hosts
 backends/k3/     SpacemiT K3 back end: X100 and A100 paths (RVV, IME), fp16 / attention / direct conv / static int8
 backends/neon/   hook: VENTUNO Q NEON kernels (on the ventuno-xpurt line, moved here at its rebase)

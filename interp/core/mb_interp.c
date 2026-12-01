@@ -105,7 +105,7 @@ static void run_units(mbpi_pool *P, int wid)
 }
 
 static uint64_t g_spin_max = 1ull << 22;   /* --spin-log2 N: spins before an idle worker sleeps */
-/* --pool-block 1 (vsros_sweep A19): pool 0's idle workers and the master's completion wait use the mb-interp mm walker's
+/* --pool-block 1 (vsros_sweep A19): pool 0's idle workers and the master's completion wait use the legacy interpreter walker's
  * wait policy (mb_interp_mm.c wait_done): spin at most --pool-spin-us (default 20 us), then a futex wait (register, re-check,
  * sleep; 2 ms safety timeout), and the publisher wakes registered sleepers. Default 0: the spinning pool as before. */
 int mbpi_pool_block = 0;

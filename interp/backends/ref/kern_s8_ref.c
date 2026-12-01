@@ -133,7 +133,7 @@ void k3_s8_ref(mbpi_graph *g, mbpi_op *op)
         break;
     }
     case K_QIN_S8: {
-        const float *x = (const float *)k3_ptr(g, op->in[0]), sc = (float)op->fp[0];
+        const float *x = (const float *)mbpi_ptr(g, op->in[0]), sc = (float)op->fp[0];
         int8_t *y = OUT(0);
         for (int64_t i = 0; i < P(0); i++) {
             float v = nearbyintf(x[i] / sc);         /* default rounding mode: half even */
@@ -144,7 +144,7 @@ void k3_s8_ref(mbpi_graph *g, mbpi_op *op)
     }
     case K_DQ_S8: {
         const int8_t *x = IN(0);
-        float *y = (float *)k3_ptr(g, op->out[0]);
+        float *y = (float *)mbpi_ptr(g, op->out[0]);
         const float sc = (float)op->fp[0];
         for (int64_t i = 0; i < P(0); i++) y[i] = (float)x[i] * sc;
         break;

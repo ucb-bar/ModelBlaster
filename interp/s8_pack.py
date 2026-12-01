@@ -285,7 +285,7 @@ def pack(ir_dir: str, out: str, f32_io: bool = False, f32_in: str | None = None)
             for p in b.parts:
                 f.write(p)
     io = np.load(d / "io.npz")
-    if f32_io:                         # fp32 image (e.g. the default plan's in.bin); golden = the host k3ir reference run
+    if f32_io:                         # fp32 image (e.g. the default plan's in.bin); golden = the host mb-interp reference run
         np.fromfile(f32_in, np.float32).tofile(out + ".in.bin")
     else:
         io["input"].astype(np.int8).tofile(out + ".in.bin")
@@ -302,6 +302,6 @@ if __name__ == "__main__":
     ap.add_argument("ir_dir")
     ap.add_argument("out")
     ap.add_argument("--f32-io", default=None, metavar="F32_INPUT.bin",
-                    help="fp32 NCHW input + on-plan quantize, fp32 dequantised outputs (golden: host k3ir run)")
+                    help="fp32 NCHW input + on-plan quantize, fp32 dequantised outputs (golden: host mb-interp run)")
     a = ap.parse_args()
     print(json.dumps(pack(a.ir_dir, a.out, bool(a.f32_io), a.f32_io)))
