@@ -19,7 +19,7 @@ build/k3ir_host: $(SRCS) src/kern_stub.c src/k3ir.h
 # K3 core kinds implement; the int8 / fp32 sources keep their -march
 F16MARCH := rv64gcv_zfh_zvfh_zicbop_zicboz
 k3: build/k3ir_k3
-build/k3ir_k3: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
+build/k3ir_k3: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/kern_dconv.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
 	mkdir -p build/o_k3 && for f in kern_ref kern_f16 kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
 	  -c src/$$f.c -o build/o_k3/$$f.o || exit 1; done
 	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DMODELBLASTER_PLATFORM_LINUX \
@@ -70,7 +70,7 @@ build/k3ir_vqa9: $(SRCS) src/kern_neon.c src/neon_stub.c src/k3ir.h
 # extension library (spike_ime repo, libsmtime.so; ISA string ..._zvl1024b_xsmtime / _zvl256b_xsmtime), so the
 # IME kernels' --check runs without the board. K3_SPIKE: single thread, no TCM / AI DMA / placement.
 spike_ime: build/k3ir_spike_ime
-build/k3ir_spike_ime: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
+build/k3ir_spike_ime: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/kern_dconv.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
 	mkdir -p build/o_spike_ime && for f in kern_ref kern_f16 kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
 	  -DK3_SPIKE -c src/$$f.c -o build/o_spike_ime/$$f.o || exit 1; done
 	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DK3_SPIKE \
