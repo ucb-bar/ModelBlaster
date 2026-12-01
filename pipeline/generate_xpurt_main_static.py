@@ -190,13 +190,17 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
         xpurt_warm_entry(we_);
         __atomic_store_n(&g_warm_cursor, k_ + 1, __ATOMIC_RELEASE);
     }
+    {   /* start-lag fix (K1 diag 2026-11-30): the worker's first malloc after t0 created its glibc thread arena
+         * (mmap + page faults, serialised across threads): 0.27-0.83 ms per worker. Create it here, before t0. */
+        void *arena_ = malloc(4096); if (arena_) { memset(arena_, 0, 4096); free(arena_); }
+    }
     pthread_barrier_wait(&g_warm_b1);   /* everyone warmed */
     pthread_barrier_wait(&g_warm_b2);   /* main restored state + set run_t0 */
     {   /* start-lag fix: run_t0 is a release tick in the future; spin to it so every worker starts at t0 */
         const uint64_t now_ = (uint64_t)k_cycle_get_64();
         __atomic_fetch_add(&g_rel_n, 1, __ATOMIC_RELAXED);
         if (now_ < run_t0) __atomic_fetch_add(&g_rel_before, 1, __ATOMIC_RELAXED);
-        while ((uint64_t)k_cycle_get_64() < run_t0) { __asm__ volatile("" ::: "memory"); }
+        while ((uint64_t)k_cycle_get_64() < run_t0) { sched_yield(); }   /* yield: a co-located S8 lane thread must reach t0 too */
     }
 '''.replace("@UPPER@", upper)
 
