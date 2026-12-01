@@ -34,6 +34,10 @@ typedef struct {
     int nseg, segw, xw;                   /* work unit = (row, vector, x segment of segw of the xw output (u = 2: input) pixels) */
     int nr, rlim;                         /* rows per work unit (<= 1: one), rows of the band computed here (r < rlim) */
     void (*ufn2)(const void *c, int r, int cv, int x0, int x1);   /* two-row unit (rows r, r + 1), or NULL */
+    int pcv;                              /* pad-lane layout (r6): vector pcv (the last, C % 64 = 32 / 16) is read from the slot
+                                           * planes at plE / plO by ufnp / ufnp2 (else -1) */
+    void (*ufnp)(const void *c, int r, int cv, int x0, int x1), (*ufnp2)(const void *c, int r, int cv, int x0, int x1);
+    uint32_t plE, plO;
 } fdw_ctx;
 #define T16 2048u
 /* store four consecutive output pixels (band pixel index q, 64-channel vector cv): ob rows, or HMX activation tiles
@@ -385,21 +389,171 @@ static void fd_p2_0(const void *vc, int r, int cv, int x0, int x1) { (void)cv; f
 static void fd_p2_1(const void *vc, int r, int cv, int x0, int x1) { (void)cv; fd_unit_p2(vc, r, x0, x1, 1); }
 static void fd_p2_2(const void *vc, int r, int cv, int x0, int x1) { (void)cv; fd_unit_p2(vc, r, x0, x1, 2); }
 static fdu_fn const g_fd_units_p2[3] = {fd_p2_0, fd_p2_1, fd_p2_2};
+/* pad-lane layout (htp-qnn252-r6-fd): the last 64-channel vector of C = 64 n + 32 / 64 n + 16 holds 32 / 16 real lanes;
+ * its channels live in slot planes after the main pixels (the first 64 n channels, pixel stride 128 n), several pixels
+ * per vector, and the depthwise computes them pl = 2 / 4 pixels per vector with the weights / bias replicated per pixel.
+ * Planes (slot s = column + 1, P = 1):
+ *   pl 2, S 2: entries of 64 B, odd slots Od_j = slot 2j + 1 at plO + 64 j, even slots Ev_j = slot 2j at plE + 64 (j + 1)
+ *   pl 4, S 1: entries of 32 B, slot s at plE + 32 (s + 3)
+ *   pl 4, S 2: entries of 32 B, Od_j at plO + 32 j, Ev_j at plE + 32 (j + 3)
+ * (offsets chosen so the expand epilogue's stores and most window loads are aligned; the others are valigns of aligned
+ * loads). Per output element the products and the sum order (bias, then kh 0..2, kw 0..2, separate vmpy / vadd) are
+ * fd_unit's / fd_unit_r2's; the dw output goes to k-tile 2 pcv as tile row pairs (lanes past C zero, read by the K-trimmed
+ * pointwise against zero weight rows). */
+static inline __attribute__((always_inline)) HVX_Vector fd_dup32(HVX_Vector v) { return fd_dup64(Q6_V_vmux_QVV(Q6_Q_vsetq_R(32), v, Q6_V_vror_VR(v, 96))); }
+static inline __attribute__((always_inline)) uint8_t *fd_tpair(const fdw_ctx *c, int q)   /* tile row pair of band pixel q, k-tile 2 pcv */
+{
+    return c->tiles + ((size_t)(q >> 5) * c->kt + 2 * c->pcv) * T16 + ((q & 31) >> 1) * 128;
+}
+/* four pixels of 16 lanes [p0 | p1 | p2 | p3] -> tile row pairs (p0, p1), (p2, p3) at t, t + 128 (lanes 16-31 of each pixel zero) */
+static inline __attribute__((always_inline)) void fd_st_pl4(uint8_t *t, HVX_Vector v)
+{
+    const HVX_VectorPair w = Q6_W_vshuff_VVR(Q6_V_vzero(), v, -32);       /* [p0 0 p1 0], [p2 0 p3 0] */
+    vst(t, Q6_Vh_vshuff_Vh(Q6_V_lo_W(w)));
+    vst(t + 128, Q6_Vh_vshuff_Vh(Q6_V_hi_W(w)));
+}
+#define PLA(a, v, w) a = hadd(a, hmul(v, w))
+static inline __attribute__((always_inline)) void fd_unit_pl2s2(const fdw_ctx *c, int r, int x0, int x1, const int ACT)
+{
+    const int oy = c->y0 + r, OW = c->OW, cv = c->pcv;
+    const uint8_t *E[3], *O[3];
+#pragma clang loop unroll(full)
+    for (int kh = 0; kh < 3; kh++) { const uint8_t *b = fd_row(c, 2 * oy - 1 + kh); E[kh] = b + c->plE; O[kh] = b + c->plO; }
+    const HVX_Vector *ws = (const HVX_Vector *)(c->wv + (size_t)cv * c->nwv * 128);
+    HVX_Vector w[9];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 9; k++) w[k] = fd_dup64(ws[k]);
+    const HVX_Vector b = fd_dup64(vld(c->bv + (size_t)cv * 128));
+    for (int x = x0; x + 4 <= x1; x += 4) {
+        HVX_Vector a0 = b, a1 = b;
+#pragma clang loop unroll(full)
+        for (int kh = 0; kh < 3; kh++) {
+            const uint8_t *e = E[kh] + (size_t)x * 64, *o = O[kh] + (size_t)x * 64;
+            const HVX_Vector A0 = vld(e), A1 = vld(e + 128), A2 = vld(e + 256), O0 = vld(o), O1 = vld(o + 128);
+            PLA(a0, Q6_V_valign_VVR(A1, A0, 64), w[3 * kh]); PLA(a1, Q6_V_valign_VVR(A2, A1, 64), w[3 * kh]);
+            PLA(a0, O0, w[3 * kh + 1]); PLA(a1, O1, w[3 * kh + 1]);
+            PLA(a0, A1, w[3 * kh + 2]); PLA(a1, A2, w[3 * kh + 2]);
+        }
+        uint8_t *t = fd_tpair(c, r * OW + x);
+        vst(t, Q6_Vh_vshuff_Vh(fd_act(a0, ACT)));
+        vst(t + 128, Q6_Vh_vshuff_Vh(fd_act(a1, ACT)));
+    }
+}
+/* pl 4, S 1: rows r (and r + 1 with R2) over input rows oy - 1 .. oy + 1 + R2, eight pixels (two vectors) per step */
+static inline __attribute__((always_inline)) void fd_unit_pl4s1(const fdw_ctx *c, int r, int x0, int x1, const int ACT, const int R2)
+{
+    const int oy = c->y0 + r, OW = c->OW, cv = c->pcv;
+    const uint8_t *L[4];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 3 + R2; i++) L[i] = fd_row(c, oy - 1 + i) + c->plE;
+    const HVX_Vector *ws = (const HVX_Vector *)(c->wv + (size_t)cv * c->nwv * 128);
+    HVX_Vector w[9];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 9; k++) w[k] = fd_dup32(ws[k]);
+    const HVX_Vector b = fd_dup32(vld(c->bv + (size_t)cv * 128));
+    int x = x0;
+    for (; x + 8 <= x1; x += 8) {
+        HVX_Vector a0 = b, a1 = b, c0 = b, c1 = b;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 3 + R2; i++) {
+            const uint8_t *p = L[i] + (size_t)x * 32;
+            const HVX_Vector A0 = vld(p), A1 = vld(p + 128), A2 = vld(p + 256), A3 = vld(p + 384);
+            const HVX_Vector k0a = Q6_V_valign_VVR(A1, A0, 96), k2a = Q6_V_valign_VVR(A2, A1, 32);
+            const HVX_Vector k0b = Q6_V_valign_VVR(A2, A1, 96), k2b = Q6_V_valign_VVR(A3, A2, 32);
+            if (i <= 2) {
+                PLA(a0, k0a, w[3 * i]); PLA(a1, k0b, w[3 * i]);
+                PLA(a0, A1, w[3 * i + 1]); PLA(a1, A2, w[3 * i + 1]);
+                PLA(a0, k2a, w[3 * i + 2]); PLA(a1, k2b, w[3 * i + 2]);
+            }
+            if (R2 && i >= 1) {
+                PLA(c0, k0a, w[3 * i - 3]); PLA(c1, k0b, w[3 * i - 3]);
+                PLA(c0, A1, w[3 * i - 2]); PLA(c1, A2, w[3 * i - 2]);
+                PLA(c0, k2a, w[3 * i - 1]); PLA(c1, k2b, w[3 * i - 1]);
+            }
+        }
+        const int q = r * OW + x;
+        fd_st_pl4(fd_tpair(c, q), fd_act(a0, ACT));
+        fd_st_pl4(fd_tpair(c, q + 4), fd_act(a1, ACT));
+        if (R2) { fd_st_pl4(fd_tpair(c, q + OW), fd_act(c0, ACT)); fd_st_pl4(fd_tpair(c, q + OW + 4), fd_act(c1, ACT)); }
+    }
+    if (x + 4 <= x1) {
+        HVX_Vector a0 = b, c0 = b;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 3 + R2; i++) {
+            const uint8_t *p = L[i] + (size_t)x * 32;
+            const HVX_Vector A0 = vld(p), A1 = vld(p + 128), A2 = vld(p + 256);
+            const HVX_Vector k0a = Q6_V_valign_VVR(A1, A0, 96), k2a = Q6_V_valign_VVR(A2, A1, 32);
+            if (i <= 2) { PLA(a0, k0a, w[3 * i]); PLA(a0, A1, w[3 * i + 1]); PLA(a0, k2a, w[3 * i + 2]); }
+            if (R2 && i >= 1) { PLA(c0, k0a, w[3 * i - 3]); PLA(c0, A1, w[3 * i - 2]); PLA(c0, k2a, w[3 * i - 1]); }
+        }
+        const int q = r * OW + x;
+        fd_st_pl4(fd_tpair(c, q), fd_act(a0, ACT));
+        if (R2) fd_st_pl4(fd_tpair(c, q + OW), fd_act(c0, ACT));
+    }
+}
+/* pl 4, S 2: kw 0 = Ev_x..x+3, kw 1 = Od_x..x+3, kw 2 = Ev_x+1..x+4; eight pixels per step */
+static inline __attribute__((always_inline)) void fd_unit_pl4s2(const fdw_ctx *c, int r, int x0, int x1, const int ACT)
+{
+    const int oy = c->y0 + r, OW = c->OW, cv = c->pcv;
+    const uint8_t *E[3], *O[3];
+#pragma clang loop unroll(full)
+    for (int kh = 0; kh < 3; kh++) { const uint8_t *b = fd_row(c, 2 * oy - 1 + kh); E[kh] = b + c->plE; O[kh] = b + c->plO; }
+    const HVX_Vector *ws = (const HVX_Vector *)(c->wv + (size_t)cv * c->nwv * 128);
+    HVX_Vector w[9];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 9; k++) w[k] = fd_dup32(ws[k]);
+    const HVX_Vector b = fd_dup32(vld(c->bv + (size_t)cv * 128));
+    int x = x0;
+    for (; x + 8 <= x1; x += 8) {
+        HVX_Vector a0 = b, a1 = b;
+#pragma clang loop unroll(full)
+        for (int kh = 0; kh < 3; kh++) {
+            const uint8_t *e = E[kh] + (size_t)x * 32, *o = O[kh] + (size_t)x * 32;
+            const HVX_Vector B0 = vld(e), B1 = vld(e + 128), B2 = vld(e + 256), O0 = vld(o), O1 = vld(o + 128);
+            PLA(a0, Q6_V_valign_VVR(B1, B0, 96), w[3 * kh]); PLA(a1, Q6_V_valign_VVR(B2, B1, 96), w[3 * kh]);
+            PLA(a0, O0, w[3 * kh + 1]); PLA(a1, O1, w[3 * kh + 1]);
+            PLA(a0, B1, w[3 * kh + 2]); PLA(a1, B2, w[3 * kh + 2]);
+        }
+        const int q = r * OW + x;
+        fd_st_pl4(fd_tpair(c, q), fd_act(a0, ACT));
+        fd_st_pl4(fd_tpair(c, q + 4), fd_act(a1, ACT));
+    }
+    if (x + 4 <= x1) {
+        HVX_Vector a0 = b;
+#pragma clang loop unroll(full)
+        for (int kh = 0; kh < 3; kh++) {
+            const uint8_t *e = E[kh] + (size_t)x * 32, *o = O[kh] + (size_t)x * 32;
+            const HVX_Vector B0 = vld(e), B1 = vld(e + 128), O0 = vld(o);
+            PLA(a0, Q6_V_valign_VVR(B1, B0, 96), w[3 * kh]); PLA(a0, O0, w[3 * kh + 1]); PLA(a0, B1, w[3 * kh + 2]);
+        }
+        fd_st_pl4(fd_tpair(c, r * OW + x), fd_act(a0, ACT));
+    }
+}
+#undef PLA
+#define FD_UNITP(NAME, CALL) static void NAME(const void *vc, int r, int cv, int x0, int x1) { (void)cv; CALL; }
+FD_UNITP(fd_q2_0, fd_unit_pl2s2(vc, r, x0, x1, 0)) FD_UNITP(fd_q2_1, fd_unit_pl2s2(vc, r, x0, x1, 1)) FD_UNITP(fd_q2_2, fd_unit_pl2s2(vc, r, x0, x1, 2))
+FD_UNITP(fd_q41_0, fd_unit_pl4s1(vc, r, x0, x1, 0, 0)) FD_UNITP(fd_q41_1, fd_unit_pl4s1(vc, r, x0, x1, 1, 0)) FD_UNITP(fd_q41_2, fd_unit_pl4s1(vc, r, x0, x1, 2, 0))
+FD_UNITP(fd_q42_0, fd_unit_pl4s1(vc, r, x0, x1, 0, 1)) FD_UNITP(fd_q42_1, fd_unit_pl4s1(vc, r, x0, x1, 1, 1)) FD_UNITP(fd_q42_2, fd_unit_pl4s1(vc, r, x0, x1, 2, 1))
+FD_UNITP(fd_q4s_0, fd_unit_pl4s2(vc, r, x0, x1, 0)) FD_UNITP(fd_q4s_1, fd_unit_pl4s2(vc, r, x0, x1, 1)) FD_UNITP(fd_q4s_2, fd_unit_pl4s2(vc, r, x0, x1, 2))
+#undef FD_UNITP
+/* [pl 2 s2, pl 4 s1, pl 4 s1 two rows, pl 4 s2][act] */
+static fdu_fn const g_fd_units_pl[4][3] = {{fd_q2_0, fd_q2_1, fd_q2_2}, {fd_q41_0, fd_q41_1, fd_q41_2}, {fd_q42_0, fd_q42_1, fd_q42_2}, {fd_q4s_0, fd_q4s_1, fd_q4s_2}};
 /* work unit u of a band: (row, vector, x segment); nunits = R ncv nseg; nr > 1: (group of nr rows, vector, segment),
  * the rows one after another (each row's arithmetic unchanged), nunits = ceil(rlim / nr) ncv nseg */
 static inline void fd_do_unit(const fdw_ctx *c, int u)
 {
     const int nsg = c->nseg, sg = nsg == 1 ? 0 : u % nsg, rc = nsg == 1 ? u : u / nsg, r = rc / c->ncv, cv = rc - r * c->ncv;
     const int x0 = sg * c->segw, x1 = sg == nsg - 1 ? c->xw : x0 + c->segw;
+    const int pv = cv == c->pcv;                         /* pad-lane layout: the plane vector */
     if (c->ufn2) {                                       /* two-row units (the last one of an odd band: one row) */
         const int r0 = 2 * r;
-        if (r0 + 1 < c->rlim) c->ufn2(c, r0, cv, x0, x1);
-        else c->ufn(c, r0, cv, x0, x1);
+        if (r0 + 1 < c->rlim) (pv ? c->ufnp2 : c->ufn2)(c, r0, cv, x0, x1);
+        else (pv ? c->ufnp : c->ufn)(c, r0, cv, x0, x1);
         return;
     }
-    if (c->nr <= 1) { c->ufn(c, r, cv, x0, x1); return; }
+    if (c->nr <= 1) { (pv ? c->ufnp : c->ufn)(c, r, cv, x0, x1); return; }
     const int r0 = r * c->nr, r1 = r0 + c->nr < c->rlim ? r0 + c->nr : c->rlim;
-    for (int rr = r0; rr < r1; rr++) c->ufn(c, rr, cv, x0, x1);
+    for (int rr = r0; rr < r1; rr++) (pv ? c->ufnp : c->ufn)(c, rr, cv, x0, x1);
 }
 static void fd_task(void *vc, int wk, int nw)
 {
@@ -749,10 +903,13 @@ int mbh_fd_stat(uint8_t *dst, int m)
 }
 /* one worker job of the pipeline: depthwise units of band b + 1 (into tiles), then epilogue units of band b - 1 */
 /* expand epilogue into the depthwise input slots: C tiles (pixel x Cp) of a chunk of expand rows -> act -> slot pixels */
-typedef struct { const uint8_t *C; uint8_t *slots; uint32_t sbytes, ps; int P, IW, nt, act, p0, npair, pend; } fdes_ctx;   /* pend: pixels in the tensor */
+typedef struct { const uint8_t *C; uint8_t *slots; uint32_t sbytes, ps; int P, IW, nt, act, p0, npair, pend;   /* pend: pixels in the tensor */
+                 int ncpm, pl, s2, ctp; uint32_t plE, plO; } fdes_ctx;   /* ncpm: column-tile pairs to the main pixels; pl: pad-lane
+                                                                        * planes (2 / 4 pixels per vector, S 2: even / odd) fed from
+                                                                        * column tile ctp */
 static inline __attribute__((always_inline)) void fdes_rows(const fdes_ctx *e, int k, const int ACT)
 {
-    const int nt = e->nt, ncp = nt / 2, ke = k + g_fdu_ep < e->npair ? k + g_fdu_ep : e->npair, IW = e->IW, PP = e->P, p0 = e->p0, pend = e->pend;
+    const int nt = e->nt, ncp = e->ncpm, ke = k + g_fdu_ep < e->npair ? k + g_fdu_ep : e->npair, IW = e->IW, PP = e->P, p0 = e->p0, pend = e->pend;
     const uint32_t sb = e->sbytes, ps = e->ps;
     const uint8_t *const C = e->C;
     uint8_t *const SL = e->slots;
@@ -780,8 +937,68 @@ static inline __attribute__((always_inline)) void fdes_rows(const fdes_ctx *e, i
         }
     }
 }
+/* pad-lane layout (r6): main pixels (ncpm column-tile pairs) and planes (see fd_unit_pl2s2) in one pass over groups of
+ * G = 2 (4 for pl 4 / S 2) row pairs = 2 G pixels of one row from column col (col % 2 G = 0: IW % 8, chunks of whole
+ * rows, units of whole groups, checked in fdwp_op); P = 1, no odd tail. One division per unit, addresses incremental,
+ * the group's independent load / deal / act / store chains in one body. Same values to the same places as fdes_rows for
+ * the main channels; the plane values are the tile row-pair vectors of column tile ctp dealt to pixel-major order.
+ * MODE 0: pl 2 / S 2, 1: pl 4 / S 1, 2: pl 4 / S 2; NCP 0: e->ncpm at run time. */
+static inline __attribute__((always_inline)) void fdes_pl(const fdes_ctx *e, int k, const int MODE, const int NCP, const int ACT)
+{
+    const int G = MODE == 2 ? 4 : 2, ncp = NCP ? NCP : e->ncpm, nt = e->nt, IW = e->IW;
+    const int ke = k + g_fdu_ep < e->npair ? k + g_fdu_ep : e->npair;
+    const uint32_t sb = e->sbytes, ps = e->ps, pE = e->plE, pO = e->plO;
+    const int p = e->p0 + 2 * k, row = p / IW;
+    int col = p - row * IW;
+    uint8_t *sl = e->slots + (size_t)row * sb;
+    const uint8_t *cr = e->C + (size_t)(k >> 4) * nt * T16 + (k & 15) * 128;
+    const size_t ctp = (size_t)e->ctp * T16, crow = (size_t)nt * T16 - 16 * 128;
+    for (int rp = k; rp < ke; rp += G) {
+        uint8_t *o = sl + (size_t)(1 + col) * ps;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < G; i++)
+            for (int cp = 0; cp < ncp; cp++) {
+                const uint8_t *c = cr + 128 * i + (size_t)(2 * cp) * T16;
+                const HVX_VectorPair d = Q6_W_vdeal_VVR(vld(c + T16), vld(c), -2);
+                vst(o + (size_t)(2 * i) * ps + cp * 128, fdep_act(Q6_V_lo_W(d), ACT));
+                vst(o + (size_t)(2 * i + 1) * ps + cp * 128, fdep_act(Q6_V_hi_W(d), ACT));
+            }
+        const uint8_t *c = cr + ctp;
+        const HVX_Vector D0 = Q6_Vh_vdeal_Vh(vld(c)), D1 = Q6_Vh_vdeal_Vh(vld(c + 128));   /* [pixel a | pixel b] */
+        if (MODE == 0) {                                         /* [a0 | a1] -> Od, [b0 | b1] -> Ev */
+            const HVX_VectorPair w = Q6_W_vshuff_VVR(D1, D0, -64);
+            vst(sl + pO + (size_t)col * 32, fdep_act(Q6_V_lo_W(w), ACT));
+            vst(sl + pE + (size_t)col * 32 + 128, fdep_act(Q6_V_hi_W(w), ACT));
+        } else if (MODE == 1) {                                  /* [p0 | p1 | p2 | p3] (16 lanes each) */
+            vst(sl + pE + (size_t)col * 32 + 128, fdep_act(Q6_V_lo_W(Q6_W_vdeal_VVR(D1, D0, -32)), ACT));
+        } else {                                                 /* [p0 p2 p4 p6] -> Od, [p1 p3 p5 p7] -> Ev */
+            const HVX_Vector D2 = Q6_Vh_vdeal_Vh(vld(c + 256)), D3 = Q6_Vh_vdeal_Vh(vld(c + 384));
+            const HVX_Vector E0 = Q6_V_lo_W(Q6_W_vdeal_VVR(D1, D0, -32)), E1 = Q6_V_lo_W(Q6_W_vdeal_VVR(D3, D2, -32));
+            const HVX_VectorPair f = Q6_W_vdeal_VVR(E1, E0, -32);
+            vst(sl + pO + (size_t)col * 16, fdep_act(Q6_V_lo_W(f), ACT));
+            vst(sl + pE + (size_t)col * 16 + 128, fdep_act(Q6_V_hi_W(f), ACT));
+        }
+        col += 2 * G;
+        if (col == IW) { col = 0; sl += sb; }
+        cr += 128 * G;
+        if (!((rp + G) & 15)) cr += crow;
+    }
+}
+#define FDES_PLA(M, N) switch (e->act) { case 56: fdes_pl(e, k, M, N, 56); break; case 6: fdes_pl(e, k, M, N, 6); break; default: fdes_pl(e, k, M, N, 0); }
+static __attribute__((noinline)) void fdes_pl_one(const fdes_ctx *e, int k)
+{
+    const int m = e->pl == 2 ? 0 : e->s2 ? 2 : 1;
+    if (m == 0 && e->ncpm == 1) { FDES_PLA(0, 1) }
+    else if (m == 1 && e->ncpm == 2) { FDES_PLA(1, 2) }
+    else if (m == 2 && e->ncpm == 2) { FDES_PLA(2, 2) }
+    else if (m == 0) { FDES_PLA(0, 0) }
+    else if (m == 1) { FDES_PLA(1, 0) }
+    else { FDES_PLA(2, 0) }
+}
+#undef FDES_PLA
 static void fdes_one(const fdes_ctx *e, int unit)
 {
+    if (e->pl) { fdes_pl_one(e, unit * g_fdu_ep); return; }
     switch (e->act) {
     case 56: fdes_rows(e, unit * g_fdu_ep, 56); break;
     case 6: fdes_rows(e, unit * g_fdu_ep, 6); break;
@@ -970,10 +1187,26 @@ static inline void fdtl_ev(int type, int th, uint64_t a, uint64_t b)
     const int i = (int)__atomic_fetch_add(&r[0], 1, __ATOMIC_RELAXED);
     if (i < FDTL_CAP) r[1 + i] = (uint64_t)type << 56 | (uint64_t)th << 52 | ((a - g_fdtl_t0) & 0xffffff) << 24 | ((b - g_fdtl_t0) & 0xffffff);
 }
-static void fdf_run(fddf *x, int k, int l, int th)
+/* instrumented copy (unit timeline fp[6] and / or worker thread sums, HTP_FD_DBG bit 128 as the step loop's FDWT) */
+static __attribute__((noinline)) void fdf_run_dbg(fddf *x, int k, int l, int th)
 {
     const int g = x->sgr[k];
     const uint64_t ta = g_fdtl_on ? mbh_qt() : 0;
+    switch (x->sty[k]) {
+    case FDF_DW: FDWT(8, fd_do_unit(&x->dw[g], l)); break;
+    case FDF_ES: FDWT(11, fdes_one(&x->es[g], l)); break;
+    case FDF_PK2: FDWT(10, fdpk_unit(&x->pk2[g], l)); break;
+    case FDF_PK: FDWT(10, fdpk_unit(&x->pk[g], l)); break;
+    default: FDWT(9, fdep_one(&x->ep[g], l, x->head)); break;
+    }
+    if (g_fdtl_on) fdtl_ev(x->sty[k], th, ta, mbh_qt());
+    atomic_fetch_add_explicit(&x->sdone[k], 1, memory_order_release);
+}
+static int g_fddbg;                                       /* g_fdtl_on || g_fdwst: one check per unit */
+static void fdf_run(fddf *x, int k, int l, int th)
+{
+    if (g_fddbg) { fdf_run_dbg(x, k, l, th); return; }
+    const int g = x->sgr[k];
     switch (x->sty[k]) {
     case FDF_DW: fd_do_unit(&x->dw[g], l); break;
     case FDF_ES: fdes_one(&x->es[g], l); break;
@@ -981,7 +1214,6 @@ static void fdf_run(fddf *x, int k, int l, int th)
     case FDF_PK: fdpk_unit(&x->pk[g], l); break;
     default: fdep_one(&x->ep[g], l, x->head); break;
     }
-    if (g_fdtl_on) fdtl_ev(x->sty[k], th, ta, mbh_qt());
     atomic_fetch_add_explicit(&x->sdone[k], 1, memory_order_release);
 }
 static void fdf_task(void *vc, int w, int nw)
@@ -1078,7 +1310,18 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     const int nte = Cp / 32, Me = IH * IW;
     const int cpt = C != Cp && K == 3 && !up && !ex && !(op->ip[10] & 64);  /* compact input rows (1D DMA, unaligned loads) */
     const uint32_t ps = (uint32_t)Cp * 2, ips = cpt ? (uint32_t)C * 2 : ps;
-    const uint32_t sbytes = cpt ? al((uint32_t)(IW + 2 * P) * ips + 256, 128) : (uint32_t)(IW + 2 * P) * ps;
+    /* pad-lane layout (r6, fd_unit_pl2s2): expand-fed K 3 / P 1 depthwise with C = 64 n + 32 (S 2) or 64 n + 16 (S 1 / 2):
+     * the last vector's channels in slot planes (pl pixels per vector), the main pixels carry 64 n channels (psm bytes).
+     * Needs whole 4-pixel groups (IW % 8, OW % 4) and epilogue units of whole groups. HTP_FD_DBG bit 1024: old layout. */
+    const int plc = C > 64 && (C % 64 == 32 ? S == 2 : C % 64 == 16) ? (C % 64 == 32 ? 2 : 4) : 0;
+    const int pl = plc && ex && !up && K == 3 && P == 1 && op->ip[11] && !(op->ip[10] & 1024) && !(IW & 7) && !(OW & 3) &&
+                   (S == 1 ? OW == IW : 2 * OW == IW) && !((op->n2 & 255 ? op->n2 & 255 : 4) & 3) && !((op->n2 >> 24) & 15) ? plc : 0;
+    const uint32_t psm = pl ? (uint32_t)(ncv - 1) * 128 : ps, plm = (uint32_t)(IW + 2) * psm;   /* main pixels' bytes per slot */
+    uint32_t plE = 0, plO = 0, plb = 0;
+    if (pl == 4 && S == 1) { plE = plm; plb = 32u * (IW + 8); }
+    else if (pl == 2) { plO = plm; plE = plm + 32u * IW; plb = 32u * IW + 64u * (IW / 2 + 2); }
+    else if (pl == 4) { plO = plm; plE = plm + 16u * IW; plb = 16u * IW + 32u * (IW / 2 + 4); }
+    const uint32_t sbytes = cpt ? al((uint32_t)(IW + 2 * P) * ips + 256, 128) : pl ? plm + plb : (uint32_t)(IW + 2 * P) * ps;
     const uint32_t wbytes = (uint32_t)ncv * (nwv + 1) * 128, pwb = (uint32_t)nt * kt * T16, nrow = (uint32_t)N * 2, ostr = (uint32_t)nt * 64;
     /* per output pixel of a band: tiles x2 (Cp) + C x2 (nt*32) + out x2 + addend x2 (+ skip staging / tiles / C) */
     const int h32 = head == 2, hb_ = h32 ? 4 : 2;              /* head output bytes per pixel */
@@ -1227,6 +1470,14 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         }
     } else if (C != Cp && !ex) {
         for (uint32_t i = 0; i < (uint32_t)NS * sbytes; i += 128) vst(slots + i, z);
+    } else if (pl) {                                              /* main pad pixels; plane pads: the leading vector of the
+                                                                    * (even) plane, the right pad slot of the S 1 plane */
+        for (int s = 0; s < NS; s++) {
+            uint8_t *sp = slots + (size_t)s * sbytes;
+            for (uint32_t i = 0; i < psm; i += 128) { vst(sp + i, z); vst(sp + (uint32_t)(IW + 1) * psm + i, z); }
+            vst(sp + plE, z);
+            if (S == 1) vst(sp + plE + 32u * (IW + 4), z);
+        }
     } else if (P) {
         for (int s = 0; s < NS; s++) {
             uint8_t *sp = slots + (size_t)s * sbytes;
@@ -1299,7 +1550,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     /* n2 bit 16: K tiles past the real K skipped (their products are +-0; checked bytewise on the full val set) */
     const int ktrim = (op->n2 >> 16) & 1;
     const int ktc = ktrim ? (C + 31) / 32 : kt, ktec = ktrim ? (Ke + 31) / 32 : kte, ktsc = ktrim ? (Ks + 31) / 32 : kts;
-    if (ex && ntec < nte)
+    if (ex && ntec < nte && !pl)                                  /* pad-lane layout: those column tiles are never read */
         for (int j = 0; j < 2; j++)
             for (uint32_t rt = 0; rt < npp / 32; rt++)
                 for (int ct = ntec; ct < nte; ct++)
@@ -1322,9 +1573,12 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     fdw_ctx dc[2];
     fdep_ctx ec[2];
     for (int j = 0; j < 2; j++) {
-        fdw_ctx c = {wv, wv + (size_t)ncv * nwv * 128, zrow, slots, NULL, sbytes, ps, NS, IH, P, OW, ncv, nwv, 0, 0, 0, ufn, tiles[j], kt, ips};
+        fdw_ctx c = {wv, wv + (size_t)ncv * nwv * 128, zrow, slots, NULL, sbytes, psm, NS, IH, P, OW, ncv, nwv, 0, 0, 0, ufn, tiles[j], kt, pl ? psm : ips};
         c.odd = OW & 1; c.nseg = nseg; c.segw = segw; c.xw = xw; c.ovc = !(op->ip[10] & 4096);
         c.ufn2 = r2k ? g_fd_units_r[1][act] : NULL;
+        c.pcv = pl ? ncv - 1 : -1; c.plE = plE; c.plO = plO;
+        c.ufnp = pl ? g_fd_units_pl[pl == 2 ? 0 : S == 1 ? 1 : 3][act] : NULL;
+        c.ufnp2 = pl == 4 && S == 1 ? g_fd_units_pl[2][act] : NULL;
         dc[j] = c;
         fdep_ctx e = {Cb[j], os[j], add ? ad[j] : NULL, nt, 0, pact, ostr, hwv};
         e.cmp = 0; e.f32 = h32; e.tout = tout; e.tad = tad; e.ntc = ntc; e.gp0 = 0; e.ntk = ntk;
@@ -1370,6 +1624,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
     if (df) {
         fddf *x = &g_df;
         g_fdtl_on = op->fp[6] != 0.0f;
+        g_fddbg = g_fdtl_on || g_fdwst;
         if (g_fdtl_on) { g_fdtl_t0 = tq0; g_fdx[23][0] = 0; fdtl_ev(7, 0, tq0, tstep); }   /* 7: setup */
         const uint64_t tb0 = mbh_qt();
         x->ex = ex; x->head = head; x->nb = nb;
@@ -1406,7 +1661,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         for (int s = s0; s <= nb; s++) {                           /* unit list in step order: es, pk2, pk (producers first), dw, ep */
             if (ex && s + 2 >= 0 && s + 2 < nb && CHN(s + 2) > 0) {
                 const int e = s + 2;
-                fdes_ctx q = {ce[e & 1], slots, sbytes, ps, P, IW, nte, acte, CH0P(e), (CHN(e) + 1) / 2, CH0P(e) + CHN(e)};
+                fdes_ctx q = {ce[e & 1], slots, sbytes, psm, P, IW, nte, acte, CH0P(e), (CHN(e) + 1) / 2, CH0P(e) + CHN(e), pl ? ncv - 1 : nte / 2, pl, S == 2, 2 * (ncv - 1), plE, plO};
                 x->es[e] = q;
                 ADDSEG(FDF_ES, e, (q.npair + g_fdu_ep - 1) / g_fdu_ep);
             }
@@ -1561,7 +1816,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         }
         if (ex && s + 2 >= 0 && s + 2 < nb && CHN(s + 2) > 0) {
             const int e = s + 2;
-            fdes_ctx q = {ce[e & 1], slots, sbytes, ps, P, IW, nte, acte, CH0P(e), (CHN(e) + 1) / 2, CH0P(e) + CHN(e)};
+            fdes_ctx q = {ce[e & 1], slots, sbytes, psm, P, IW, nte, acte, CH0P(e), (CHN(e) + 1) / 2, CH0P(e) + CHN(e), pl ? ncv - 1 : nte / 2, pl, S == 2, 2 * (ncv - 1), plE, plO};
             esx[e & 1] = q;
             cb.es = &esx[e & 1]; cb.nes = (q.npair + g_fdu_ep - 1) / g_fdu_ep;
         }
