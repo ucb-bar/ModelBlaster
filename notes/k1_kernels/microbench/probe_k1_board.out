@@ -1,0 +1,52 @@
+### arbiter job ac43b3 on k1 started 2026-11-30 22:39:14
+### probe_k1 0
+== probe_k1 cpu 0 vlenb 32
+INSN vmadot             OK (0)
+INSN vmadotu            OK (0)
+INSN vmadotsu           OK (0)
+INSN vmadotus           OK (0)
+INSN vmadot1            OK (0)
+INSN vmadot2            OK (0)
+INSN vmadot3(odd vs1)   OK (0)
+INSN vfwmadot           SIGILL (-4)
+INSN zvfh vfadd.e16     OK (0)
+SEM slide 0 (vmadot): single-hot mismatches 0 / 1024, random mismatches 0 / 3200
+SEM slide 1 (vmadot1): single-hot mismatches 0 / 1024, random mismatches 0 / 3200
+SEM slide 2 (vmadot2): single-hot mismatches 0 / 1024, random mismatches 0 / 3200
+SEM slide 3 (vmadot3(odd vs1)): single-hot mismatches 448 / 1024, random mismatches 3200 / 3200
+TPUT vmadot8    0.639 ns/insn  200.3 GMAC/s
+TPUT vmadot4    0.949 ns/insn  134.9 GMAC/s
+TPUT vmadot2acc 1.880 ns/insn  68.1 GMAC/s
+TPUT vmadot1    0.640 ns/insn  200.0 GMAC/s
+TPUT vmadot2    0.629 ns/insn  203.4 GMAC/s
+TPUT tile8x16_ld6 1.532 ns/vmadot 83.6 GMAC/s
+MISALIGN vse32 misaligned   FAULT (-7)
+MISALIGN vsse32 misaligned  FAULT (-7)
+MISALIGN vle32 misaligned   FAULT (-7)
+COST vsse32 aligned  5.86 ns
+LUT vrgather.vv e8m8 0.680 ns/elem
+LUT vluxei8 m8      0.859 ns/elem
+LUT vluxei8 m1      0.992 ns/elem
+LUT scalar          2.062 ns/elem
+memcpy 64KB         0.214 ns/byte
+### probe_k1 4
+== probe_k1 cpu 4 vlenb 32
+INSN vmadot             SIGILL (-4)
+INSN vmadotu            SIGILL (-4)
+INSN vmadotsu           SIGILL (-4)
+INSN vmadotus           SIGILL (-4)
+INSN vmadot1            SIGILL (-4)
+INSN vmadot2            SIGILL (-4)
+INSN vmadot3(odd vs1)   SIGILL (-4)
+INSN vfwmadot           SIGILL (-4)
+INSN zvfh vfadd.e16     OK (0)
+MISALIGN vse32 misaligned   FAULT (-7)
+MISALIGN vsse32 misaligned  FAULT (-7)
+MISALIGN vle32 misaligned   FAULT (-7)
+COST vsse32 aligned  5.68 ns
+LUT vrgather.vv e8m8 0.672 ns/elem
+LUT vluxei8 m8      0.862 ns/elem
+LUT vluxei8 m1      1.038 ns/elem
+LUT scalar          2.124 ns/elem
+memcpy 64KB         0.211 ns/byte
+### arbiter job ac43b3 ok exit=0 at 2026-11-30 22:39:17

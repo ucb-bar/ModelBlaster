@@ -2757,6 +2757,21 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
             reference_impl="",  # curated: kernels/ime/ime_conv2d_s8_ime_vmadot_tiled.c
         ),
         AlgorithmCandidate(
+            # k1_kernels (2026-12-01): opt-in (--pin-algorithm conv2d_s8=ime_vmadot_flat16x8).
+            name="ime_vmadot_flat16x8",
+            target_affinity=("ime_x60",),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            pin_only=True,
+            weight_layout="ihwoc",
+            description=(
+                "Per-tensor twin of conv2d_s8_pc's ime_vmadot_flat16x8 (K1 IME implicit GEMM over NHWC8 phase "
+                "planes, cached packed weights, 16x8 tiles): taken when every offset is 0 and |shift| <= 31, where "
+                "the per-tensor requantize equals the per-channel one with one value; else the embedded rvv_x60 "
+                "per-tensor kernel. Byte-identical. CLUSTER 0 ONLY."
+            ),
+            reference_impl="",  # curated: kernels/ime/ime_conv2d_s8_ime_vmadot_flat16x8.c
+        ),
+        AlgorithmCandidate(
             name="x100_vmadot_4x4x8",
             target_affinity=("ime_k3_x100",),
             accuracy_class=AccuracyClass.BIT_EXACT,
@@ -11775,6 +11790,23 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                 "offset add, clamp, vsse8."
             ),
             reference_impl="(use the curated kernel in kernels/rvv/)",
+        ),
+        # k1_kernels (2026-12-01): SpaceMiT K1 IME implicit GEMM, opt-in (pin_only), after the rvv default so an
+        # unpinned ime_x60 build keeps rvv_vsmul_vnclip_pc. Byte-identical: exact int32 accumulation + the rvv
+        # kernel's per-lane requantize. Cluster 0 harts only (harts 4-7 raise SIGILL on smt.vmadot).
+        AlgorithmCandidate(
+            name="ime_vmadot_flat16x8",
+            target_affinity=("ime_x60",),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            weight_layout="ihwoc",
+            pin_only=True,
+            description=(
+                "K1 IME (smt.vmadot 4x4x8) implicit GEMM: the input packed once per call into zero-padded NHWC8 "
+                "row/column phase planes (every tap of 16 consecutive flat output pixels is one 128-byte load), "
+                "weights packed once per weight array (cached), 16-pixel x 8-channel tiles with 8 accumulator "
+                "pairs, the rvv kernel's per-OC requantize. Symmetric int8, stride <= 2; else the rvv code."
+            ),
+            reference_impl="(use the curated kernel in kernels/ime/)",
         ),
     ],
 )
