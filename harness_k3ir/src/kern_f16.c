@@ -2822,8 +2822,8 @@ static int hdw_ok(k3_op *op)
            (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
 }
 
-int k3_dw_s2 = 0;     /* --dw-s2 0/1/2 (Q427): stride-2 depthwise interior loads, see hdw_pad_range */
-int k3_i2c1 = 0;      /* --i2c1 0/1/2 (Q427): 1 x 1 NCHW im2col as a blocked transpose, see him2col_range */
+int k3_dw_s2 = 2;     /* --dw-s2 0/1/2 (Q427): stride-2 depthwise interior loads, see hdw_pad_range; default 2 (K3 board) */
+int k3_i2c1 = 2;      /* --i2c1 0/1/2 (Q427): 1 x 1 NCHW im2col as a blocked transpose, see him2col_range; default 2 */
 static __thread h16 *dws2_p;
 static __thread size_t dws2_n;
 
@@ -2860,7 +2860,7 @@ static void hdw_pad_range(void *vc, int64_t c0, int64_t c1, int wid)
     for (int64_t ch = c0; ch < c1; ch++) {
         const h16 *wc = W + ch * KH * KW, *xc = x + ch * IH * IW;
         const float bb = bias ? (float)bias[ch] : 0.0f;
-        if (s2 == 2)                                /* split the channel's rows into even / odd columns */
+        if (s2 == 2 && hi > lo)                     /* split the channel's rows into even / odd columns */
             for (int64_t r = 0; r < IH; r++) {
                 const h16 *src = xc + r * IW;
                 h16 *ev = pp + r * PWD, *od = pp + phw + r * PWD;
