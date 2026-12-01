@@ -22,6 +22,7 @@ enum {
     K_SILU, K_RELU, K_MATMUL, K_LAYER_NORM_NOAFFINE, K_ATTENTION, K_SOFTMAX_DIM, K_MEAN_DIM, K_SUM_DIM,
     K_SOFTPLUS, K_TANH, K_MUL, K_SDPA, K_CONV_T2D, K_SIGMOID, K_IM2COL,
     K_CAST, K_MAXPOOL2D, K_UPSAMPLE_NEAREST, K_GATHER, K_CONV2D_GROUPED, K_CUMSUM, K_STRIDED_SCATTER, K_REDUCE,
+    K_CONV_S8, K_MAP_S8, K_CAT_S8, K_ADD_S8, K_MAXPOOL_S8, K_UPS_S8,   /* (k3_m5) static per-tensor int8 path (s8_pack.py, kern_s8.c) */
     K_NKINDS
 };
 extern const char *k3_kind_names[K_NKINDS];
@@ -64,6 +65,9 @@ typedef struct k3_op {
                                      im2col (+ quantize) skipped */
     void *dc;                     /* (k3_dconv) --dc 8 / 16 (opt-in numerics): this int8 GEMM runs as a direct conv (kern_dconv.c),
                                      its im2col + quantize skipped */
+    void *s8;                     /* (k3_m5) kern_s8.c descriptor of a static int8 conv */
+    int dcskip;                   /* (k3_m5) impl 2 set by the direct-conv plan (kern_dconv.c): the op's work is done by a
+                                     direct conv or its producer; a walker cut before / after it is safe */
     int fuse3;                    /* fp16 x * sigmoid(c x) chain: > 0 on the mul_scalar (index of the final mul), -1 on
                                      the sigmoid and the mul (computed by the mul_scalar) */
 } k3_op;
@@ -114,7 +118,11 @@ enum { BK_REF = 0, BK_A100 = 1, BK_X100 = 2 };
 extern int k3_backend;              /* which optimised kernels to use */
 extern int k3_opt_mask;             /* bit per kind: 1 = use optimised kernel when available */
 
-void k3_ref_run(k3_graph *g, k3_op *op);                 /* reference (scalar C) kernels */
+void k3_ref_run(k3_graph *g, k3_op *op);
+void k3_s8_ref(k3_graph *g, k3_op *op);                  /* (k3_m5) reference kernels of the static int8 kinds */
+int k3_s8_prepare(k3_graph *g, k3_op *op);              /* 1 if kern_s8.c's optimised kernel takes the op */
+void k3_s8_run(k3_graph *g, k3_op *op);
+void k3_s8_plan(k3_graph *g);                           /* (k3_m5) producer-side plane writes between s8 convs */                 /* reference (scalar C) kernels */
 int k3_opt_prepare(k3_graph *g, k3_op *op);              /* 1 if an optimised kernel takes the op */
 void k3_opt_run(k3_graph *g, k3_op *op);
 int k3_op_is_f16(k3_graph *g, k3_op *op);                /* any float operand or weight in binary16 */

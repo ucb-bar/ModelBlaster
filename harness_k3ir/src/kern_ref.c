@@ -729,6 +729,7 @@ static void cast_ref(k3_graph *g, k3_op *op)
 
 void k3_ref_run(k3_graph *g, k3_op *op)
 {
+    if (op->kind >= K_CONV_S8) { k3_s8_ref(g, op); return; }
     if (op->kind == K_CAST) { cast_ref(g, op); return; }
     if (!op->f16 || op->kind == K_STRIDED_COPY || op->kind == K_CATN || op->kind == K_INDEX_SELECT ||
         op->kind == K_UPSAMPLE_NEAREST || op->kind == K_GATHER || op->kind == K_STRIDED_SCATTER) {

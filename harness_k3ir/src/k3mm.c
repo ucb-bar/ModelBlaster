@@ -9,7 +9,10 @@
  *   model NAME run   ATTN ROWQ PLAN_PREFIX INPUT.bin
  *   model NAME ddpm  ATTN ROWQ PLAN_PREFIX WIN.bin SCHED.bin TEMB.bin
  *   model NAME chunk ATTN ROWQ VISION_PREFIX PREFIX_PREFIX STEP_PREFIX OBS.bin TEMB.bin STEPS
- * (PLAN_PREFIX.plan / .wblob / .cblob). Every model is loaded once; its graphs are prepared once per core kind that
+ * (PLAN_PREFIX.plan / .wblob / .cblob). A trailing `dc=16` token (k3_m5) prepares the model's A100 copy with the
+ * --dc 16 direct convs (W8A16 opt-in numerics, kern_dconv.c) whatever the global --dc; such a model must run on the A100
+ * only (a table entry of it on an X100 hart is refused: the two copies would hand off different tensors).
+ * Every model is loaded once; its graphs are prepared once per core kind that
  * a table uses (X100 and/or A100), the two op arrays sharing the graph's tensors.
  *
  * A job of a model is a flat list of units (one IR op, or a host glue step); a dispatch (table entry) runs a unit
@@ -122,6 +125,7 @@ typedef struct { uint8_t type, graph; int16_t arg; int32_t op; } mm_unit;
 typedef struct {
     char name[32];
     int type, attn, rowq, ng;
+    int dc;                         /* (k3_m5) model line `dc=16`: the A100 copy is prepared with --dc 16; 0 = global --dc */
     k3_graph g[3][2];               /* [graph][kind]: kind 0 = X100, 1 = A100; [.][1] shares [.][0]'s tensors */
     k3_op *ops0[3];                 /* the unprepared op arrays (copied for the second kind) */
     int prepared[2];
@@ -312,6 +316,17 @@ static void load_model(const char *line)
     char ty[16], a[6][512];
     int steps = 5;
     memset(a, 0, sizeof a);
+    char lb[4096];
+    snprintf(lb, sizeof lb, "%s", line);
+    {   /* trailing `dc=N` token (k3_m5) */
+        char *t = strstr(lb, " dc=");
+        if (t) {
+            m->dc = atoi(t + 4);
+            if (m->dc != 16) { fprintf(stderr, "k3mm: only dc=16 is a model option: %s\n", line); exit(2); }
+            *t = 0;
+        }
+    }
+    line = lb;
     int n = sscanf(line, "model %31s %15s %d %d %511s %511s %511s %511s %511s %511s %d", m->name, ty, &m->attn,
                    &m->rowq, a[0], a[1], a[2], a[3], a[4], a[5], &steps);
     if (n < 6) { fprintf(stderr, "k3mm: bad model line: %s\n", line); exit(2); }
@@ -394,6 +409,9 @@ static void prepare_model(mm_model *m, int kind)
     extern int k3_attn_mode, k3_rowq_mode;
     k3_attn_mode = m->attn;
     k3_rowq_mode = m->rowq;
+    extern int k3_dc;
+    const int dc_save = k3_dc;
+    if (m->dc) k3_dc = kind ? m->dc : 0;
 #if defined(__riscv) && !defined(K3_NO_IME)
     k3_backend = kind ? BK_A100 : BK_X100;
 #else
@@ -412,6 +430,7 @@ static void prepare_model(mm_model *m, int kind)
         k3_rowinv_counts(m->ri[kind], &ns, &nsh);
         printf("ROWINV %s kind=%s skipped_ops=%d shortened_ops=%d\n", m->name, kind ? "A" : "X", ns, nsh);
     }
+    k3_dc = dc_save;
     m->prepared[kind] = 1;
     pthread_mutex_unlock(&g_prep_mu);
 }
@@ -432,6 +451,8 @@ static void mark_unsafe(mm_model *m)
                 if (im == 4) {
                     const int q = g->ops[i].prep.npad;
                     for (int j = i + 1; j <= q && j < g->n_ops; j++) m->unsafe[u + j] = 1;
+                } else if (im == 2 && g->ops[i].dcskip) {
+                    /* (k3_m5) skipped by the direct-conv plan: its work is in the direct conv / producer; no chain */
                 } else if (im == 2) {
                     int rowq_owned = i > 0 && g->ops[i - 1].impl == 4 && g->ops[i - 1].prep.npad == i;
                     if (!rowq_owned && open < 0) open = i;
@@ -663,6 +684,7 @@ static void load_table(mm_table *T, const char *path)
             if ((e->cpus[c] >= 8) != e->kind) die("entry spans both clusters", path);
         mm_model *m = &g_models[T->nodes[e->node].model];
         if (e->u0 < 0 || e->u1 > m->nu || e->u0 >= e->u1) die("entry unit range", path);
+        if (m->dc && !e->kind) die("entry of a dc=16 model on an X100 hart (A100 only)", path);
     }
     int nl;
     if (fscanf(f, " lists %d", &nl) != 1) die("lists", path);
@@ -987,8 +1009,8 @@ int k3mm_main(int argc, char **argv)
                 for (int o = 0; o < m->g[gi][0].n_ops; o++, nops++) diff += m->g[gi][0].ops[o].impl != m->g[gi][1].ops[o].impl;
         int nsafe = 0;
         for (int u = 1; u < m->nu; u++) nsafe += !m->unsafe[u];
-        printf("MMMODEL %s units=%d safe_cuts=%d prepared_X=%d prepared_A=%d impl_diff=%d/%d\n", m->name, m->nu, nsafe,
-               m->prepared[0], m->prepared[1], diff, nops);
+        printf("MMMODEL %s units=%d safe_cuts=%d prepared_X=%d prepared_A=%d impl_diff=%d/%d%s\n", m->name, m->nu, nsafe,
+               m->prepared[0], m->prepared[1], diff, nops, m->dc ? " dc=16" : "");
         if (units)
             for (int u = 0; u < m->nu; u++) {
                 const mm_unit *x = &m->u[u];
