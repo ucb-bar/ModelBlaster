@@ -794,7 +794,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_silu_fast; k3_silu_fast = atoi(argval(argc, argv, "--silu-fast", "1")); }
     { extern int k3_dc, k3_dc_check, k3_dc_sl; extern const char *k3_dc_ops; k3_dc = atoi(argval(argc, argv, "--dc", "0"));
       k3_dc_check = atoi(argval(argc, argv, "--dc-check", "0")); k3_dc_sl = atoi(argval(argc, argv, "--dc-sl", "1"));
-      { extern int k3_dc_1x1; k3_dc_1x1 = atoi(argval(argc, argv, "--dc-1x1", "1")); }
+      { extern int k3_dc_1x1, k3_dc_nchw; k3_dc_1x1 = atoi(argval(argc, argv, "--dc-1x1", "1")); k3_dc_nchw = atoi(argval(argc, argv, "--dc-nchw", "1")); }
       k3_dc_ops = argval(argc, argv, "--dc-ops", NULL); }
     { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
