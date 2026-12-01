@@ -120,6 +120,21 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                          activation_min, activation_max);
         return;
     }
+    /* Shape rule from the K1 board bench (k1_kernels kbench_conv, yolov8_nano's 63 convs, harts 0 and 4): the
+     * pixel-vectorised path wins on every 1x1, on 3x3 stride 1 down to 10x10 outputs and on the small-IC stride-2
+     * stem; the rvv kernel's OC-vectorised code wins on 3x3 stride 1 at 5x5 (short pixel vectors) and on stride-2
+     * layers with IC >= 8 and more than 5x5 outputs. Both are byte-identical; this only picks the faster one. */
+    {
+        const int pix = (KH == 1 && KW == 1 && SH == 1 && SW == 1) ? 1
+                      : (SH == 1 && SW == 1) ? (OH * OW >= 64)
+                      : (IC < 8 || OH * OW <= 25);
+        if (!pix) {
+            mb_x60pc_rvv_ref(input, weight, bias, output, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW,
+                             input_offset, filter_offset, output_offset, output_multiplier, output_shift,
+                             activation_min, activation_max);
+            return;
+        }
+    }
     const int *mult = output_multiplier, *shift = output_shift;
     const int ooff = output_offset, amin = activation_min, amax = activation_max;
     const size_t M = (size_t)OH * OW;

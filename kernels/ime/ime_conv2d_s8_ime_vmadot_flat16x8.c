@@ -25,34 +25,86 @@
 #define MB_IFP_CORE
 #define MB_IFP_W(f3, f7, vd, vs1, vs2) ".word " #f7 "<<25 | " #vs2 "<<20 | " #vs1 "<<15 | " #f3 "<<12 | " #vd "<<7 | 0x2b\n"
 #define MB_IFP_VMA(vd, a, b) MB_IFP_W(3, 0x71, vd, a, b)
+#ifndef MB_IFP_ZIP
+#define MB_IFP_ZIP 1     /* NHWC8 interleave by a widening zip tree + one vse64 (1) or by vsseg8e8 (0) */
+#endif
+/* 8 int8 channel vectors -> vl pixels x 8 bytes (pixel-major), as one e64 vector: a + 2^k b computed as
+ * (a + b) + (2^k - 1) b with the widening multiply-adds' SEW-wide scalars. Same bytes as vsseg8e8. */
+static inline void mb_ifp_put8(int8_t *dst, vint8m1_t c0, vint8m1_t c1, vint8m1_t c2, vint8m1_t c3,
+                               vint8m1_t c4, vint8m1_t c5, vint8m1_t c6, vint8m1_t c7, size_t vl)
+{
+#if MB_IFP_ZIP
+#define MB_U8(x) __riscv_vreinterpret_v_i8m1_u8m1(x)
+    vuint16m2_t z01 = __riscv_vwmaccu_vx_u16m2(__riscv_vwaddu_vv_u16m2(MB_U8(c0), MB_U8(c1), vl), 255, MB_U8(c1), vl);
+    vuint16m2_t z23 = __riscv_vwmaccu_vx_u16m2(__riscv_vwaddu_vv_u16m2(MB_U8(c2), MB_U8(c3), vl), 255, MB_U8(c3), vl);
+    vuint16m2_t z45 = __riscv_vwmaccu_vx_u16m2(__riscv_vwaddu_vv_u16m2(MB_U8(c4), MB_U8(c5), vl), 255, MB_U8(c5), vl);
+    vuint16m2_t z67 = __riscv_vwmaccu_vx_u16m2(__riscv_vwaddu_vv_u16m2(MB_U8(c6), MB_U8(c7), vl), 255, MB_U8(c7), vl);
+#undef MB_U8
+    vuint32m4_t y0 = __riscv_vwmaccu_vx_u32m4(__riscv_vwaddu_vv_u32m4(z01, z23, vl), 65535, z23, vl);
+    vuint32m4_t y1 = __riscv_vwmaccu_vx_u32m4(__riscv_vwaddu_vv_u32m4(z45, z67, vl), 65535, z67, vl);
+    __riscv_vse64_v_u64m8((uint64_t *)dst, __riscv_vwmaccu_vx_u64m8(__riscv_vwaddu_vv_u64m8(y0, y1, vl), 0xFFFFFFFFu, y1, vl), vl);
+#else
+    __riscv_vsseg8e8_v_i8m1x8(dst, __riscv_vcreate_v_i8m1x8(c0, c1, c2, c3, c4, c5, c6, c7), vl);
+#endif
+}
+#ifdef MB_IFP_PROF   /* bench-only phase timers (rdtime, 24 MHz): pack, tiles + epilogue, compaction, calls */
+unsigned long mb_ifp_prof[4];
+static inline unsigned long mb_ifp_rdtime(void) { unsigned long t; __asm__ volatile("rdtime %0" : "=r"(t)); return t; }
+#define MB_IFP_T(v) unsigned long v = mb_ifp_rdtime()
+#else
+#define MB_IFP_T(v)
+#endif
 
 
 /* ---------------- packed weights, cached by (weight, bias, multiplier, shift, shape) ---------------- */
 typedef struct mb_ifp_wpack {
-    const int8_t *w; const int32_t *b, *m, *sh; int32_t ms, ss; int IC, KH, KW, OC;   /* m == NULL: per-tensor (ms, ss) */
+    const int8_t *w; const int32_t *b, *m, *sh; int32_t ms, ss; int IC, KH, KW, OC, mode;   /* m == NULL: per-tensor (ms, ss) */
     int OCB, S2;            /* 8-OC blocks; slabs per block, even, + 2 zero slabs of read-ahead */
     int8_t *A;              /* [OCB][S2 + 2][8][8] */
     int32_t *bias64, *mult64;
     uint32_t *lsh64;
     uint16_t *rsh64;        /* [2*OCB][64] each */
-    struct mb_ifp_wpack *next;
 } mb_ifp_wpack;
 
-static mb_ifp_wpack *mb_ifp_cache;
+/* Open-addressed table of published packs: lookups are lock-free (an entry is written once, published with a release
+ * store and never removed), the mutex only serialises inserts. A model has ~60-300 conv calls (with shards). */
+#define MB_IFP_CACHE_SLOTS 2048
+static mb_ifp_wpack *mb_ifp_cache[MB_IFP_CACHE_SLOTS];
 static pthread_mutex_t mb_ifp_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline unsigned mb_ifp_hash(const void *w, const void *b)
+{
+    uintptr_t h = (uintptr_t)w * 0x9E3779B97F4A7C15ull ^ ((uintptr_t)b >> 4) * 0xC2B2AE3D27D4EB4Full;
+    return (unsigned)(h >> 40) & (MB_IFP_CACHE_SLOTS - 1);
+}
+static inline int mb_ifp_match(const mb_ifp_wpack *p, const int8_t *w, const int32_t *bias, const int32_t *mult,
+                               const int32_t *shift, int32_t mult_s, int32_t shift_s, int IC, int KH, int KW, int OC, int mode)
+{
+    return p->w == w && p->b == bias && p->m == mult && p->sh == shift && (mult || (p->ms == mult_s && p->ss == shift_s)) &&
+           p->IC == IC && p->KH == KH && p->KW == KW && p->OC == OC && p->mode == mode;
+}
 
 static const mb_ifp_wpack *mb_ifp_weights(const int8_t *w, const int32_t *bias, const int32_t *mult, const int32_t *shift,
-                                          int32_t mult_s, int32_t shift_s, int IC, int KH, int KW, int OC)
+                                          int32_t mult_s, int32_t shift_s, int IC, int KH, int KW, int OC, int mode)
 {
+    const unsigned h0 = mb_ifp_hash(w, bias);
+    for (unsigned i = 0; i < MB_IFP_CACHE_SLOTS; i++) {       /* lock-free probe */
+        mb_ifp_wpack *q = __atomic_load_n(&mb_ifp_cache[(h0 + i) & (MB_IFP_CACHE_SLOTS - 1)], __ATOMIC_ACQUIRE);
+        if (!q) break;
+        if (mb_ifp_match(q, w, bias, mult, shift, mult_s, shift_s, IC, KH, KW, OC, mode)) return q;
+    }
     pthread_mutex_lock(&mb_ifp_lock);
-    for (mb_ifp_wpack *p = mb_ifp_cache; p; p = p->next)
-        if (p->w == w && p->b == bias && p->m == mult && p->sh == shift && (mult || (p->ms == mult_s && p->ss == shift_s)) && p->IC == IC && p->KH == KH && p->KW == KW && p->OC == OC) {
-            pthread_mutex_unlock(&mb_ifp_lock);
-            return p;
-        }
+    unsigned slot = MB_IFP_CACHE_SLOTS;
+    for (unsigned i = 0; i < MB_IFP_CACHE_SLOTS; i++) {       /* re-probe under the lock (another thread may have inserted) */
+        const unsigned j = (h0 + i) & (MB_IFP_CACHE_SLOTS - 1);
+        mb_ifp_wpack *q = mb_ifp_cache[j];
+        if (!q) { slot = j; break; }
+        if (mb_ifp_match(q, w, bias, mult, shift, mult_s, shift_s, IC, KH, KW, OC, mode)) { pthread_mutex_unlock(&mb_ifp_lock); return q; }
+    }
+    if (slot == MB_IFP_CACHE_SLOTS) { pthread_mutex_unlock(&mb_ifp_lock); return 0; }   /* table full: rvv fallback */
     mb_ifp_wpack *p = (mb_ifp_wpack *)calloc(1, sizeof *p);
-    const int ICG = (IC + 7) / 8, S = ICG * KH * KW, S2 = (S + 1) & ~1, OCB = (OC + 7) / 8;
-    p->w = w; p->b = bias; p->m = mult; p->sh = shift; p->ms = mult_s; p->ss = shift_s; p->IC = IC; p->KH = KH; p->KW = KW; p->OC = OC;
+    if (!p) { pthread_mutex_unlock(&mb_ifp_lock); return 0; }
+    const int ICG = (IC + 7) / 8, S = mode ? (IC * KH * KW + 7) / 8 : ICG * KH * KW, S2 = (S + 1) & ~1, OCB = (OC + 7) / 8;
+    p->w = w; p->b = bias; p->m = mult; p->sh = shift; p->ms = mult_s; p->ss = shift_s; p->IC = IC; p->KH = KH; p->KW = KW; p->OC = OC; p->mode = mode;
     p->OCB = OCB; p->S2 = S2;
     p->A = (int8_t *)aligned_alloc(64, (size_t)OCB * (S2 + 2) * 64);
     p->bias64 = (int32_t *)aligned_alloc(64, (size_t)OCB * 2 * 64 * 4);
@@ -65,6 +117,18 @@ static const mb_ifp_wpack *mb_ifp_weights(const int8_t *w, const int32_t *bias, 
         return 0;
     }
     memset(p->A, 0, (size_t)OCB * (S2 + 2) * 64);
+    if (mode) {   /* im2col: k = (kh*KW + kw)*IC + ic, slab s = k / 8, lane c = k % 8 */
+        const int K = IC * KH * KW;
+        for (int ocb = 0; ocb < OCB; ocb++)
+            for (int k = 0; k < K; k++) {
+                const int kh = k / (KW * IC), kw = (k / IC) % KW, ic = k % IC;
+                int8_t *d = p->A + ((size_t)ocb * (S2 + 2) + k / 8) * 64 + (k % 8);
+                for (int o = 0; o < 8; o++) {
+                    const int oc = ocb * 8 + o;
+                    if (oc < OC) d[o * 8] = w[((size_t)(ic * KH + kh) * KW + kw) * OC + oc];
+                }
+            }
+    } else
     for (int ocb = 0; ocb < OCB; ocb++)
         for (int icg = 0; icg < ICG; icg++)
             for (int kh = 0; kh < KH; kh++)
@@ -90,7 +154,7 @@ static const mb_ifp_wpack *mb_ifp_weights(const int8_t *w, const int32_t *bias, 
             p->lsh64[g * 64 + l] = (uint32_t)(-sh > 0 ? -sh : 0);
             p->rsh64[g * 64 + l] = (uint16_t)(uint32_t)(sh > 0 ? sh : 0);
         }
-    p->next = mb_ifp_cache; mb_ifp_cache = p;
+    __atomic_store_n(&mb_ifp_cache[slot], p, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&mb_ifp_lock);
     return p;
 }
@@ -140,6 +204,52 @@ static __attribute__((noinline)) void mb_ifp_tile(const int8_t *A, const int64_t
           "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27");
 }
 
+/* ntiles consecutive 16-q tiles of one 8-OC block (B base + 128 bytes per tile), raw accumulators to acc[t][128].
+ * Per slab: 6 x vl1re8 (A 2 registers, B 4) and 8 vmadot, the next slab's operands loaded before this slab's
+ * vmadots, the B offset of the slab after that read one slab ahead (k1_kernels tilebench: 1.67 ns per vmadot on a
+ * 72-slab tile, against 1.89 with one vl4re8 + one vl2re8 and the offset read right before its load). */
+static __attribute__((noinline)) void mb_ifp_tiles(const int8_t *A, const int64_t *boff, const int8_t *bq, long pairs,
+                                                   const int32_t *bias, int32_t *acc, long ntiles)
+{
+    __asm__ volatile(
+        "vsetvli t0, zero, e8, m1, ta, ma\n\t"
+        "2:\n\t"
+        "mv t3, %[a]\n\t mv t4, %[bo]\n\t mv t5, %[np]\n\t"
+        "vl8re32.v v8, (%[b0])\n\t"
+        "vl8re32.v v16, (%[b1])\n\t"
+        "ld t1, 0(t4)\n\t ld t6, 8(t4)\n\t add t1, t1, %[bq]\n\t"
+        "vl1re8.v v4, (t1)\n\t addi t2, t1, 32\n\t vl1re8.v v5, (t2)\n\t addi t2, t1, 64\n\t vl1re8.v v6, (t2)\n\t addi t2, t1, 96\n\t vl1re8.v v7, (t2)\n\t"
+        "vl1re8.v v0, (t3)\n\t addi t2, t3, 32\n\t vl1re8.v v1, (t2)\n\t"
+        "1:\n\t"
+        "add t1, t6, %[bq]\n\t ld t6, 16(t4)\n\t"
+        "vl1re8.v v24, (t1)\n\t addi t2, t1, 32\n\t vl1re8.v v25, (t2)\n\t addi t2, t1, 64\n\t vl1re8.v v26, (t2)\n\t addi t2, t1, 96\n\t vl1re8.v v27, (t2)\n\t"
+        "addi t2, t3, 64\n\t vl1re8.v v2, (t2)\n\t addi t2, t3, 96\n\t vl1re8.v v3, (t2)\n\t"
+        MB_IFP_VMA(8, 0, 4) MB_IFP_VMA(10, 0, 5) MB_IFP_VMA(12, 0, 6) MB_IFP_VMA(14, 0, 7)
+        MB_IFP_VMA(16, 1, 4) MB_IFP_VMA(18, 1, 5) MB_IFP_VMA(20, 1, 6) MB_IFP_VMA(22, 1, 7)
+        "add t1, t6, %[bq]\n\t ld t6, 24(t4)\n\t addi t3, t3, 128\n\t"
+        "vl1re8.v v4, (t1)\n\t addi t2, t1, 32\n\t vl1re8.v v5, (t2)\n\t addi t2, t1, 64\n\t vl1re8.v v6, (t2)\n\t addi t2, t1, 96\n\t vl1re8.v v7, (t2)\n\t"
+        "vl1re8.v v0, (t3)\n\t addi t2, t3, 32\n\t vl1re8.v v1, (t2)\n\t"
+        MB_IFP_VMA(8, 2, 24) MB_IFP_VMA(10, 2, 25) MB_IFP_VMA(12, 2, 26) MB_IFP_VMA(14, 2, 27)
+        MB_IFP_VMA(16, 3, 24) MB_IFP_VMA(18, 3, 25) MB_IFP_VMA(20, 3, 26) MB_IFP_VMA(22, 3, 27)
+        "addi t4, t4, 16\n\t addi t5, t5, -1\n\t bnez t5, 1b\n\t"
+        "vs8r.v v8, (%[acc])\n\t"
+        "addi t1, %[acc], 256\n\t vs8r.v v16, (t1)\n\t"
+        "addi %[acc], %[acc], 512\n\t addi %[bq], %[bq], 128\n\t addi %[nt], %[nt], -1\n\t bnez %[nt], 2b\n\t"
+        : [acc] "+r"(acc), [bq] "+r"(bq), [nt] "+r"(ntiles)
+        : [a] "r"(A), [bo] "r"(boff), [np] "r"(pairs), [b0] "r"(bias), [b1] "r"(bias + 64)
+        : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "memory",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27");
+}
+
+
+#ifndef MB_IFP_BATCH
+#define MB_IFP_BATCH 8   /* tiles per asm call / epilogue pass (0: one tile per call, the first version) */
+#endif
+#ifndef MB_IFP_QB
+#define MB_IFP_QB 128    /* output pixels per q block (multiple of 16 * MB_IFP_BATCH) */
+#endif
+
 /* Returns 0 (nothing written) when the shape / offsets are outside this kernel; the caller then runs its rvv code.
  * mult == NULL: one (mult_s, shift_s) for every channel (per-tensor conv2d_s8; the caller checks the equivalence). */
 static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t *bias, int8_t *output,
@@ -152,21 +262,34 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
     if (input_offset != 0 || filter_offset != 0 || N < 1 || IC < 1 || OC < 1 || OH < 1 || OW < 1 ||
         SH < 1 || SH > 2 || SW < 1 || SW > 2 || PH < 0 || PW < 0)
         return 0;
-    const mb_ifp_wpack *wp = mb_ifp_weights(weight, bias, output_multiplier, output_shift, mult_s, shift_s, IC, KH, KW, OC);
-    const int ICG = (IC + 7) / 8, S = ICG * KH * KW, S2 = wp ? wp->S2 : 0;
-    const int Wq = OW + (KW - 1) / SW, R = OH + (KH - 1) / SH;
-    const size_t PP = (size_t)R * Wq + 40;                   /* pixels per plane, + read-ahead margin */
-    const int nplanes = SH * SW * ICG;
+    /* im2col mode for small IC (the stems: IC = 3): K = IC*KH*KW packed tap-major into ceil(K/8) slabs instead of
+     * KH*KW slabs of 8 channels each (27 -> 32 instead of 72 for a 3x3 stem), and no padded flat-grid columns. */
+    const int mode = (IC < 8 && KH * KW > 1 && IC * KH * KW <= 64);
+    const mb_ifp_wpack *wp = mb_ifp_weights(weight, bias, output_multiplier, output_shift, mult_s, shift_s, IC, KH, KW, OC, mode);
+    const int ICG = (IC + 7) / 8, S = mode ? (IC * KH * KW + 7) / 8 : ICG * KH * KW, S2 = wp ? wp->S2 : 0;
+    const int Wq = mode ? OW : OW + (KW - 1) / SW, R = OH + (KH - 1) / SH;
     const size_t Mq = (size_t)OH * Wq, Mt = (Mq + 15) & ~(size_t)15;
-    int8_t *planes = wp ? (int8_t *)mb_ifp_scratch(0, (size_t)nplanes * PP * 8) : 0;
-    int8_t *stage = wp ? (int8_t *)mb_ifp_scratch(1, (size_t)wp->OCB * 8 * Mt + 64) : 0;
-    int64_t *boff = wp ? (int64_t *)mb_ifp_scratch(2, (size_t)(S2 + 2) * 8 + 64 + 512 + 64) : 0;
+    const size_t PP = mode ? Mt + 40 : (size_t)R * Wq + 40;  /* pixels per plane, + read-ahead margin */
+    const int nplanes = mode ? S : SH * SW * ICG;
+    /* im2col mode builds its slab planes from zero-padded int8 column-phase copies of the input: [cp][ic][Hp][Wc] */
+    const int Hp = IH + 2 * PH, Wc = (IW + 2 * PW + SW - 1) / SW + 2;
+    const size_t phsz = mode ? (size_t)SW * IC * Hp * Wc : 0;
+    int8_t *planes = wp ? (int8_t *)mb_ifp_scratch(0, (size_t)nplanes * PP * 8 + phsz + 64) : 0;
+    int8_t *phase = planes ? planes + (size_t)nplanes * PP * 8 : 0;
+    /* no padded columns and whole 16-pixel tiles: the tiles write the NCHW output directly (no staging copy) */
+    const size_t M = (size_t)OH * OW;
+    const int direct = (Wq == OW && (M & 15) == 0 && ((uintptr_t)output & 3) == 0);
+    int8_t *stage = !wp ? 0 : direct ? output : (int8_t *)mb_ifp_scratch(1, (size_t)wp->OCB * 8 * Mt + 64);
+    int64_t *boff = wp ? (int64_t *)mb_ifp_scratch(2, (size_t)(S2 + 2) * 8 + 64 + 512 * (MB_IFP_BATCH > 0 ? MB_IFP_BATCH : 1) + 64) : 0;
     if (!wp || !planes || !stage || !boff)
         return 0;
     int32_t *acc = (int32_t *)(boff + S2 + 2);               /* 128 int32, 64-aligned below */
     acc = (int32_t *)(((uintptr_t)acc + 63) & ~(uintptr_t)63);
-    int8_t *tmp = (int8_t *)(acc + 128);                     /* 64 bytes */
+    int8_t *tmp = (int8_t *)(acc + 128 * (MB_IFP_BATCH > 0 ? MB_IFP_BATCH : 1));   /* 64 bytes */
     /* slab -> byte offset of its B data (relative to q0 * 8) */
+    if (mode)
+        for (int s = 0; s < S; s++) boff[s] = (int64_t)((size_t)s * PP * 8);
+    else
     for (int icg = 0; icg < ICG; icg++)
         for (int kh = 0; kh < KH; kh++)
             for (int kw = 0; kw < KW; kw++) {
@@ -176,11 +299,80 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
             }
     for (int s = S; s < S2 + 2; s++) boff[s] = 0;
 
-    const size_t M = (size_t)OH * OW;
     for (int n = 0; n < N; n++) {
         const int8_t *in = input + (size_t)n * IC * IH * IW;
         int8_t *out = output + (size_t)n * OC * M;
+        if (direct) stage = out;
         /* ---- 1. pack ---- */
+        MB_IFP_T(t_start);
+        if (mode) {
+            /* (a) zero-padded int8 column-phase copies: padded column pc -> phase pc % SW, column pc / SW */
+            memset(phase, 0, phsz);
+            for (int ic = 0; ic < IC; ic++)
+                for (int ih = 0; ih < IH; ih++) {
+                    const int8_t *src = in + ((size_t)ic * IH + ih) * IW;
+                    const size_t prow = (size_t)(ih + PH) * Wc;
+                    if (SW == 1) { memcpy(phase + (size_t)ic * Hp * Wc + prow + PW, src, (size_t)IW); continue; }
+                    const int ph_e = PW & 1, col_e = PW >> 1, ph_o = (PW + 1) & 1, col_o = (PW + 1) >> 1;
+                    int8_t *de = phase + ((size_t)ph_e * IC + ic) * Hp * Wc + prow + col_e;
+                    int8_t *dodd = phase + ((size_t)ph_o * IC + ic) * Hp * Wc + prow + col_o;
+                    const int ne = (IW + 1) / 2, no = IW / 2;
+                    size_t vl;
+                    for (int t = 0; t < ne; t += (int)vl) {
+                        vl = __riscv_vsetvl_e8m2((size_t)(ne - t));
+                        size_t nb = (size_t)IW - 2 * (size_t)t; if (nb > 2 * vl) nb = 2 * vl;
+                        vuint16m4_t w16 = __riscv_vreinterpret_v_u8m4_u16m4(__riscv_vle8_v_u8m4((const uint8_t *)src + 2 * (size_t)t, nb));
+                        __riscv_vse8_v_u8m2((uint8_t *)de + t, __riscv_vnsrl_wx_u8m2(w16, 0, vl), vl);
+                        size_t vo = (t < no) ? ((size_t)(no - t) < vl ? (size_t)(no - t) : vl) : 0;
+                        if (vo) __riscv_vse8_v_u8m2((uint8_t *)dodd + t, __riscv_vnsrl_wx_u8m2(w16, 8, vl), vo);
+                    }
+                }
+            /* (b) slab planes: plane s, pixel q = oh*OW + ow, lane c = tap-major k = 8s + c */
+            const int K = IC * KH * KW;
+            for (int oh = 0; oh < OH; oh++)
+                for (int s = 0; s < S; s++) {
+                    const int8_t *src[8];
+                    for (int c = 0; c < 8; c++) {
+                        const int k = 8 * s + c;
+                        if (k >= K) { src[c] = 0; continue; }
+                        const int kh = k / (KW * IC), kw = (k / IC) % KW, ic = k % IC;
+                        src[c] = phase + ((size_t)(kw % SW) * IC + ic) * Hp * Wc + (size_t)(oh * SH + kh) * Wc + kw / SW;
+                    }
+                    int8_t *dst = planes + ((size_t)s * PP + (size_t)oh * OW) * 8;
+                    size_t vl;
+                    for (int x = 0; x < OW; x += (int)vl) {
+                        vl = __riscv_vsetvl_e8m1((size_t)(OW - x));
+                        vint8m1_t z = __riscv_vmv_v_x_i8m1(0, vl);
+                        vint8m1_t c0 = src[0] ? __riscv_vle8_v_i8m1(src[0] + x, vl) : z, c1 = src[1] ? __riscv_vle8_v_i8m1(src[1] + x, vl) : z;
+                        vint8m1_t c2 = src[2] ? __riscv_vle8_v_i8m1(src[2] + x, vl) : z, c3 = src[3] ? __riscv_vle8_v_i8m1(src[3] + x, vl) : z;
+                        vint8m1_t c4 = src[4] ? __riscv_vle8_v_i8m1(src[4] + x, vl) : z, c5 = src[5] ? __riscv_vle8_v_i8m1(src[5] + x, vl) : z;
+                        vint8m1_t c6 = src[6] ? __riscv_vle8_v_i8m1(src[6] + x, vl) : z, c7 = src[7] ? __riscv_vle8_v_i8m1(src[7] + x, vl) : z;
+                        mb_ifp_put8(dst + (size_t)x * 8, c0, c1, c2, c3, c4, c5, c6, c7, vl);
+                    }
+                }
+            /* tail tile read-ahead: pixels [Mq, Mt + 40) of every plane are read by the last tile: keep them defined */
+            for (int s2 = 0; s2 < S; s2++) memset(planes + ((size_t)s2 * PP + Mq) * 8, 0, (PP - Mq) * 8);
+        } else if (PH == 0 && PW == 0 && SH == 1 && SW == 1) {
+            /* no padding: plane rows are contiguous (Wq == IW), so each channel group is one flat run of IH*IW
+             * pixels; only the read-ahead margin past them needs zeros */
+            const int np = IH * IW;
+            for (int icg = 0; icg < ICG; icg++) {
+                const int8_t *src[8];
+                for (int c = 0; c < 8; c++) src[c] = (icg * 8 + c < IC) ? in + (size_t)(icg * 8 + c) * IH * IW : 0;
+                int8_t *dst = planes + (size_t)icg * PP * 8;
+                size_t vl;
+                for (int x = 0; x < np; x += (int)vl) {
+                    vl = __riscv_vsetvl_e8m1((size_t)(np - x));
+                    vint8m1_t z = __riscv_vmv_v_x_i8m1(0, vl);
+                    vint8m1_t c0 = src[0] ? __riscv_vle8_v_i8m1(src[0] + x, vl) : z, c1 = src[1] ? __riscv_vle8_v_i8m1(src[1] + x, vl) : z;
+                    vint8m1_t c2 = src[2] ? __riscv_vle8_v_i8m1(src[2] + x, vl) : z, c3 = src[3] ? __riscv_vle8_v_i8m1(src[3] + x, vl) : z;
+                    vint8m1_t c4 = src[4] ? __riscv_vle8_v_i8m1(src[4] + x, vl) : z, c5 = src[5] ? __riscv_vle8_v_i8m1(src[5] + x, vl) : z;
+                    vint8m1_t c6 = src[6] ? __riscv_vle8_v_i8m1(src[6] + x, vl) : z, c7 = src[7] ? __riscv_vle8_v_i8m1(src[7] + x, vl) : z;
+                    mb_ifp_put8(dst + (size_t)x * 8, c0, c1, c2, c3, c4, c5, c6, c7, vl);
+                }
+                memset(dst + (size_t)np * 8, 0, (PP - (size_t)np) * 8);
+            }
+        } else {
         memset(planes, 0, (size_t)nplanes * PP * 8);
         for (int pr = 0; pr < IH + 2 * PH; pr++) {
             const int ih = pr - PH, rp = pr % SH, r = pr / SH;
@@ -199,7 +391,7 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
                         vint8m1_t c2 = src[2] ? __riscv_vle8_v_i8m1(src[2] + x, vl) : z, c3 = src[3] ? __riscv_vle8_v_i8m1(src[3] + x, vl) : z;
                         vint8m1_t c4 = src[4] ? __riscv_vle8_v_i8m1(src[4] + x, vl) : z, c5 = src[5] ? __riscv_vle8_v_i8m1(src[5] + x, vl) : z;
                         vint8m1_t c6 = src[6] ? __riscv_vle8_v_i8m1(src[6] + x, vl) : z, c7 = src[7] ? __riscv_vle8_v_i8m1(src[7] + x, vl) : z;
-                        __riscv_vsseg8e8_v_i8m1x8(dst + (size_t)x * 8, __riscv_vcreate_v_i8m1x8(c0, c1, c2, c3, c4, c5, c6, c7), vl);
+                        mb_ifp_put8(dst + (size_t)x * 8, c0, c1, c2, c3, c4, c5, c6, c7, vl);
                     }
                 } else {
                     /* SW == 2: input column iw -> padded column iw + PW -> phase (iw + PW) & 1, column (iw + PW) >> 1.
@@ -226,17 +418,68 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
 #undef MB_IFP_SPLIT
                         size_t ve = (t < ne) ? ((size_t)(ne - t) < vl ? (size_t)(ne - t) : vl) : 0;
                         size_t vo = (t < no) ? ((size_t)(no - t) < vl ? (size_t)(no - t) : vl) : 0;
-                        if (ve) __riscv_vsseg8e8_v_i8m1x8(de + ((size_t)col_e + t) * 8, __riscv_vcreate_v_i8m1x8(e0, e1, e2, e3, e4, e5, e6, e7), ve);
-                        if (vo) __riscv_vsseg8e8_v_i8m1x8(dodd + ((size_t)col_o + t) * 8, __riscv_vcreate_v_i8m1x8(o0, o1, o2, o3, o4, o5, o6, o7), vo);
+                        if (ve) mb_ifp_put8(de + ((size_t)col_e + t) * 8, e0, e1, e2, e3, e4, e5, e6, e7, ve);
+                        if (vo) mb_ifp_put8(dodd + ((size_t)col_o + t) * 8, o0, o1, o2, o3, o4, o5, o6, o7, vo);
                     }
                 }
             }
         }
-        /* ---- 2/3/4. tiles + epilogue into the staging buffer [oc][Mt] ---- */
+        }   /* planar packing */
+        /* ---- 2/3/4. tiles + epilogue into the staging buffer [oc][Mt] (or the output, direct) ---- */
+        MB_IFP_T(t_pack);
+#if MB_IFP_BATCH > 0 && !defined(MB_IFP_QOUTER) && !defined(MB_IFP_NOEPI)
+        /* q blocks outermost, 8-channel blocks inside: a block's slice of the packed input (QB pixels plus the tap
+         * reach, every plane) stays in L1 while the weights stream; with the channel blocks outermost every block
+         * re-read the whole packed input from L2 (~7 GB/s on the X60). */
+        for (size_t qb = 0; qb < Mt; qb += MB_IFP_QB)
         for (int ocb = 0; ocb < wp->OCB; ocb++) {
             const int8_t *Ab = wp->A + (size_t)ocb * (S2 + 2) * 64;
-            for (size_t q0 = 0; q0 < Mt; q0 += 16) {
+            const size_t qe = qb + MB_IFP_QB < Mt ? qb + MB_IFP_QB : Mt;
+            for (size_t q0 = qb; q0 < qe; q0 += 16 * MB_IFP_BATCH) {
+                const long nt = (long)((qe - q0) / 16 < MB_IFP_BATCH ? (qe - q0) / 16 : MB_IFP_BATCH);
+                mb_ifp_tiles(Ab, boff, planes + q0 * 8, S2 / 2, wp->bias64 + (size_t)ocb * 128, acc, nt);
+#ifdef MB_IFP_TILES_ONLY   /* bench-only: time the tiles without their epilogue (output not written) */
+                continue;
+#endif
+                for (int a = 0; a < 2; a++) {
+                    const int g = ocb * 2 + a;
+                    if (g * 4 >= OC) break;
+                    const size_t vl = 64;
+                    const vint32m8_t vm = __riscv_vle32_v_i32m8(wp->mult64 + (size_t)g * 64, vl);
+                    const vuint32m8_t vls = __riscv_vle32_v_u32m8(wp->lsh64 + (size_t)g * 64, vl);
+                    const vuint16m4_t vrs = __riscv_vle16_v_u16m4(wp->rsh64 + (size_t)g * 64, vl);
+                    const int nrow = OC - g * 4;   /* >= 1; rows past OC are not stored (the output may be the stage) */
+                    for (long t = 0; t < nt; t++) {
+                        vint32m8_t v = __riscv_vle32_v_i32m8(acc + 128 * t + 64 * a, vl);
+                        v = __riscv_vsmul_vv_i32m8(v, vm, __RISCV_VXRM_RNU, vl);
+                        v = __riscv_vsll_vv_i32m8(v, vls, vl);
+                        vint16m4_t o16 = __riscv_vnclip_wv_i16m4(v, vrs, __RISCV_VXRM_RNU, vl);
+                        o16 = __riscv_vsadd_vx_i16m4(o16, (int16_t)output_offset, vl);
+                        o16 = __riscv_vmax_vx_i16m4(o16, (int16_t)activation_min, vl);
+                        o16 = __riscv_vmin_vx_i16m4(o16, (int16_t)activation_max, vl);
+                        __riscv_vse8_v_i8m2(tmp, __riscv_vnsra_wx_i8m2(o16, 0, vl), vl);
+                        vint32m1x4_t rr = __riscv_vlseg4e32_v_i32m1x4((const int32_t *)tmp, 4);
+                        int8_t *st = stage + (size_t)(g * 4) * Mt + q0 + 16 * (size_t)t;
+                        __riscv_vse32_v_i32m1((int32_t *)st, __riscv_vget_v_i32m1x4_i32m1(rr, 0), 4);
+                        if (nrow > 1) __riscv_vse32_v_i32m1((int32_t *)(st + Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 1), 4);
+                        if (nrow > 2) __riscv_vse32_v_i32m1((int32_t *)(st + 2 * Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 2), 4);
+                        if (nrow > 3) __riscv_vse32_v_i32m1((int32_t *)(st + 3 * Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 3), 4);
+                    }
+                }
+            }
+        }
+#else
+#if defined(MB_IFP_QOUTER)
+        for (size_t q0 = 0; q0 < Mt; q0 += 16)
+            for (int ocb = 0; ocb < wp->OCB; ocb++)
+#else
+        for (int ocb = 0; ocb < wp->OCB; ocb++)
+            for (size_t q0 = 0; q0 < Mt; q0 += 16)
+#endif
+            {
+                const int8_t *Ab = wp->A + (size_t)ocb * (S2 + 2) * 64;
                 mb_ifp_tile(Ab, boff, planes + q0 * 8, S2 / 2, wp->bias64 + (size_t)ocb * 128, acc);
+#ifndef MB_IFP_NOEPI
                 for (int a = 0; a < 2; a++) {
                     const int g = ocb * 2 + a;
                     if (g * 4 >= OC) break;
@@ -252,15 +495,18 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
                     /* tmp byte 16b + 4i + j = (pixel 4b + j, oc 4g + i); field f of segment b = oc f's pixels 4b..4b+3 */
                     vint32m1x4_t rr = __riscv_vlseg4e32_v_i32m1x4((const int32_t *)tmp, 4);
                     int8_t *st = stage + (size_t)(g * 4) * Mt + q0;
+                    const int nrow = OC - g * 4;   /* >= 1; rows past OC are not stored (the output may be the stage) */
                     __riscv_vse32_v_i32m1((int32_t *)st, __riscv_vget_v_i32m1x4_i32m1(rr, 0), 4);
-                    __riscv_vse32_v_i32m1((int32_t *)(st + Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 1), 4);
-                    __riscv_vse32_v_i32m1((int32_t *)(st + 2 * Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 2), 4);
-                    __riscv_vse32_v_i32m1((int32_t *)(st + 3 * Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 3), 4);
+                    if (nrow > 1) __riscv_vse32_v_i32m1((int32_t *)(st + Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 1), 4);
+                    if (nrow > 2) __riscv_vse32_v_i32m1((int32_t *)(st + 2 * Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 2), 4);
+                    if (nrow > 3) __riscv_vse32_v_i32m1((int32_t *)(st + 3 * Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 3), 4);
                 }
+#endif
             }
-        }
+#endif
+        MB_IFP_T(t_main);
         /* ---- compaction: valid columns of the flat grid -> NCHW ---- */
-        for (int oc = 0; oc < OC; oc++) {
+        for (int oc = 0; oc < OC && !direct; oc++) {
             const int8_t *s = stage + (size_t)oc * Mt;
             int8_t *d = out + (size_t)oc * M;
             if (Wq == OW) { memcpy(d, s, M); continue; }
@@ -273,6 +519,10 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
                 }
             }
         }
+#ifdef MB_IFP_PROF
+        MB_IFP_T(t_end);
+        mb_ifp_prof[0] += t_pack - t_start; mb_ifp_prof[1] += t_main - t_pack; mb_ifp_prof[2] += t_end - t_main; mb_ifp_prof[3]++;
+#endif
     }
     return 1;
 }
