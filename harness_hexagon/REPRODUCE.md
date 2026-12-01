@@ -1,11 +1,12 @@
 # Reproducing the VENTUNO HTP numbers (ModelBlaster kernels vs QNN 2.52)
 
-This branch (`ventuno-htp`) is the build that produced the round-5 paired session below: ModelBlaster's own Hexagon
+This branch (`ventuno-htp`) is the build that produced the round-6 paired session below (section 8; the round-5 table is kept after it): ModelBlaster's own Hexagon
 v75 NPU kernels (`harness_hexagon/dsp`), the host runtime that walks a plan and dispatches it to the DSP
 (`harness_hexagon/src`), the plan builders (`cnn/`, `fd/`, `q8/`, and `harness_k3ir/` for the K3-format transformer
 plans), and the replication scripts (`bench/`). No QNN / QAIRT library is used in our path; QNN is only the reference.
 
-The measured binary was built from commit `db1e7ece` (the base of this branch). The commit after it adds this file,
+The round-6 binary was built from `8da9bc58` (round 5 `db1e7ece` + the FastDepth pad-lane layout `8d692fad` + the per-op-range
+hang fix `67cec00c`), merged into this branch. The round-5 binary was built from `db1e7ece`. `52ebea99` adds this file,
 `bench/`, and makes the board runner scripts path-configurable (the defaults are the ones used for the measurements).
 
 ## 1. Board and software
@@ -73,8 +74,14 @@ Defaults of this build (no environment variable needed):
   packet. Opt-out: `HTP_WAKE=0` (the "old default", arm `ours_oldd`); `HTP_WAKE=0 HTP_XSPIN=0 HTP_EWAKE_US=-1` turns off
   the polling too (arm `ours_noxs`).
 - **Student fast paths and mailbox-only dispatch**: `HTP_STU=7c HTP_MBONLY=1` is the default. It is scoped to
-  whole-graph ranges. Partial / per-op ranges (ovh probe `--opgran`, `--cuts`) are marked as such and use the
-  dspqueue doorbell. Opt-out: `HTP_STU=0 HTP_MBONLY=0` (arm `ours_stu0`).
+  whole-graph ranges. Partial / per-op ranges (ovh probe `--opgran`, `--cuts`) are marked as such: the fast paths are
+  off for them and they ring the dspqueue doorbell. Opt-out: `HTP_STU=0 HTP_MBONLY=0` (arm `ours_stu0`).
+- **Partial ranges on the mailbox** (`HTP_MBPART=1`, default since round 6). `HTP_MBPART=0` puts partial ranges on the
+  plain dspqueue path instead. Round 6 fixed an intermittent hang with tiny back-to-back per-op ranges: the DSP's
+  dspqueue take spun on a full 16-entry job ring while holding the lock that the executor, the ring's only consumer,
+  needs; it now stops at a full ring and drops already-run mailbox doorbells at take (`67cec00c`). Stress test: 169,980
+  per-op ranges (mailbox on / off, queued / unqueued, `--share`, `HTP_XSPIN=0`, `--cuts K`), 0 hangs, outputs identical.
+  `HTP_DQOLD=1` restores the old take for A/B only.
 - The fp16 HMX variant is opt-in per plan. The runner scripts set it: `clip.sh` / `student.sh` / `fd.sh` set
   `HTP_F16HMX=1`, `dav2.sh` also sets `HTP_SDPA_HMX=1 HTP_BMM_HMX=1`, and `fd.sh` sets `HTP_WPF=0`. Without these
   flags the exact K3 path runs, and its int8 kinds are byte-exact with the reference kernels.
@@ -127,7 +134,8 @@ JSON dumps, and the bound table from `roofline/prof_runs.sh` followed by `roofli
 - **Output md5** of the timed configurations on the evaluation inputs. The outputs are fetched and compared with
   `bench/expected_md5.txt` (md5 and size). These values only hold for the same plans and inputs. The round-5 build
   gave CLIPSeg `683569df...`, DA-V2 `64054fed...`, student `afb40076...`, FastDepth NYU val 654 frames `26b2b94e...`,
-  and ViPlanner EVAL-K3 / EVAL-X3 identical to the earlier exact runs.
+  and ViPlanner EVAL-K3 / EVAL-X3 identical to the earlier exact runs. The round-6 build gives the same values (both
+  round-6 changes are byte-identical).
 - **Simulator compare** for YOLOv8n / DroNet: the board outputs are compared bit-exactly with the integer models
   (`cnn/cmp_board.py`, `cnn/cmp_board16.py`). Set `MBB_PY`, `MBB_QM_YOLO` and `MBB_QM_DN16` to enable it.
   Per-plane dumps come from building the plans with `--dump`.
@@ -135,7 +143,28 @@ JSON dumps, and the bound table from `roofline/prof_runs.sh` followed by `roofli
 Accuracy metrics of the final build: YOLOv8n mAP 16.34 (`cnn/sim_eval.py`, COCO subset), DroNet rel-L2 0.0308,
 FastDepth NYU val d1 (`fd/fd_score.py`), and ViPlanner waypoint error (`q8/q8_compare.py`).
 
-## 8. Round-5 results (PROVISIONAL)
+## 8. Round-6 results (PROVISIONAL)
+
+These numbers are provisional. They depend on decisions that have not been reviewed yet.
+Paired session on `8da9bc58`: 3 rotated rounds, one board job per arm run, median of the run medians.
+Values are ms per inference, host wall, burst; the student is per denoiser step. "Bound" is the roofline bound
+(the capacity-aware bound is in parentheses). Outputs were verified before and after the session.
+
+| network | bound | QNN 2.52 | ours (default) | % of bound | ours / QNN | old default (`HTP_WAKE=0`) | spin flags | output check |
+|---|---|---|---|---|---|---|---|---|
+| CLIPSeg | 16.32 | 26.04 | 24.77 | 66 | 0.95 | 24.77 | | md5 683569df |
+| DA-V2 | 7.82 | 14.36 | 19.61 | 40 | 1.37 | 19.60 | | md5 64054fed |
+| student step | 0.289 | 0.463 | 0.364 | 79 | 0.79 | 0.364 | fast paths off: 0.514 | md5 afb40076 |
+| ViPlanner | 1.76 (~2.3) | 3.346 | 3.234 | 54 (71) | 0.97 | 3.559 | 3.230 | EVAL-K3 / X3 identical |
+| YOLOv8n | 0.076 (0.023) | 0.308 | 0.304 | 25 (8) | 0.99 | 0.528 | 0.310 | simulator bit-exact |
+| DroNet W8A16 | 0.012 (0.018) | 0.154 | 0.090 | 13 (20) | 0.58 | 0.150 | 0.090 | simulator bit-exact |
+| FastDepth | 1.32 (0.71) | 2.192 | 1.515 | 87 | 0.69 | 1.519 | | 654 frames md5 26b2b94e |
+
+QNN 2.45 in the same session: CLIPSeg 38.88, DA-V2 21.36, student 0.538, ViPlanner 3.488, YOLOv8n 0.356,
+DroNet 0.198, FastDepth 2.265. Round 6 against round 5: FastDepth 1.563 -> 1.515 (pad-lane layout for the C = 96 / 144
+depthwise kernels), the rest unchanged within run-to-run spread.
+
+## 9. Round-5 results (PROVISIONAL)
 
 These numbers are provisional. They depend on decisions that have not been reviewed yet.
 Paired session on `db1e7ece`: 3 rotated rounds, one board job per arm run, median of the run medians.
