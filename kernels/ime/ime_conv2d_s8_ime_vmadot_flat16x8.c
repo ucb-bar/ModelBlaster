@@ -64,6 +64,7 @@ typedef struct mb_ifp_wpack {
     int32_t *bias64, *mult64;
     uint32_t *lsh64;
     uint16_t *rsh64;        /* [2*OCB][64] each */
+    uint8_t *gneg;          /* [2*OCB]: the 4-channel group has a negative shift (needs the vsll step) */
 } mb_ifp_wpack;
 
 /* Open-addressed table of published packs: lookups are lock-free (an entry is written once, published with a release
@@ -111,8 +112,9 @@ static const mb_ifp_wpack *mb_ifp_weights(const int8_t *w, const int32_t *bias, 
     p->mult64 = (int32_t *)aligned_alloc(64, (size_t)OCB * 2 * 64 * 4);
     p->lsh64 = (uint32_t *)aligned_alloc(64, (size_t)OCB * 2 * 64 * 4);
     p->rsh64 = (uint16_t *)aligned_alloc(64, (size_t)OCB * 2 * 64 * 2);
-    if (!p->A || !p->bias64 || !p->mult64 || !p->lsh64 || !p->rsh64) {
-        free(p->A); free(p->bias64); free(p->mult64); free(p->lsh64); free(p->rsh64); free(p);
+    p->gneg = (uint8_t *)calloc((size_t)OCB * 2, 1);
+    if (!p->A || !p->bias64 || !p->mult64 || !p->lsh64 || !p->rsh64 || !p->gneg) {
+        free(p->A); free(p->bias64); free(p->mult64); free(p->lsh64); free(p->rsh64); free(p->gneg); free(p);
         pthread_mutex_unlock(&mb_ifp_lock);
         return 0;
     }
@@ -152,6 +154,7 @@ static const mb_ifp_wpack *mb_ifp_weights(const int8_t *w, const int32_t *bias, 
             p->bias64[g * 64 + l] = (ok && bias) ? bias[oc] : 0;
             p->mult64[g * 64 + l] = !ok ? 0 : mult ? mult[oc] : mult_s;
             p->lsh64[g * 64 + l] = (uint32_t)(-sh > 0 ? -sh : 0);
+            if (sh < 0) p->gneg[g] = 1;
             p->rsh64[g * 64 + l] = (uint16_t)(uint32_t)(sh > 0 ? sh : 0);
         }
     __atomic_store_n(&mb_ifp_cache[slot], p, __ATOMIC_RELEASE);
@@ -278,7 +281,7 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
     int8_t *phase = planes ? planes + (size_t)nplanes * PP * 8 : 0;
     /* no padded columns and whole 16-pixel tiles: the tiles write the NCHW output directly (no staging copy) */
     const size_t M = (size_t)OH * OW;
-    const int direct = (Wq == OW && (M & 15) == 0 && ((uintptr_t)output & 3) == 0);
+    const int direct = (Wq == OW && (M & 15) == 0 && ((uintptr_t)output & 7) == 0);
     int8_t *stage = !wp ? 0 : direct ? output : (int8_t *)mb_ifp_scratch(1, (size_t)wp->OCB * 8 * Mt + 64);
     int64_t *boff = wp ? (int64_t *)mb_ifp_scratch(2, (size_t)(S2 + 2) * 8 + 64 + 512 * (MB_IFP_BATCH > 0 ? MB_IFP_BATCH : 1) + 64) : 0;
     if (!wp || !planes || !stage || !boff)
@@ -448,22 +451,26 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
                     const vint32m8_t vm = __riscv_vle32_v_i32m8(wp->mult64 + (size_t)g * 64, vl);
                     const vuint32m8_t vls = __riscv_vle32_v_u32m8(wp->lsh64 + (size_t)g * 64, vl);
                     const vuint16m4_t vrs = __riscv_vle16_v_u16m4(wp->rsh64 + (size_t)g * 64, vl);
-                    const int nrow = OC - g * 4;   /* >= 1; rows past OC are not stored (the output may be the stage) */
+                    const int neg = wp->gneg[g];
+                    const int nrow = OC - g * 4 < 4 ? OC - g * 4 : 4;   /* rows past OC not stored (output may be the stage) */
+                    /* narrowed byte 16b + 4i + j = (pixel 4b + j, channel 4g + i); as 16 words w[4b + i]: gather
+                     * [w0 w4 w1 w5 w2 w6 w3 w7 | w8 w12 w9 w13 w10 w14 w11 w15] = per channel i its 16 pixels as two
+                     * 8-byte halves (field 0: pixels 0-7, field 1: pixels 8-15), stored by one strided segment store */
+                    static const uint16_t mb_ifp_tix[16] = {0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15};
+                    const vuint16m1_t vix = __riscv_vle16_v_u16m1(mb_ifp_tix, 16);
                     for (long t = 0; t < nt; t++) {
                         vint32m8_t v = __riscv_vle32_v_i32m8(acc + 128 * t + 64 * a, vl);
                         v = __riscv_vsmul_vv_i32m8(v, vm, __RISCV_VXRM_RNU, vl);
-                        v = __riscv_vsll_vv_i32m8(v, vls, vl);
+                        if (neg) v = __riscv_vsll_vv_i32m8(v, vls, vl);           /* lsh lanes are 0 otherwise */
                         vint16m4_t o16 = __riscv_vnclip_wv_i16m4(v, vrs, __RISCV_VXRM_RNU, vl);
-                        o16 = __riscv_vsadd_vx_i16m4(o16, (int16_t)output_offset, vl);
+                        if (output_offset) o16 = __riscv_vsadd_vx_i16m4(o16, (int16_t)output_offset, vl);
                         o16 = __riscv_vmax_vx_i16m4(o16, (int16_t)activation_min, vl);
                         o16 = __riscv_vmin_vx_i16m4(o16, (int16_t)activation_max, vl);
-                        __riscv_vse8_v_i8m2(tmp, __riscv_vnsra_wx_i8m2(o16, 0, vl), vl);
-                        vint32m1x4_t rr = __riscv_vlseg4e32_v_i32m1x4((const int32_t *)tmp, 4);
+                        vint32m2_t w32 = __riscv_vreinterpret_v_i8m2_i32m2(__riscv_vnsra_wx_i8m2(o16, 0, vl));
+                        vint64m2_t g64 = __riscv_vreinterpret_v_i32m2_i64m2(__riscv_vrgatherei16_vv_i32m2(w32, vix, 16));
                         int8_t *st = stage + (size_t)(g * 4) * Mt + q0 + 16 * (size_t)t;
-                        __riscv_vse32_v_i32m1((int32_t *)st, __riscv_vget_v_i32m1x4_i32m1(rr, 0), 4);
-                        if (nrow > 1) __riscv_vse32_v_i32m1((int32_t *)(st + Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 1), 4);
-                        if (nrow > 2) __riscv_vse32_v_i32m1((int32_t *)(st + 2 * Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 2), 4);
-                        if (nrow > 3) __riscv_vse32_v_i32m1((int32_t *)(st + 3 * Mt), __riscv_vget_v_i32m1x4_i32m1(rr, 3), 4);
+                        __riscv_vssseg2e64_v_i64m1x2((int64_t *)st, (ptrdiff_t)Mt,
+                            __riscv_vcreate_v_i64m1x2(__riscv_vget_v_i64m2_i64m1(g64, 0), __riscv_vget_v_i64m2_i64m1(g64, 1)), (size_t)nrow);
                     }
                 }
             }
