@@ -37,6 +37,8 @@ int k3_dc_nbmaj = 1;         /* --dc-nbmaj 0: units m-tile major (n-block minor)
 int k3_dc_nchw = 1;          /* --dc-nchw 0: stems read the NHWC transpose instead of its NCHW source */
 int k3_dc_1x1 = 1;          /* --dc-1x1 0: dc 16 leaves the 1 x 1 convs on the int8 GEMM */
 int k3_dc_sl = 1;           /* --dc-sl 0: dc 16 without the sliding forms (one A load per tap; for A/B timing) */
+int k3_dc_pw = 1;           /* (k3_m5) --dc-pw 0: no producer-side plane writes (dc 16) */
+int k3_dc_vst = 0;          /* (k3_m5) --dc-vst 1: vector epilogue stores (A100 tiles; board d1: slower than the scalar copies for dc 16) */
 const char *k3_dc_ops = NULL;   /* --dc-ops "i,j,...": only these linear op indices (default: every eligible chain) */
 long k3_dc_bad = 0;
 
@@ -62,6 +64,14 @@ typedef struct {
                                    transpose / im2col / quantize, the conv, its fused activation, a catn written in place
                                    and the C2f slices / readers of that catn buffer): a cut before op j, lo < j <= hi, splits
                                    it, so an int8 <-> dc hand-off there is unsafe */
+    /* (k3_m5, --dc-pw, dc 16) producer-side plane layout: this conv's epilogue also writes its 16-byte channel chunks
+     * into the input planes of up to 4 direct-conv consumers (producer channel n -> consumer channel n + delta);
+     * a consumer skips those slabs in its input pass (in_skip: all of them, no input pass); nonhwc: every reader of the
+     * output is such a fully covered consumer, so the NHWC store is skipped (never under --dc-check: dc_ref reads it) */
+    int npw;
+    struct { uint8_t *q; size_t sstr, pstr; int S, PH, PW, Wq, n0, n1, delta; } pw[4];
+    int nonhwc, in_skip;
+    uint8_t *slab_cov;
     uint64_t t_in, t_cv, ncall; /* K3_DC_PROF: ns in the input pass / the conv + epilogue, calls */
 } dc_d;
 
@@ -79,6 +89,71 @@ static int dc_listed(int i)
     }
     return 0;
 }
+
+#ifndef K3_NO_IME
+/* (k3_m5) producer-side plane layout for dc 16: link every direct conv C (not an NCHW stem) to the direct convs P whose
+ * output channels it reads (the same tensor, or the source of a channel-slice strided copy it reads), 8-channel aligned:
+ * P's epilogue writes those chunks into C's planes too. Byte-identical: the same binary16 bits land where C's input pass
+ * would copy them (planes keep their zero borders). */
+static int dc_chslice(k3_graph *g, const k3_op *sc, int *src, int *coff, int *pix)
+{
+    if (sc->kind != K_STRIDED_COPY || sc->nout != 1 || sc->impl != 5) return 0;
+    const int64_t *dd = sc->ip + 1, *ss = sc->ip + 7;
+    if (dd[0] * dd[1] * dd[2] * dd[3] != 1 || ss[5] != 1 || ss[4] < dd[5]) return 0;
+    if (sc->ip[0] < 0 || sc->ip[0] + dd[5] > ss[4]) return 0;
+    if (g->t[sc->in[0]].dtype != DT_F16 || g->t[sc->in[0]].nelem != dd[4] * ss[4]) return 0;
+    *src = sc->in[0]; *coff = (int)sc->ip[0]; *pix = (int)dd[4];
+    (void)ss;
+    return (int)dd[5];
+}
+static void dc_pw_plan(k3_graph *g)
+{
+    for (int ci = 0; ci < g->n_ops; ci++) {
+        dc_d *C = g->ops[ci].dc;
+        if (!C || C->mode != 16 || C->nchw || C->IC % 8) continue;
+        int base = C->xt, boff = C->xoff;
+        if (C->ldx == C->IC && !C->xoff) {         /* see through a channel-slice copy of a direct conv's output */
+            for (int j = 0; j < ci; j++) {
+                const k3_op *sc = &g->ops[j];
+                if (sc->nout != 1 || sc->out[0] != C->xt) continue;
+                int src, coff, pix;
+                const int cc = dc_chslice(g, sc, &src, &coff, &pix);
+                if (cc == C->IC && pix == C->IH * C->IW) { base = src; boff = coff; }
+                break;
+            }
+        }
+        uint8_t *cov = calloc((size_t)C->nsl, 1);
+        int ncov = 0;
+        for (int pi = 0; pi < ci; pi++) {
+            dc_d *P = g->ops[pi].dc;
+            if (!P || P->mode != 16 || P->yt != base || P->npw >= 4 || P->OH != C->IH || P->OW != C->IW) continue;
+            const int delta = P->ooff - boff;      /* producer channel n -> consumer channel n + delta */
+            if (delta % 8) continue;
+            const int n0 = delta < 0 ? -delta : 0, n1 = P->N < C->IC - delta ? P->N : C->IC - delta;
+            if (n1 <= n0) continue;
+            P->pw[P->npw++] = (typeof(P->pw[0])){C->q, C->plen * C->TKB, (size_t)C->nsl * C->plen * C->TKB, C->S, C->PH,
+                                                 C->PW, C->Wq, n0, n1, delta};
+            for (int n = n0; n < n1; n += 8) if (!cov[(n + delta) / 8]) { cov[(n + delta) / 8] = 1; ncov++; }
+        }
+        if (ncov) { C->slab_cov = cov; C->in_skip = ncov == C->nsl; } else free(cov);
+    }
+    /* NHWC store skipped when every reader of the output is a fully covered direct conv's (skipped) im2col */
+    for (int pi = 0; pi < g->n_ops && !k3_dc_check; pi++) {
+        dc_d *P = g->ops[pi].dc;
+        if (!P || !P->npw || P->ldo != P->N || P->ooff) continue;
+        int ok = 1;
+        for (int q = 0; q < g->n_out; q++) ok &= g->outputs[q] != P->yt;
+        for (int k = 0; k < g->n_ops && ok; k++)
+            for (int q = 0; q < g->ops[k].nin && ok; q++) {
+                if (g->ops[k].in[q] != P->yt) continue;
+                const dc_d *C = k + 2 < g->n_ops ? g->ops[k + 2].dc : NULL;
+                ok = g->ops[k].kind == K_IM2COL && g->ops[k].dcskip && C && C->xt == P->yt && C->in_skip;
+            }
+        for (int t = 0; t < g->n_tensors && ok; t++) ok = !(g->t[t].kind == TK_ALIAS && g->t[t].a == P->yt);
+        P->nonhwc = ok;
+    }
+}
+#endif
 
 int k3_dc_plan(k3_graph *g)
 {
@@ -175,7 +250,7 @@ int k3_dc_plan(k3_graph *g)
                 if (other) break;
                 d->xt = tp->in[0];
                 d->nchw = 1;
-                tp->impl = 2;
+                tp->impl = 2; tp->dcskip = 1;
                 d->span_lo = j;
                 break;
             }
@@ -190,8 +265,8 @@ int k3_dc_plan(k3_graph *g)
         d->ldo = d->N; d->ooff = 0; d->ldx = d->IC; d->xoff = 0;
         d->span_lo = i; d->span_hi = op->relu_to > i + 2 ? op->relu_to : i + 2;
         op->dc = d;
-        im->impl = 2;                               /* im2col + quantize skipped */
-        qo->impl = 2;
+        im->impl = 2; im->dcskip = 1;               /* im2col + quantize skipped */
+        qo->impl = 2; qo->dcskip = 1;
         n++;
     }
     /* (--dc-cat) a direct conv whose output is read only by an NHWC catn (inner 1) writes its slice of the catn's
@@ -247,7 +322,7 @@ int k3_dc_plan(k3_graph *g)
             d->yt = ct->out[0]; d->ldo = (int)ctot; d->ooff = 0;
             if (d->span_hi < i) d->span_hi = i;
             sb->in[0] = ct->out[0]; sb->ip[7 + 4] = ctot;
-            if (a_other) { sa->in[0] = ct->out[0]; sa->ip[7 + 4] = ctot; } else sa->impl = 2;
+            if (a_other) { sa->in[0] = ct->out[0]; sa->ip[7 + 4] = ctot; } else { sa->impl = 2; sa->dcskip = 1; }
             ct->ip[K3_IP_CATSKIP] |= 3;
             /* the second slice read only by the catn and by direct convs (input pass): those read the catn buffer at
              * pixel stride C_total, channel offset c0, and the slice copy is skipped */
@@ -276,10 +351,11 @@ int k3_dc_plan(k3_graph *g)
                         if (dd->span_hi < far) dd->span_hi = far;
                     }
                 }
-                sb->impl = 2;
+                sb->impl = 2; sb->dcskip = 1;
             }
         }
     }
+    if (k3_dc == 16 && k3_dc_pw) dc_pw_plan(g);
     return n;
 #endif
 }
@@ -334,6 +410,7 @@ static void dc_in_range(void *vc, int64_t r0, int64_t r1, int wid)
                 const h16 *xp = xr + (size_t)ix * d->ldx;
                 if (IC % cs == 0) {
                     for (int sl = 0; sl < nsl; sl++) {
+                        if (d->slab_cov && d->slab_cov[sl]) continue;      /* written by its producer (--dc-pw) */
                         const uint64_t *sp = (const uint64_t *)(xp + sl * cs);
                         uint64_t *dp = (uint64_t *)(dst + sl * sstr);
                         dp[0] = sp[0]; dp[1] = sp[1];
@@ -430,23 +507,85 @@ static void dc_epi(const dc_d *d, h16 *y, float *fb, int o0, int nb)
         vfloat32m4_t v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(fb + k, vl), __riscv_vle32_v_f32m4(wsp + k, vl), vl);
         v = __riscv_vfadd_vv_f32m4(v, __riscv_vle32_v_f32m4(bip + k, vl), vl);
         if (d->relu) v = __riscv_vfmax_vf_f32m4(v, 0.0f, vl);   /* max(y, 0) before the rounding, as the GEMM's fused relu */
-        if (d->silu) {          /* the silu op's arithmetic on the binary16 value the GEMM would have stored */
+        if (d->silu && !(g_dc_dbg & 8)) {   /* the silu op's arithmetic on the binary16 value the GEMM would have stored */
             v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vfncvt_f_f_w_f16m2(v, vl), vl);
             v = silu_vec(v, fast, vl);
         }
         st16(hb + k, v, vl);
         k += (int)vl;
     }
+    if (g_dc_dbg & 16) return;
+    const int ntl = nl < NT ? nl : NT;
+    if (k3_dc_vst && TN == 8) {     /* (--dc-vst, k3_m5) runs of valid positions of one image row, vector stores */
+        int h = h0, w = o0 - h0 * d->Wq;
+        for (int i = 0; i < TM;) {
+            if (w >= d->Wq) { w -= d->Wq; h++; }
+            if (h >= d->OH) break;
+            if (w >= d->OW) { const int sk = d->Wq - w; i += sk; w += sk; continue; }
+            int n = d->OW - w;
+            if (n > TM - i) n = TM - i;
+            if (!d->nonhwc) {
+                h16 *row = y + (size_t)(h * d->OW + w) * d->ldo + d->ooff;
+                const size_t vl = __riscv_vsetvl_e64m1((size_t)n);
+                for (int nt = 0; nt < ntl; nt++) {
+                    const uint64_t *src = (const uint64_t *)(hb + nt * tsz + i * TN);
+                    uint64_t *dst = (uint64_t *)(row + (nb * NT + nt) * TN);
+                    __riscv_vsse64_v_u64m1(dst, (ptrdiff_t)d->ldo * 2, __riscv_vlse64_v_u64m1(src, 16, vl), vl);
+                    __riscv_vsse64_v_u64m1(dst + 1, (ptrdiff_t)d->ldo * 2, __riscv_vlse64_v_u64m1(src + 1, 16, vl), vl);
+                }
+            }
+            for (int p = 0; p < d->npw; p++) {
+                const int S = d->pw[p].S, py = h + d->pw[p].PH;
+                for (int par = 0; par < S; par++) {
+                    const int i0 = S == 1 ? 0 : ((par - (w + d->pw[p].PW)) % 2 + 2) % 2;
+                    const int cnt = S == 1 ? n : (n - i0 + 1) / 2;
+                    if (cnt <= 0) continue;
+                    const int px = w + i0 + d->pw[p].PW;
+                    const int pl = S == 1 ? 0 : (py & 1) * 2 + (px & 1), fy = S == 1 ? py : py >> 1, fx = S == 1 ? px : px >> 1;
+                    uint8_t *pb = d->pw[p].q + (size_t)pl * d->pw[p].pstr + ((size_t)fy * d->pw[p].Wq + fx) * 16;
+                    for (int nt = 0; nt < ntl; nt++) {
+                        const int n0 = (nb * NT + nt) * TN;
+                        if (n0 < d->pw[p].n0 || n0 >= d->pw[p].n1) continue;
+                        const uint8_t *src = (const uint8_t *)(hb + nt * tsz + (i + i0) * TN);
+                        uint8_t *dst = pb + (size_t)((n0 + d->pw[p].delta) >> 3) * d->pw[p].sstr;
+                        if (S == 1) {               /* contiguous 16-byte records on both sides */
+                            const size_t vb = __riscv_vsetvl_e8m4((size_t)cnt * 16);
+                            __riscv_vse8_v_u8m4(dst, __riscv_vle8_v_u8m4(src, vb), vb);
+                        } else {
+                            const size_t vl = __riscv_vsetvl_e64m1((size_t)cnt);
+                            __riscv_vsse64_v_u64m1((uint64_t *)dst, 16, __riscv_vlse64_v_u64m1((const uint64_t *)src, 32, vl), vl);
+                            __riscv_vsse64_v_u64m1((uint64_t *)(dst + 8), 16, __riscv_vlse64_v_u64m1((const uint64_t *)(src + 8), 32, vl), vl);
+                        }
+                    }
+                }
+            }
+            i += n; w += n;
+        }
+        return;
+    }
     for (int i = 0, h = h0, w = o0 - h0 * d->Wq; i < TM; i++, w++) {
         if (w == d->Wq) { w = 0; h++; }
         if (h >= d->OH || w >= d->OW) continue;
-        h16 *row = y + (size_t)(h * d->OW + w) * d->ldo + d->ooff;
-        for (int nt = 0; nt < NT; nt++) {
-            const int n0 = (nb * NT + nt) * TN;
-            if (n0 >= d->N) break;
-            const h16 *src = hb + nt * tsz + i * TN;
-            if (TN == 8) { ((uint64_t *)(row + n0))[0] = ((const uint64_t *)src)[0]; ((uint64_t *)(row + n0))[1] = ((const uint64_t *)src)[1]; }
-            else *(uint64_t *)(row + n0) = *(const uint64_t *)src;
+        if (!d->nonhwc) {
+            h16 *row = y + (size_t)(h * d->OW + w) * d->ldo + d->ooff;
+            for (int nt = 0; nt < ntl; nt++) {
+                const int n0 = (nb * NT + nt) * TN;
+                const h16 *src = hb + nt * tsz + i * TN;
+                if (TN == 8) { ((uint64_t *)(row + n0))[0] = ((const uint64_t *)src)[0]; ((uint64_t *)(row + n0))[1] = ((const uint64_t *)src)[1]; }
+                else *(uint64_t *)(row + n0) = *(const uint64_t *)src;
+            }
+        }
+        for (int p = 0; p < d->npw; p++) {          /* (--dc-pw) the consumers' planes (dc 16: TN 8 = one slab) */
+            const int py = h + d->pw[p].PH, px = w + d->pw[p].PW, S = d->pw[p].S;
+            const int pl = S == 1 ? 0 : (py & 1) * 2 + (px & 1), fy = S == 1 ? py : py >> 1, fx = S == 1 ? px : px >> 1;
+            uint8_t *pb = d->pw[p].q + (size_t)pl * d->pw[p].pstr + ((size_t)fy * d->pw[p].Wq + fx) * 16;
+            for (int nt = 0; nt < ntl; nt++) {
+                const int n0 = (nb * NT + nt) * TN;
+                if (n0 < d->pw[p].n0 || n0 >= d->pw[p].n1) continue;
+                const uint64_t *src = (const uint64_t *)(hb + nt * tsz + i * TN);
+                uint64_t *dst = (uint64_t *)(pb + (size_t)((n0 + d->pw[p].delta) >> 3) * d->pw[p].sstr);
+                dst[0] = src[0]; dst[1] = src[1];
+            }
         }
     }
 }
@@ -671,14 +810,14 @@ int k3_dc_run(k3_graph *g, k3_op *op)
     if (!d) return 0;
     dc_ctx c = {g, d, k3_ptr(g, d->xt)};
     extern int k3_rowop_w;
-    static int dbg = -1;           /* K3_DC_DBG (timing only, wrong results): 1 no input pass, 2 no convs, 4 no epilogue */
+    static int dbg = -1;           /* K3_DC_DBG (timing only, wrong results): 1 no input pass, 2 no convs, 4 no epilogue, 8 no silu, 16 no output stores */
     if (dbg < 0) { const char *e = getenv("K3_DC_DBG"); dbg = e ? atoi(e) : 0; }
     g_dc_dbg = dbg;
     const int64_t work_in = (int64_t)d->IH * d->IW * d->IC * k3_rowop_w;
     static int dprof = -1;
     if (dprof < 0) dprof = getenv("K3_DC_PROF") != NULL;
     const uint64_t t0 = dprof ? k3_now_ns() : 0;
-    if (dbg & 1) {}
+    if ((dbg & 1) || d->in_skip) {}
     else if (work_in < k3_par_min || k3_pool_size() == 1) dc_in_range(&c, 0, d->IH, 0);
     else k3_parallel(d->IH, 1, dc_in_range, &c);
     const uint64_t t1 = dprof ? k3_now_ns() : 0;
@@ -735,10 +874,17 @@ void k3_dc_report(k3_graph *g, const char *tag)
         if (!d) continue;
         if (d->mode == 8) n8++; else n16++;
         if (getenv("K3_DC_LIST"))
-            printf("DC2 %s op %d mode %d IC %d %dx%d S %d out %dx%d N %d slabs %d planes %d Wq %d mtiles %d nblk %d ord %d silu %d relu %d\n", tag, i,
-                   d->mode, d->IC, d->KH, d->KW, d->S, d->OH, d->OW, d->N, d->nsl, d->np, d->Wq, d->mtiles, d->nblk, d->ord, d->silu, d->relu);
+            printf("DC2 %s op %d mode %d IC %d %dx%d S %d out %dx%d N %d slabs %d planes %d Wq %d mtiles %d nblk %d ord %d silu %d relu %d pw %d in_skip %d nonhwc %d\n", tag, i,
+                   d->mode, d->IC, d->KH, d->KW, d->S, d->OH, d->OW, d->N, d->nsl, d->np, d->Wq, d->mtiles, d->nblk, d->ord, d->silu, d->relu,
+                   d->npw, d->in_skip, d->nonhwc);
     }
     int ncat = 0;
     for (int i = 0; i < g->n_ops; i++) if (g->ops[i].kind == K_CATN) ncat += __builtin_popcountll((unsigned long long)g->ops[i].ip[K3_IP_CATSKIP]);
-    printf("DC2 %s dc8=%d dc16=%d cat_inputs_in_place=%d\n", tag, n8, n16, ncat);
+    int npw = 0, nskip = 0, nnon = 0;
+    for (int i = 0; i < g->n_ops; i++) {
+        const dc_d *d = g->ops[i].dc;
+        if (d) { npw += d->npw; nskip += d->in_skip; nnon += d->nonhwc; }
+    }
+    printf("DC2 %s dc8=%d dc16=%d cat_inputs_in_place=%d plane_writes=%d input_passes_skipped=%d nhwc_stores_skipped=%d\n", tag,
+           n8, n16, ncat, npw, nskip, nnon);
 }
