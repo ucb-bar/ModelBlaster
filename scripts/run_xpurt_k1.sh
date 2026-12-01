@@ -392,7 +392,8 @@ for model in "${MODEL_LIST[@]}"; do
             for _x in "${_pb[@]}"; do
                 [[ "${_x%%:*}" == "${bs}" ]] || continue
                 IFS=';' read -ra _pp <<< "${_x#*:}"
-                for _p in "${_pp[@]}"; do _pin_args+=(--pin-algorithm "${_p}"); done
+                # only ops this model has (generate_kernels refuses a pin for an absent op)
+                for _p in "${_pp[@]}"; do grep -q "\"op\": *\"${_p%%=*}\"" "${CODEGEN_IR}" && _pin_args+=(--pin-algorithm "${_p}"); done
             done
         fi
         ${PY} -m modelblaster.pipeline.generate_kernels \
