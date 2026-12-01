@@ -514,7 +514,8 @@ if [[ -n "${XPURT_WALKER}" ]]; then
     --schedule "${SCHEDULE}" --out "${MAIN_C}" --name "${SCHED_NAME}" \
     --dispatch-table-header "$(basename "${SCHED_H}")" \
     --platform linux --core-kinds "${CORE_KINDS}" --backends "${BACKENDS}" \
-    --networks "${MODELS}" --registry "${REGISTRY}" "${_sw[@]}"
+    --networks "${MODELS}" --registry "${REGISTRY}" "${_sw[@]}" \
+    ${IMPL_BACKENDS:+--impl-backends "${IMPL_BACKENDS}"}
 else
 ${PY} -m modelblaster.pipeline.generate_xpurt_main \
     --schedule "${SCHEDULE}" --out "${MAIN_C}" --name "${SCHED_NAME}" \
