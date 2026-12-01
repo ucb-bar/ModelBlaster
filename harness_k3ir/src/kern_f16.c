@@ -3084,6 +3084,7 @@ static void hcatn_range(void *vc, int64_t x0, int64_t x1, int wid)
         int64_t cpos = 0;
         for (int i = 0; i < n_in; i++) {
             const int64_t ci = P(3 + i);
+            if ((P(K3_IP_CATSKIP) >> i) & 1) { cpos += ci; continue; }   /* written in place by its producer */
             uint8_t *dp = o + ((x * ctot + cpos) * inner) * es;
             const uint8_t *sp = (const uint8_t *)IN(i) + (x * ci * inner) * es;
             const size_t nb = (size_t)(ci * inner) * es;

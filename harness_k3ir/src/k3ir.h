@@ -71,6 +71,7 @@ typedef struct k3_op {
  * bit j of ip[K3_IP_WF16] set when weight j is stored as binary16 */
 #define K3_IP_WN 32
 #define K3_IP_WF16 39
+#define K3_IP_CATSKIP 31   /* (k3_dconv) catn: bit j set = input j written in place by its producer (kern_dconv.c) */
 
 typedef struct {
     int n_tensors, n_ops, n_in, n_out;
