@@ -104,6 +104,8 @@ int htp_init(int power_mode)
     {
         uint32_t f = getenv("HTP_STU") ? (uint32_t)strtoul(getenv("HTP_STU"), NULL, 16) : 0x7cu;
         if (htp_mbonly() || (getenv("HTP_MBDL") && atoi(getenv("HTP_MBDL")))) f |= 0x80;
+        if (getenv("HTP_MBDIAG") && atoi(getenv("HTP_MBDIAG"))) f |= 0x2000;     /* r6-hang: executor state block (C595) */
+        if (getenv("HTP_DQOLD") && atoi(getenv("HTP_DQOLD"))) f |= 0x4000;       /* r6-hang: pre-fix dq_take (C595 A/B only) */
         int64_t s1[1];
         if (f) mbhtp_test(H, 42, (const unsigned char *)&f, 4, (unsigned char *)&f, 4, (int64 *)s1, 1);
     }
@@ -721,17 +723,84 @@ uint64_t htp_dsp_ticks;
 long htp_nmsg;
 static int g_mb_skipped;                              /* r4-stu: the in-flight message was sent without its doorbell */
 static mbh_msg g_mb_pending;
+static int g_infl_mb;                                 /* r6-hang: the in-flight messages went through the mailbox */
+static mbh_msg g_mb_sent;                             /* r6-hang: the last message sent (timeout diagnosis) */
+long htp_mb_recovered;                                /* r6-hang: HTP_MBRECOVER=1 timeouts that the re-rung doorbell answered */
+/* r6-hang (C595): HTP_MBPART=0 sends partial ranges (range splits, per-op ranges, CPU-fallback breaks) on the plain
+ * dspqueue path (cmd 1, response on the dspqueue), the interim scoping; default 1 = the mailbox as for whole-graph ranges
+ * (safe with the DSP-side fix in dq_take; per-op ranges of the student: 0.93 ms per step on the mailbox vs 1.27 queued /
+ * 7.5 unqueued on the dspqueue) */
+static int htp_mbpart(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("HTP_MBPART") ? atoi(getenv("HTP_MBPART")) != 0 : 1;
+    return v;
+}
+static void dsp_state_dump(uint64_t now);
+/* r6-hang: what the host sees when a mailbox wait times out (message, response, deadline, executor state block with
+ * HTP_MBDIAG=1, the range's op stamps, a stray dspqueue response) */
+static void mbx_dump(void)
+{
+    const volatile mbh_msg *x = (const volatile mbh_msg *)g_mbx;
+    const volatile mbh_rsp *r = (const volatile mbh_rsp *)(g_mbx + MBH_MB_RSP);
+    uint64_t now;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+    const uint64_t dl = *(volatile uint64_t *)(g_mbx + MBH_MB_DL);
+    fprintf(stderr, "htp: MBDUMP sent cmd=%u seq=%u i0=%u i1=%u pad=0x%x skipped=%d | mbx cmd=%u seq=%u i0=%u i1=%u pad=0x%x | rsp seq=%u status=0x%x t0=%+.1fus t1=%+.1fus | dl=%+.1fus\n",
+            g_mb_sent.cmd, g_mb_sent.seq, g_mb_sent.i0, g_mb_sent.i1, g_mb_sent.pad, g_mb_skipped, x->cmd, x->seq, x->i0, x->i1, x->pad,
+            r->seq, r->status, ((double)(int64_t)(r->t0 - now)) / 19.2, ((double)(int64_t)(r->t1 - now)) / 19.2, ((double)(int64_t)(dl - now)) / 19.2);
+    const volatile mbh_mbst *st = (const volatile mbh_mbst *)(g_mbx + MBH_MB_ST);
+    fprintf(stderr, "htp: MBST where=%u wseq=%u mb_last=%u jhead=%u jtail=%u mb_seen=%u n_mb=%u n_db=%u n_drop=%u n_cmd1=%u n_sleep=%u n_take=%u t=%+.1fus\n",
+            st->where, st->wseq, st->mb_last, st->jhead, st->jtail, st->mb_seen, st->n_mb, st->n_db, st->n_drop, st->n_cmd1, st->n_sleep,
+            st->n_take, ((double)(int64_t)(st->t - now)) / 19.2);
+    if (g_last && g_last->ts)
+        for (uint32_t k = g_mb_sent.i0; k < g_mb_sent.i1 && k < (uint32_t)g_last->g.n_ops; k++)
+            fprintf(stderr, "htp: MBOP %u %s ts0=%+.1fus ts1=%+.1fus\n", k, htp_kind_name(g_last->g.ops[k].kind),
+                    g_last->ts[2 * k] ? ((double)(int64_t)(g_last->ts[2 * k] - now)) / 19.2 : 0.0,
+                    g_last->ts[2 * k + 1] ? ((double)(int64_t)(g_last->ts[2 * k + 1] - now)) / 19.2 : 0.0);
+    mbh_rsp q;
+    uint32_t flags, len, nb;
+    struct dspqueue_buffer b[1];
+    if (dspqueue_read_noblock(Q, &flags, 1, &nb, b, sizeof q, &len, (uint8_t *)&q) == 0)
+        fprintf(stderr, "htp: MBDQ stray dspqueue response seq=%u status=0x%x\n", q.seq, q.status);
+    dsp_state_dump(now);
+}
+static void dsp_state_dump(uint64_t now)
+{
+    uint32_t w[32] = {0};
+    int64_t s1[1];
+    const int e = mbhtp_test(H, 99, (const unsigned char *)w, 4, (unsigned char *)w, 128, (int64 *)s1, 1);
+    uint64_t dn;
+    memcpy(&dn, &w[22], 8);
+    fprintf(stderr, "htp: DSPST e=0x%x where=%u wseq=%u mb_last=%u jhead=%u jtail=%u mb_seen=%u n_mb=%u n_db=%u n_drop=%u n_cmd1=%u n_sleep=%u n_take=%u "
+            "dq_stage=%u/%u dq_n=%u/%u jsem=%u jdone=%u tailjob=%u/%u/%u exec_up=%u rr_stage=%u dq_more=%u dq_drop=%u dsp_now-host_now=%+.1fus\n",
+            e, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[16], w[17], w[18], w[19], w[20], w[21],
+            w[24], w[25], w[26], w[27], w[28], w[29], w[30], ((double)(int64_t)(dn - now)) / 19.2);
+}
 static void wait_mbx(void)
 {
     const volatile mbh_rsp *r = (const volatile mbh_rsp *)(g_mbx + MBH_MB_RSP);
     const double t0 = htp_now_ms(), lim = getenv("HTP_TIMEOUT_MS") ? atof(getenv("HTP_TIMEOUT_MS")) : 20000.0;
     long spins = 0;
+    int recov = 0;
     while (r->seq != g_seq) {
         if (g_mb_skipped && (spins & 1023) == 0 && htp_now_ms() - t0 > 5.0) {    /* safety net: ring the doorbell */
             g_mb_skipped = 0;
             dspqueue_write(Q, 0, 0, NULL, sizeof g_mb_pending, (const uint8_t *)&g_mb_pending, 1000000);
         }
         if ((++spins & 1023) == 0 && htp_now_ms() - t0 > lim) {
+            mbx_dump();
+            /* r6-hang diagnosis: HTP_MBRECOVER=1 rings the doorbell again once (the message is still in the mailbox) and
+             * waits another timeout; an answer means the executor was alive and had not seen the message */
+            if (!recov && getenv("HTP_MBRECOVER") && atoi(getenv("HTP_MBRECOVER"))) {
+                recov = 1;
+                dspqueue_write(Q, 0, 0, NULL, sizeof g_mb_sent, (const uint8_t *)&g_mb_sent, 1000000);
+                fprintf(stderr, "htp: MBRECOVER doorbell re-rung for seq %u\n", g_seq);
+                spins = 0;
+                while (r->seq != g_seq && htp_now_ms() - t0 < 2 * lim) { }
+                if (r->seq == g_seq) { htp_mb_recovered++; fprintf(stderr, "htp: MBRECOVER answered after %.1f ms\n", htp_now_ms() - t0); break; }
+                mbx_dump();
+            }
             if (g_last)
                 for (int k = 0; k < g_last->g.n_ops; k++)
                     if (g_last->ts[2 * k] && !g_last->ts[2 * k + 1])
@@ -750,7 +819,7 @@ static void wait_mbx(void)
 }
 static void wait_one(void)
 {
-    if (g_mbx) { wait_mbx(); return; }
+    if (g_infl_mb) { wait_mbx(); return; }
     mbh_rsp r;
     uint32_t flags, len, nb;
     struct dspqueue_buffer b[1];
@@ -765,6 +834,7 @@ static void wait_one(void)
                 for (int k = 0; k < g_last->g.n_ops; k++)
                     if (g_last->ts[2 * k] && !g_last->ts[2 * k + 1])
                         fprintf(stderr, "htp: op %d (%s) started and did not finish\n", k, htp_kind_name(g_last->g.ops[k].kind));
+            { uint64_t now; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now)); dsp_state_dump(now); }   /* r6-hang */
             DIE("DSP range timed out after %.0f ms (graph %s, last message seq %u)", lim, g_last ? g_last->tag : "?", g_seq);
         }
     } while (e == AEE_EWOULDBLOCK);
@@ -785,13 +855,18 @@ void htp_finish(void)
 
 static void send_range(htp_graph *G, int i0, int i1)
 {
-    if (g_last != G || (g_mbx && g_inflight)) htp_finish();      /* the mailbox holds one message */
     /* r5-stu: the student fast paths and mailbox-only dispatch apply to whole-graph ranges only; a partial range (range
-     * splits, per-op ranges, CPU-fallback breaks) carries pad bit 29 (fast paths off on the DSP) and rings the doorbell */
+     * splits, per-op ranges, CPU-fallback breaks) carries pad bit 29 (fast paths off on the DSP) and rings the doorbell.
+     * r6-hang (C595 interim scoping, now opt-in): with HTP_MBPART=0 a partial range goes through the plain dspqueue path
+     * (no mailbox message, response on the dspqueue) */
     const int whole = i0 == 0 && i1 == G->g.n_ops;
-    mbh_msg m = {g_mbx ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb | (whole ? 0u : 0x20000000u)};
+    const int mb = g_mbx && (whole || htp_mbpart());
+    if (g_last != G || (g_inflight && (mb || g_infl_mb))) htp_finish();      /* the mailbox holds one message */
+    mbh_msg m = {mb ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb | (whole ? 0u : 0x20000000u)};
     g_last = G;
-    if (g_mbx) {
+    g_infl_mb = mb;
+    g_mb_sent = m;
+    if (mb) {
         volatile mbh_msg *x = (volatile mbh_msg *)g_mbx;
         x->cmd = m.cmd; x->slot = m.slot; x->tab_off = m.tab_off; x->ts_off = m.ts_off; x->i0 = m.i0; x->i1 = m.i1; x->pad = m.pad;
         __atomic_store_n(&((mbh_msg *)g_mbx)->seq, m.seq, __ATOMIC_RELEASE);
@@ -804,7 +879,7 @@ static void send_range(htp_graph *G, int i0, int i1)
      * Safety net: wait_mbx sends the doorbell after 5 ms without an answer. */
     const int mbonly = htp_mbonly();
     g_mb_skipped = 0;
-    if (mbonly && g_mbx && whole) {
+    if (mbonly && mb && whole) {
         const uint64_t dl = *(volatile uint64_t *)((uint8_t *)g_mbx + MBH_MB_DL), now = htp_last_stamps[0];
         if (now + 3840 < dl) { g_mb_skipped = 1; g_mb_pending = m; htp_last_stamps[1] = now; g_inflight++; return; }
     }
