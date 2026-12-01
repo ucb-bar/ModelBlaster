@@ -291,13 +291,152 @@ def stage_steps(m, opt, n_val, ks=(0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32), n_rando
         idx = rng.choice(len(od), size=k, replace=False)
         ch = {od[i][1]: od[i][2] for i in idx}
         rnd.append(dict(k=k, choice=ch, pred_e2=pred_e2(S, ch), sub_e2=e2(walk(net, ch, Xs, base), Rs)))
-    json.dump(dict(net=m, opt=opt, steps=steps, random=rnd, order=od, seconds=time.time() - t0),
+    sel = select(m, S, od, steps, net)
+    json.dump(dict(net=m, opt=opt, steps=steps, random=rnd, order=od, select=sel, seconds=time.time() - t0),
               open(_out(m, f"plan_steps_{opt}.json"), "w"), indent=1)
+    if sel.get("plan"):
+        json.dump(dict(net=m, choice=sel["plan"]["choice"], exact=sel["plan"]["exact"], rule=sel["rule"],
+                       margin=sel["margin"], out=str(_out(m, f"plan_ir_{opt}"))),
+                  open(_out(m, f"plan_{opt}.json"), "w"), indent=1)
+
+
+def select(m, S, od, steps, net):
+    """PT: exact mAP drop vs predicted squared rel-L2 (sens subset), a + b x, fitted on the evaluated prefix plans;
+    margin = max(2 x largest leave-one-out under-prediction, 3 x leave-one-out RMSE); the plan = the smallest prefix k
+    whose predicted mAP minus the margin clears the bar; then evaluated exactly (the gate)."""
+    x = np.array([r["pred_e2"] for r in steps])
+    y = np.array([r["mAP50_95"] for r in steps])
+    bar = steps[0]["bar"]
+    if len(steps) < 3:
+        return dict(note="too few steps")
+    A = np.stack([np.ones_like(x), x], 1)
+    coef = np.linalg.lstsq(A, y, rcond=None)[0]
+    loo = []
+    for i in range(len(x)):
+        k = np.arange(len(x)) != i
+        c = np.linalg.lstsq(A[k], y[k], rcond=None)[0]
+        loo.append(c[0] + c[1] * x[i] - y[i])        # > 0: over-prediction of mAP (the unsafe side)
+    loo = np.array(loo)
+    margin = float(max(2 * max(0.0, loo.max()), 3 * np.sqrt(np.mean(loo ** 2))))
+    kstar = None
+    for k in range(len(od) + 1):
+        ch = {h: o for _, h, o in od[:k]}
+        if coef[0] + coef[1] * pred_e2(S, ch) - margin >= bar:
+            kstar = k
+            break
+    out = dict(coef=coef.tolist(), loo_err=loo.tolist(), margin=margin, bar=bar, k=kstar,
+               rule="smallest benefit-ordered prefix with PT-predicted mAP - margin >= bar; exact host A17 is the gate",
+               smallest_exact_pass=next((r["k"] for r in steps if r["passed"]), None))
+    if kstar is not None:
+        ch = {h: o for _, h, o in od[:kstar]}
+        old = next((r for r in steps if r["k"] == kstar), None)
+        ex = {kk: v for kk, v in (old or exact(net, ch)).items() if kk not in ("choice",)}
+        out["plan"] = dict(k=kstar, choice=ch, pred_mAP=float(coef[0] + coef[1] * pred_e2(S, ch)), exact=ex)
+    return out
+
+
+def stage_greedy(m, opt, kmax, cand, ks):
+    """sequential greedy (Q490 plans): at each step re-measure, on the sensitivity subset, the error of the current plan
+    plus each of the `cand` best remaining units (single-unit ranking) and keep the best; no additivity across steps is
+    assumed (on the static int8 base the per-unit gains overlap: P1 under-predicts joint error by 2-3x, see
+    plan_steps_w8a16.json). Then exact A17 (500 images) at the plan sizes in ks, PT fit of mAP on the measured subset
+    error, leave-one-out margin, and the smallest k whose PT-predicted mAP minus the margin clears the bar; that plan
+    is evaluated exactly (the gate) and written as plan_greedy_<opt>.json."""
+    S = json.load(open(_out(m, "plan_sens.json")))
+    net = Net(m)
+    Xs, Rs = data(m, S["n"])
+    base = L.run(net.g, net.W, Xs, keep=True)
+    rank = [h for _, h, _ in order(S, opt)]
+    choice, path, t0 = {}, [dict(k=0, head=None, sub_e2=S["base_e2"])], time.time()
+    for k in range(1, kmax + 1):
+        cands = [h for h in rank if h not in choice][:cand]
+        best = None
+        for h in cands:
+            e = e2(walk(net, {**choice, h: opt}, Xs, base), Rs)
+            if best is None or e < best[0]:
+                best = (e, h)
+        choice[best[1]] = opt
+        path.append(dict(k=k, head=best[1], sub_e2=best[0]))
+        print(f"  {m} greedy k={k} + {best[1]} sub rel {np.sqrt(best[0]):.4f} {time.time() - t0:.0f}s", flush=True)
+    steps = []
+    for k in ks:
+        if k > kmax:
+            continue
+        ch = {p_["head"]: opt for p_ in path[1:k + 1]}
+        r = exact(net, ch)
+        r.update(k=k, choice=ch, sub_e2=path[k]["sub_e2"])
+        steps.append(r)
+        print(f"  {m} greedy exact k={k} mAP {r['mAP50_95']:.3f} (bar {r['bar']:.2f}) rel {r['rel_l2']:.4f} "
+              f"{time.time() - t0:.0f}s", flush=True)
+    x = np.array([r["sub_e2"] for r in steps])
+    y = np.array([r["mAP50_95"] for r in steps])
+    bar = steps[0]["bar"]
+    A = np.stack([np.ones_like(x), x], 1)
+    coef = np.linalg.lstsq(A, y, rcond=None)[0]
+    loo = []
+    for i in range(len(x)):
+        kk = np.arange(len(x)) != i
+        c = np.linalg.lstsq(A[kk], y[kk], rcond=None)[0]
+        loo.append(float(c[0] + c[1] * x[i] - y[i]))
+    loo = np.array(loo)
+    margin = float(max(2 * max(0.0, loo.max()), 3 * np.sqrt(np.mean(loo ** 2))))
+    kstar = next((p_["k"] for p_ in path if coef[0] + coef[1] * p_["sub_e2"] - margin >= bar), None)
+    sel = dict(coef=coef.tolist(), loo_err=loo.tolist(), margin=margin, bar=bar, k=kstar,
+               smallest_exact_pass=next((r["k"] for r in steps if r["passed"]), None),
+               rule="smallest greedy k with PT-predicted mAP - margin >= bar (PT: mAP = a + b x measured subset "
+                    "squared rel-L2, fitted on the exact plan sizes; margin = max(2 x largest LOO over-prediction, "
+                    "3 x LOO RMSE)); exact host A17 on 500 images is the gate")
+    if kstar is not None:
+        ch = {p_["head"]: opt for p_ in path[1:kstar + 1]}
+        old = next((r for r in steps if r["k"] == kstar), None)
+        ex = {kk: v for kk, v in (old or exact(net, ch)).items() if kk != "choice"}
+        sel["plan"] = dict(k=kstar, choice=ch, pred_mAP=float(coef[0] + coef[1] * path[kstar]["sub_e2"]), exact=ex)
+        json.dump(dict(net=m, choice=ch, exact=ex, rule=sel["rule"], margin=margin, out=str(_out(m, f"plan_ir_{opt}"))),
+                  open(_out(m, f"plan_greedy_{opt}.json"), "w"), indent=1)
+    json.dump(dict(net=m, opt=opt, path=path, steps=steps, select=sel, seconds=time.time() - t0),
+              open(_out(m, f"plan_greedy_steps_{opt}.json"), "w"), indent=1)
+    print(m, "greedy select", json.dumps({k_: v for k_, v in sel.items() if k_ != "plan"}),
+          "plan exact", sel.get("plan", {}).get("exact", {}).get("mAP50_95"), flush=True)
+
+
+def emit(net, choice, out_dir):
+    """write the compiled mixed plan as an A21-style IR directory (graph.json, weights.npz, io.npz): the static int8
+    graph with each chosen unit promoted to a binary16 island (cast_i8_to_f16 at its inputs, cast_f16_to_i8 at the
+    static scale of each int8 consumer). Island convs carry "numerics": "w8a16" (weight = the int8 per-channel codes,
+    w_scale = per-output-channel scale key, bias = fp32), "dyn8" likewise, or "f16" (A21 W16A16, fp16 weights).
+    io.npz: the first A17 image (A11 letterbox) and the host-model outputs (dequantised, A11 raw order)."""
+    g2, W2 = net.plan(choice)
+    W2 = dict(W2)
+    for u in net.units:
+        o = choice.get(u["head"])
+        if o is None:
+            continue
+        op0 = net.by[u["head"]]
+        op2 = next(x for x in g2["ops"] if x["name"] == u["head"])
+        op2["numerics"] = o
+        if o in ("w8a16", "dyn8"):
+            W2[op0["weight"]] = np.asarray(net.W[op0["weight"]], np.int8)
+            W2[op0["weight"] + ".w_scale"] = net.wscale(op0).astype(np.float32)
+            op2["w_scale"] = op0["weight"] + ".w_scale"
+            if op0.get("bias"):
+                W2[op0["bias"]] = net.bias32(op0)
+    g2["mixed_plan"] = dict(base=os.environ.get("MIXPLAN_IR", f"{A21}/build/k1/{net.m}/int8"), units=choice,
+                            note="k3-mixcheck mixplan.py emit (Q490); island numerics per op in 'numerics'")
+    os.makedirs(out_dir, exist_ok=True)
+    json.dump(g2, open(f"{out_dir}/graph.json", "w"), indent=1)
+    np.savez(f"{out_dir}/weights.npz", **{k: np.asarray(v) for k, v in W2.items()})
+    X, _ = data(net.m, 1)
+    y = walk(net, choice, X)
+    xq = L.quant_input(net.g, X)
+    np.savez(f"{out_dir}/io.npz", x=X, x_q=xq, y=y)
+    return out_dir
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=["sens", "steps", "eval"])
+    ap.add_argument("stage", choices=["sens", "steps", "greedy", "eval", "emit"])
+    ap.add_argument("--kmax", type=int, default=12)
+    ap.add_argument("--cand", type=int, default=12)
     ap.add_argument("net")
     ap.add_argument("spec", nargs="?")
     ap.add_argument("--n", type=int, default=128)
@@ -309,6 +448,12 @@ def main():
         stage_sens(a.net, a.n, a.opts.split(","))
     elif a.stage == "steps":
         stage_steps(a.net, a.opt, a.n, ks=tuple(int(x) for x in a.ks.split(",")))
+    elif a.stage == "greedy":
+        stage_greedy(a.net, a.opt, a.kmax, a.cand, tuple(int(x) for x in a.ks.split(",")))
+    elif a.stage == "emit":
+        net = Net(a.net)
+        P = json.load(open(a.spec))
+        print(emit(net, P["choice"], P.get("out") or str(_out(a.net, "plan_ir"))))
     else:
         net = Net(a.net)
         if a.spec.endswith(".json"):
