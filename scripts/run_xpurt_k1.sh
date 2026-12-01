@@ -383,10 +383,22 @@ for model in "${MODEL_LIST[@]}"; do
             --ir "${CODEGEN_IR}" --weights "${base}/weights.npz" \
             --io "${base}/io.npz" --out-dir "${bdir}" \
             --backend "${bs}"
+        # XPURT_PIN_ALGORITHMS="<backend>:op=alg[;op=alg],..." pins generate_kernels algorithms for that backend only
+        # (e.g. ime_x60:conv2d_s8=ime_vmadot_flat16x8;conv2d_s8_pc=ime_vmadot_flat16x8 for the K1 per-dispatch IME
+        # implementation, the same pins run_model_k1.sh's PIN_ALGORITHMS gives the profiled builds). Unset: unchanged.
+        _pin_args=()
+        if [[ -n "${XPURT_PIN_ALGORITHMS:-}" ]]; then
+            IFS=, read -ra _pb <<< "${XPURT_PIN_ALGORITHMS}"
+            for _x in "${_pb[@]}"; do
+                [[ "${_x%%:*}" == "${bs}" ]] || continue
+                IFS=';' read -ra _pp <<< "${_x#*:}"
+                for _p in "${_pp[@]}"; do _pin_args+=(--pin-algorithm "${_p}"); done
+            done
+        fi
         ${PY} -m modelblaster.pipeline.generate_kernels \
             --ir "${CODEGEN_IR}" --out-dir "${bdir}" \
             --target "${bs}" --backend "${KERNEL_BACKEND}" --quant "${MODEL_QUANT}" \
-            --global-curated-dir "${REPO_ROOT}/kernels"
+            --global-curated-dir "${REPO_ROOT}/kernels" "${_pin_args[@]}"
     done
 
     # A vector backend that silently resolved ops to the scalar reference is
