@@ -32,6 +32,7 @@
 
 int k3_dc = 0;              /* --dc 0 / 8 / 16 */
 int k3_dc_check = 0;        /* --dc-check 1: every direct conv recomputed with the scalar reference and compared */
+int k3_dc_nchw = 1;          /* --dc-nchw 0: stems read the NHWC transpose instead of its NCHW source */
 int k3_dc_1x1 = 1;          /* --dc-1x1 0: dc 16 leaves the 1 x 1 convs on the int8 GEMM */
 int k3_dc_sl = 1;           /* --dc-sl 0: dc 16 without the sliding forms (one A load per tap; for A/B timing) */
 const char *k3_dc_ops = NULL;   /* --dc-ops "i,j,...": only these linear op indices (default: every eligible chain) */
@@ -51,6 +52,7 @@ typedef struct {
     const float *ws, *bias;
     int xt, yt, silu, relu;     /* input tensor, output tensor (the activation's when fused), silu / relu fused */
     int lin;                    /* the linear op's index */
+    int nchw;                   /* 1: xt is the NCHW source of a skipped transpose (stems, IC <= 4): read channel planes */
     uint64_t t_in, t_cv, ncall; /* K3_DC_PROF: ns in the input pass / the conv + epilogue, calls */
 } dc_d;
 
@@ -148,6 +150,26 @@ int k3_dc_plan(k3_graph *g)
                 d->bip[(size_t)t * tsz + e] = nn < d->N && d->bias ? d->bias[nn] : 0.0f;
             }
         d->xt = im->in[0];
+        /* (stems) the input is an NCHW -> NHWC transpose (nhwc_ir to_nhwc) read only by this im2col: read the NCHW
+         * source's channel planes in the input pass and skip the transpose */
+        if (d->IC <= 4 && k3_dc_nchw) {
+            for (int j = 0; j < i; j++) {
+                k3_op *tp = &g->ops[j];
+                if (tp->kind != K_STRIDED_COPY || tp->nout != 1 || tp->out[0] != d->xt || tp->impl == 2) continue;
+                const int64_t *dd = tp->ip + 1, *ss = tp->ip + 7, HW = (int64_t)d->IH * d->IW;
+                if (tp->ip[0] != 0 || dd[0] * dd[1] * dd[2] * dd[3] != 1 || dd[4] != HW || dd[5] != d->IC || ss[4] != 1 || ss[5] != HW) break;
+                if (g->t[tp->in[0]].dtype != DT_F16 || g->t[tp->in[0]].nelem != HW * d->IC) break;
+                int other = 0;
+                for (int k = 0; k < g->n_ops; k++)
+                    for (int q = 0; q < g->ops[k].nin; q++) other |= k != i && g->ops[k].in[q] == d->xt;
+                for (int q = 0; q < g->n_out; q++) other |= g->outputs[q] == d->xt;
+                if (other) break;
+                d->xt = tp->in[0];
+                d->nchw = 1;
+                tp->impl = 2;
+                break;
+            }
+        }
         /* a fused activation of the GEMM (kern_f16.c relu_try / silu_try: the activation op is skipped and the GEMM writes
          * its output): the direct conv applies it too and writes the activation's output */
         d->silu = op->relu_to > 0 && g->ops[op->relu_to].kind == K_SILU;
@@ -190,6 +212,24 @@ static void dc_in_range(void *vc, int64_t r0, int64_t r1, int wid)
             if (d->mode == 8) rows[q] = d->s + ((size_t)p * d->plen + f0) * TN;
         }
         const h16 *xr = c->x + (size_t)iy * IW * IC;
+        if (d->nchw) {                              /* channel planes of the NCHW source, row iy */
+            const size_t HW = (size_t)d->IH * IW;
+            const uint16_t *c0 = (const uint16_t *)c->x + (size_t)iy * IW;
+            if (d->mode == 16) {
+                for (int ix = 0; ix < IW; ix++) {
+                    const int q = S == 1 ? 0 : (ix + d->PW) % S;
+                    uint64_t lo = 0;
+                    for (int k = 0; k < IC; k++) lo |= (uint64_t)c0[k * HW + ix] << (16 * k);
+                    ((uint64_t *)rowp[q])[0] = lo; ((uint64_t *)rowp[q])[1] = 0;
+                    rowp[q] += TKB;
+                }
+                continue;
+            }
+            /* dc 8: gather the pixel's channels, then the IC <= 4 path below */
+            h16 *xg = (h16 *)scratch(3, sizeof(h16) * ((size_t)IW * IC + 16));
+            for (int ix = 0; ix < IW; ix++) for (int k = 0; k < IC; k++) ((uint16_t *)xg)[ix * IC + k] = c0[k * HW + ix];
+            xr = xg;
+        }
         if (d->mode == 16) {
             for (int ix = 0; ix < IW; ix++) {
                 const int q = S == 1 ? 0 : (ix + d->PW) % S;
@@ -344,10 +384,8 @@ static void dc8_range(void *vc, int64_t u0, int64_t u1, int wid)
         __asm__ volatile(
             "vsetvli t0, zero, e32, m8, ta, ma\n\t vmv.v.i v24, 0\n\t"
             "1:\n\t ld a4, 0(%[tq])\n\t ld a5, 8(%[tq])\n\t addi %[tq], %[tq], 16\n\t"
-            "vsetvli t0, zero, e32, m8, ta, ma\n\t vmv.v.i v8, 0\n\t mv a6, %[nsl]\n\t"
-            "2:\n\t vsetvli t0, zero, e8, m1, ta, ma\n\t vle8.v v2, (a4)\n\t"
-            "vsetvli t0, zero, e8, m4, ta, ma\n\t vle8.v v4, (%[bp])\n\t"
-            "vsetvli t0, zero, e8, m1, ta, ma\n\t"
+            "vsetvli t0, zero, e32, m8, ta, ma\n\t vmv.v.i v8, 0\n\t mv a6, %[nsl]\n\t vsetvli t0, zero, e8, m1, ta, ma\n\t"
+            "2:\n\t vl1re8.v v2, (a4)\n\t vl4re8.v v4, (%[bp])\n\t"
             DCW(0x71, 3, 8, 2, 4) DCW(0x71, 3, 10, 2, 5) DCW(0x71, 3, 12, 2, 6) DCW(0x71, 3, 14, 2, 7)
             "add a4, a4, %[sstr]\n\t add %[bp], %[bp], %[bstep]\n\t addi a6, a6, -1\n\t bnez a6, 2b\n\t"
             "vsetvli t0, zero, e32, m8, ta, ma\n\t vfcvt.f.x.v v16, v8\n\t"
@@ -372,7 +410,9 @@ static void dc8_range(void *vc, int64_t u0, int64_t u1, int wid)
 #define FW8(sl, a0, a1, b0, b1, b2, b3)                                                                            \
     DCW(0x4f, sl, 8, a0, b0) DCW(0x4f, sl, 10, a0, b1) DCW(0x4f, sl, 12, a0, b2) DCW(0x4f, sl, 14, a0, b3)          \
     DCW(0x4f, sl, 16, a1, b0) DCW(0x4f, sl, 18, a1, b1) DCW(0x4f, sl, 20, a1, b2) DCW(0x4f, sl, 22, a1, b3)
-#define LDB "vsetvli t0, zero, e8, m4, ta, ma\n\t vle8.v v4, (%[bp])\n\t add %[bp], %[bp], %[bstep]\n\t vsetvli t0, zero, e16, m1, ta, ma\n\t"
+/* whole-register loads (vl1re8 / vl2re8 / vl4re8 ignore vtype), so vtype stays e16 m1 for the vfwmadots: no vsetvli in
+ * the step loop (k3_dconv d9; the A100 pays for vsetvli switches between dependent ops) */
+#define LDB "vl4re8.v v4, (%[bp])\n\t add %[bp], %[bp], %[bstep]\n\t"
 __attribute__((optimize("no-tree-vectorize"))) static void dc16_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     (void)wid;
@@ -386,14 +426,14 @@ __attribute__((optimize("no-tree-vectorize"))) static void dc16_range(void *vc, 
     for (int64_t u = u0; u < u1; u++) {
         const int mp = (int)(u / d->nblk), nb = (int)(u % d->nblk), o0 = mp * 2 * TM;
         const uint8_t *bp = d->wp + (size_t)nb * T * nsl * bstep;
-        __asm__ volatile("vsetvli t0, zero, e32, m8, ta, ma\n\t vmv.v.i v8, 0\n\t vmv.v.i v16, 0" ::: "t0", "v8", "v9", "v10",
+        __asm__ volatile("vsetvli t0, zero, e32, m8, ta, ma\n\t vmv.v.i v8, 0\n\t vmv.v.i v16, 0\n\t vsetvli t0, zero, e16, m1, ta, ma" ::: "t0", "v8", "v9", "v10",
                          "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");
         if (d->ord && d->S == 1) {
             for (int kh = 0; kh < d->KH; kh++) {
                 const uint8_t *a = d->q + ((size_t)o0 + (size_t)kh * d->Wq) * TKB;
                 for (int sl = 0; sl < nsl; sl++, a += sstr)
                     __asm__ volatile(
-                        "vsetvli t0, zero, e8, m2, ta, ma\n\t vle8.v v24, (%[a])\n\t add t1, %[a], %[mtb]\n\t vle8.v v26, (t1)\n\t"
+                        "vl2re8.v v24, (%[a])\n\t add t1, %[a], %[mtb]\n\t vl2re8.v v26, (t1)\n\t"
                         LDB FW8(4, 24, 26, 4, 5, 6, 7) LDB FW8(5, 24, 26, 4, 5, 6, 7) LDB FW8(6, 24, 26, 4, 5, 6, 7)
                         : [bp] "+r"(bp)
                         : [a] "r"(a), [mtb] "r"(mtb), [bstep] "r"(bstep)
@@ -406,8 +446,8 @@ __attribute__((optimize("no-tree-vectorize"))) static void dc16_range(void *vc, 
                 const uint8_t *ao = ae + (size_t)nsl * sstr;
                 for (int sl = 0; sl < nsl; sl++, ae += sstr, ao += sstr)
                     __asm__ volatile(
-                        "vsetvli t0, zero, e8, m2, ta, ma\n\t vle8.v v24, (%[ae])\n\t add t1, %[ae], %[mtb]\n\t vle8.v v26, (t1)\n\t"
-                        "vle8.v v28, (%[ao])\n\t add t1, %[ao], %[mtb]\n\t vle8.v v30, (t1)\n\t"
+                        "vl2re8.v v24, (%[ae])\n\t add t1, %[ae], %[mtb]\n\t vl2re8.v v26, (t1)\n\t"
+                        "vl2re8.v v28, (%[ao])\n\t add t1, %[ao], %[mtb]\n\t vl2re8.v v30, (t1)\n\t"
                         LDB FW8(4, 24, 26, 4, 5, 6, 7) LDB FW8(4, 28, 30, 4, 5, 6, 7) LDB FW8(5, 24, 26, 4, 5, 6, 7)
                         : [bp] "+r"(bp)
                         : [ae] "r"(ae), [ao] "r"(ao), [mtb] "r"(mtb), [bstep] "r"(bstep)
@@ -421,7 +461,7 @@ __attribute__((optimize("no-tree-vectorize"))) static void dc16_range(void *vc, 
                 const uint8_t *a = ab[t];
                 for (int sl = 0; sl < nsl; sl++, a += sstr)
                     __asm__ volatile(
-                        "vsetvli t0, zero, e8, m1, ta, ma\n\t vle8.v v24, (%[a])\n\t add t1, %[a], %[mtb]\n\t vle8.v v26, (t1)\n\t"
+                        "vl1re8.v v24, (%[a])\n\t add t1, %[a], %[mtb]\n\t vl1re8.v v26, (t1)\n\t"
                         LDB FW8(4, 24, 26, 4, 5, 6, 7)
                         : [bp] "+r"(bp)
                         : [a] "r"(a), [mtb] "r"(mtb), [bstep] "r"(bstep)
@@ -442,6 +482,12 @@ static void dc_ref(k3_graph *g, const dc_d *d, h16 *out)
 {
     const h16 *x = k3_ptr(g, d->xt);
     const int IC = d->IC, M = d->IH * d->IW;
+    h16 *xn = NULL;
+    if (d->nchw) {                                  /* NHWC view of the NCHW source */
+        xn = malloc(sizeof(h16) * (size_t)M * IC);
+        for (int m = 0; m < M; m++) for (int k = 0; k < IC; k++) xn[(size_t)m * IC + k] = x[(size_t)k * M + m];
+        x = xn;
+    }
     int8_t *q = NULL;
     float *sp = NULL;
     if (d->mode == 8) {
@@ -508,7 +554,7 @@ static void dc_ref(k3_graph *g, const dc_d *d, h16 *out)
                 }
                 out[((size_t)h * d->OW + w) * d->N + n] = (h16)yv;
             }
-    free(q); free(sp);
+    free(q); free(sp); free(xn);
 }
 #endif
 
