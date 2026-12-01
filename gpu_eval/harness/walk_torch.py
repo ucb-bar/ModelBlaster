@@ -275,7 +275,7 @@ def _conv2d_grouped(ir, op, ins, dev):
 
 
 def _maxpool_nhwc(ir, op, ins, dev):
-    """maxpool2d on harness_k3ir/nhwc_ir.py's [IH*IW, C] rows -> [OH*OW, C]"""
+    """maxpool2d on interp/nhwc_ir.py's [IH*IW, C] rows -> [OH*OW, C]"""
     sh = op["shape"]
     x = ins[0].reshape(1, sh["IH"], sh["IW"], sh["C"]).permute(0, 3, 1, 2)
     y = F.max_pool2d(x, (sh["KH"], sh["KW"]), (sh["SH"], sh["SW"]), (sh.get("PH", 0), sh.get("PW", 0)),
@@ -458,7 +458,7 @@ OPS["bmm_strided"] = _bmm_strided
 def _im2col(ir, op, ins, dev):
     """pipeline/int8_mixed.conv_as_linear's im2col: [1, IC, IH, IW] -> [OH*OW, IC*KH*KW] (F.unfold order)."""
     sh = op["shape"]
-    nhwc = sh.get("layout") == "nhwc"          # harness_k3ir/nhwc_ir.py: [IH*IW, IC] source, (kh, kw, ic) columns
+    nhwc = sh.get("layout") == "nhwc"          # interp/nhwc_ir.py: [IH*IW, IC] source, (kh, kw, ic) columns
     x = (ins[0].reshape(1, sh["IH"], sh["IW"], sh["IC"]).permute(0, 3, 1, 2) if nhwc
          else ins[0].reshape(1, sh["IC"], sh["IH"], sh["IW"]))
     c = F.unfold(x, (sh["KH"], sh["KW"]),

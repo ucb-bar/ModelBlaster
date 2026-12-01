@@ -308,7 +308,7 @@ def _r_rope_half(ir, op, ins):
 
 def _r_im2col(ir, op, ins):
     sh = op["shape"]
-    nhwc = sh.get("layout") == "nhwc"          # harness_k3ir/nhwc_ir.py: [IH*IW, IC] source, (kh, kw, ic) columns
+    nhwc = sh.get("layout") == "nhwc"          # interp/nhwc_ir.py: [IH*IW, IC] source, (kh, kw, ic) columns
     if nhwc:
         x = ins[0].reshape(1, sh["IH"], sh["IW"], sh["IC"]).permute(0, 3, 1, 2).float()
     else:

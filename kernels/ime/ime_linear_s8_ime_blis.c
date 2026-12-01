@@ -2,7 +2,7 @@
 /* algorithm: ime_blis */
 /* accuracy_class: bit_exact */
 /* origin: BLIS-style blocked linear_s8 for the SpacemiT K1 X60 IME (cluster 0), the backport of the K3 blocking
- *   (harness_k3ir --blis, runtime/mb_hwdesc.h). Same smt.vmadot 4x4x8 engine as ime_linear_s8_ime_vmadot_4x4x8.c
+ *   (interp --blis, runtime/mb_hwdesc.h). Same smt.vmadot 4x4x8 engine as ime_linear_s8_ime_vmadot_4x4x8.c
  *   (read its header for the instruction facts); three differences:
  *
  *   REGISTER BLOCKING. A 2x4 block of vmadot tiles (MR x NR = 8 x 16): 8 accumulator pairs, 6 operand loads per
