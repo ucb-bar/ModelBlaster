@@ -111,13 +111,14 @@
     "runtime_sliceable_ops": {
       "severity": "none",
       "ops": [
+        "linear",
         "linear_s8",
         "matmul_s8",
         "conv2d_f16",
         "depthwise_conv2d_f16"
       ],
       "statement": "These may take a different width in every instance, and need no codegen annotation.",
-      "why": "Row-major weights are sliced at runtime using the entry's own pool width, so nothing is baked at generation time. Recorded explicitly because the width check was once applied to every dispatch, which refused schedules that generate perfectly well -- `ffn_block` has no convolution at all and was still rejected for varying a linear's width. conv2d_f16 and depthwise_conv2d_f16 (C569, k1a27 shard mode) slice their OIHW weights by output channel at runtime the same way: parallel_conv2d_f16 / parallel_depthwise_conv2d_f16 in pipeline/generate_skeleton.py.",
+      "why": "Row-major weights are sliced at runtime using the entry's own pool width, so nothing is baked at generation time. Recorded explicitly because the width check was once applied to every dispatch, which refused schedules that generate perfectly well -- `ffn_block` has no convolution at all and was still rejected for varying a linear's width. conv2d_f16 and depthwise_conv2d_f16 (C569, k1a27 shard mode) slice their OIHW weights by output channel at runtime the same way: parallel_conv2d_f16 / parallel_depthwise_conv2d_f16 in pipeline/generate_skeleton.py. fp32 linear (parallel_linear) splits N by the pool's thread count at runtime too. Ops with no pool path at all (e.g. elu, and the simple s8 layers on non-K3 backends) run on their group's first core whatever the width, so they may also vary per instance; pipeline/schedule_shards.py refuses varying widths only for the uniform_width_across_instances ops (the packed convs, and the simple layers on a K3 build).",
       "enforced_by": "pipeline/schedule_shards.py (absent from _PACKED_WEIGHT_SHARD_OPS)",
       "checkable_from": "schedule"
     },
