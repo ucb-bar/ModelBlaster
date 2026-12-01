@@ -26,6 +26,9 @@
 #undef kernel_conv2d_s8_pc
 #endif
 #include "shapes/conv_shapes.h"
+#ifdef MB_IFP_PROF
+extern unsigned long mb_ifp_prof[4];
+#endif
 
 typedef void (*conv_fn)(const int8_t *, const int8_t *, const int32_t *, int8_t *, int, int, int, int, int, int, int, int, int, int, int,
                         int, int, int, const int32_t *, const int32_t *, int, int);
@@ -90,11 +93,17 @@ int main(int argc, char **argv)
             cand[k].f(in, w, bias, o1, N, c->IC, c->IH, c->IW, c->OC, c->KH, c->KW, c->SH, c->SW, c->PH, c->PW, 0, 0, ooff, mult, shift, amin, amax);
             size_t bad = 0, first = 0; for (size_t i = 0; i < no; i++) if (o0[i] != o1[i]) { if (!bad) first = i; bad++; }
             double ts[64]; int r = reps > 64 ? 64 : reps;
+#ifdef MB_IFP_PROF
+            memset(mb_ifp_prof, 0, sizeof mb_ifp_prof);
+#endif
             for (int i = 0; i < r; i++) { double t0 = now(); cand[k].f(in, w, bias, o1, N, c->IC, c->IH, c->IW, c->OC, c->KH, c->KW, c->SH, c->SW, c->PH, c->PW, 0, 0, ooff, mult, shift, amin, amax); ts[i] = now() - t0; }
             qsort(ts, r, sizeof(double), dcmp); double tn = ts[r / 2] * 1e6;
             if (t < nprof) sum_new[k] += tn;
             const double mac = (double)N * c->OC * OH * OW * c->IC * c->KH * c->KW;
             printf(" | %s %8.1f us (%5.2fx, %6.1f GMAC/s)%s", cand[k].k, tn, to / tn, mac / tn / 1e3, bad ? " MISMATCH" : "");
+#ifdef MB_IFP_PROF
+            if (!strcmp(cand[k].k, "ime") && mb_ifp_prof[3]) printf(" [pack %.1f main %.1f compact %.1f us]", mb_ifp_prof[0] / 24.0 / mb_ifp_prof[3] * N, mb_ifp_prof[1] / 24.0 / mb_ifp_prof[3] * N, mb_ifp_prof[2] / 24.0 / mb_ifp_prof[3] * N);
+#endif
             if (bad) { mism++; printf(" [%zu/%zu first %zu old %d new %d]", bad, no, first, o0[first], o1[first]); }
         }
         printf("\n"); nrun++;
