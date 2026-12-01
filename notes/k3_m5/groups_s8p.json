@@ -1,0 +1,93 @@
+{
+ "yolov8_nano_s8p": {
+  "groups": [
+   [
+    0,
+    48
+   ],
+   [
+    48,
+    92
+   ]
+  ],
+  "t8_ms_X": 1.7601,
+  "rule": "round(t8 / 1 ms) in [1, 16], balanced on X8 per-op times",
+  "plan": "plans_s8/yolov8_nano_p9999_f32/s8"
+ },
+ "yolov8_nano_sc_s8p": {
+  "groups": [
+   [
+    0,
+    92
+   ]
+  ],
+  "t8_ms_X": 1.288,
+  "rule": "round(t8 / 1 ms) in [1, 16], balanced on X8 per-op times",
+  "plan": "plans_s8/yolov8_nano_sc_p9999_f32/s8"
+ },
+ "yolov8_nano_se_s8p": {
+  "groups": [
+   [
+    0,
+    47
+   ],
+   [
+    47,
+    92
+   ]
+  ],
+  "t8_ms_X": 2.0565,
+  "rule": "round(t8 / 1 ms) in [1, 16], balanced on X8 per-op times",
+  "plan": "plans_s8/yolov8_nano_se_p9999_f32/s8"
+ },
+ "yolov8_nano_sf_s8p": {
+  "groups": [
+   [
+    0,
+    20
+   ],
+   [
+    20,
+    64
+   ],
+   [
+    64,
+    92
+   ]
+  ],
+  "t8_ms_X": 2.5417,
+  "rule": "round(t8 / 1 ms) in [1, 16], balanced on X8 per-op times",
+  "plan": "plans_s8/yolov8_nano_sf_p9999_f32/s8"
+ },
+ "yolov8_nano_sh_s8p": {
+  "groups": [
+   [
+    0,
+    5
+   ],
+   [
+    5,
+    16
+   ],
+   [
+    16,
+    33
+   ],
+   [
+    33,
+    57
+   ],
+   [
+    57,
+    76
+   ],
+   [
+    76,
+    92
+   ]
+  ],
+  "t8_ms_X": 6.4245,
+  "rule": "round(t8 / 1 ms) in [1, 16], balanced on X8 per-op times",
+  "plan": "plans_s8/yolov8_nano_sh_p9999_f32/s8"
+ }
+}

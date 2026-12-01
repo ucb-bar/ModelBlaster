@@ -1,0 +1,161 @@
+{
+ "selected": {
+  "yolov8_nano_sc": "p99.99",
+  "yolov8_nano": "p99.99",
+  "yolov8_nano_se": "p99.99",
+  "yolov8_nano_sf": "p99.99",
+  "yolov8_nano_sh": "p99.99"
+ },
+ "scores": {
+  "yolov8_nano_sc": {
+   "p99.999": {
+    "value": 11.948045121134212,
+    "mAP50": 18.56807249247914,
+    "bar": 11.52,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sc/p99.999"
+   },
+   "p99.99": {
+    "value": 12.202270752392616,
+    "mAP50": 18.730042287834404,
+    "bar": 11.52,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sc/p99.99"
+   },
+   "p99.9": {
+    "value": 11.355019557886655,
+    "mAP50": 17.756536472212826,
+    "bar": 11.52,
+    "passed": false,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sc/p99.9"
+   },
+   "max": {
+    "value": 11.909023613048591,
+    "mAP50": 18.69904649755381,
+    "bar": 11.52,
+    "passed": true,
+    "ir": "/scratch/dima/vsros_sweep_a21/build/k1/yolov8_nano_sc/int8"
+   }
+  },
+  "yolov8_nano": {
+   "p99.99": {
+    "value": 16.532952971864777,
+    "mAP50": 24.954512384427932,
+    "bar": 15.98,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano/p99.99"
+   },
+   "p99.999": {
+    "value": 16.522749409718173,
+    "mAP50": 24.818575363204488,
+    "bar": 15.98,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano/p99.999"
+   },
+   "max": {
+    "value": 16.04751171059298,
+    "mAP50": 24.36039012529057,
+    "bar": 15.98,
+    "passed": true,
+    "ir": "/scratch/dima/vsros_sweep_a21/build/k1/yolov8_nano/int8"
+   },
+   "p99.9": {
+    "value": 15.99908836025843,
+    "mAP50": 23.99972143845211,
+    "bar": 15.98,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano/p99.9"
+   }
+  },
+  "yolov8_nano_se": {
+   "p99.99": {
+    "value": 20.20776506267675,
+    "mAP50": 30.029195997226033,
+    "bar": 19.92,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_se/p99.99"
+   },
+   "p99.999": {
+    "value": 20.090819058353706,
+    "mAP50": 30.059121052897126,
+    "bar": 19.92,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_se/p99.999"
+   },
+   "p99.9": {
+    "value": 19.49062863486119,
+    "mAP50": 28.73109998730264,
+    "bar": 19.92,
+    "passed": false,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_se/p99.9"
+   },
+   "max": {
+    "value": 19.503322293800213,
+    "mAP50": 29.513209549462598,
+    "bar": 19.92,
+    "passed": false,
+    "ir": "/scratch/dima/vsros_sweep_a21/build/k1/yolov8_nano_se/int8"
+   }
+  },
+  "yolov8_nano_sf": {
+   "p99.999": {
+    "value": 23.619753266855064,
+    "mAP50": 34.358701082335514,
+    "bar": 23.37,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sf/p99.999"
+   },
+   "p99.99": {
+    "value": 23.79247761346925,
+    "mAP50": 34.38810657556349,
+    "bar": 23.37,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sf/p99.99"
+   },
+   "p99.9": {
+    "value": 22.491290573310366,
+    "mAP50": 32.79223420142424,
+    "bar": 23.37,
+    "passed": false,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sf/p99.9"
+   },
+   "max": {
+    "value": 22.89259429065774,
+    "mAP50": 33.55079087020542,
+    "bar": 23.37,
+    "passed": false,
+    "ir": "/scratch/dima/vsros_sweep_a21/build/k1/yolov8_nano_sf/int8"
+   }
+  },
+  "yolov8_nano_sh": {
+   "p99.999": {
+    "value": 30.469931205699453,
+    "mAP50": 44.27121074169719,
+    "bar": 30.63,
+    "passed": false,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sh/p99.999"
+   },
+   "p99.9": {
+    "value": 29.21041414402195,
+    "mAP50": 42.16998479239342,
+    "bar": 30.63,
+    "passed": false,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sh/p99.9"
+   },
+   "max": {
+    "value": 30.55014684829577,
+    "mAP50": 44.27885687743965,
+    "bar": 30.63,
+    "passed": false,
+    "ir": "/scratch/dima/vsros_sweep_a21/build/k1/yolov8_nano_sh/int8"
+   },
+   "p99.99": {
+    "value": 30.7700751481992,
+    "mAP50": 44.217131481735294,
+    "bar": 30.63,
+    "passed": true,
+    "ir": "/scratch2/dima/k3_m5/calib/yolov8_nano_sh/p99.99"
+   }
+  }
+ }
+}
