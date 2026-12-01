@@ -2943,6 +2943,8 @@ static void silu_range(void *vc, int64_t i0, int64_t i1, int wid)
 }
 void k3_f16_silu_par(void *y, int64_t n)
 {
+    /* the separate silu op's table path first (X100, n >= 65536: the same table, in place element by element) */
+    if (hlut_run((const h16 *)y, (h16 *)y, n, K_SILU, 0.0f)) return;
     silu_ctx c = {(h16 *)y};
     if (n * k3_rowop_w < k3_par_min) silu_range(&c, 0, n, 0);
     else k3_parallel(n, n * k3_rowop_w >= 8 * 8192 ? 8192 : 1024, silu_range, &c);
