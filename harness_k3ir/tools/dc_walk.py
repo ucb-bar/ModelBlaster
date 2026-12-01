@@ -106,11 +106,18 @@ def conv(ir, im: dict, li: dict, x: torch.Tensor, mode: int) -> torch.Tensor:
     return y + b[None, :]
 
 
-def walk(ir, inputs: dict, mode: int, record=None, keep=None) -> dict:
-    """f16_ir.walk with the dc chains replaced (mode 0: f16_ir.walk itself)"""
-    if mode == 0:
+def walk(ir, inputs: dict, mode: int, record=None, keep=None, ops=None, one_by_one: bool = True) -> dict:
+    """f16_ir.walk with the dc chains replaced (mode 0: f16_ir.walk itself). ops: only the chains whose linear op
+    index is in this set take the dc numerics (a per-group mix; None = every chain); one_by_one False = --dc-1x1 0"""
+    if mode == 0 or (ops is not None and not ops):
         return f16_ir.walk(ir, inputs, record=record, keep=keep)
-    ch = chains(ir, mode)
+    ch = chains(ir, mode, one_by_one)
+    if ops is not None:
+        ops = set(ops)
+        bad = ops - set(ch)
+        if bad:
+            raise ValueError(f"not dc chains: {sorted(bad)}")
+        ch = {k: v for k, v in ch.items() if k in ops}
     skip = {i - 2 for i in ch} | {i - 1 for i in ch}
     wt = M._walk_torch()
     T = ir.graph["tensors"]
