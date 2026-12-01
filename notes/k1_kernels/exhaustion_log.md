@@ -32,14 +32,67 @@ output equals the golden (k1_runner max_abs_err 0).
 | 19 | IME epilogue transpose | (E1) one vrgatherei16 + one strided segment store vssseg2e64 (4 rows x 16 bytes) instead of vse8 + vlseg4e32 + 4 vse32; (E2) no vsll for groups without negative shifts, no vsadd at offset 0 | 141 -> 128 (E1) -> 104 ns per tile (E1 + E2) | yes | byte-identical (Spike: 113 shapes incl. negative shifts, offset 3, OC 4 / 7 / 12 / 20 / 36) |
 | 20 | weight cache | open-addressed, lock-free lookups (was a linked list walked under a mutex: 63 x w entries) | (in-model) | yes | |
 
-## Whole-model results so far (k1_runner, max_abs_err 0 in every run; median of iterations 1-4, rdtime)
+## Whole-model results (final kernels, k1_runner, median of iterations 1..; ms per inference)
 
-yolov8_nano (IME build before #17-#20): c0 w1 base 91.3 / rvv_x60 63.0 / ime 17.2 ms; w2 62.4 / 38.8 / 15.6; w4 45.7 /
-27.9 / 19.5; c1 w1 99.0 / 64.4, w2 - / 40.1, w4 49.7 / 26.8. Vendor EP int8 10.3 ms (4 EP workers on harts 0-3).
-In-model IME conv at w1 15.1 ms vs 11.9 ms in the hot-cache bench; OC shards scale poorly (w2 13.8, w4 17.1 ms of convs:
-per-shard input packing, small OC per shard). DroNet: base w1 4.25 / ime 1.84 ms, w2 2.94 / 1.81, w4 2.58 / 2.08;
-vendor EP fp16 2.44 ms (int8 EP 1.49 ms fails A17).
+Every run's output equals the golden byte for byte (in-binary max_abs_err 0, atol 0): 54 runs over 6 networks. The
+numerics are unchanged, so the A17 accuracy of every network is the deployed build's. Vendor = SpaceMIT EP (ORT
+1.24.2+spacemit.a1), 4 EP workers on harts 0-3 (a7_riscv/results/a17_k1_vendor.csv). Widths are the ModelBlaster
+pool harness with MB_SHARD_FACTOR (OC shards), not XPU-RT gangs. Logs: /scratch2/dima/k1_kernels/results/final_*.out.
+
+| network | width / cluster | before (649e14dc rvv_x60) | after, default rvv_x60 | after, IME (ime_x60, opt-in) | vendor (EP, 4 workers harts 0-3) |
+|---|---|---|---|---|---|
+| yolov8_nano | w1 c0 | 91.32 | 63.58 | 16.24 | EP int8 10.32 (passes A17) |
+| yolov8_nano | w2 c0 | - | - | 13.85 |  |
+| yolov8_nano | w4 c0 | 45.62 | 26.85 | 12.93 |  |
+| yolov8_nano | w1 c1 | 99.05 | 65.21 | - (no IME) |  |
+| | max_abs_err all runs | 0 | | | |
+| yolov8_nano_sc | w1 c0 | 57.35 | 41.17 | 10.47 | EP int8 7.93 (passes) |
+| yolov8_nano_sc | w2 c0 | - | - | 10.19 |  |
+| yolov8_nano_sc | w4 c0 | 32.75 | 19.86 | 10.34 |  |
+| yolov8_nano_sc | w1 c1 | 63.32 | 42.37 | - (no IME) |  |
+| | max_abs_err all runs | 0 | | | |
+| yolov8_nano_se | w1 c0 | 109.44 | 105.96 | 31.95 | EP fp16 38.16 (int8 12.33 fails A17) |
+| yolov8_nano_se | w2 c0 | - | - | 25.04 |  |
+| yolov8_nano_se | w4 c0 | 52.57 | 48.03 | 20.87 |  |
+| yolov8_nano_se | w1 c1 | 120.72 | 117.06 | - (no IME) |  |
+| | max_abs_err all runs | 0 | | | |
+| yolov8_nano_sf | w1 c0 | 169.46 | 165.16 | 104.22 | EP fp16 51.09 (int8 15.32 fails) |
+| yolov8_nano_sf | w2 c0 | - | - | 72.67 |  |
+| yolov8_nano_sf | w4 c0 | 79.41 | 76.14 | 50.44 |  |
+| yolov8_nano_sf | w1 c1 | 189.46 | 184.46 | - (no IME) |  |
+| | max_abs_err all runs | 0 | | | |
+| yolov8_nano_sh | w1 c0 | 312.53 | 304.89 | 180.03 | EP fp16 94.56 (int8 27.34, A17 n/a) |
+| yolov8_nano_sh | w2 c0 | - | - | 131.11 |  |
+| yolov8_nano_sh | w4 c0 | 154.07 | 145.89 | 93.08 |  |
+| yolov8_nano_sh | w1 c1 | 356.54 | 338.84 | - (no IME) |  |
+| | max_abs_err all runs | 0 | | | |
+| dronet | w1 c0 | 4.26 | 4.22 | 1.72 | EP fp16 2.44 (int8 1.49 fails A17) |
+| dronet | w2 c0 | - | - | 1.77 |  |
+| dronet | w4 c0 | 2.69 | 2.61 | 1.72 |  |
+| dronet | w1 c1 | 4.72 | 4.64 | - (no IME) |  |
+| | max_abs_err all runs | 0 | | | |
+
+yolov8_nano_se/_sf/_sh are mixed int8 + fp16 builds (k1a26): with the IME on their int8 convs, the fp16 convs (RVV
+conv2d_f16) are what is left (_sh at one hart: conv2d_f16 127 ms of 180).
 
 ## What is left (not exhausted)
 
-(filled in at the end of the round)
+- IME conv at one hart runs at 11.9 % of the 200 GMAC/s IME compute bound (23.8 GMAC/s, hot cache; 28.6 % of the
+  ~83 GMAC/s load-bound loop ceiling). Measured split (yolov8_nano, before #19): packing 1.4 ms, tile asm 4.4 ms at the
+  isolated loop rate + ~3.3 ms more in situ (operand misses in the real plane layout; not resolved: q blocking #14 did
+  not remove it), epilogue ~1 ms, compaction 0.45 ms; 1.23x extra MACs from padded flat-grid columns, channel padding
+  and tile rounding. In-model (cold weights, ~3.4 MB packed) the convs take 14.3 ms vs 11.5 ms in the bench.
+- Untried: sliding vmadot1 / vmadot2 tiles with pixels as the A operand (imebench2 showed no gain at the loop level),
+  register tiles with 12 accumulator pairs (16 px x 12 ch; ~10 % fewer loaded registers per vmadot), software
+  prefetch of the next slab rows, requantising inside the asm (no accumulator spill / reload), fusing silu into the
+  conv epilogue (graph change), packing once per gang instead of once per shard.
+- Multi-hart: the sharded pool entry splits OC, so each shard repacks the whole input and the stem / OC-16 layers do
+  not shrink; an output-row (M) split entry for the IME kernel (pool wrapper + row-range kernel entry, codegen
+  change, XPU-RT contract change) would avoid both. Not built.
+- RVV (cluster 1): the pixel path reaches 5-7 GMAC/s of the 9.8 GMAC/s tap-loop ceiling (12.7 GMAC/s instruction
+  bound); 3x3 at 5x5 and most stride-2 layers stay on the rvv code.
+- fp16 islands (yolov8_nano_se/_sf/_sh, FastDepth): conv2d_f16 is now the larger rungs' main cost (_sh w1 127 of
+  180 ms with the IME). FastDepth (k1a26 build): 525 ms at one hart vs vendor EP fp16 102 ms; conv2d_f16 299 ms (1x1 layers at
+  1.5-6 GMAC/s against the 12.7 GMAC/s vfwmacc bound) and depthwise_conv2d_f16 107 ms. No fp16 IME on the K1 (vfwmadot
+  SIGILL). Not worked on in this round.
+- MLPs: not a gap (mlp_control 0.058 ms at one hart vs vendor EP fp32 0.18 ms).
