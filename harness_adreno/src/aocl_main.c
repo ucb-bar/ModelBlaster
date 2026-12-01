@@ -1,4 +1,4 @@
-/* aocl command line (same commands, inputs and RESULT lines as harness_k3ir's k3ir):
+/* aocl command line (same commands, inputs and RESULT lines as the plan interpreter (mb-interp)):
  *   aocl run   G.plan G.wblob G.cblob --in in.bin [--iters N --warm W --out out.bin --prof]
  *   aocl feed  G.plan G.wblob G.cblob --feed feed.bin --dump dump.bin        (isolation gate; ref_walk.py compare)
  *   aocl ddpm  G.plan G.wblob G.cblob --win WIN.bin --sched SCHED.bin --temb TEMB.bin [--iters N --out out.bin]

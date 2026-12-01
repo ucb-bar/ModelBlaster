@@ -1,4 +1,4 @@
-/* aocl kernel table: one prepare function per op kind (the counterpart of harness_k3ir's k3_opt_prepare /
+/* aocl kernel table: one prepare function per op kind (the counterpart of the plan interpreter's k3_opt_prepare /
  * k3_f16_prepare). A prepare function picks the kernel variant (program defines from the op's tensor dtypes), packs
  * the op's weights into the layout the kernel reads, sets every kernel argument once and records the NDRanges;
  * running the op is then only clEnqueueNDRangeKernel on the recorded kernels (aocl_rt.c aocl_enqueue_ops).

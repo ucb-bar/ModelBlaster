@@ -16,7 +16,7 @@ input size), ip[16] = upsample factor of the input (1 / 2), ip[17] = act (0 none
 """
 import copy, json, os, sys
 import numpy as np
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "harness_k3ir"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "interp"))
 import pack_ir  # noqa: E402
 
 K_FD = 156

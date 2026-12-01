@@ -13,5 +13,5 @@ case $m in
  dlm)  $PY /scratch2/dima/mb_k3_ports/work/dlm/err.py /scratch2/dima/mb_k3_ports/work/dlm 5 $O/$T.bin ;;
  svla) A=$O/acts_$T; mkdir -p $A; cp $O/$T.bin $A/acts_L6.bin; cp /scratch2/dima/k3_fp16/work/board/svla/obs_L6.json $A/
        ln -sfn /scratch2/dima/smolvla_gate/results/i8/w/obs/L6 $O/svla_obs/L6 2>/dev/null || { mkdir -p $O/svla_obs; ln -sfn /scratch2/dima/smolvla_gate/results/i8/w/obs/L6 $O/svla_obs/L6; }
-       cd "$(dirname "$0")/../../harness_k3ir" && $PY chunk_summary.py $O/svla_obs /scratch2/dima/smolvla_gate/runs_aws/rb-sg-2/U2/stats.json htp=$A ;;
+       cd "$(dirname "$0")/../../interp" && $PY chunk_summary.py $O/svla_obs /scratch2/dima/smolvla_gate/runs_aws/rb-sg-2/U2/stats.json htp=$A ;;
 esac
