@@ -129,5 +129,28 @@ class ScheduleShardTests(unittest.TestCase):
         self.assertEqual(applied, [])
 
 
+    def test_contract_restricts_k1_to_ops_with_a_pool_path(self):
+        # k1a27: on rvv_x60 / ime_x60 only ops with a pool path there may be offered several cores.
+        import json
+        contract = json.loads((_ROOT / "cores" / "codegen_contract.json").read_text())
+        rule = contract["rules"]["shareable_ops"]
+        for be in ("rvv_x60", "ime_x60"):
+            self.assertTrue(any(be.startswith(p) for p in rule["applies_to_backend_prefixes"]), be)
+
+        def shareable_on(op, be):
+            if op not in rule["ops"]:
+                return False
+            pref = rule["backend_prefixes"].get(op)
+            return pref is None or any(be.startswith(p) for p in pref)
+
+        for be in ("rvv_x60", "ime_x60"):
+            for op in ("conv2d_s8", "linear_s8", "linear", "conv2d_f16", "depthwise_conv2d_f16"):
+                self.assertTrue(shareable_on(op, be), (op, be))
+            for op in ("elu", "maxpool2d_s8", "add_s8", "relu_s8", "sigmoid_s8", "batchnorm2d_s8", "silu_s8"):
+                self.assertFalse(shareable_on(op, be), (op, be))
+        # the K3 keeps its simple-layer pool paths
+        self.assertTrue(shareable_on("add_s8", "rvv_k3"))
+
+
 if __name__ == "__main__":
     unittest.main()
