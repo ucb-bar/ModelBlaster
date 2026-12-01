@@ -126,6 +126,7 @@ typedef struct {
     char name[32];
     int type, attn, rowq, ng;
     int dc;                         /* (k3_m5) model line `dc=16`: the A100 copy is prepared with --dc 16; 0 = global --dc */
+    int kinds_used;                 /* (k3_m5) bit k: some table entry runs this model on kind k (0 X100, 1 A100) */
     k3_graph g[3][2];               /* [graph][kind]: kind 0 = X100, 1 = A100; [.][1] shares [.][0]'s tensors */
     k3_op *ops0[3];                 /* the unprepared op arrays (copied for the second kind) */
     int prepared[2];
@@ -409,9 +410,12 @@ static void prepare_model(mm_model *m, int kind)
     extern int k3_attn_mode, k3_rowq_mode;
     k3_attn_mode = m->attn;
     k3_rowq_mode = m->rowq;
-    extern int k3_dc;
-    const int dc_save = k3_dc;
+    extern int k3_dc, k3_s8_pw, k3_dc_pw;
+    const int dc_save = k3_dc, s8pw_save = k3_s8_pw, dcpw_save = k3_dc_pw;
     if (m->dc) k3_dc = kind ? m->dc : 0;
+    /* producer-side plane writes (s8 / dc 16) live in one kind's op descriptors: a model whose jobs run on both kinds
+     * hands its activations over in the NHWC tensors only */
+    if (m->kinds_used == 3) { k3_s8_pw = 0; k3_dc_pw = 0; }
 #if defined(__riscv) && !defined(K3_NO_IME)
     k3_backend = kind ? BK_A100 : BK_X100;
 #else
@@ -430,7 +434,7 @@ static void prepare_model(mm_model *m, int kind)
         k3_rowinv_counts(m->ri[kind], &ns, &nsh);
         printf("ROWINV %s kind=%s skipped_ops=%d shortened_ops=%d\n", m->name, kind ? "A" : "X", ns, nsh);
     }
-    k3_dc = dc_save;
+    k3_dc = dc_save; k3_s8_pw = s8pw_save; k3_dc_pw = dcpw_save;
     m->prepared[kind] = 1;
     pthread_mutex_unlock(&g_prep_mu);
 }
@@ -685,6 +689,7 @@ static void load_table(mm_table *T, const char *path)
         mm_model *m = &g_models[T->nodes[e->node].model];
         if (e->u0 < 0 || e->u1 > m->nu || e->u0 >= e->u1) die("entry unit range", path);
         if (m->dc && !e->kind) die("entry of a dc=16 model on an X100 hart (A100 only)", path);
+        m->kinds_used |= 1 << e->kind;
     }
     int nl;
     if (fscanf(f, " lists %d", &nl) != 1) die("lists", path);
@@ -1009,8 +1014,8 @@ int k3mm_main(int argc, char **argv)
                 for (int o = 0; o < m->g[gi][0].n_ops; o++, nops++) diff += m->g[gi][0].ops[o].impl != m->g[gi][1].ops[o].impl;
         int nsafe = 0;
         for (int u = 1; u < m->nu; u++) nsafe += !m->unsafe[u];
-        printf("MMMODEL %s units=%d safe_cuts=%d prepared_X=%d prepared_A=%d impl_diff=%d/%d%s\n", m->name, m->nu, nsafe,
-               m->prepared[0], m->prepared[1], diff, nops, m->dc ? " dc=16" : "");
+        printf("MMMODEL %s units=%d safe_cuts=%d prepared_X=%d prepared_A=%d impl_diff=%d/%d%s%s\n", m->name, m->nu, nsafe,
+               m->prepared[0], m->prepared[1], diff, nops, m->dc ? " dc=16" : "", m->kinds_used == 3 ? " both_kinds_pw_off" : "");
         if (units)
             for (int u = 0; u < m->nu; u++) {
                 const mm_unit *x = &m->u[u];

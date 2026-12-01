@@ -803,8 +803,9 @@ static void setup_flags(int argc, char **argv)
       k3_dc_check = atoi(argval(argc, argv, "--dc-check", "0")); k3_dc_sl = atoi(argval(argc, argv, "--dc-sl", "1"));
       { extern int k3_dc_1x1, k3_dc_nchw; k3_dc_1x1 = atoi(argval(argc, argv, "--dc-1x1", "1")); k3_dc_nchw = atoi(argval(argc, argv, "--dc-nchw", "1"));
         { extern int k3_dc_nbmaj, k3_dc_cat; k3_dc_nbmaj = atoi(argval(argc, argv, "--dc-nbmaj", "1")); k3_dc_cat = atoi(argval(argc, argv, "--dc-cat", "1")); }
-        { extern int k3_dc_pw; k3_dc_pw = atoi(argval(argc, argv, "--dc-pw", "1")); }
-        { extern int k3_s8, k3_s8_pw; k3_s8 = atoi(argval(argc, argv, "--s8", "1")); k3_s8_pw = atoi(argval(argc, argv, "--s8-pw", "1")); } }
+        { extern int k3_dc_pw, k3_dc_vst; k3_dc_pw = atoi(argval(argc, argv, "--dc-pw", "1")); k3_dc_vst = atoi(argval(argc, argv, "--dc-vst", "0")); }
+        { extern int k3_s8, k3_s8_pw; k3_s8 = atoi(argval(argc, argv, "--s8", "1")); k3_s8_pw = atoi(argval(argc, argv, "--s8-pw", "1"));
+          extern int k3_s8_vst; k3_s8_vst = atoi(argval(argc, argv, "--s8-vst", "1")); } }
       k3_dc_ops = argval(argc, argv, "--dc-ops", NULL); }
     { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }

@@ -38,6 +38,7 @@ int k3_dc_nchw = 1;          /* --dc-nchw 0: stems read the NHWC transpose inste
 int k3_dc_1x1 = 1;          /* --dc-1x1 0: dc 16 leaves the 1 x 1 convs on the int8 GEMM */
 int k3_dc_sl = 1;           /* --dc-sl 0: dc 16 without the sliding forms (one A load per tap; for A/B timing) */
 int k3_dc_pw = 1;           /* (k3_m5) --dc-pw 0: no producer-side plane writes (dc 16) */
+int k3_dc_vst = 0;          /* (k3_m5) --dc-vst 1: vector epilogue stores (A100 tiles; board d1: slower than the scalar copies for dc 16) */
 const char *k3_dc_ops = NULL;   /* --dc-ops "i,j,...": only these linear op indices (default: every eligible chain) */
 long k3_dc_bad = 0;
 
@@ -499,6 +500,53 @@ static void dc_epi(const dc_d *d, h16 *y, float *fb, int o0, int nb)
     }
     if (g_dc_dbg & 16) return;
     const int ntl = nl < NT ? nl : NT;
+    if (k3_dc_vst && TN == 8) {     /* (--dc-vst, k3_m5) runs of valid positions of one image row, vector stores */
+        int h = h0, w = o0 - h0 * d->Wq;
+        for (int i = 0; i < TM;) {
+            if (w >= d->Wq) { w -= d->Wq; h++; }
+            if (h >= d->OH) break;
+            if (w >= d->OW) { const int sk = d->Wq - w; i += sk; w += sk; continue; }
+            int n = d->OW - w;
+            if (n > TM - i) n = TM - i;
+            if (!d->nonhwc) {
+                h16 *row = y + (size_t)(h * d->OW + w) * d->ldo + d->ooff;
+                const size_t vl = __riscv_vsetvl_e64m1((size_t)n);
+                for (int nt = 0; nt < ntl; nt++) {
+                    const uint64_t *src = (const uint64_t *)(hb + nt * tsz + i * TN);
+                    uint64_t *dst = (uint64_t *)(row + (nb * NT + nt) * TN);
+                    __riscv_vsse64_v_u64m1(dst, (ptrdiff_t)d->ldo * 2, __riscv_vlse64_v_u64m1(src, 16, vl), vl);
+                    __riscv_vsse64_v_u64m1(dst + 1, (ptrdiff_t)d->ldo * 2, __riscv_vlse64_v_u64m1(src + 1, 16, vl), vl);
+                }
+            }
+            for (int p = 0; p < d->npw; p++) {
+                const int S = d->pw[p].S, py = h + d->pw[p].PH;
+                for (int par = 0; par < S; par++) {
+                    const int i0 = S == 1 ? 0 : ((par - (w + d->pw[p].PW)) % 2 + 2) % 2;
+                    const int cnt = S == 1 ? n : (n - i0 + 1) / 2;
+                    if (cnt <= 0) continue;
+                    const int px = w + i0 + d->pw[p].PW;
+                    const int pl = S == 1 ? 0 : (py & 1) * 2 + (px & 1), fy = S == 1 ? py : py >> 1, fx = S == 1 ? px : px >> 1;
+                    uint8_t *pb = d->pw[p].q + (size_t)pl * d->pw[p].pstr + ((size_t)fy * d->pw[p].Wq + fx) * 16;
+                    for (int nt = 0; nt < ntl; nt++) {
+                        const int n0 = (nb * NT + nt) * TN;
+                        if (n0 < d->pw[p].n0 || n0 >= d->pw[p].n1) continue;
+                        const uint8_t *src = (const uint8_t *)(hb + nt * tsz + (i + i0) * TN);
+                        uint8_t *dst = pb + (size_t)((n0 + d->pw[p].delta) >> 3) * d->pw[p].sstr;
+                        if (S == 1) {               /* contiguous 16-byte records on both sides */
+                            const size_t vb = __riscv_vsetvl_e8m4((size_t)cnt * 16);
+                            __riscv_vse8_v_u8m4(dst, __riscv_vle8_v_u8m4(src, vb), vb);
+                        } else {
+                            const size_t vl = __riscv_vsetvl_e64m1((size_t)cnt);
+                            __riscv_vsse64_v_u64m1((uint64_t *)dst, 16, __riscv_vlse64_v_u64m1((const uint64_t *)src, 32, vl), vl);
+                            __riscv_vsse64_v_u64m1((uint64_t *)(dst + 8), 16, __riscv_vlse64_v_u64m1((const uint64_t *)(src + 8), 32, vl), vl);
+                        }
+                    }
+                }
+            }
+            i += n; w += n;
+        }
+        return;
+    }
     for (int i = 0, h = h0, w = o0 - h0 * d->Wq; i < TM; i++, w++) {
         if (w == d->Wq) { w = 0; h++; }
         if (h >= d->OH || w >= d->OW) continue;
