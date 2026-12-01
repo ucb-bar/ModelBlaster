@@ -552,6 +552,39 @@ static void s8_pool_range(void *vc, int64_t r0, int64_t r1, int wid)
             }
 }
 
+/* qin_s8 / dq_s8: the plan's fp32 input quantise and head dequantise (s8_pack.py --f32-io); IEEE float32 divide /
+ * multiply and round-half-even conversion, the same operations as the reference */
+static void s8_qin_range(void *vc, int64_t i0, int64_t i1, int wid)
+{
+    (void)wid;
+    const s8ectx *c = vc;
+    k3_op *op = c->op;
+    const float *x = k3_ptr(c->g, op->in[0]), sc = (float)op->fp[0];
+    int8_t *y = k3_ptr(c->g, op->out[0]);
+    for (int64_t i = i0; i < i1;) {
+        size_t vl = __riscv_vsetvl_e32m8((size_t)(i1 - i));
+        vint32m8_t v = __riscv_vfcvt_x_f_v_i32m8_rm(__riscv_vfdiv_vf_f32m8(__riscv_vle32_v_f32m8(x + i, vl), sc, vl), __RISCV_FRM_RNE, vl);
+        v = __riscv_vmin_vx_i32m8(__riscv_vmax_vx_i32m8(v, (int)P(1), vl), (int)P(2), vl);
+        __riscv_vse8_v_i8m2(y + i, __riscv_vncvt_x_x_w_i8m2(__riscv_vncvt_x_x_w_i16m4(v, vl), vl), vl);
+        i += (int64_t)vl;
+    }
+}
+static void s8_dq_range(void *vc, int64_t i0, int64_t i1, int wid)
+{
+    (void)wid;
+    const s8ectx *c = vc;
+    k3_op *op = c->op;
+    const int8_t *x = k3_ptr(c->g, op->in[0]);
+    float *y = k3_ptr(c->g, op->out[0]);
+    const float sc = (float)op->fp[0];
+    for (int64_t i = i0; i < i1;) {
+        size_t vl = __riscv_vsetvl_e8m2((size_t)(i1 - i));
+        vfloat32m8_t f = __riscv_vfwcvt_f_x_v_f32m8(__riscv_vsext_vf2_i16m4(__riscv_vle8_v_i8m2(x + i, vl), vl), vl);
+        __riscv_vse32_v_f32m8(y + i, __riscv_vfmul_vf_f32m8(f, sc, vl), vl);
+        i += (int64_t)vl;
+    }
+}
+
 int k3_s8_pw = 1;                  /* --s8-pw 0: no producer-side plane writes */
 extern int k3_check_on;
 void k3_s8_plan(k3_graph *g)
@@ -609,7 +642,7 @@ int k3_s8_prepare(k3_graph *g, k3_op *op)
     switch (op->kind) {
     case K_CONV_S8: return s8c_prepare(g, op);
     case K_ADD_S8: op->prep.npad = P(3) ? 0 : s8_add_verify(op); return 1;
-    case K_MAP_S8: case K_CAT_S8: case K_MAXPOOL_S8: case K_UPS_S8: return 1;
+    case K_MAP_S8: case K_CAT_S8: case K_MAXPOOL_S8: case K_UPS_S8: case K_QIN_S8: case K_DQ_S8: return 1;
     default: return 0;
     }
 }
@@ -625,6 +658,8 @@ void k3_s8_run(k3_graph *g, k3_op *op)
     case K_CAT_S8: { int64_t ct = 0; for (int j = 0; j < P(0); j++) ct += P(2 + j); n = P(1); w = n * ct; fn = s8_cat_range; break; }
     case K_ADD_S8: n = P(0); w = n * P(4) * 8; fn = s8_add_range; break;
     case K_UPS_S8: n = P(1); w = n * P(2) * P(3) * P(3) * P(0); fn = s8_ups_range; break;
+    case K_QIN_S8: n = P(0); w = n * 8; fn = s8_qin_range; break;
+    case K_DQ_S8: n = P(0); w = n; fn = s8_dq_range; break;
     case K_MAXPOOL_S8: n = P(3); w = P(3) * P(4) * P(0) * P(5) * P(6); fn = s8_pool_range; break;
     default: k3_s8_ref(g, op); return;
     }
