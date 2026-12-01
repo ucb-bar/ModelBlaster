@@ -498,9 +498,9 @@ static int hlinear_prepare(k3_op *op)
     return 1;
 }
 
-typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; } hlin_ctx;
+typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; const float *x32; } hlin_ctx;
 
-static __thread float *hl32_p;
+static __thread float *hl32_p;   /* (Q428) fp32 activations of the running linear, owned by the calling (pool master) thread; workers get the pointer via hlin_ctx */
 static __thread size_t hl32_n;
 static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
@@ -518,21 +518,11 @@ static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
         const int n0 = nb * w->NB, nn = N - n0 < w->NB ? N - n0 : w->NB;
         const h16 *bt = w->wt + (size_t)nb * K * w->NB;
         if (m0 >= m1) continue;
-        if (w->wt32) {                          /* (Q428) --hgemm32 2: this tile's activation rows in fp32 */
-            const size_t need = (size_t)(m1 - m0) * K;
-            if (hl32_n < need) { free(hl32_p); hl32_n = need; hl32_p = malloc(need * sizeof(float)); }
-            if (hl32_p) {
-                for (size_t i = 0; i < need;) {
-                    size_t vl = __riscv_vsetvl_e16m4(need - i);
-                    __riscv_vse32_v_f32m8(hl32_p + i, __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(x + (size_t)m0 * K + i, vl), vl), vl);
-                    i += vl;
-                }
-                const float *bt32 = w->wt32 + (size_t)nb * K * w->NB;
-                if (w->cfg == 2) hgemm_m4g(hl32_p - (size_t)m0 * K, K, bt32, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
-                else hgemm_m2g(hl32_p - (size_t)m0 * K, K, bt32, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
-                continue;
-            }
-            hl32_n = 0;
+        if (w->wt32 && c->x32) {                /* (Q428) --hgemm32 2: shared fp32 activations (hlinear_run) */
+            const float *bt32 = w->wt32 + (size_t)nb * K * w->NB;
+            if (w->cfg == 2) hgemm_m4g(c->x32, K, bt32, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+            else hgemm_m2g(c->x32, K, bt32, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+            continue;
         }
         hgemm_c(w->cfg, x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
     }
@@ -542,7 +532,20 @@ static void hlinear_run(k3_graph *g, k3_op *op)
 {
     hlin_w *w = op->prep.wpack;
     const int M = (int)P(0), nw = k3_pool_size(), R = hg_rows(w->cfg);
-    hlin_ctx c = {g, op, M, 1};
+    hlin_ctx c = {g, op, M, 1, NULL};
+    if (w->wt32) {                              /* (Q428) --hgemm32 2: activations to fp32 once per op */
+        const size_t need = (size_t)M * w->K;
+        if (hl32_n < need) { free(hl32_p); hl32_n = need; hl32_p = malloc(need * sizeof(float)); if (!hl32_p) hl32_n = 0; }
+        if (hl32_p) {
+            const h16 *x = IN(0);
+            for (size_t i = 0; i < need;) {
+                size_t vl = __riscv_vsetvl_e16m4(need - i);
+                __riscv_vse32_v_f32m8(hl32_p + i, __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(x + i, vl), vl), vl);
+                i += vl;
+            }
+            c.x32 = hl32_p;
+        }
+    }
     while (c.mgroups < (M + R - 1) / R && w->nblk * c.mgroups < 3 * nw) c.mgroups++;
     c.mper = ((M + c.mgroups - 1) / c.mgroups + R - 1) / R * R;
     c.mgroups = (M + c.mper - 1) / c.mper;
