@@ -211,12 +211,133 @@ static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
     }
 }
 
+/* (Q428) --hgemm32 1: the same GEMMs through fp32 FMA (vfmacc) on operands converted exactly to fp32. Every
+ * fp16 value is exact in fp32 and so is the product of two, so fma32(a32, b32, acc) = the widening vfwmacc's
+ * single-rounded acc + a*b: byte-identical. The A100 runs fp32 FMA at 26.0 GMAC/s against 13.6 for vfwmacc
+ * (K3 fp16 peak probe, A9 job 3915a7); the X100 runs both at 17.6. */
+int k3_hgemm32 = 0;
+static void hgemm_m2f(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                     int K, int N, const h16 *bias, int bias_first, int out16)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m2(N - n0);
+        vfloat32m2_t z = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        vfloat32m2_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(bias + n0, vl), vl) : z;
+        vfloat32m2_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        int m = m0;
+        for (; m + 8 <= m1; m += 8) {
+            vfloat32m2_t c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init, c7 = init;
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda,
+                      *a5 = a4 + lda, *a6 = a5 + lda, *a7 = a6 + lda;
+            const h16 *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m2_t v = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(b, vl), vl);
+                c0 = __riscv_vfmacc_vf_f32m2(c0, (float)a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m2(c1, (float)a1[k], v, vl);
+                c2 = __riscv_vfmacc_vf_f32m2(c2, (float)a2[k], v, vl);
+                c3 = __riscv_vfmacc_vf_f32m2(c3, (float)a3[k], v, vl);
+                c4 = __riscv_vfmacc_vf_f32m2(c4, (float)a4[k], v, vl);
+                c5 = __riscv_vfmacc_vf_f32m2(c5, (float)a5[k], v, vl);
+                c6 = __riscv_vfmacc_vf_f32m2(c6, (float)a6[k], v, vl);
+                c7 = __riscv_vfmacc_vf_f32m2(c7, (float)a7[k], v, vl);
+            }
+            if (addb) {
+                c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m2(c1, bv, vl);
+                c2 = __riscv_vfadd_vv_f32m2(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m2(c3, bv, vl);
+                c4 = __riscv_vfadd_vv_f32m2(c4, bv, vl); c5 = __riscv_vfadd_vv_f32m2(c5, bv, vl);
+                c6 = __riscv_vfadd_vv_f32m2(c6, bv, vl); c7 = __riscv_vfadd_vv_f32m2(c7, bv, vl);
+            }
+            ST2(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST2(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+            ST2(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST2(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+            ST2(C, (size_t)(m + 4) * ldc + n0, c4, vl); ST2(C, (size_t)(m + 5) * ldc + n0, c5, vl);
+            ST2(C, (size_t)(m + 6) * ldc + n0, c6, vl); ST2(C, (size_t)(m + 7) * ldc + n0, c7, vl);
+        }
+        for (; m + 2 <= m1; m += 2) {
+            vfloat32m2_t c0 = init, c1 = init;
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m2_t v = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(b, vl), vl);
+                c0 = __riscv_vfmacc_vf_f32m2(c0, (float)a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m2(c1, (float)a1[k], v, vl);
+            }
+            if (addb) { c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m2(c1, bv, vl); }
+            ST2(C, (size_t)m * ldc + n0, c0, vl);
+            ST2(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m2_t c0 = init;
+            const h16 *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m2(c0, (float)a0[k], __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(b, vl), vl), vl);
+            if (addb) c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl);
+            ST2(C, (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
+static void hgemm_m4f(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                     int K, int N, const h16 *bias, int bias_first, int out16)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        vfloat32m4_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + n0, vl), vl) : z;
+        vfloat32m4_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        int m = m0;
+        for (; m + 4 <= m1; m += 4) {
+            vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init;
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+            const h16 *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(b, vl), vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, (float)a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, (float)a1[k], v, vl);
+                c2 = __riscv_vfmacc_vf_f32m4(c2, (float)a2[k], v, vl);
+                c3 = __riscv_vfmacc_vf_f32m4(c3, (float)a3[k], v, vl);
+            }
+            if (addb) {
+                c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl);
+                c2 = __riscv_vfadd_vv_f32m4(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m4(c3, bv, vl);
+            }
+            ST4(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+            ST4(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST4(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+        }
+        for (; m + 2 <= m1; m += 2) {
+            vfloat32m4_t c0 = init, c1 = init;
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(b, vl), vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, (float)a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, (float)a1[k], v, vl);
+            }
+            if (addb) { c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl); }
+            ST4(C, (size_t)m * ldc + n0, c0, vl);
+            ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m4_t c0 = init;
+            const h16 *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m4(c0, (float)a0[k], __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(b, vl), vl), vl);
+            if (addb) c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl);
+            ST4(C, (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
 static inline int hg_rows(int c) { return c == 2 ? 4 : 8; }
 static inline int hg_nb(int c) { return c == 2 ? (int)__riscv_vsetvlmax_e32m4() : (int)__riscv_vsetvlmax_e32m2(); }
 
 static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
                     int K, int N, const h16 *bias, int bias_first, int out16)
 {
+    if (k3_hgemm32) {
+        if (c == 2) hgemm_m4f(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
+        else hgemm_m2f(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
+        return;
+    }
     if (c == 2) hgemm_m4(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
     else hgemm_m2(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
 }
@@ -2627,7 +2748,7 @@ static void dq_run(k3_graph *g, k3_op *op)
 }
 
 /* ---- strided_copy of binary16 rows */
-int k3_tseg = -1;
+int k3_tseg = -1;   /* --tseg: -1 auto (X100: strided segment loads; A100: blocked transpose), 0 off, 1 segment, 2 blocked */
 /* (Q427b) --tseg 2: a transpose (consecutive output rows one source element apart, s4 == 1) as a blocked
  * transpose for cores where strided / strided-segment LOADS are slow (A100): a block of R output rows (one
  * d4 group, R <= VLMAX e16m1) is read unit-stride per source column, and 8 columns at a time leave with one
@@ -2677,7 +2798,10 @@ static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
      * blocks of 8 rows leave with one strided segment load (8 fields = the 8 rows, 16 B contiguous per source row)
      * per 16 source rows and 8 unit-stride stores, instead of 2-byte gathers per element (board: DA-V2 X100
      * interpolation transposes ~46 cycles per element). Same bytes moved: byte-identical. --tseg 0/1 (-1 auto: X100) */
-    if (k3_tseg == 2 && s[5] != 1 && s[4] == 1) { hscopy_blk_rows(in, out, off, d, s, r0, r1 - r0, 0, d[5]); return; }
+    /* --tseg -1 (auto): the X100 keeps the strided-segment path below; the A100 takes the blocked transpose
+     * (K3 board, FastDepth-224: A100 w1 473.8 -> 385.0 ms, w8 76.7 -> 66.2; X100 w1 -3.5 %, w8 within noise) */
+    const int blk = k3_tseg == 2 || (k3_tseg < 0 && __riscv_vlenb() != 32);
+    if (blk && s[5] != 1 && s[4] == 1) { hscopy_blk_rows(in, out, off, d, s, r0, r1 - r0, 0, d[5]); return; }
     const int seg = (k3_tseg == 1 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
                     s[5] * 2 * 16 <= (1 << 20);        /* 16 source rows of a load within 1 MiB (else page-walk bound) */
     for (int64_t r = r0; r < r1; r++) {
