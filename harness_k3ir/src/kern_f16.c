@@ -215,7 +215,8 @@ static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
  * fp16 value is exact in fp32 and so is the product of two, so fma32(a32, b32, acc) = the widening vfwmacc's
  * single-rounded acc + a*b: byte-identical. The A100 runs fp32 FMA at 26.0 GMAC/s against 13.6 for vfwmacc
  * (K3 fp16 peak probe, A9 job 3915a7); the X100 runs both at 17.6. */
-int k3_hgemm32 = 0;
+int k3_hgemm32 = -1;   /* -1 auto: on for the A100 (fp32 FMA 26.0 vs vfwmacc 13.6 GMAC/s), off on the X100 */
+static inline int hg32_on(void) { return k3_hgemm32 > 0 || (k3_hgemm32 < 0 && __riscv_vlenb() != 32); }
 static void hgemm_m2f(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
                      int K, int N, const h16 *bias, int bias_first, int out16)
 {
@@ -327,13 +328,127 @@ static void hgemm_m4f(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void
     }
 }
 
+/* (Q428) --hgemm32 2: the fp32-FMA GEMMs on operands already in fp32 (weights converted once at prepare,
+ * activation rows once per tile): no per-k widening convert of the weight row and no per-k scalar fcvt.s.h.
+ * Same values, same k order, same single-rounded fp32 FMA: byte-identical to vfwmacc (and to --hgemm32 1). */
+static void hgemm_m2g(const float *A, int64_t lda, const float *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                     int K, int N, const h16 *bias, int bias_first, int out16)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m2(N - n0);
+        vfloat32m2_t z = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        vfloat32m2_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(bias + n0, vl), vl) : z;
+        vfloat32m2_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        int m = m0;
+        for (; m + 8 <= m1; m += 8) {
+            vfloat32m2_t c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init, c7 = init;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda,
+                      *a5 = a4 + lda, *a6 = a5 + lda, *a7 = a6 + lda;
+            const float *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m2_t v = __riscv_vle32_v_f32m2(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m2(c0, a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m2(c1, a1[k], v, vl);
+                c2 = __riscv_vfmacc_vf_f32m2(c2, a2[k], v, vl);
+                c3 = __riscv_vfmacc_vf_f32m2(c3, a3[k], v, vl);
+                c4 = __riscv_vfmacc_vf_f32m2(c4, a4[k], v, vl);
+                c5 = __riscv_vfmacc_vf_f32m2(c5, a5[k], v, vl);
+                c6 = __riscv_vfmacc_vf_f32m2(c6, a6[k], v, vl);
+                c7 = __riscv_vfmacc_vf_f32m2(c7, a7[k], v, vl);
+            }
+            if (addb) {
+                c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m2(c1, bv, vl);
+                c2 = __riscv_vfadd_vv_f32m2(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m2(c3, bv, vl);
+                c4 = __riscv_vfadd_vv_f32m2(c4, bv, vl); c5 = __riscv_vfadd_vv_f32m2(c5, bv, vl);
+                c6 = __riscv_vfadd_vv_f32m2(c6, bv, vl); c7 = __riscv_vfadd_vv_f32m2(c7, bv, vl);
+            }
+            ST2(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST2(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+            ST2(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST2(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+            ST2(C, (size_t)(m + 4) * ldc + n0, c4, vl); ST2(C, (size_t)(m + 5) * ldc + n0, c5, vl);
+            ST2(C, (size_t)(m + 6) * ldc + n0, c6, vl); ST2(C, (size_t)(m + 7) * ldc + n0, c7, vl);
+        }
+        for (; m + 2 <= m1; m += 2) {
+            vfloat32m2_t c0 = init, c1 = init;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m2_t v = __riscv_vle32_v_f32m2(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m2(c0, a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m2(c1, a1[k], v, vl);
+            }
+            if (addb) { c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m2(c1, bv, vl); }
+            ST2(C, (size_t)m * ldc + n0, c0, vl);
+            ST2(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m2_t c0 = init;
+            const float *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m2(c0, a0[k], __riscv_vle32_v_f32m2(b, vl), vl);
+            if (addb) c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl);
+            ST2(C, (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
+static void hgemm_m4g(const float *A, int64_t lda, const float *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                     int K, int N, const h16 *bias, int bias_first, int out16)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        vfloat32m4_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + n0, vl), vl) : z;
+        vfloat32m4_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        int m = m0;
+        for (; m + 4 <= m1; m += 4) {
+            vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+            const float *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t v = __riscv_vle32_v_f32m4(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, a1[k], v, vl);
+                c2 = __riscv_vfmacc_vf_f32m4(c2, a2[k], v, vl);
+                c3 = __riscv_vfmacc_vf_f32m4(c3, a3[k], v, vl);
+            }
+            if (addb) {
+                c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl);
+                c2 = __riscv_vfadd_vv_f32m4(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m4(c3, bv, vl);
+            }
+            ST4(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+            ST4(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST4(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+        }
+        for (; m + 2 <= m1; m += 2) {
+            vfloat32m4_t c0 = init, c1 = init;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t v = __riscv_vle32_v_f32m4(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, a1[k], v, vl);
+            }
+            if (addb) { c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl); }
+            ST4(C, (size_t)m * ldc + n0, c0, vl);
+            ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m4_t c0 = init;
+            const float *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m4(c0, a0[k], __riscv_vle32_v_f32m4(b, vl), vl);
+            if (addb) c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl);
+            ST4(C, (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
 static inline int hg_rows(int c) { return c == 2 ? 4 : 8; }
 static inline int hg_nb(int c) { return c == 2 ? (int)__riscv_vsetvlmax_e32m4() : (int)__riscv_vsetvlmax_e32m2(); }
 
 static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
                     int K, int N, const h16 *bias, int bias_first, int out16)
 {
-    if (k3_hgemm32) {
+    if (hg32_on()) {
         if (c == 2) hgemm_m4f(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
         else hgemm_m2f(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
         return;
@@ -346,7 +461,7 @@ static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb,
     hgemm_c(cfg_m((m1) - (m0)), A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bf, o16)
 
 /* ---- linear: W [N, K] packed at load into [n-block][K][NB] (NB = the GEMM's vector length) */
-typedef struct { h16 *wt; h16 *bias; int NB, nblk, N, K, cfg; } hlin_w;
+typedef struct { h16 *wt; h16 *bias; float *wt32; int NB, nblk, N, K, cfg; } hlin_w;
 
 static int hlinear_prepare(k3_op *op)
 {
@@ -370,12 +485,23 @@ static int hlinear_prepare(k3_op *op)
         w->bias = xalloc(sizeof(h16) * (size_t)w->nblk * w->NB);
         memcpy(w->bias, op->wp[1], sizeof(h16) * N);
     }
+    if (k3_hgemm32 == 2) {                   /* (Q428) fp32 copy of the packed weights for hgemm_m*g */
+        const size_t nwt = (size_t)w->nblk * w->NB * K;
+        w->wt32 = xalloc(sizeof(float) * nwt);
+        for (size_t i = 0; i < nwt;) {
+            size_t vl = __riscv_vsetvl_e16m4(nwt - i);
+            __riscv_vse32_v_f32m8(w->wt32 + i, __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(w->wt + i, vl), vl), vl);
+            i += vl;
+        }
+    }
     op->prep.wpack = w;
     return 1;
 }
 
 typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; } hlin_ctx;
 
+static __thread float *hl32_p;
+static __thread size_t hl32_n;
 static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     (void)wid;
@@ -392,6 +518,22 @@ static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
         const int n0 = nb * w->NB, nn = N - n0 < w->NB ? N - n0 : w->NB;
         const h16 *bt = w->wt + (size_t)nb * K * w->NB;
         if (m0 >= m1) continue;
+        if (w->wt32) {                          /* (Q428) --hgemm32 2: this tile's activation rows in fp32 */
+            const size_t need = (size_t)(m1 - m0) * K;
+            if (hl32_n < need) { free(hl32_p); hl32_n = need; hl32_p = malloc(need * sizeof(float)); }
+            if (hl32_p) {
+                for (size_t i = 0; i < need;) {
+                    size_t vl = __riscv_vsetvl_e16m4(need - i);
+                    __riscv_vse32_v_f32m8(hl32_p + i, __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(x + (size_t)m0 * K + i, vl), vl), vl);
+                    i += vl;
+                }
+                const float *bt32 = w->wt32 + (size_t)nb * K * w->NB;
+                if (w->cfg == 2) hgemm_m4g(hl32_p - (size_t)m0 * K, K, bt32, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+                else hgemm_m2g(hl32_p - (size_t)m0 * K, K, bt32, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+                continue;
+            }
+            hl32_n = 0;
+        }
         hgemm_c(w->cfg, x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
     }
 }
