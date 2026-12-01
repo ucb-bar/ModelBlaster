@@ -22,6 +22,12 @@ _PACKED_WEIGHT_SHARD_OPS = {
     "conv2d_batchnorm2d_silu_s8",
     "conv2d_silu_s8",
 }
+# The per-channel conv's sharded pool entry (parallel_conv2d_s8_pc_sharded, A27: per-shard
+# pre-packed IHWOC weights) is generated only for an op that carries a width. Without this the
+# K1 walker ran every multi-core conv2d_s8_pc on its gang's first core at its one-core time,
+# while the width-2/4 profiles (MB_SHARD_FACTOR) measured the sharded code (C611). K1 builds
+# only: K3 builds keep their own conv2d_s8_pc rules.
+_K1_PACKED_WEIGHT_SHARD_OPS = _PACKED_WEIGHT_SHARD_OPS | {"conv2d_s8_pc"}
 _MARKER = "_xpurt_schedule_shard_factor"
 
 
@@ -85,6 +91,7 @@ def apply_schedule_shards(ir: dict[str, Any], schedule: dict[str, Any],
     divide OC.
     """
     k3_build = any(_k3_pool_backend(b) for b in backends)
+    packed = _PACKED_WEIGHT_SHARD_OPS if k3_build else _K1_PACKED_WEIGHT_SHARD_OPS
     out = copy.deepcopy(ir)
     widths: dict[int, set[int]] = {}
     for entry in (schedule.get("dispatches") or {}).values():
@@ -107,7 +114,7 @@ def apply_schedule_shards(ir: dict[str, Any], schedule: dict[str, Any],
 
     def _baked(did: int) -> bool:
         kind = kind_of.get(did)
-        return kind in _PACKED_WEIGHT_SHARD_OPS or (k3_build and kind in simple)
+        return kind in packed or (k3_build and kind in simple)
 
     varying = {did: sorted(values) for did, values in widths.items()
                if len(values) != 1 and _baked(did)}
@@ -145,7 +152,7 @@ def apply_schedule_shards(ir: dict[str, Any], schedule: dict[str, Any],
             applied.append({"dispatch_id": int(did), "op": op["op"],
                             "oc": 0, "n_shards": width, "axis": "output bytes"})
             continue
-        if op.get("op") not in _PACKED_WEIGHT_SHARD_OPS:
+        if op.get("op") not in packed:
             continue
         width = next(iter(widths.get(int(did), {1})))
         if width <= 1:

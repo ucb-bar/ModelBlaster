@@ -97,6 +97,20 @@ class ScheduleShardTests(unittest.TestCase):
             apply_schedule_shards(ir, _schedule([4]), "dronet", ("rvv_x60",))
 
 
+    def test_k1_per_channel_conv_gets_its_scheduled_width(self):
+        # C611: the K1 walker build must reach parallel_conv2d_s8_pc_sharded (the code the
+        # width-2/4 profiles measure); a K3 build is left as it was.
+        ir = _ir()
+        ir["ops"][0]["op"] = "conv2d_s8_pc"
+        out, applied = apply_schedule_shards(ir, _schedule([4]), "dronet", ("rvv_x60",))
+        self.assertEqual(out["ops"][0]["shard_factor"], 4)
+        self.assertEqual(applied, [{"dispatch_id": 0, "op": "conv2d_s8_pc", "oc": 32, "n_shards": 4}])
+        with self.assertRaisesRegex(ValueError, "different widths"):
+            apply_schedule_shards(ir, _schedule([2, 4]), "dronet", ("rvv_x60",))
+        out, applied = apply_schedule_shards(ir, _schedule([4]), "dronet", ("rvv_k3",))
+        self.assertNotIn("shard_factor", out["ops"][0])
+        self.assertEqual(applied, [])
+
     def test_runtime_sliceable_and_unpooled_ops_may_vary_per_instance(self):
         # k1a27 shard mode: the contract lets these take a different width in every instance
         # (runtime_sliceable_ops; uniform_width only for packed convs and, on a K3, the simple layers).
