@@ -482,7 +482,7 @@ static __thread int8_t *tcm_p;
 static __thread int tcm_cpu = -1, tcm_bad;
 static int8_t *tcm_get(void)
 {
-#ifdef K3_NO_IME
+#if defined(K3_NO_IME) || defined(K3_SPIKE)
     return NULL;
 #else
     if (!k3_tcm || tcm_bad) return NULL;
@@ -1841,8 +1841,10 @@ static void dconv_run(k3_graph *g, k3_op *op, gemm_ctx *c)
 static void gemm_run_inner(k3_graph *g, k3_op *op);
 void k3_f16_silu_par(void *y, int64_t n);
 extern int k3_silu_blk;
+int k3_dc_run(k3_graph *g, k3_op *op);
 static void gemm_run(k3_graph *g, k3_op *op)
 {
+    if (op->dc && k3_dc_run(g, op)) return;     /* (k3_dconv) direct conv, silu applied in its epilogue */
     gemm_run_inner(g, op);
     /* (k3_dconv) a fused silu (k3_f16_prepare silu_try): one parallel pass over the binary16 output at full vector length */
     if (op->relu_to > 0 && g->ops[op->relu_to].kind == K_SILU && !k3_silu_blk && g->t[g->ops[op->relu_to].out[0]].dtype == DT_F16)

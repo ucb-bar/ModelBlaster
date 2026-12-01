@@ -477,6 +477,8 @@ static void prepare_tag(k3_graph *g, const char *tag)
     if (k3_backend != BK_REF && k3_layout_mode) printf("LAYOUT %s packed_tensors=%d\n", tag, k3_layout_plan(g));
     { extern int k3_bil, k3_bil_plan(k3_graph *); if (k3_backend != BK_REF && k3_bil) { const int nb = k3_bil_plan(g); if (nb) printf("BIL %s chains=%d\n", tag, nb); } }
     { extern int k3_dconv, k3_dconv_plan(k3_graph *); if (k3_backend != BK_REF && k3_dconv && !g_check) printf("DCONV %s convs=%d\n", tag, k3_dconv_plan(g)); }
+    { extern int k3_dc, k3_dc_plan(k3_graph *); extern void k3_dc_report(k3_graph *, const char *);
+      if (k3_backend != BK_REF && k3_dc && !g_check) { k3_dc_plan(g); k3_dc_report(g, tag); } }
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
 }
 #define prepare(g) prepare_tag(g, #g)
@@ -788,6 +790,12 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_relufuse; k3_relufuse = atoi(argval(argc, argv, "--relufuse", "1")); }
     { extern int k3_silufuse, k3_hew_w; k3_silufuse = atoi(argval(argc, argv, "--silufuse", "1")); k3_hew_w = atoi(argval(argc, argv, "--hew-w", "1")); }
     { extern int k3_silu_blk; k3_silu_blk = atoi(argval(argc, argv, "--silu-blk", "0")); }
+    { extern int k3_copyfast; k3_copyfast = atoi(argval(argc, argv, "--copyfast", "1")); }
+    { extern int k3_silu_fast; k3_silu_fast = atoi(argval(argc, argv, "--silu-fast", "1")); }
+    { extern int k3_dc, k3_dc_check, k3_dc_sl; extern const char *k3_dc_ops; k3_dc = atoi(argval(argc, argv, "--dc", "0"));
+      k3_dc_check = atoi(argval(argc, argv, "--dc-check", "0")); k3_dc_sl = atoi(argval(argc, argv, "--dc-sl", "1"));
+      { extern int k3_dc_1x1; k3_dc_1x1 = atoi(argval(argc, argv, "--dc-1x1", "1")); }
+      k3_dc_ops = argval(argc, argv, "--dc-ops", NULL); }
     { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
     { extern int k3_mr3; k3_mr3 = atoi(argval(argc, argv, "--mr3", "0")); }
@@ -1057,6 +1065,10 @@ static int cmd_run(int argc, char **argv)
     for (int i = 0; i < iters; i++) { mn = wall[i] < mn ? wall[i] : mn; mx = wall[i] > mx ? wall[i] : mx; }
     printf("RESULT wall_ms_median=%.3f min=%.3f max=%.3f iters=%d check_mismatches=%ld\n",
            median(wall, iters) / 1e6, mn / 1e6, mx / 1e6, iters, g_check_bad);
+    { extern int k3_dc_check; extern long k3_dc_bad; if (k3_dc_check) printf("DC_CHECK mismatches=%ld\n", k3_dc_bad); }
+    { extern void k3_dc_prof_dump(k3_graph *); k3_dc_prof_dump(&g); }
+    { extern int g_silu_fast_cache[2]; if (g_silu_fast_cache[0] >= 0 || g_silu_fast_cache[1] >= 0)
+        printf("SILU_FAST x100=%d a100=%d (1: fast form identical on all 65536 inputs, 0: vfdiv form, -1: not run)\n", g_silu_fast_cache[0], g_silu_fast_cache[1]); }
     const char *outp = argval(argc, argv, "--out", NULL);
     if (outp) {
         uint8_t *o = malloc(out_bytes(&g) * (size_t)nrec);
@@ -1637,8 +1649,9 @@ int main(int argc, char **argv)
     sigaction(SIGBUS, &sa, NULL);
     g_argc = argc;
     g_argv = argv;
-#ifdef K3_NO_IME
-    /* Spike + pk build: no clone() under pk, and no cluster migration to guard against */
+#if defined(K3_NO_IME) || defined(K3_SPIKE)
+    /* Spike + pk builds (with or without the IME kernels): no clone() under pk, and no cluster migration to guard
+     * against */
     return dispatch(argc, argv);
 #endif
     pthread_attr_t at;

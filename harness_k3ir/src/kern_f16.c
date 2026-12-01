@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "k3ir.h"
+#include <pthread.h>
 
 typedef _Float16 h16;
 #define IN(i) k3_ptr(g, op->in[i])
@@ -1125,6 +1126,8 @@ extern int k3_check_on, k3_f16_epi;
 static int all_f16(k3_graph *g, k3_op *op);
 /* ======================================================================== elementwise */
 static inline __attribute__((always_inline)) vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float sc, size_t vl);
+static inline vfloat32m4_t silu_fast_vec(vfloat32m4_t x, size_t vl);
+static int silu_fast_ok(void);
 static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
@@ -1166,6 +1169,14 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
         }
         break;
     default: break;
+    }
+    if (op->kind == K_SILU && silu_fast_ok()) {
+        for (int64_t i = i0; i < i1;) {
+            size_t vl = __riscv_vsetvl_e32m4(i1 - i);
+            st16(y + i, silu_fast_vec(ld16(a + i, vl), vl), vl);
+            i += (int64_t)vl;
+        }
+        return;
     }
     for (int64_t i = i0; i < i1;) {
         size_t vl = __riscv_vsetvl_e32m4(i1 - i);
@@ -1210,6 +1221,68 @@ static inline __attribute__((always_inline)) vfloat32m4_t hew_vec(int kind, vflo
         }
     }
     return r;
+}
+
+/* (k3_dconv) the silu of hew_vec with the division replaced by a reciprocal estimate (vfrec7), two Newton steps and
+ * one residual correction (q = q0 + (x - q0 d) r), x's sign, x itself for +-inf: the same fp32 x and d = 1 + exp(-x);
+ * the quotient is not guaranteed correctly rounded in fp32 (Spike, microbench/silutest.c: the fp32 values equal the
+ * vfdiv form's for all 65536 binary16 inputs but one NaN payload), so it is used only after silu_fast_ok() has compared
+ * the binary16 results
+ * of both forms for all 65536 binary16 inputs on this core kind (identical outputs by exhaustion; else the vfdiv form).
+ * board sbench: the vfdiv is ~2.6 of the ~3.8 ns per element of the A100 silu (latency-bound in the chain). */
+static inline vfloat32m4_t silu_fast_vec(vfloat32m4_t x, size_t vl)
+{
+    const vfloat32m4_t d = __riscv_vfadd_vf_f32m4(vexp(__riscv_vfneg_v_f32m4(x, vl), vl), 1.0f, vl);
+    const vfloat32m4_t two = __riscv_vfmv_v_f_f32m4(2.0f, vl);
+    vfloat32m4_t r = __riscv_vfrec7_v_f32m4(d, vl);
+    r = __riscv_vfmul_vv_f32m4(r, __riscv_vfnmsac_vv_f32m4(two, d, r, vl), vl);          /* r (2 - d r) */
+    r = __riscv_vfmul_vv_f32m4(r, __riscv_vfnmsac_vv_f32m4(two, d, r, vl), vl);
+    vfloat32m4_t q = __riscv_vfmul_vv_f32m4(x, r, vl);
+    const vfloat32m4_t e = __riscv_vfnmsac_vv_f32m4(x, q, d, vl);                          /* x - q d (fused) */
+    q = __riscv_vfmacc_vv_f32m4(q, e, r, vl);                                               /* q + e r */
+    q = __riscv_vfsgnj_vv_f32m4(q, x, vl);                  /* x / d keeps x's sign (x = -0: the correction gives +0) */
+    /* x = +-inf: x / d = x (the correction would give inf - inf) */
+    return __riscv_vmerge_vvm_f32m4(q, x, __riscv_vmfeq_vf_f32m4_b8(__riscv_vfabs_v_f32m4(x, vl), INFINITY, vl), vl);
+}
+static __thread int g_silu_fast_vb = -1;   /* per thread: vlenb the check ran for */
+static __thread int g_silu_fast_res;
+int k3_silu_fast = 1;                       /* --silu-fast 0/1 */
+int g_silu_fast_cache[2] = {-1, -1};        /* exhaustive check per core kind: -1 not run, 0 mismatch (vfdiv form), 1 identical */
+static int silu_fast_ok(void)
+{
+    if (!k3_silu_fast) return 0;
+    const int vb = (int)__riscv_vlenb();
+    if (g_silu_fast_vb == vb) return g_silu_fast_res;
+    int *cache = g_silu_fast_cache;          /* per core kind (0: vlenb 32, 1: other) */
+    static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mx);
+    int *cr = &cache[vb != 32];
+    if (*cr < 0) {
+        int bad = 0;
+        uint16_t in[256] __attribute__((aligned(64)));
+        uint16_t a[256] __attribute__((aligned(64))), b[256] __attribute__((aligned(64)));
+        for (int base = 0; base < 65536; base += 256) {
+            for (int i = 0; i < 256; i++) in[i] = (uint16_t)(base + i);
+            for (int i = 0; i < 256;) {
+                size_t vl = __riscv_vsetvl_e32m4(256 - i);
+                vfloat32m4_t x = ld16((const h16 *)in + i, vl);
+                st16((h16 *)a + i, hew_vec(K_SILU, x, NULL, 0.0f, vl), vl);
+                st16((h16 *)b + i, silu_fast_vec(x, vl), vl);
+                i += (int)vl;
+            }
+            for (int i = 0; i < 256; i++) bad += a[i] != b[i];
+        }
+        *cr = bad == 0;
+        if (getenv("K3_SILU_FAST_DBG")) fprintf(stderr, "SILU_FAST vlenb=%d mismatches=%d -> %s\n", vb, bad, bad ? "vfdiv" : "fast");
+    }
+    g_silu_fast_res = *cr;
+    pthread_mutex_unlock(&mx);
+    g_silu_fast_vb = vb;
+    return g_silu_fast_res;
+}
+static inline vfloat32m4_t silu_vec(vfloat32m4_t x, int fast, size_t vl)
+{
+    return fast ? silu_fast_vec(x, vl) : hew_vec(K_SILU, x, NULL, 0.0f, vl);
 }
 
 /* x * sigmoid(c x) (QuickGELU) as one pass: mul_scalar -> sigmoid -> mul, each step with the separate ops' operations
@@ -2861,9 +2934,10 @@ static void silu_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
     h16 *y = ((silu_ctx *)vc)->y;
+    const int fast = silu_fast_ok();
     for (int64_t i = i0; i < i1;) {
         size_t vl = __riscv_vsetvl_e32m4(i1 - i);
-        st16(y + i, hew_vec(K_SILU, ld16(y + i, vl), NULL, 0.0f, vl), vl);
+        st16(y + i, silu_vec(ld16(y + i, vl), fast, vl), vl);
         i += (int64_t)vl;
     }
 }
@@ -2993,6 +3067,33 @@ static void hscopy_blk_rows(const h16 *in, h16 *out, int64_t off, const int64_t 
         r += R;
     }
 }
+int k3_copyfast = 1;    /* (k3_dconv) --copyfast 0/1: row-slice strided copies and catn as parallel 64-bit moves */
+/* (k3_dconv) catn (any element size): per outer row the inputs' c_i x inner element runs, 64-bit moves when aligned */
+static void hcatn_range(void *vc, int64_t x0, int64_t x1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t n_in = P(0), inner = P(2);
+    int64_t ctot = 0;
+    for (int i = 0; i < n_in; i++) ctot += P(3 + i);
+    const size_t es = k3_esz(g->t[op->out[0]].dtype);
+    uint8_t *o = OUT(0);
+    for (int64_t x = x0; x < x1; x++) {
+        int64_t cpos = 0;
+        for (int i = 0; i < n_in; i++) {
+            const int64_t ci = P(3 + i);
+            uint8_t *dp = o + ((x * ctot + cpos) * inner) * es;
+            const uint8_t *sp = (const uint8_t *)IN(i) + (x * ci * inner) * es;
+            const size_t nb = (size_t)(ci * inner) * es;
+            if (!(((uintptr_t)dp | (uintptr_t)sp | nb) & 7))
+                for (size_t k = 0; k < nb / 8; k++) ((uint64_t *)dp)[k] = ((const uint64_t *)sp)[k];
+            else memcpy(dp, sp, nb);
+            cpos += ci;
+        }
+    }
+}
 static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
 {
     (void)wid;
@@ -3008,6 +3109,20 @@ static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
      * interpolation transposes ~46 cycles per element). Same bytes moved: byte-identical. --tseg 0/1 (-1 auto: X100) */
     /* --tseg -1 (auto): the X100 keeps the strided-segment path below; the A100 takes the blocked transpose
      * (K3 board, FastDepth-224: A100 w1 473.8 -> 385.0 ms, w8 76.7 -> 66.2; X100 w1 -3.5 %, w8 within noise) */
+    if (k3_copyfast && s[5] == 1 && d[0] * d[1] * d[2] * d[3] == 1) {
+        /* (k3_dconv) rows of d5 contiguous elements at row stride s4 (a channel slice of an NHWC map): no per-row
+         * index divisions; 64-bit moves when every row is 8-byte aligned. Same bytes: byte-identical */
+        const size_t n = (size_t)d[5];
+        if (!(((uintptr_t)in | (uintptr_t)out) & 7) && !(off & 3) && !(s[4] & 3) && !(n & 3)) {
+            for (int64_t r = r0; r < r1; r++) {
+                const uint64_t *sp = (const uint64_t *)(in + off + r * s[4]);
+                uint64_t *dp = (uint64_t *)(out + (size_t)r * n);
+                for (size_t k = 0; k < n / 4; k++) dp[k] = sp[k];
+            }
+        } else
+            for (int64_t r = r0; r < r1; r++) memcpy(out + (size_t)r * n, in + off + r * s[4], n * sizeof(h16));
+        return;
+    }
     const int blk = k3_tseg == 2 || (k3_tseg < 0 && __riscv_vlenb() != 32);
     if (blk && s[5] != 1 && s[4] == 1) { hscopy_blk_rows(in, out, off, d, s, r0, r1 - r0, 0, d[5]); return; }
     const int seg = (k3_tseg == 1 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
@@ -3428,7 +3543,7 @@ int k3_f16_exact_kind(int kind)
     case K_LINEAR: case K_MATMUL: case K_BMM_STRIDED: case K_CONV2D: case K_CONV_T2D: case K_ADD: case K_MUL:
     case K_RELU: case K_EWISE2: case K_MUL_SCALAR: case K_ROPE_HALF: case K_QUANTIZE_ROWS_S8: case K_LINEAR_DQ_S8:
     case K_LINEAR3_DQ_S8: case K_LINEAR_DQ_ADD_S8: case K_CAST: case K_STRIDED_COPY: case K_MAXPOOL2D:
-    case K_UPSAMPLE_NEAREST: case K_IM2COL: case K_CONV2D_GROUPED:
+    case K_UPSAMPLE_NEAREST: case K_IM2COL: case K_CONV2D_GROUPED: case K_CATN:
         return 1;
     default: return 0;
     }
@@ -3456,7 +3571,8 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     case K_CONV2D_GROUPED: return all_f16(g, op) && hdw_ok(op);
     case K_SOFTMAX: case K_ROPE_HALF: case K_SILU_MUL: case K_GELU_EXACT: case K_GELU: case K_ADD: case K_MUL:
     case K_MUL_SCALAR: case K_SILU: case K_TANH: case K_SOFTPLUS: case K_RELU: case K_SIGMOID: case K_STRIDED_COPY:
-    case K_MAXPOOL2D: case K_UPSAMPLE_NEAREST: case K_IM2COL:
+    case K_MAXPOOL2D: case K_UPSAMPLE_NEAREST: case K_IM2COL: case K_CATN:
+        if (op->kind == K_CATN && !k3_copyfast) return 0;
         if (op->kind == K_MUL && all_f16(g, op)) qgelu_try(g, op);
         if (op->kind == K_RELU && all_f16(g, op)) relu_try(g, op);
         if (op->kind == K_SILU && all_f16(g, op)) silu_try(g, op);
@@ -3532,9 +3648,10 @@ void k3_f16_run(k3_graph *g, k3_op *op)
             par(nu, rows * d[5], hscopy_trc_range, &c);
             break;
         }
-        par(rows, rows * d[5], hscopy_range, &c);
+        { extern int k3_rowop_w; par(rows, rows * d[5] * (k3_copyfast && s[5] == 1 ? k3_rowop_w : 1), hscopy_range, &c); }
         break;
     }
+    case K_CATN: { extern int k3_rowop_w; par(P(1), P(1) * P(2) * 16 * k3_rowop_w, hcatn_range, &c); break; }
     case K_QUANTIZE_ROWS_S8:
         if (op->prep.kpad == I2CQ_MARK) break;          /* computed by the fused im2col (k3_f16_i2cq_run) */
         { extern int k3_rowop_w; k3_lay_par(op, P(0), P(0) * P(1) * k3_rowop_w, hqrows_range, &c); }
@@ -3590,3 +3707,5 @@ void k3_f16_dconv_q(const uint16_t *x, int IW, int IC, int PH, int PW, int Hp, i
             __riscv_vse32_v_f32m1(s8 + pix * 8, __riscv_vfmv_v_f_f32m1(s, v8), v8);
         }
 }
+
+#include "kern_dconv.c"
