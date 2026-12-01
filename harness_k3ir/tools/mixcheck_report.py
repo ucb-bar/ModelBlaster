@@ -97,7 +97,7 @@ def main():
             for kind in ("P0", "P1", "PL", "PI", "P2"):
                 r = mv.get("rel_l2", {}).get(kind)
                 if r:
-                    print(f"| {kind} | {100 * r['mae_rel']:.2f} % | {100 * r['max_under']:.2f} % | {100 * r['max_over']:.2f} % |")
+                    print(f"| {kind} | {100 * r['mae']:.2f} % | {100 * r['max_under']:.2f} % | {100 * r['max_over']:.2f} % |")
             for t, r in mv.get("loss", {}).items():
                 mg = model["margins"].get(m, {}).get("loss", {}).get(t)
                 print(f"\nbar term {t} (budget {r['budget']}; spread of the exact values over the joint mixes "

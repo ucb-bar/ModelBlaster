@@ -676,18 +676,23 @@ def stage_fit(nets, gran):
             T[t] = dict(PA=_stats(np.array([p["loss"][t] for p in P["P1"]]) - y),
                         PT=_stats(np.array([p["loss_pt"][t] for p in P["P1"]]) - y),
                         noise_floor=float(np.std(y)), budget=S["budgets"][t], slope=slopes(S)[t])
-        model[m] = dict(rel_l2=R, loss=T, n_valid=len(V))
+        ok = [e for e in [S["base"], S["all"]] + S["single"] + V
+              if all(e["loss"][t] <= S["budgets"][t] for t in S["budgets"])]
+        model[m] = dict(rel_l2=R, loss=T, n_valid=len(V), e_ref=max(e["rel_l2"] for e in ok) if ok else 0.0,
+                        n_exact_pass=len(ok), n_exact=2 + len(S["single"]) + len(V))
     return model
 
 
 def declare_margins(model):
     """declared margins from the joint-mix validation (rule fixed here, before any gate decision):
     task terms (PT predictor): max(2 x largest under-prediction, 3 x RMSE);
-    output envelope: relative factor 1 + 2 x the largest relative under-prediction of P1 (the linear form)."""
+    output envelope: relative factor 1 + 2 x the largest relative under-prediction of P1 (the linear form), applied
+    to E_ref = the largest exact rel-L2 among the evaluated builds (pure, single-unit, joint) that pass the bar, i.e.
+    the predictor is trusted only inside the error range it was validated on."""
     M = {}
     for m, v in model.items():
         M[m] = dict(loss={t: max(2 * x["PT"]["max_under"], 3 * x["PT"]["rmse"]) for t, x in v["loss"].items()},
-                    rel_l2_factor_p1=1 + 2 * v["rel_l2"]["P1"]["max_under"])
+                    rel_l2_factor_p1=1 + 2 * v["rel_l2"]["P1"]["max_under"], e_ref=v["e_ref"])
     return M
 
 
@@ -700,11 +705,12 @@ def _margins(m, gran, margins=None):
 def gate_linear(S, mg):
     """the gate as ONE linear row over per-unit binaries x_u (at most one option per group):
     sum_u d_u x_u <= D, d_u = rel_L2(u alone)^2 - rel_L2(base)^2. D is the tightest of
-      envelope: (E_ref / f1)^2 - e0^2, E_ref = the larger rel-L2 of the two pure builds (both pass A17 exactly);
+      envelope: (E_ref / f1)^2 - e0^2, E_ref = the largest exact rel-L2 of an evaluated build that passes the bar
+                (declared with the margins; without them the larger of the two pure builds);
       task terms: (B_t - margin_t - L_t(base)) / beta_t for beta_t > 0 (beta_t <= 0: the term never binds; if the base
       itself fails the term, D = -inf)."""
     e0 = S["base"]["rel_l2"]
-    Eref = max(S["base"]["rel_l2"], S["all"]["rel_l2"])
+    Eref = mg.get("e_ref") or max(S["base"]["rel_l2"], S["all"]["rel_l2"])
     cand = {"envelope": (Eref / mg.get("rel_l2_factor_p1", 1.0)) ** 2 - e0 ** 2}
     bt = slopes(S)
     for t, B in S["budgets"].items():
@@ -813,19 +819,26 @@ def unit_macs(ir, unit):
 def speed(m, S, width="1"):
     """per-unit saving (ms) at A100 width `width` and its source. Measured per-group profiles win when present
     ($MIXCHECK_SPEED json {net: {width: {"int8": [ms per Q458 group], "dc16": [...]}}}); otherwise an ESTIMATE: the
-    whole-network A-width saving (board matrix) apportioned to units by their dc-chain MACs."""
+    whole-network A-width saving (board matrix, k3ir_m4 default vs dc16) spread over the groups that hold dc chains
+    in proportion to their default A-width group time (A9 work/profile.json), and within a group by dc-chain MACs."""
     f = os.environ.get("MIXCHECK_SPEED")
     if f and os.path.exists(f):
         P = json.load(open(f)).get(m, {}).get(width)
         if P:
             return [P["int8"][u["group"]] - P["dc16"][u["group"]] if u.get("opt", 1) == 1 else None for u in S["units"]], "measured"
     T = whole_times(m).get(width)
-    if not T:
+    prof = json.load(open(f"{A9}/work/profile.json")).get(m, {}).get("A", {}).get(width)
+    if not T or not prof:
         return None, "no dc16 timing"
     ir = load_ir_m(m)
-    mac = [unit_macs(ir, u) if u.get("opt", 1) == 1 else 0 for u in S["units"]]
-    tot = sum(mac) or 1
-    return [(T[0] - T[1]) * x / tot for x in mac], f"estimate: whole-network A{width} saving {T[0] - T[1]:.3f} ms by MAC share"
+    gs = sorted({u["group"] for u in S["units"] if u.get("opt", 1) == 1})
+    r = (T[0] - T[1]) / sum(prof[g] for g in gs)
+    gm = {}
+    for u in S["units"]:
+        gm[u["group"]] = gm.get(u["group"], 0) + unit_macs(ir, u)
+    out = [r * prof[u["group"]] * unit_macs(ir, u) / (gm[u["group"]] or 1) if u.get("opt", 1) == 1 else None for u in S["units"]]
+    return out, (f"estimate: whole-network A{width} saving {T[0] - T[1]:.3f} ms spread by default group time "
+                 f"(saving = {100 * r:.0f} % of each dc group's A{width} time), within a group by MACs")
 
 
 # ------------------------------------------------------------------ CLI
@@ -856,7 +869,8 @@ def main():
                    rule="task terms: PT predictor (loss = base + beta x change of squared rel-L2, beta fitted on the "
                         "single-unit and all-dc16 runs), margin = max(2 x largest under-prediction, 3 x RMSE) on the "
                         "joint validation mixes; output envelope: predicted rel-L2 x (1 + 2 x largest relative "
-                        "under-prediction) <= the larger rel-L2 of the two pure builds (P1, the linear row); final gate: exact host walk of the deployed mix on the A17/A21 bar")
+                        "under-prediction) <= E_ref, the largest exact rel-L2 of an evaluated build that passes the bar (P1, the "
+                        "linear row); final gate: exact host walk of the deployed mix on the A17/A21 bar")
         fn = OUT / ("model.json" if a.gran == "group" else f"model_{a.gran}.json")
         json.dump(out, open(fn, "w"), indent=1)
         print(json.dumps(out["margins"], indent=1))
