@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack the static W8A8 ViPlanner (q8_model.Q8Model) into an htp plan (harness_k3ir/pack_ir.py format: OUT.plan,
+"""Pack the static W8A8 ViPlanner (q8_model.Q8Model) into an htp plan (interp/pack_ir.py format: OUT.plan,
 OUT.wblob, OUT.cblob, OUT.names.json) using the opt-in q8 op kinds (src/htp_q8.h; kinds 100.. are unknown to every
 other backend, so the plan only runs on htp).
 

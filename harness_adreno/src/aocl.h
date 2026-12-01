@@ -1,9 +1,9 @@
 /* aocl: Adreno OpenCL backend of the ModelBlaster IR runtime.
  *
- * Executes the plans of harness_k3ir/pack_ir.py (the same plan / wblob / cblob the K3 runtime runs) on a Qualcomm
- * Adreno GPU through the vendor OpenCL driver. The structure mirrors harness_k3ir: one k3_graph per plan, a kernel
+ * Executes the plans of interp/pack_ir.py (the same plan / wblob / cblob the K3 runtime runs) on a Qualcomm
+ * Adreno GPU through the vendor OpenCL driver. The structure mirrors interp: one k3_graph per plan, a kernel
  * table with one entry per op kind (aocl_kern.c: prepare = pick a kernel, pack weights, set arguments once;
- * enqueue = put the op's kernels on the in-order queue), and the reference C kernels (harness_k3ir/src/kern_ref.c)
+ * enqueue = put the op's kernels on the in-order queue), and the reference C kernels (interp/backends/ref/kern_ref.c)
  * as the fallback for any op the table does not take and as the numerics model.
  *
  * Interface for a runtime (XPU-RT GPU kernel kind; see README.md "Runtime interface"):
