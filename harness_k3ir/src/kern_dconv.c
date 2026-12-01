@@ -32,6 +32,8 @@
 
 int k3_dc = 0;              /* --dc 0 / 8 / 16 */
 int k3_dc_check = 0;        /* --dc-check 1: every direct conv recomputed with the scalar reference and compared */
+int k3_dc_cat = 1;           /* --dc-cat 0: no direct writes into catn outputs */
+int k3_dc_nbmaj = 1;         /* --dc-nbmaj 0: units m-tile major (n-block minor) */
 int k3_dc_nchw = 1;          /* --dc-nchw 0: stems read the NHWC transpose instead of its NCHW source */
 int k3_dc_1x1 = 1;          /* --dc-1x1 0: dc 16 leaves the 1 x 1 convs on the int8 GEMM */
 int k3_dc_sl = 1;           /* --dc-sl 0: dc 16 without the sliding forms (one A load per tap; for A/B timing) */
@@ -52,6 +54,9 @@ typedef struct {
     const float *ws, *bias;
     int xt, yt, silu, relu;     /* input tensor, output tensor (the activation's when fused), silu / relu fused */
     int lin;                    /* the linear op's index */
+    int ldx, xoff;              /* input pixel stride / channel offset (a catn buffer read in place), else IC / 0 */
+    int ldo, ooff;              /* output row stride / channel offset (a catn's buffer when the conv writes its slice
+                                   directly, --dc-cat), else N / 0 */
     int nchw;                   /* 1: xt is the NCHW source of a skipped transpose (stems, IC <= 4): read channel planes */
     uint64_t t_in, t_cv, ncall; /* K3_DC_PROF: ns in the input pass / the conv + epilogue, calls */
 } dc_d;
@@ -177,10 +182,87 @@ int k3_dc_plan(k3_graph *g)
         if (op->relu_to > 0 && !d->silu && !d->relu) { free(d->q); free(d->s); free(d->wp); free(d->wsp); free(d->bip); free(d); continue; }
         d->yt = op->relu_to > 0 ? g->ops[op->relu_to].out[0] : op->out[0];
         d->lin = i + 2;
+        d->ldo = d->N; d->ooff = 0; d->ldx = d->IC; d->xoff = 0;
         op->dc = d;
         im->impl = 2;                               /* im2col + quantize skipped */
         qo->impl = 2;
         n++;
+    }
+    /* (--dc-cat) a direct conv whose output is read only by an NHWC catn (inner 1) writes its slice of the catn's
+     * output (row stride C_total, channel offset) and the catn skips that input (bit j of ip[K3_IP_CATSKIP]); the
+     * same bytes land in the same place: byte-identical */
+    for (int i = 0; k3_dc_cat && i < g->n_ops; i++) {
+        k3_op *ct = &g->ops[i];
+        if (ct->kind != K_CATN || ct->impl == 0 || ct->ip[2] != 1 || ct->ip[0] > 16) continue;
+        int64_t ctot = 0, coff = 0;
+        for (int j = 0; j < ct->ip[0]; j++) ctot += ct->ip[3 + j];
+        for (int j = 0; j < ct->ip[0]; coff += ct->ip[3 + j], j++) {
+            const int t = ct->in[j];
+            dc_d *d = NULL;
+            for (int k = 0; k < g->n_ops && !d; k++) if (g->ops[k].dc && ((dc_d *)g->ops[k].dc)->yt == t) d = g->ops[k].dc;
+            if (!d || d->ldo != d->N || ct->ip[3 + j] != d->N || g->t[ct->out[0]].dtype != DT_F16) continue;
+            int other = 0;
+            for (int k = 0; k < g->n_ops; k++)
+                for (int q = 0; q < g->ops[k].nin; q++) other |= k != i && g->ops[k].in[q] == t;
+            for (int q = 0; q < g->n_out; q++) other |= g->outputs[q] == t;
+            for (int q = 0; q < ct->nin; q++) other |= q != j && ct->in[q] == t;
+            if (other) continue;
+            d->yt = ct->out[0]; d->ldo = (int)ctot; d->ooff = (int)coff;
+            ct->ip[K3_IP_CATSKIP] |= (int64_t)1 << j;
+        }
+        /* (C2f) the catn's first two inputs are the two row slices (strided copies) of one direct conv's output T, in
+         * order and covering T: the conv writes T into the catn's first channels, the first slice (read only by the
+         * catn) is skipped, the second reads the catn buffer at row stride C_total; byte-identical */
+        if (ct->ip[0] >= 2 && !(ct->ip[K3_IP_CATSKIP] & 3)) {
+            k3_op *sa = NULL, *sb = NULL;
+            for (int k = 0; k < i; k++) {
+                if (g->ops[k].kind != K_STRIDED_COPY || g->ops[k].nout != 1) continue;
+                if (g->ops[k].out[0] == ct->in[0]) sa = &g->ops[k];
+                if (g->ops[k].out[0] == ct->in[1]) sb = &g->ops[k];
+            }
+            if (!sa || !sb || sa->in[0] != sb->in[0] || sa->impl != 5 || sb->impl != 5) continue;
+            const int64_t *da = sa->ip + 1, *ssa = sa->ip + 7, *db = sb->ip + 1, *ssb = sb->ip + 7;
+            const int T = sa->in[0];
+            const int64_t c0 = ct->ip[3], c1 = ct->ip[4];
+            if (da[0] * da[1] * da[2] * da[3] != 1 || db[0] * db[1] * db[2] * db[3] != 1 || ssa[5] != 1 || ssb[5] != 1) continue;
+            if (sa->ip[0] != 0 || sb->ip[0] != c0 || da[5] != c0 || db[5] != c1 || ssa[4] != c0 + c1 || ssb[4] != c0 + c1) continue;
+            dc_d *d = NULL;
+            for (int k = 0; k < g->n_ops && !d; k++) if (g->ops[k].dc && ((dc_d *)g->ops[k].dc)->yt == T) d = g->ops[k].dc;
+            if (!d || d->ldo != d->N || d->N != c0 + c1 || da[4] != (int64_t)d->OH * d->OW) continue;
+            int other = 0, a_other = 0;
+            for (int k = 0; k < g->n_ops; k++)
+                for (int q = 0; q < g->ops[k].nin; q++) {
+                    other |= g->ops[k].in[q] == T && &g->ops[k] != sa && &g->ops[k] != sb;
+                    a_other |= g->ops[k].in[q] == sa->out[0] && &g->ops[k] != ct;
+                }
+            for (int q = 0; q < g->n_out; q++) other |= g->outputs[q] == T || g->outputs[q] == sa->out[0] || g->outputs[q] == sb->out[0];
+            if (other) continue;
+            d->yt = ct->out[0]; d->ldo = (int)ctot; d->ooff = 0;
+            sb->in[0] = ct->out[0]; sb->ip[7 + 4] = ctot;
+            if (a_other) { sa->in[0] = ct->out[0]; sa->ip[7 + 4] = ctot; } else sa->impl = 2;
+            ct->ip[K3_IP_CATSKIP] |= 3;
+            /* the second slice read only by the catn and by direct convs (input pass): those read the catn buffer at
+             * pixel stride C_total, channel offset c0, and the slice copy is skipped */
+            int b_ok = 1;
+            for (int k = 0; k < g->n_ops && b_ok; k++)
+                for (int q = 0; q < g->ops[k].nin; q++) {
+                    if (g->ops[k].in[q] != sb->out[0] || &g->ops[k] == ct) continue;
+                    const k3_op *c2 = &g->ops[k];       /* must be the (skipped) im2col of a direct conv */
+                    int isdc = 0;
+                    if (c2->kind == K_IM2COL && c2->impl == 2 && k + 2 < g->n_ops && g->ops[k + 2].dc) {
+                        const dc_d *dd = g->ops[k + 2].dc;
+                        isdc = dd->xt == sb->out[0] && !dd->nchw;
+                    }
+                    if (!isdc) b_ok = 0;
+                }
+            if (b_ok) {
+                for (int k = 0; k + 2 < g->n_ops; k++) {
+                    dc_d *dd = g->ops[k + 2].dc;
+                    if (g->ops[k].kind == K_IM2COL && dd && dd->xt == sb->out[0]) { dd->xt = ct->out[0]; dd->ldx = (int)ctot; dd->xoff = (int)c0; }
+                }
+                sb->impl = 2;
+            }
+        }
     }
     return n;
 #endif
@@ -211,13 +293,12 @@ static void dc_in_range(void *vc, int64_t r0, int64_t r1, int wid)
             rowp[q] = d->q + (size_t)p * pstr + f0 * TKB;
             if (d->mode == 8) rows[q] = d->s + ((size_t)p * d->plen + f0) * TN;
         }
-        const h16 *xr = c->x + (size_t)iy * IW * IC;
+        const h16 *xr = c->x + (size_t)iy * IW * d->ldx + d->xoff;
         if (d->nchw) {                              /* channel planes of the NCHW source, row iy */
             const size_t HW = (size_t)d->IH * IW;
             const uint16_t *c0 = (const uint16_t *)c->x + (size_t)iy * IW;
             if (d->mode == 16) {
-                for (int ix = 0; ix < IW; ix++) {
-                    const int q = S == 1 ? 0 : (ix + d->PW) % S;
+                for (int ix = 0, q = d->PW % S; ix < IW; ix++, q = S == 1 ? 0 : q ^ 1) {
                     uint64_t lo = 0;
                     for (int k = 0; k < IC; k++) lo |= (uint64_t)c0[k * HW + ix] << (16 * k);
                     ((uint64_t *)rowp[q])[0] = lo; ((uint64_t *)rowp[q])[1] = 0;
@@ -231,11 +312,10 @@ static void dc_in_range(void *vc, int64_t r0, int64_t r1, int wid)
             xr = xg;
         }
         if (d->mode == 16) {
-            for (int ix = 0; ix < IW; ix++) {
-                const int q = S == 1 ? 0 : (ix + d->PW) % S;
+            for (int ix = 0, q = d->PW % S; ix < IW; ix++, q = S == 1 ? 0 : q ^ 1) {
                 uint8_t *dst = rowp[q];
                 rowp[q] += TKB;
-                const h16 *xp = xr + (size_t)ix * IC;
+                const h16 *xp = xr + (size_t)ix * d->ldx;
                 if (IC % cs == 0) {
                     for (int sl = 0; sl < nsl; sl++) {
                         const uint64_t *sp = (const uint64_t *)(xp + sl * cs);
@@ -261,7 +341,7 @@ static void dc_in_range(void *vc, int64_t r0, int64_t r1, int wid)
          * RMM conversion window over the row (k3_q8_rmm), then the slab scatter */
         if (IC <= 4) {
             for (int ix = 0; ix < IW; ix++) {
-                const h16 *xp = xr + (size_t)ix * IC;
+                const h16 *xp = xr + (size_t)ix * d->ldx;
                 float amax = 0.0f;
                 for (int k = 0; k < IC; k++) { const float v = fabsf((float)xp[k]); amax = v > amax ? v : amax; }
                 const float s = amax > 0.0f ? amax / 127.0f : 1.0f, inv = 1.0f / s;
@@ -270,7 +350,7 @@ static void dc_in_range(void *vc, int64_t r0, int64_t r1, int wid)
             }
         } else {
             for (int ix = 0; ix < IW; ix++) {
-                const h16 *xp = xr + (size_t)ix * IC;
+                const h16 *xp = xr + (size_t)ix * d->ldx;
                 float amax = 0.0f;
                 for (int k = 0; k < IC;) {
                     size_t vl = __riscv_vsetvl_e32m4(IC - k);
@@ -298,8 +378,7 @@ static void dc_in_range(void *vc, int64_t r0, int64_t r1, int wid)
                 memset(qb + (size_t)ix * pad + IC, 0, pad - IC);
             }
         }
-        for (int ix = 0; ix < IW; ix++) {
-            const int q = S == 1 ? 0 : (ix + d->PW) % S;
+        for (int ix = 0, q = d->PW % S; ix < IW; ix++, q = S == 1 ? 0 : q ^ 1) {
             uint8_t *dst = rowp[q];
             rowp[q] += TKB;
             const int8_t *qp = qb + (size_t)ix * pad;
@@ -345,7 +424,7 @@ static void dc_epi(const dc_d *d, h16 *y, float *fb, int o0, int nb)
     for (int i = 0, h = h0, w = o0 - h0 * d->Wq; i < TM; i++, w++) {
         if (w == d->Wq) { w = 0; h++; }
         if (h >= d->OH || w >= d->OW) continue;
-        h16 *row = y + (size_t)(h * d->OW + w) * d->N;
+        h16 *row = y + (size_t)(h * d->OW + w) * d->ldo + d->ooff;
         for (int nt = 0; nt < NT; nt++) {
             const int n0 = (nb * NT + nt) * TN;
             if (n0 >= d->N) break;
@@ -370,7 +449,9 @@ static void dc8_range(void *vc, int64_t u0, int64_t u1, int wid)
     dc_tap tp[49];
     h16 *y = k3_ptr(c->g, d->yt);
     for (int64_t u = u0; u < u1; u++) {
-        const int mt = (int)(u / d->nblk), nb = (int)(u % d->nblk), o0 = mt * TM;
+        /* n-block major (--dc-nbmaj 1): a worker's contiguous units share an n-block, so its weights stay in L1 */
+        const int64_t nm = d->mtiles;
+        const int mt = k3_dc_nbmaj ? (int)(u % nm) : (int)(u / d->nblk), nb = k3_dc_nbmaj ? (int)(u / nm) : (int)(u % d->nblk), o0 = mt * TM;
         for (int kh = 0, t = 0; kh < d->KH; kh++)
             for (int kw = 0; kw < d->KW; kw++, t++) {
                 const int p = dc_plane(d, kh, kw);
@@ -424,7 +505,8 @@ __attribute__((optimize("no-tree-vectorize"))) static void dc16_range(void *vc, 
     h16 *y = k3_ptr(c->g, d->yt);
     const uint8_t *ab[49];
     for (int64_t u = u0; u < u1; u++) {
-        const int mp = (int)(u / d->nblk), nb = (int)(u % d->nblk), o0 = mp * 2 * TM;
+        const int64_t np2 = d->mtiles / 2;
+        const int mp = k3_dc_nbmaj ? (int)(u % np2) : (int)(u / d->nblk), nb = k3_dc_nbmaj ? (int)(u / np2) : (int)(u % d->nblk), o0 = mp * 2 * TM;
         const uint8_t *bp = d->wp + (size_t)nb * T * nsl * bstep;
         __asm__ volatile("vsetvli t0, zero, e32, m8, ta, ma\n\t vmv.v.i v8, 0\n\t vmv.v.i v16, 0\n\t vsetvli t0, zero, e16, m1, ta, ma" ::: "t0", "v8", "v9", "v10",
                          "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");
@@ -483,6 +565,11 @@ static void dc_ref(k3_graph *g, const dc_d *d, h16 *out)
     const h16 *x = k3_ptr(g, d->xt);
     const int IC = d->IC, M = d->IH * d->IW;
     h16 *xn = NULL;
+    if (d->ldx != IC || d->xoff) {                  /* contiguous copy of the strided input */
+        xn = malloc(sizeof(h16) * (size_t)M * IC);
+        for (int m = 0; m < M; m++) memcpy(xn + (size_t)m * IC, x + (size_t)m * d->ldx + d->xoff, sizeof(h16) * IC);
+        x = xn;
+    }
     if (d->nchw) {                                  /* NHWC view of the NCHW source */
         xn = malloc(sizeof(h16) * (size_t)M * IC);
         for (int m = 0; m < M; m++) for (int k = 0; k < IC; k++) xn[(size_t)m * IC + k] = x[(size_t)k * M + m];
@@ -592,10 +679,12 @@ int k3_dc_run(k3_graph *g, k3_op *op)
         dc_ref(g, d, ref);
         const h16 *y = k3_ptr(g, d->yt);
         long bad = 0, first = -1;
-        for (size_t i = 0; i < (size_t)d->OH * d->OW * d->N; i++)
-            if (memcmp(&ref[i], &y[i], 2)) { if (first < 0) first = (long)i; bad++; }
+        for (size_t i = 0; i < (size_t)d->OH * d->OW * d->N; i++) {
+            const size_t yi = i / d->N * d->ldo + d->ooff + i % d->N;
+            if (memcmp(&ref[i], &y[yi], 2)) { if (first < 0) first = (long)i; bad++; }
+        }
         if (bad) printf("DC_CHECK_MISMATCH op %d mode %d bad %ld first %ld (got %g want %g)\n", d->lin, d->mode, bad, first,
-                        (double)(float)y[first], (double)(float)ref[first]);
+                        (double)(float)y[first / d->N * d->ldo + d->ooff + first % d->N], (double)(float)ref[first]);
         k3_dc_bad += bad;
         free(ref);
     }
@@ -624,5 +713,7 @@ void k3_dc_report(k3_graph *g, const char *tag)
             printf("DC2 %s op %d mode %d IC %d %dx%d S %d out %dx%d N %d slabs %d planes %d Wq %d mtiles %d nblk %d ord %d silu %d relu %d\n", tag, i,
                    d->mode, d->IC, d->KH, d->KW, d->S, d->OH, d->OW, d->N, d->nsl, d->np, d->Wq, d->mtiles, d->nblk, d->ord, d->silu, d->relu);
     }
-    printf("DC2 %s dc8=%d dc16=%d\n", tag, n8, n16);
+    int ncat = 0;
+    for (int i = 0; i < g->n_ops; i++) if (g->ops[i].kind == K_CATN) ncat += __builtin_popcountll((unsigned long long)g->ops[i].ip[K3_IP_CATSKIP]);
+    printf("DC2 %s dc8=%d dc16=%d cat_inputs_in_place=%d\n", tag, n8, n16, ncat);
 }
