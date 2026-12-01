@@ -3110,10 +3110,11 @@ static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
      * interpolation transposes ~46 cycles per element). Same bytes moved: byte-identical. --tseg 0/1 (-1 auto: X100) */
     /* --tseg -1 (auto): the X100 keeps the strided-segment path below; the A100 takes the blocked transpose
      * (K3 board, FastDepth-224: A100 w1 473.8 -> 385.0 ms, w8 76.7 -> 66.2; X100 w1 -3.5 %, w8 within noise) */
-    if (k3_copyfast && s[4] == 1 && s[5] != 1 && d[5] >= 2 && d[5] <= 4 && d[0] * d[1] * d[2] * d[3] == 1) {
+    if (k3_copyfast && __riscv_vlenb() == 32 && s[4] == 1 && s[5] != 1 && d[5] >= 2 && d[5] <= 4 && d[0] * d[1] * d[2] * d[3] == 1) {
         /* (k3_dconv) a narrow transpose (NCHW -> NHWC of a 2-4 channel map, e.g. the RGB input of a stem):
          * out[r][c] = in[off + c s5 + r]; each channel read unit-stride, the pixels written as one segment store of
-         * d5 fields (X100) or scalar moves (A100: segment stores are element-serial there). Same bytes: byte-identical */
+         * d5 fields; X100 only (on the A100 the blocked transpose below is faster than scalar moves: board m2, dronet
+         * A1 3.04 -> 3.21 ms with them). Same bytes: byte-identical */
         const int64_t C = d[5];
         const uint16_t *ib = (const uint16_t *)in + off;
         uint16_t *ob = (uint16_t *)out;
@@ -3667,13 +3668,13 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     case K_STRIDED_COPY: {
         if (op->prep.kpad == BIL_MARK) { const bil_d *b_ = op->prep.wpack; par(b_->H2, (int64_t)b_->H2 * b_->W2 * b_->C * 4, bil_range, &c); break; }
         const int64_t *d = op->ip + 1, *s = op->ip + 7, rows = d[0] * d[1] * d[2] * d[3] * d[4];
-        if (!(k3_copyfast && d[5] >= 2 && d[5] <= 4) && (k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
+        if (!(k3_copyfast && __riscv_vlenb() == 32 && d[5] >= 2 && d[5] <= 4) && (k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
             s[5] * 2 * 16 <= (1 << 20) && rows < 8 * 4 * k3_pool_size() && d[5] >= 4096) {
             const int64_t nu = (rows + 7) / 8 * ((d[5] + 1023) / 1024);
             par(nu, rows * d[5], hscopy_trc_range, &c);
             break;
         }
-        { extern int k3_rowop_w; par(rows, rows * d[5] * (k3_copyfast && (s[5] == 1 || (s[4] == 1 && d[5] <= 4)) ? k3_rowop_w : 1), hscopy_range, &c); }
+        { extern int k3_rowop_w; par(rows, rows * d[5] * (k3_copyfast && (s[5] == 1 || (s[4] == 1 && d[5] <= 4 && __riscv_vlenb() == 32)) ? k3_rowop_w : 1), hscopy_range, &c); }
         break;
     }
     case K_CATN: { extern int k3_rowop_w; par(P(1), P(1) * P(2) * 16 * k3_rowop_w, hcatn_range, &c); break; }

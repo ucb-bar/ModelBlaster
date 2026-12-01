@@ -1,0 +1,18 @@
+== sbench_v2 cpu 8
+ld/st only                 0.261 ns/elem
+vexp                       1.183 ns/elem
+vfdiv x/(1+x)              2.855 ns/elem
+silu (hew_vec)             3.841 ns/elem
+silu w/o div (mul)         1.239 ns/elem
+vlmax e32m4 128
+sh/probe.sh: 第 4 行： 2291184 段错误                  timeout 120 ./bin/$B $c
+== sbench_v2 cpu 0
+ld/st only                 0.228 ns/elem
+vexp                       2.072 ns/elem
+vfdiv x/(1+x)              2.223 ns/elem
+silu (hew_vec)             4.127 ns/elem
+silu w/o div (mul)         2.255 ns/elem
+vlmax e32m4 32
+silu 2 x m4 interleaved    3.506 ns/elem
+silu 4 x m2 interleaved    3.490 ns/elem
+silu m4 sw-pipelined       3.557 ns/elem
