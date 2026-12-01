@@ -143,6 +143,7 @@ typedef struct {
     int xargc;                      /* A43d: per-model k3ir flags (args line) */
     char *xargv[64];
     char dc_ops[512];               /* A43a: --dc-ops list for that copy ("" = every eligible chain) */
+    int kinds_used;                 /* (k3_m5) bit k: some table entry runs this model on kind k (0 X100, 1 A100) */
     k3_graph g[3][3];               /* [graph][copy]: 0 = X100, 1 = A100, 2 = A100 dc (--dc-mix only); all share [.][0]'s
                                        tensors */
     k3_op *ops0[3];                 /* the unprepared op arrays (copied for the second kind) */
@@ -437,6 +438,11 @@ static void prepare_model(mm_model *m, int kind)   /* kind = the copy: 0 X100, 1
     k3_rowq_mode = m->rowq;
     extern int k3_dc; extern const char *k3_dc_ops;
     const int dc_cli = k3_dc; const char *dc_ops_cli = k3_dc_ops;   /* --dc / --dc-ops on the command line */
+    /* (k3_m5) producer-side plane writes (s8 / dc 16) live in one copy's op descriptors: a model whose jobs run on both
+     * kinds hands its activations over in the NHWC tensors only */
+    extern int k3_s8_pw, k3_dc_pw;
+    const int s8pw_cli = k3_s8_pw, dcpw_cli = k3_dc_pw;
+    if (m->kinds_used == 3 || g_dc_mix) { k3_s8_pw = 0; k3_dc_pw = 0; }
     if (m->dc) {                                    /* A43a dc line: only this model's A100 copy, its own op list */
         const int dcopy = g_dc_mix ? kind == 2 : kind != 0;   /* --dc-mix: copy 2 is the dc copy, copy 1 stays int8 */
         k3_dc = dcopy ? m->dc : 0;
@@ -461,7 +467,7 @@ static void prepare_model(mm_model *m, int kind)   /* kind = the copy: 0 X100, 1
         printf("ROWINV %s kind=%s skipped_ops=%d shortened_ops=%d\n", m->name, kind == 2 ? "Adc" : kind ? "A" : "X", ns, nsh);
     }
     m->prepared[kind] = 1;
-    k3_dc = dc_cli; k3_dc_ops = dc_ops_cli;
+    k3_dc = dc_cli; k3_dc_ops = dc_ops_cli; k3_s8_pw = s8pw_cli; k3_dc_pw = dcpw_cli;
     if (xa) {   /* restore the command-line flags; keep the walker-set state as it is after a plain prepare */
         const int be = k3_backend, am = k3_attn_mode, rm = k3_rowq_mode;
         walker_flags(g_cli_argc, g_cli_argv);
@@ -498,6 +504,10 @@ static void mark_unsafe(mm_model *m)
                 if (im == 4) {
                     const int q = g->ops[i].prep.npad;
                     for (int j = i + 1; j <= q && j < g->n_ops; j++) m->unsafe[u + j] = 1;
+                } else if (im == 2 && g->ops[i].dcskip) {
+                    /* (k3_m5) skipped by the direct-conv plan: the work is in the direct conv (or its producer's plane
+                     * writes); within one copy no hand-off crosses the cut, so it opens no chain (--dc-mix hand-offs
+                     * between copies are covered by k3_dc_span above) */
                 } else if (im == 2) {
                     int rowq_owned = i > 0 && g->ops[i - 1].impl == 4 && g->ops[i - 1].prep.npad == i;
                     if (!rowq_owned && open < 0) open = i;
@@ -739,6 +749,7 @@ static void load_table(mm_table *T, const char *path)
          * --dc-mix: impl 1 -> the dc copy 2 */
         e->copy = !e->kind ? 0 : (g_dc_mix && e->impl ? 2 : 1);
         if (e->u0 < 0 || e->u1 > m->nu || e->u0 >= e->u1) die("entry unit range", path);
+        m->kinds_used |= 1 << e->kind;
     }
     int nl;
     if (fscanf(f, " lists %d", &nl) != 1) die("lists", path);
@@ -1103,6 +1114,7 @@ int k3mm_main(int argc, char **argv)
         for (int u = 1; u < m->nu; u++) nsafe += !m->unsafe[u];
         printf("MMMODEL %s units=%d safe_cuts=%d prepared_X=%d prepared_A=%d impl_diff=%d/%d\n", m->name, m->nu, nsafe,
                m->prepared[0], m->prepared[1], diff, nops);
+        if (m->kinds_used == 3) printf("MMPW %s both kinds: prepared without producer-side plane writes\n", m->name);
         if (g_dc_mix && m->dc) {                    /* A43c: the dc copy and its chains */
             int nch = 0, ddiff = 0;
             extern int k3_dc_span(const k3_graph *, int, int *, int *);
