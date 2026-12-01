@@ -28,6 +28,11 @@
  *     e ID NODE INST GROUP JOB U0 U1 START_MS DUR_MS REM_MS REL_MS DL_MS ROOT NCPU CPU... NPRED [PRED EOFF]...
  *   lists L, then L x: l HART N ENTRY_ID ...       (per-hart order; an entry appears in the list of each of its
  *                                                   CPUs: the lowest CPU is the master, the others are helpers)
+ * --dc-mix 1 (A43c, default 0, not adopted: needs its own amendment): a dc model gets a third prepared copy, A100
+ *   int8 (slot 1) next to A100 dc (slot 2); IMPL 0 A100 entries run slot 1, IMPL 1 entries slot 2, X100 entries slot 0,
+ *   so int8 / dc hand-offs inside a job become possible; cut safety then also covers every direct-conv chain of the dc
+ *   copy (k3_dc_span: skipped stem transposes, im2col / quantize, the fused activation, catn written in place, C2f
+ *   slices and readers of the catn buffer). With 0, everything is exactly as without the flag.
  * MMTABLE 3 (vsros_sweep A43a): as 2, plus one field IMPL after each entry's preds (0 = the default path, 1 = the
  *   model's dc copy); IMPL 1 only on A100 entries of a model with a dc line; a dc model's entries are all IMPL 1
  *   (one implementation per job: no int8 / dc16 hand-offs inside a job). Versions 1 and 2 stay valid (IMPL 0).
@@ -130,15 +135,16 @@ typedef struct {
     int type, attn, rowq, ng;
     int dc;                         /* A43a: --dc mode of the A100 copy (0 = default path) */
     char dc_ops[512];               /* A43a: --dc-ops list for that copy ("" = every eligible chain) */
-    k3_graph g[3][2];               /* [graph][kind]: kind 0 = X100, 1 = A100; [.][1] shares [.][0]'s tensors */
+    k3_graph g[3][3];               /* [graph][copy]: 0 = X100, 1 = A100, 2 = A100 dc (--dc-mix only); all share [.][0]'s
+                                       tensors */
     k3_op *ops0[3];                 /* the unprepared op arrays (copied for the second kind) */
-    int prepared[2];
-    k3_rowinv *ri[2];               /* ddpm: loop-invariant rows per prepared kind (rowinv.c, --ddpm-hoist 1) */
+    int prepared[3];
+    k3_rowinv *ri[3];               /* ddpm: loop-invariant rows per prepared kind (rowinv.c, --ddpm-hoist 1) */
     mm_unit *u;
     int nu;
     uint8_t *unsafe;                /* unsafe[u]: a cut before unit u splits a fused chain of some prepared copy */
-    uint64_t *optime[2];            /* --optime: ns per unit, per kind */
-    uint32_t *opcount[2];
+    uint64_t *optime[3];            /* --optime: ns per unit, per copy */
+    uint32_t *opcount[3];
     /* inputs and host state */
     uint8_t *in;                    /* run: first input record; chunk: first observation record */
     float *win, *temb, *x;
@@ -150,6 +156,9 @@ typedef struct {
     _Atomic long synth_bad;
 } mm_model;
 static mm_model g_models[MM_MAXM];
+static int g_dc_mix;                /* --dc-mix 1 (A43c): third copy per dc model, int8 / dc hand-offs allowed */
+static int g_poison;                /* --poison 1 (test only): every job of a run model starts with its intermediate
+                                       buffers filled with 0xff (NaN / -1), so a read of a tensor no entry wrote shows */
 static int g_nmodels;
 
 static size_t tb(k3_graph *g, int id) { return (size_t)g->t[id].nelem * k3_esz(g->t[id].dtype); }
@@ -205,6 +214,9 @@ static void run_glue(mm_model *m, int id, int s)
     k3_graph *G = &m->g[0][0];
     switch (id) {
     case GL_RUN_IN: {
+        if (g_poison)
+            for (int i = 0; i < G->n_tensors; i++)
+                if (G->t[i].kind == TK_BUF && G->t[i].data) memset(G->t[i].data, 0xff, tb(G, i));
         const uint8_t *src = m->in;
         for (int i = 0; i < G->n_in; i++) {
             memcpy(G->t[G->inputs[i]].data, src, tb(G, G->inputs[i]));
@@ -220,7 +232,7 @@ static void run_glue(mm_model *m, int id, int s)
         const double *cc = m->sch + s * 6;
         /* steps after the first of a job skip the cond-only ops / shorten row ops (byte-identical, as cmd_ddpm);
          * both kinds' op arrays, so a job on either cluster sees the same state; step 0 restores the full ops */
-        for (int k = 0; k < 2; k++)
+        for (int k = 0; k < 3; k++)
             if (m->ri[k]) k3_rowinv_apply(&m->g[0][k], m->ri[k], s > 0);
         memcpy(G->t[G->inputs[0]].data, m->x, m->n * 4);
         memcpy(G->t[G->inputs[1]].data, m->temb + (size_t)cc[0] * m->ne, m->ne * 4);
@@ -378,7 +390,7 @@ static void load_model(const char *line)
     }
     if (m->type != MT_SYNTH) build_program(m);
     m->unsafe = calloc((size_t)m->nu + 1, 1);
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 3; k++) {
         m->optime[k] = calloc((size_t)m->nu, 8);
         m->opcount[k] = calloc((size_t)m->nu, 4);
     }
@@ -396,7 +408,7 @@ static int model_index(const char *name)
 /* prepare model m for the calling thread's kind; serialised (the fusion switches are process globals) */
 static pthread_mutex_t g_prep_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_ddpm_hoist = 1;        /* --ddpm-hoist (default 1, as the k3ir ddpm driver) */
-static void prepare_model(mm_model *m, int kind)
+static void prepare_model(mm_model *m, int kind)   /* kind = the copy: 0 X100, 1 A100, 2 A100 dc (--dc-mix) */
 {
     pthread_mutex_lock(&g_prep_mu);
     extern int k3_attn_mode, k3_rowq_mode;
@@ -405,8 +417,9 @@ static void prepare_model(mm_model *m, int kind)
     extern int k3_dc; extern const char *k3_dc_ops;
     const int dc_cli = k3_dc; const char *dc_ops_cli = k3_dc_ops;   /* --dc / --dc-ops on the command line */
     if (m->dc) {                                    /* A43a dc line: only this model's A100 copy, its own op list */
-        k3_dc = kind ? m->dc : 0;
-        k3_dc_ops = kind && m->dc_ops[0] ? m->dc_ops : NULL;
+        const int dcopy = g_dc_mix ? kind == 2 : kind != 0;   /* --dc-mix: copy 2 is the dc copy, copy 1 stays int8 */
+        k3_dc = dcopy ? m->dc : 0;
+        k3_dc_ops = dcopy && m->dc_ops[0] ? m->dc_ops : NULL;
     }
 #if defined(__riscv) && !defined(K3_NO_IME)
     k3_backend = kind ? BK_A100 : BK_X100;
@@ -415,7 +428,7 @@ static void prepare_model(mm_model *m, int kind)
 #endif
     for (int i = 0; i < m->ng; i++) {
         char tag[96];
-        snprintf(tag, sizeof tag, "%s_%s_g%d", m->name, kind ? "A" : "X", i);
+        snprintf(tag, sizeof tag, "%s_%s_g%d", m->name, kind == 2 ? "Adc" : kind ? "A" : "X", i);
         k3x_prepare(&m->g[i][kind], tag);
     }
     if (m->type == MT_DDPM && m->steps > 1 && g_ddpm_hoist) {
@@ -424,7 +437,7 @@ static void prepare_model(mm_model *m, int kind)
         m->ri[kind] = k3_rowinv_plan(G, var, 2);
         int ns, nsh;
         k3_rowinv_counts(m->ri[kind], &ns, &nsh);
-        printf("ROWINV %s kind=%s skipped_ops=%d shortened_ops=%d\n", m->name, kind ? "A" : "X", ns, nsh);
+        printf("ROWINV %s kind=%s skipped_ops=%d shortened_ops=%d\n", m->name, kind == 2 ? "Adc" : kind ? "A" : "X", ns, nsh);
     }
     m->prepared[kind] = 1;
     k3_dc = dc_cli; k3_dc_ops = dc_ops_cli;
@@ -435,7 +448,18 @@ static void prepare_model(mm_model *m, int kind)
  * row op + quantize (impl 4 at i, impl 2 at prep.npad) and fused attention (impl-2 ops closed by an impl-3 head) */
 static void mark_unsafe(mm_model *m)
 {
-    for (int k = 0; k < 2; k++) {
+    extern int k3_dc_span(const k3_graph *, int, int *, int *);
+    if (g_dc_mix && m->prepared[2])                 /* A43c: direct-conv chains of the dc copy */
+        for (int u = 0; u < m->nu; u++) {
+            if (m->u[u].type != U_OP || m->u[u].op != 0) continue;
+            const k3_graph *g = &m->g[m->u[u].graph][2];
+            for (int i = 0; i < g->n_ops; i++) {
+                int lo, hi;
+                if (k3_dc_span(g, i, &lo, &hi))
+                    for (int j = lo + 1; j <= hi && j < g->n_ops; j++) m->unsafe[u + j] = 1;
+            }
+        }
+    for (int k = 0; k < 3; k++) {
         if (!m->prepared[k]) continue;
         for (int u = 0; u < m->nu; u++) {
             if (m->u[u].type != U_OP || m->u[u].op != 0) continue;
@@ -599,7 +623,7 @@ static void team_close(mm_team *T, uint32_t tok)
 /* ---- tables ------------------------------------------------------------------------------------------ */
 typedef struct { char name[32]; int model, lane; double period_ms, deadline_ms; } mm_node;
 typedef struct {
-    int id, node, inst, group, job, u0, u1, root, ncpu, npred, team, kind, impl;
+    int id, node, inst, group, job, u0, u1, root, ncpu, npred, team, kind, impl, copy;
     int cpus[MM_MAXH];
     int pred[MM_MAXPRED], eoff[MM_MAXPRED];
     double start_ms, dur_ms, rem_ms, rel_ms, dl_ms;
@@ -683,7 +707,10 @@ static void load_table(mm_table *T, const char *path)
         /* A43a: a dc model runs only its A100 dc copy (impl 1); impl 1 only for dc models on the A100 */
         if (e->impl && !e->kind) die("impl 1 entry on the X100", path);
         if (e->impl && !m->dc) die("impl 1 entry of a model without a dc line", path);
-        if (m->dc && !e->impl) die("dc model entry without impl 1 (one implementation per job)", path);
+        if (m->dc && !e->impl && !g_dc_mix) die("dc model entry without impl 1 (one implementation per job)", path);
+        /* the prepared copy the entry runs: X100 0; A100 1 (without --dc-mix a dc model's copy 1 is its dc copy);
+         * --dc-mix: impl 1 -> the dc copy 2 */
+        e->copy = !e->kind ? 0 : (g_dc_mix && e->impl ? 2 : 1);
         if (e->u0 < 0 || e->u1 > m->nu || e->u0 >= e->u1) die("entry unit range", path);
     }
     int nl;
@@ -835,7 +862,7 @@ static void walk(mm_table *T, mm_hart *me)
                 team_open(tm, tok, 0);
                 k3_cur_team = tm;
             }
-            run_units(m, e->kind, e->u0, e->u1);
+            run_units(m, e->copy, e->u0, e->u1);
             if (tm) {
                 k3_cur_team = &me->solo;
                 team_close(tm, tok);
@@ -863,7 +890,10 @@ static void walker_body(mm_hart *me)
             if (g_used[c] && ((c % MM_MAXH) >= 8) == kind) first = c;
         if (first == me->slot)
             for (int i = 0; i < g_nmodels; i++)
-                if (g_models[i].ng) prepare_model(&g_models[i], kind);
+                if (g_models[i].ng) {
+                    prepare_model(&g_models[i], kind);
+                    if (kind && g_dc_mix && g_models[i].dc) prepare_model(&g_models[i], 2);   /* A43c dc copy */
+                }
     }
     pthread_barrier_wait(&g_bar);           /* prepared */
     if (g_fifo > 0) {   /* after preparation: packing weights is long compute with no blocking call (RLIMIT_RTTIME) */
@@ -938,6 +968,8 @@ int k3mm_main(int argc, char **argv)
     g_fifo = atoi(k3x_argval(argc, argv, "--fifo", "0"));
     g_shed = atoi(k3x_argval(argc, argv, "--shed", "0"));
     g_ddpm_hoist = atoi(k3x_argval(argc, argv, "--ddpm-hoist", "1"));
+    g_dc_mix = atoi(k3x_argval(argc, argv, "--dc-mix", "0"));
+    g_poison = atoi(k3x_argval(argc, argv, "--poison", "0"));
     g_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--spin-us", "20")) * 1e3);
     g_team_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--team-spin-us", "200")) * 1e3);
     g_breath_ns = g_fifo > 0 ? (int64_t)(atof(k3x_argval(argc, argv, "--breath-ms", "50")) * 1e6) : 0;
@@ -956,6 +988,12 @@ int k3mm_main(int argc, char **argv)
                 if (sscanf(line, "dc %31s %d %511s", nm, &mode, ops) < 2 || (mode != 16 && mode != 8)) die("bad dc line", mf);
                 mm_model *m = &g_models[model_index(nm)];
                 m->dc = mode;
+                if (g_dc_mix)                       /* A43c: the third copy's op arrays (A100 dc) */
+                    for (int i = 0; i < m->ng; i++) {
+                        m->g[i][2] = m->g[i][0];
+                        m->g[i][2].ops = malloc(sizeof(k3_op) * (size_t)m->g[i][0].n_ops);
+                        memcpy(m->g[i][2].ops, m->ops0[i], sizeof(k3_op) * (size_t)m->g[i][0].n_ops);
+                    }
                 snprintf(m->dc_ops, sizeof m->dc_ops, "%s", ops);
                 printf("MMDC %s mode=%d ops=%s\n", nm, mode, ops[0] ? ops : "all");
                 continue;
@@ -1021,6 +1059,21 @@ int k3mm_main(int argc, char **argv)
         for (int u = 1; u < m->nu; u++) nsafe += !m->unsafe[u];
         printf("MMMODEL %s units=%d safe_cuts=%d prepared_X=%d prepared_A=%d impl_diff=%d/%d\n", m->name, m->nu, nsafe,
                m->prepared[0], m->prepared[1], diff, nops);
+        if (g_dc_mix && m->dc) {                    /* A43c: the dc copy and its chains */
+            int nch = 0, ddiff = 0;
+            extern int k3_dc_span(const k3_graph *, int, int *, int *);
+            for (int gi = 0; gi < m->ng && m->prepared[2]; gi++)
+                for (int o = 0; o < m->g[gi][2].n_ops; o++) {
+                    int lo, hi;
+                    if (k3_dc_span(&m->g[gi][2], o, &lo, &hi)) {
+                        nch++;
+                        if (units) printf("DCSPAN %s g%d op=%d lo=%d hi=%d\n", m->name, gi, o, lo, hi);
+                    }
+                    if (m->prepared[1]) ddiff += m->g[gi][1].ops[o].impl != m->g[gi][2].ops[o].impl;
+                }
+            printf("MMDCMIX %s prepared_Adc=%d dc_chains=%d impl_diff_A_Adc=%d safe_cuts=%d\n", m->name, m->prepared[2],
+                   nch, ddiff, nsafe);
+        }
         if (units)
             for (int u = 0; u < m->nu; u++) {
                 const mm_unit *x = &m->u[u];
@@ -1124,12 +1177,12 @@ int k3mm_main(int argc, char **argv)
     }
     if (g_optime)
         for (int i = 0; i < g_nmodels; i++)
-            for (int k = 0; k < 2; k++) {
+            for (int k = 0; k < 3; k++) {
                 mm_model *m = &g_models[i];
                 if (!m->prepared[k]) continue;
                 for (int u = 0; u < m->nu; u++)
                     if (m->opcount[k][u])
-                        printf("OPTIME %s %c %d %.3f %u\n", m->name, k ? 'A' : 'X', u,
+                        printf("OPTIME %s %c %d %.3f %u\n", m->name, k == 2 ? 'D' : k ? 'A' : 'X', u,
                                m->optime[k][u] / (double)m->opcount[k][u] / 1e3, m->opcount[k][u]);
             }
     return 0;
