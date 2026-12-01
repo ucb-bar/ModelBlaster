@@ -28,8 +28,9 @@
 
 namespace {
 const int WIDTHS[4] = {1, 2, 4, 8};
-struct Sess {
-  std::unique_ptr<Ort::Session> s; std::string in; std::vector<int64_t> shp; size_t isz = 1;
+struct Sess {   // inputs: every graph input, packed in graph order in the input file (fp32), as A7's harnesses
+  std::unique_ptr<Ort::Session> s; std::vector<std::string> ins; std::vector<const char *> inp;
+  std::vector<std::vector<int64_t>> shps; std::vector<size_t> iszs; size_t isz = 0;
   std::vector<std::string> on; std::vector<const char *> onp; size_t osz = 0;
 };
 Ort::Env *g_env;
@@ -60,9 +61,11 @@ static inline long now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); re
 static void run_session(xk_ort_model *m, int wi) {
   Sess &S = m->sess[wi];
   Ort::MemoryInfo mi = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-  Ort::Value x = Ort::Value::CreateTensor<float>(mi, m->in.data(), S.isz, S.shp.data(), S.shp.size());
-  const char *inp[1] = {S.in.c_str()};
-  auto o = S.s->Run(Ort::RunOptions{nullptr}, inp, &x, 1, S.onp.data(), S.onp.size());
+  std::vector<Ort::Value> xs; size_t off0 = 0;
+  for (size_t i = 0; i < S.ins.size(); i++) {
+    xs.push_back(Ort::Value::CreateTensor<float>(mi, m->in.data() + off0, S.iszs[i], S.shps[i].data(), S.shps[i].size()));
+    off0 += S.iszs[i]; }
+  auto o = S.s->Run(Ort::RunOptions{nullptr}, S.inp.data(), xs.data(), xs.size(), S.onp.data(), S.onp.size());
   size_t off = 0;
   for (auto &v : o) { size_t c = v.GetTensorTypeAndShapeInfo().GetElementCount(); memcpy(m->out.data() + off, v.GetTensorData<float>(), 4 * c); off += c; }
   m->runs++;
@@ -119,9 +122,11 @@ extern "C" xk_ort_model *xk_ort_load(const char *name, const char *onnx, const c
       Sess &S = m->sess[k];
       S.s.reset(new Ort::Session(*g_env, onnx, so));        // one at a time (concurrent construction crashed, A7)
       Ort::AllocatorWithDefaultOptions al;
-      S.in = S.s->GetInputNameAllocated(0, al).get();
-      S.shp = S.s->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
-      for (auto d : S.shp) S.isz *= d;
+      for (size_t i = 0; i < S.s->GetInputCount(); i++) {
+        S.ins.push_back(S.s->GetInputNameAllocated(i, al).get());
+        S.shps.push_back(S.s->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape());
+        size_t c = 1; for (auto d : S.shps.back()) c *= d; S.iszs.push_back(c); S.isz += c; }
+      for (auto &x : S.ins) S.inp.push_back(x.c_str());
       S.osz = 0;
       for (size_t i = 0; i < S.s->GetOutputCount(); i++) {
         S.on.push_back(S.s->GetOutputNameAllocated(i, al).get());
