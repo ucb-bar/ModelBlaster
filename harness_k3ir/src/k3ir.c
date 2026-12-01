@@ -786,6 +786,8 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_smvec; k3_smvec = atoi(argval(argc, argv, "--smvec", "0")); }
 #endif
     { extern int k3_relufuse; k3_relufuse = atoi(argval(argc, argv, "--relufuse", "1")); }
+    { extern int k3_silufuse, k3_hew_w; k3_silufuse = atoi(argval(argc, argv, "--silufuse", "1")); k3_hew_w = atoi(argval(argc, argv, "--hew-w", "1")); }
+    { extern int k3_silu_blk; k3_silu_blk = atoi(argval(argc, argv, "--silu-blk", "0")); }
     { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
     { extern int k3_mr3; k3_mr3 = atoi(argval(argc, argv, "--mr3", "0")); }

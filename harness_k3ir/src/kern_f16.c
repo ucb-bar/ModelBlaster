@@ -1250,6 +1250,7 @@ static void hqgelu_range(void *vc, int64_t i0, int64_t i1, int wid)
  * (hew_vec / hqgelu_vec) on the same core kind, and the op becomes a table lookup per element: byte-identical by
  * construction. Tables are cached per (kind, constant, core kind). X100 QuickGELU / GELU: ~10 cycles per element of
  * vector math (vfrdiv 48 cycles per m4, exp polynomial) against one table load. */
+extern int k3_rowop_w;
 int k3_hlut = -1;                  /* --hlut 0/1/2 (1: scalar lookups, 2: vector gathers; -1 auto: 1 on the X100, off on the
                                       A100: board kernopt7 lut1, CLIPSeg 8 A100 75.6 -> 79.6 / 85.3 ms with 1 / 2) */
 int k3_hlut_dbg = 0;               /* --hlut-dbg: one stderr line per table built */
@@ -1367,6 +1368,24 @@ static void relu_try(k3_graph *g, k3_op *op)
     } else if (p->kind == K_LINEAR_DQ_S8 || p->kind == K_LINEAR_DQ_ADD_S8) {
         if (!k3_f16_epi || g->t[p->out[0]].dtype != DT_F16 || p->ip[0] * p->ip[2] != P(0)) return;
     } else return;
+    p->relu_to = i;
+    op->relu_to = -1;
+}
+
+/* (k3_dconv) silu after an int8 GEMM with a binary16 output: the GEMM's block store writes the rounded values into the
+ * silu's output and applies the silu op's arithmetic (hew_vec K_SILU on the binary16 values, one rounding) to them in
+ * place while they are in L1: the same values as the separate op, without its pass (which ran on one thread below
+ * k3_par_min: YOLOv8n 57 silus, 2.6-2.7 ms of 6-7.3 ms on 8 X100 / 8 A100). Off under --check. --silufuse 0/1 */
+int k3_silufuse = 1;
+static void silu_try(k3_graph *g, k3_op *op)
+{
+    const int i = (int)(op - g->ops);
+    if (!k3_silufuse || k3_check_on || i < 1 || op->relu_to) return;
+    k3_op *p = &g->ops[i - 1];
+    if (p->impl != 5 || p->relu_to || p->nout != 1 || p->out[0] != op->in[0] || !only_reader(g, p->out[0], i)) return;
+    if (g->t[op->out[0]].kind != TK_BUF) return;
+    if (p->kind != K_LINEAR_DQ_S8 && p->kind != K_LINEAR_DQ_ADD_S8) return;
+    if (!k3_f16_epi || g->t[p->out[0]].dtype != DT_F16 || p->ip[0] * p->ip[2] != P(0)) return;
     p->relu_to = i;
     op->relu_to = -1;
 }
@@ -2810,7 +2829,51 @@ static int block_store_vp(const k3_epi16 *e, const float *yb, int ni, int mt0, i
     return 1;
 }
 #endif
+static void block_store_main(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0);
+/* (k3_dconv) silu in place on the binary16 values a block store just wrote (single output, no split) */
+static void block_silu(const k3_epi16 *e, int ni, int mt0, int nt0)
+{
+    const int TM = e->tm, TN = e->tn, n0 = nt0 * TN, n1 = (nt0 + e->nbt) * TN < e->N ? (nt0 + e->nbt) * TN : e->N;
+    if (n1 <= n0) return;
+    h16 *y = (h16 *)e->out[0];
+    for (int i = 0; i < ni; i++) {
+        const int mt = mt0 + i, rows = e->M - mt * TM < TM ? e->M - mt * TM : TM;
+        for (int r = 0; r < rows; r++) {
+            h16 *p = y + (size_t)(mt * TM + r) * e->N;
+            for (int n = n0; n < n1;) {
+                size_t vl = __riscv_vsetvl_e32m4(n1 - n);
+                st16(p + n, hew_vec(K_SILU, ld16(p + n, vl), NULL, 0.0f, vl), vl);
+                n += (int)vl;
+            }
+        }
+    }
+}
+int k3_silu_blk = 0;                /* (k3_dconv) --silu-blk 1: the silu inside each block store (short vectors; board s1: X1 / A1
+                                      +3 / +8 ms on YOLOv8n); 0: one parallel pass after the GEMM (k3_f16_silu_par) */
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
+{
+    block_store_main(e, yb, ni, mt0, nt0);
+    if (e->silu && k3_silu_blk) block_silu(e, ni, mt0, nt0);
+}
+/* (k3_dconv) the silu op's arithmetic in place over n binary16 values, split over the pool */
+typedef struct { h16 *y; } silu_ctx;
+static void silu_range(void *vc, int64_t i0, int64_t i1, int wid)
+{
+    (void)wid;
+    h16 *y = ((silu_ctx *)vc)->y;
+    for (int64_t i = i0; i < i1;) {
+        size_t vl = __riscv_vsetvl_e32m4(i1 - i);
+        st16(y + i, hew_vec(K_SILU, ld16(y + i, vl), NULL, 0.0f, vl), vl);
+        i += (int64_t)vl;
+    }
+}
+void k3_f16_silu_par(void *y, int64_t n)
+{
+    silu_ctx c = {(h16 *)y};
+    if (n * k3_rowop_w < k3_par_min) silu_range(&c, 0, n, 0);
+    else k3_parallel(n, n * k3_rowop_w >= 8 * 8192 ? 8192 : 1024, silu_range, &c);
+}
+static void block_store_main(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
 {
 #ifndef K3_NO_IME
     if (block_store_vp(e, yb, ni, mt0, nt0)) return;
@@ -3396,6 +3459,7 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     case K_MAXPOOL2D: case K_UPSAMPLE_NEAREST: case K_IM2COL:
         if (op->kind == K_MUL && all_f16(g, op)) qgelu_try(g, op);
         if (op->kind == K_RELU && all_f16(g, op)) relu_try(g, op);
+        if (op->kind == K_SILU && all_f16(g, op)) silu_try(g, op);
         return all_f16(g, op);
     case K_LAYER_NORM: case K_RMS_NORM:
         return all_f16(g, op) && (!op->wp[0] || (P(K3_IP_WF16) & 1)) && (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
@@ -3411,6 +3475,8 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     }
 }
 
+extern int k3_rowop_w;
+int k3_hew_w = 1;                  /* (k3_dconv) --hew-w 0/1: unary fp16 kinds split by k3_rowop_w-weighted work */
 void k3_f16_run(k3_graph *g, k3_op *op)
 {
     if (op->fuse3 < 0 || op->relu_to < 0) return;   /* computed by the chain's mul_scalar / the producer */
@@ -3444,7 +3510,10 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         if (P(1) < k3_par_min) hew_range(&c, 0, P(1), 0); else k3_parallel(P(1), 8192, hew_range, &c); break;
     case K_GELU_EXACT: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH: case K_SOFTPLUS: case K_SIGMOID:
         if (hlut_run(IN(0), OUT(0), P(0), op->kind, (float)op->fp[0])) break;
-        if (P(0) < k3_par_min) hew_range(&c, 0, P(0), 0); else k3_parallel(P(0), 8192, hew_range, &c);
+        /* (k3_dconv) the rowop work weight in the split test (these kinds cost ~4 ns per element on one core of either
+         * kind): element splits do not change any result */
+        if (P(0) * (k3_hew_w ? k3_rowop_w : 1) < k3_par_min) hew_range(&c, 0, P(0), 0);
+        else k3_parallel(P(0), P(0) * k3_rowop_w >= 8 * 8192 ? 8192 : 1024, hew_range, &c);
         break;
     case K_SILU_MUL: case K_ADD: case K_MUL: case K_RELU:
         if (P(0) < k3_par_min) hew_range(&c, 0, P(0), 0); else k3_parallel(P(0), 8192, hew_range, &c);

@@ -130,6 +130,8 @@ typedef struct {
     int add16;
     int M, N, N0, N1, N2, tm, tn, nbt;
     int relu;                     /* max(y, 0) before the rounding (= relu of the rounded value: rounding is monotonic) */
+    int silu;                     /* (k3_dconv) the next op's silu applied to the stored binary16 values, in place, right
+                                     after each block store: the separate silu op's arithmetic on the same values */
 } k3_epi16;
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0);
 
