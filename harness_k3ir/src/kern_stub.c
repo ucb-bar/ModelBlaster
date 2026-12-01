@@ -10,6 +10,8 @@ int k3_blis_grid[1];
 int k3_blis_pf;
 int k3_attn_mode;
 int k3_t2_parts, k3_t2_ovl, k3_t2_dma, k3_dconv, k3_dconv_wkb;
+int k3_silufuse, k3_hew_w, k3_silu_blk;
+void k3_f16_silu_par(void *y, long n) { (void)y; (void)n; }
 int k3_dconv_plan(k3_graph *g) { (void)g; return 0; }
 void k3_t2_dma_summary(void) {}
 int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_xpd, k3_attn_x26, k3_attn_np, k3_attn_xpb, k3_attn_xpa, k3_attn_xq, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
