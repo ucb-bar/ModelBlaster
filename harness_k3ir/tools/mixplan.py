@@ -399,6 +399,31 @@ def stage_greedy(m, opt, kmax, cand, ks):
           "plan exact", sel.get("plan", {}).get("exact", {}).get("mAP50_95"), flush=True)
 
 
+def pick(m, opt="w8a16"):
+    """plateau rule [D] (k3-mixcheck, decide-then-review): the PT line (mAP vs measured output error) does not hold on
+    the static int8 base (mAP moves +-0.1-0.2 between plans of nearly equal output error), so the margin is the noise
+    floor of the exact metric itself: m = 2 x the sample SD of exact mAP over the evaluated greedy plans with k >= 1.
+    The plan = the smallest evaluated k whose exact mAP - m clears the bar and for which every larger evaluated k also
+    passes the bar (no isolated lucky plan). Writes plan_<opt>.json for emit."""
+    d = json.load(open(_out(m, f"plan_greedy_steps_{opt}.json")))
+    st = d["steps"]
+    bar = st[0]["bar"]
+    y = np.array([r["mAP50_95"] for r in st if r["k"] >= 1])
+    mg = float(2 * y.std(ddof=1)) if len(y) > 1 else 0.0
+    kstar = None
+    for i, r in enumerate(st):
+        if r["mAP50_95"] - mg >= bar and all(q["mAP50_95"] >= bar for q in st[i:]):
+            kstar = r
+            break
+    out = dict(net=m, rule=pick.__doc__.split("\n")[0].strip() + " ... (mixplan.pick)", margin=mg, bar=bar,
+               ladder=[(r["k"], r["mAP50_95"], r["rel_l2"]) for r in st])
+    if kstar is not None:
+        out.update(choice=kstar["choice"], k=kstar["k"], exact={k_: v for k_, v in kstar.items() if k_ != "choice"},
+                   out=str(_out(m, f"plan_ir_{opt}")))
+        json.dump(out, open(_out(m, f"plan_{opt}.json"), "w"), indent=1)
+    return out
+
+
 def emit(net, choice, out_dir):
     """write the compiled mixed plan as an A21-style IR directory (graph.json, weights.npz, io.npz): the static int8
     graph with each chosen unit promoted to a binary16 island (cast_i8_to_f16 at its inputs, cast_f16_to_i8 at the
@@ -434,7 +459,7 @@ def emit(net, choice, out_dir):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=["sens", "steps", "greedy", "eval", "emit"])
+    ap.add_argument("stage", choices=["sens", "steps", "greedy", "pick", "eval", "emit"])
     ap.add_argument("--kmax", type=int, default=12)
     ap.add_argument("--cand", type=int, default=12)
     ap.add_argument("net")
@@ -450,6 +475,9 @@ def main():
         stage_steps(a.net, a.opt, a.n, ks=tuple(int(x) for x in a.ks.split(",")))
     elif a.stage == "greedy":
         stage_greedy(a.net, a.opt, a.kmax, a.cand, tuple(int(x) for x in a.ks.split(",")))
+    elif a.stage == "pick":
+        r = pick(a.net, a.opt)
+        print(json.dumps({k: v for k, v in r.items() if k != "exact"}, indent=1))
     elif a.stage == "emit":
         net = Net(a.net)
         P = json.load(open(a.spec))
