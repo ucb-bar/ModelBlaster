@@ -2063,6 +2063,9 @@ def main() -> None:
                 pool_networks=pool_networks or None,
                 warmup=args.warmup, placement=args.placement,
                 stamps=args.stamps, own_lines=args.own_lines)
+    if os.environ.get("XPURT_DEBUG_PROGRESS") == "1":   # vsros fig510 hang localisation: DEBUG ONLY (prints in the run window)
+        src = src.replace("            uint64_t t_d0_ = (uint64_t)k_cycle_get_64();\n",
+                          "            printf(\"XD s %d h %d\\n\", (int)i_, (int)wa->hart);\n            uint64_t t_d0_ = (uint64_t)k_cycle_get_64();\n")
     if os.environ.get("XPURT_COMPACT_TRACE") == "1":   # vsros fig510 compact trace (coordinator [D])
         src = _add_compact_trace(src, re.search(r"static struct xpurt_trace_slot xpurt_trace\[(\w+)_N_ENTRIES\]", src).group(1),
                                  [a for a in os.environ.get("XPURT_COMPACT_APER", "").split(",") if a])
