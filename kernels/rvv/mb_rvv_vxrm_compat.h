@@ -111,6 +111,8 @@ static inline void mb_rvv_vxrm_init(void)
 	(mb_rvv_set_vxrm(vxrm), __riscv_vssra_vx_i32m4(vs2, rs1, vl))
 #define __riscv_vssra_vx_i32m2(vs2, rs1, vxrm, vl) \
 	(mb_rvv_set_vxrm(vxrm), __riscv_vssra_vx_i32m2(vs2, rs1, vl))
+#define __riscv_vssra_vv_i32m4(vs2, vs1, vxrm, vl) \
+	(mb_rvv_set_vxrm(vxrm), __riscv_vssra_vv_i32m4(vs2, vs1, vl))
 
 #define MB_RVV_VXRM_COMPAT_ACTIVE 1
 

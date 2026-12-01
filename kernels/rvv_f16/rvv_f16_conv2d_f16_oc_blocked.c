@@ -113,6 +113,18 @@
  *
  * Numerics
  * ────────
+ * A25 (2026-11-30): the tap loops now run in the REFERENCE's order, ic
+ * outermost, then kh, then kw (they were kh, kw, ic). fp32 addition is not
+ * associative, so the old order rounded differently from the reference and
+ * the golden simulator (both sum ic, kh, kw into one fp32 accumulator
+ * started at the bias), now and then by one fp16 ulp at the store; on the
+ * K1 the yolov8 mixed builds failed the on-board golden check
+ * (max_abs_err 8-11 at the output). Each fp16 x fp16 product is exact in
+ * fp32 (22 significant bits), so vfwmacc's fused multiply-add equals the
+ * reference's separate multiply and add; with the order matched the kernel
+ * is bit-exact (gate: tests/test_rvv_f16_a25_kernels.py). The text below
+ * predates this change where it says (kh, kw, ic).
+ *
  * For any single output pixel, the (kh, kw, ic) summation order into
  * that pixel's fp32 accumulator is byte-identical to the pre-tiling
  * kernel — tiling only changes which OTHER pixels' accumulators are
@@ -152,15 +164,23 @@
  */
 
 #include <stddef.h>
+#include <stdint.h>
 #include <riscv_vector.h>
 
-#ifndef MB_CONV_F16_TILE
-#define MB_CONV_F16_TILE 4
+/* A25 restructure. The taps are summed in the reference's order (ic, then kh,
+ * then kw); a plain ic-outermost loop nest cost 2-3.5x in instructions
+ * (GCC spilled the four accumulators across the deeper nest). So, per output
+ * tile, the in-bounds (kh, kw) taps are listed ONCE -- input offset, weight
+ * offset and a per-pixel validity mask -- and the hot loop is a flat
+ *   for ic: for tap in list: one strided weight load, up to 4 vfwmacc
+ * which keeps the accumulators in registers and visits taps in exactly the
+ * reference order. Out-of-bounds taps are skipped (the reference skips them
+ * too). TILE is 4 output pixels, then 2, then 1 for the row remainder. */
+
+#ifndef MB_CONV_F16_MAX_TAPS
+#define MB_CONV_F16_MAX_TAPS 256
 #endif
 
-/* Narrow one tile pixel's fp32 accumulator to fp16 and store it with the
- * OC stride. `out_pix_elems` is the element offset (not byte) of this
- * pixel's oc_base lane within `output`. */
 static inline void mb_f16_store_pixel(_Float16 *output,
                                       ptrdiff_t out_oc_stride_bytes,
                                       size_t out_pix_elems,
@@ -171,6 +191,33 @@ static inline void mb_f16_store_pixel(_Float16 *output,
                            vout, vl);
 }
 
+/* Tap list for output pixels ow .. ow+T-1 of row oh. Returns the count. */
+static inline int mb_f16_taps(int oh, int ow, int T, int IH, int IW,
+                              int KH, int KW, int SH, int SW, int PH, int PW,
+                              int DH, int DW, int *t_in, int *t_w,
+                              unsigned char *t_m)
+{
+    int nt = 0;
+    for (int kh = 0; kh < KH; kh++) {
+        const int ih = oh * SH - PH + kh * DH;
+        if (ih < 0 || ih >= IH) continue;
+        for (int kw = 0; kw < KW; kw++) {
+            const int iw0 = ow * SW - PW + kw * DW;
+            unsigned m = 0;
+            for (int p = 0; p < T; p++) {
+                const int iw = iw0 + p * SW;
+                if (iw >= 0 && iw < IW) m |= 1u << p;
+            }
+            if (!m) continue;
+            t_in[nt] = ih * IW + iw0;      /* may be < row start; only valid lanes read */
+            t_w[nt] = kh * KW + kw;
+            t_m[nt] = (unsigned char)m;
+            nt++;
+        }
+    }
+    return nt;
+}
+
 void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                        const _Float16 *bias, _Float16 *output,
                        int N, int IC, int IH, int IW, int OC,
@@ -179,13 +226,38 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
 {
     const int OH = (IH + 2*PH - DH*(KH-1) - 1) / SH + 1;
     const int OW = (IW + 2*PW - DW*(KW-1) - 1) / SW + 1;
-    const ptrdiff_t w_oc_stride_bytes = (ptrdiff_t)IC * KH * KW * sizeof(_Float16);
+    const int KK = KH * KW;
+    const ptrdiff_t w_oc_stride_bytes = (ptrdiff_t)IC * KK * sizeof(_Float16);
     const ptrdiff_t out_oc_stride_bytes = (ptrdiff_t)OH * OW * sizeof(_Float16);
+    const size_t in_plane = (size_t)IH * IW;
 
-    /* OC cache blocking, lifted from rvv_oc_blocked (see
-     * kernels/rvv/rvv_conv2d_s8_rvv_oc_blocked.c): keep a TILE_OC slab
-     * of weights resident in L1D across the whole spatial sweep instead
-     * of walking the entire weight tensor per output position. */
+    if (KK > MB_CONV_F16_MAX_TAPS) {
+        /* Not reached by any model here; the reference computation. */
+        for (int n = 0; n < N; n++)
+        for (int oc = 0; oc < OC; oc++)
+        for (int oh = 0; oh < OH; oh++)
+        for (int ow = 0; ow < OW; ow++) {
+            float acc = bias ? (float)bias[oc] : 0.0f;
+            for (int ic = 0; ic < IC; ic++)
+            for (int kh = 0; kh < KH; kh++) {
+                int ih = oh * SH - PH + kh * DH;
+                if (ih < 0 || ih >= IH) continue;
+                for (int kw = 0; kw < KW; kw++) {
+                    int iw = ow * SW - PW + kw * DW;
+                    if (iw < 0 || iw >= IW) continue;
+                    float v = (float)input[((size_t)(n * IC + ic) * IH + ih) * IW + iw];
+                    float w = (float)weight[((size_t)(oc * IC + ic) * KH + kh) * KW + kw];
+                    float pr = v * w;   /* exact: fp16 x fp16 fits fp32 */
+                    acc += pr;
+                }
+            }
+            output[((size_t)(n * OC + oc) * OH + oh) * OW + ow] = (_Float16)acc;
+        }
+        return;
+    }
+
+    /* OC cache blocking, as before: a TILE_OC slab of weights stays in L1D
+     * across the spatial sweep. */
     enum { L1D_OC_BUDGET_BYTES = 24 * 1024 };
     const int vlmax_oc = (int)__riscv_vsetvlmax_e32m4();
     const int oc_slab_bytes = (int)w_oc_stride_bytes;
@@ -200,204 +272,107 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     if (TILE_OC > OC) TILE_OC = OC;
     if (TILE_OC <= 0) TILE_OC = OC;
 
+    int t_in[MB_CONV_F16_MAX_TAPS], t_w[MB_CONV_F16_MAX_TAPS];
+    unsigned char t_m[MB_CONV_F16_MAX_TAPS];
+
     for (int oc_outer = 0; oc_outer < OC; oc_outer += TILE_OC) {
         int oc_end = oc_outer + TILE_OC;
         if (oc_end > OC) oc_end = OC;
-
         for (int n = 0; n < N; n++) {
+            const _Float16 *in_n = input + (size_t)n * IC * in_plane;
             for (int oh = 0; oh < OH; oh++) {
                 int ow = 0;
-
-                /* ---- 4-pixel register-tiled strip: one weight load+widen
-                 * serves MB_CONV_F16_TILE output pixels. See header. ---- */
-                for (; ow + MB_CONV_F16_TILE <= OW; ow += MB_CONV_F16_TILE) {
-                    int oc_base = oc_outer;
-                    while (oc_base < oc_end) {
+                /* ---- 4-pixel tiles ---- */
+                for (; ow + 4 <= OW; ow += 4) {
+                    const int nt = mb_f16_taps(oh, ow, 4, IH, IW, KH, KW, SH, SW,
+                                               PH, PW, DH, DW, t_in, t_w, t_m);
+                    for (int oc_base = oc_outer; oc_base < oc_end; ) {
                         size_t vl = __riscv_vsetvl_e32m4((size_t)(oc_end - oc_base));
-
-                        vfloat32m4_t vacc0, vacc1, vacc2, vacc3;
+                        vfloat32m4_t a0, a1, a2, a3;
                         if (bias != NULL) {
-                            vfloat16m2_t vb16 = __riscv_vle16_v_f16m2(
-                                bias + oc_base, vl);
-                            vfloat32m4_t vb32 = __riscv_vfwcvt_f_f_v_f32m4(vb16, vl);
-                            vacc0 = vb32; vacc1 = vb32; vacc2 = vb32; vacc3 = vb32;
+                            a0 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + oc_base, vl), vl);
                         } else {
-                            vfloat32m4_t vz = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-                            vacc0 = vz; vacc1 = vz; vacc2 = vz; vacc3 = vz;
+                            a0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
                         }
-
-                        for (int kh = 0; kh < KH; kh++) {
-                            int ih = oh * SH - PH + kh * DH;
-                            if (ih < 0 || ih >= IH) continue;
-                            for (int kw = 0; kw < KW; kw++) {
-                                int iw0 = ow * SW - PW + kw * DW;
-                                int iw_last = iw0 + (MB_CONV_F16_TILE - 1) * SW;
-                                if (iw_last < 0 || iw0 >= IW) continue;
-                                int all_in = (iw0 >= 0 && iw_last < IW);
-
-                                for (int ic = 0; ic < IC; ic++) {
-                                    const _Float16 *in_row = input
-                                        + ((size_t)n * IC + ic) * IH * IW
-                                        + (size_t)ih * IW;
-                                    const _Float16 *w_ptr = weight
-                                        + (size_t)oc_base * IC * KH * KW
-                                        + ((size_t)ic * KH + kh) * KW + kw;
-                                    vfloat16m2_t vw = __riscv_vlse16_v_f16m2(
-                                        w_ptr, w_oc_stride_bytes, vl);
-
-                                    /* Single-instruction widening MAC (fp16
-                                     * scalar x fp16 vector -> fp32
-                                     * accumulate) in place of vfwcvt+vfmacc.
-                                     * Same 8 ops/cyc widened ceiling either
-                                     * way (RTL-fixed), but removes the
-                                     * separate convert instruction per tap
-                                     * -- see the Numerics section above. */
-                                    if (all_in) {
-                                        _Float16 x0 = in_row[iw0];
-                                        _Float16 x1 = in_row[iw0 + SW];
-                                        _Float16 x2 = in_row[iw0 + 2*SW];
-                                        _Float16 x3 = in_row[iw0 + 3*SW];
-                                        vacc0 = __riscv_vfwmacc_vf_f32m4(vacc0, x0, vw, vl);
-                                        vacc1 = __riscv_vfwmacc_vf_f32m4(vacc1, x1, vw, vl);
-                                        vacc2 = __riscv_vfwmacc_vf_f32m4(vacc2, x2, vw, vl);
-                                        vacc3 = __riscv_vfwmacc_vf_f32m4(vacc3, x3, vw, vl);
-                                    } else {
-                                        int iw1 = iw0 + SW;
-                                        int iw2 = iw0 + 2*SW;
-                                        int iw3 = iw0 + 3*SW;
-                                        if (iw0 >= 0 && iw0 < IW)
-                                            vacc0 = __riscv_vfwmacc_vf_f32m4(
-                                                vacc0, in_row[iw0], vw, vl);
-                                        if (iw1 >= 0 && iw1 < IW)
-                                            vacc1 = __riscv_vfwmacc_vf_f32m4(
-                                                vacc1, in_row[iw1], vw, vl);
-                                        if (iw2 >= 0 && iw2 < IW)
-                                            vacc2 = __riscv_vfwmacc_vf_f32m4(
-                                                vacc2, in_row[iw2], vw, vl);
-                                        if (iw3 >= 0 && iw3 < IW)
-                                            vacc3 = __riscv_vfwmacc_vf_f32m4(
-                                                vacc3, in_row[iw3], vw, vl);
-                                    }
+                        a1 = a0; a2 = a0; a3 = a0;
+                        const _Float16 *w_oc = weight + (size_t)oc_base * IC * KK;
+                        if (nt == 1 && t_m[0] == 0xFu) {
+                            /* One tap (1x1 conv, or a single in-bounds tap):
+                             * the order is just ic, so a tight pointer-
+                             * stepping loop. */
+                            const _Float16 *r = in_n + t_in[0];
+                            const _Float16 *wp = w_oc + t_w[0];
+                            for (int ic = 0; ic < IC; ic++) {
+                                vfloat16m2_t vw = __riscv_vlse16_v_f16m2(wp, w_oc_stride_bytes, vl);
+                                a0 = __riscv_vfwmacc_vf_f32m4(a0, r[0], vw, vl);
+                                a1 = __riscv_vfwmacc_vf_f32m4(a1, r[SW], vw, vl);
+                                a2 = __riscv_vfwmacc_vf_f32m4(a2, r[2 * SW], vw, vl);
+                                a3 = __riscv_vfwmacc_vf_f32m4(a3, r[3 * SW], vw, vl);
+                                r += in_plane;
+                                wp += KK;
+                            }
+                        } else
+                        for (int ic = 0; ic < IC; ic++) {
+                            const _Float16 *in_c = in_n + (size_t)ic * in_plane;
+                            const _Float16 *w_c = w_oc + (size_t)ic * KK;
+                            for (int t = 0; t < nt; t++) {
+                                vfloat16m2_t vw = __riscv_vlse16_v_f16m2(w_c + t_w[t], w_oc_stride_bytes, vl);
+                                const _Float16 *r = in_c + t_in[t];
+                                const unsigned m = t_m[t];
+                                if (m == 0xFu) {
+                                    a0 = __riscv_vfwmacc_vf_f32m4(a0, r[0], vw, vl);
+                                    a1 = __riscv_vfwmacc_vf_f32m4(a1, r[SW], vw, vl);
+                                    a2 = __riscv_vfwmacc_vf_f32m4(a2, r[2 * SW], vw, vl);
+                                    a3 = __riscv_vfwmacc_vf_f32m4(a3, r[3 * SW], vw, vl);
+                                } else {
+                                    if (m & 1u) a0 = __riscv_vfwmacc_vf_f32m4(a0, r[0], vw, vl);
+                                    if (m & 2u) a1 = __riscv_vfwmacc_vf_f32m4(a1, r[SW], vw, vl);
+                                    if (m & 4u) a2 = __riscv_vfwmacc_vf_f32m4(a2, r[2 * SW], vw, vl);
+                                    if (m & 8u) a3 = __riscv_vfwmacc_vf_f32m4(a3, r[3 * SW], vw, vl);
                                 }
                             }
                         }
-
-                        size_t out_base = ((size_t)n * OC + oc_base) * OH * OW
-                                         + (size_t)oh * OW + ow;
-                        mb_f16_store_pixel(output, out_oc_stride_bytes, out_base + 0, vacc0, vl);
-                        mb_f16_store_pixel(output, out_oc_stride_bytes, out_base + 1, vacc1, vl);
-                        mb_f16_store_pixel(output, out_oc_stride_bytes, out_base + 2, vacc2, vl);
-                        mb_f16_store_pixel(output, out_oc_stride_bytes, out_base + 3, vacc3, vl);
-
+                        const size_t ob = ((size_t)n * OC + oc_base) * OH * OW + (size_t)oh * OW + ow;
+                        mb_f16_store_pixel(output, out_oc_stride_bytes, ob + 0, a0, vl);
+                        mb_f16_store_pixel(output, out_oc_stride_bytes, ob + 1, a1, vl);
+                        mb_f16_store_pixel(output, out_oc_stride_bytes, ob + 2, a2, vl);
+                        mb_f16_store_pixel(output, out_oc_stride_bytes, ob + 3, a3, vl);
                         oc_base += (int)vl;
                     }
                 }
-
-                /* ---- 2-pixel strip for the OW%4 remainder before the
-                 * single-pixel tail. Same fast/slow bounds split. ---- */
-                for (; ow + 2 <= OW; ow += 2) {
-                    int oc_base = oc_outer;
-                    while (oc_base < oc_end) {
-                        size_t vl = __riscv_vsetvl_e32m4((size_t)(oc_end - oc_base));
-
-                        vfloat32m4_t vacc0, vacc1;
-                        if (bias != NULL) {
-                            vfloat16m2_t vb16 = __riscv_vle16_v_f16m2(
-                                bias + oc_base, vl);
-                            vfloat32m4_t vb32 = __riscv_vfwcvt_f_f_v_f32m4(vb16, vl);
-                            vacc0 = vb32; vacc1 = vb32;
-                        } else {
-                            vfloat32m4_t vz = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-                            vacc0 = vz; vacc1 = vz;
-                        }
-
-                        for (int kh = 0; kh < KH; kh++) {
-                            int ih = oh * SH - PH + kh * DH;
-                            if (ih < 0 || ih >= IH) continue;
-                            for (int kw = 0; kw < KW; kw++) {
-                                int iw0 = ow * SW - PW + kw * DW;
-                                int iw1 = iw0 + SW;
-                                if (iw1 < 0 || iw0 >= IW) continue;
-                                int all_in = (iw0 >= 0 && iw1 < IW);
-
-                                for (int ic = 0; ic < IC; ic++) {
-                                    const _Float16 *in_row = input
-                                        + ((size_t)n * IC + ic) * IH * IW
-                                        + (size_t)ih * IW;
-                                    const _Float16 *w_ptr = weight
-                                        + (size_t)oc_base * IC * KH * KW
-                                        + ((size_t)ic * KH + kh) * KW + kw;
-                                    vfloat16m2_t vw = __riscv_vlse16_v_f16m2(
-                                        w_ptr, w_oc_stride_bytes, vl);
-
-                                    if (all_in) {
-                                        vacc0 = __riscv_vfwmacc_vf_f32m4(
-                                            vacc0, in_row[iw0], vw, vl);
-                                        vacc1 = __riscv_vfwmacc_vf_f32m4(
-                                            vacc1, in_row[iw1], vw, vl);
-                                    } else {
-                                        if (iw0 >= 0 && iw0 < IW)
-                                            vacc0 = __riscv_vfwmacc_vf_f32m4(
-                                                vacc0, in_row[iw0], vw, vl);
-                                        if (iw1 >= 0 && iw1 < IW)
-                                            vacc1 = __riscv_vfwmacc_vf_f32m4(
-                                                vacc1, in_row[iw1], vw, vl);
-                                    }
-                                }
-                            }
-                        }
-
-                        size_t out_base = ((size_t)n * OC + oc_base) * OH * OW
-                                         + (size_t)oh * OW + ow;
-                        mb_f16_store_pixel(output, out_oc_stride_bytes, out_base + 0, vacc0, vl);
-                        mb_f16_store_pixel(output, out_oc_stride_bytes, out_base + 1, vacc1, vl);
-
-                        oc_base += (int)vl;
-                    }
-                }
-
-                /* ---- single-pixel remainder: identical to the
-                 * pre-tiling kernel (proves the tiled strips above are
-                 * numerically inert additions, not a different algorithm
-                 * for the tail). ---- */
+                /* ---- 1-pixel remainder ---- */
                 for (; ow < OW; ow++) {
-                    int oc_base = oc_outer;
-                    while (oc_base < oc_end) {
+                    const int nt = mb_f16_taps(oh, ow, 1, IH, IW, KH, KW, SH, SW,
+                                               PH, PW, DH, DW, t_in, t_w, t_m);
+                    for (int oc_base = oc_outer; oc_base < oc_end; ) {
                         size_t vl = __riscv_vsetvl_e32m4((size_t)(oc_end - oc_base));
-
-                        vfloat32m4_t vacc;
+                        vfloat32m4_t a0;
                         if (bias != NULL) {
-                            vfloat16m2_t vb16 = __riscv_vle16_v_f16m2(
-                                bias + oc_base, vl);
-                            vacc = __riscv_vfwcvt_f_f_v_f32m4(vb16, vl);
+                            a0 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + oc_base, vl), vl);
                         } else {
-                            vacc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                            a0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
                         }
-
-                        for (int kh = 0; kh < KH; kh++) {
-                            int ih = oh * SH - PH + kh * DH;
-                            if (ih < 0 || ih >= IH) continue;
-                            for (int kw = 0; kw < KW; kw++) {
-                                int iw = ow * SW - PW + kw * DW;
-                                if (iw < 0 || iw >= IW) continue;
-                                for (int ic = 0; ic < IC; ic++) {
-                                    _Float16 x = input[((size_t)n * IC + ic) * IH * IW
-                                                       + (size_t)ih * IW + iw];
-                                    const _Float16 *w_ptr = weight
-                                        + (size_t)oc_base * IC * KH * KW
-                                        + ((size_t)ic * KH + kh) * KW + kw;
-                                    vfloat16m2_t vw = __riscv_vlse16_v_f16m2(
-                                        w_ptr, w_oc_stride_bytes, vl);
-                                    vacc = __riscv_vfwmacc_vf_f32m4(
-                                        vacc, x, vw, vl);
-                                }
+                        const _Float16 *w_oc = weight + (size_t)oc_base * IC * KK;
+                        if (nt == 1) {
+                            const _Float16 *r = in_n + t_in[0];
+                            const _Float16 *wp = w_oc + t_w[0];
+                            for (int ic = 0; ic < IC; ic++) {
+                                vfloat16m2_t vw = __riscv_vlse16_v_f16m2(wp, w_oc_stride_bytes, vl);
+                                a0 = __riscv_vfwmacc_vf_f32m4(a0, r[0], vw, vl);
+                                r += in_plane;
+                                wp += KK;
+                            }
+                        } else
+                        for (int ic = 0; ic < IC; ic++) {
+                            const _Float16 *in_c = in_n + (size_t)ic * in_plane;
+                            const _Float16 *w_c = w_oc + (size_t)ic * KK;
+                            for (int t = 0; t < nt; t++) {
+                                vfloat16m2_t vw = __riscv_vlse16_v_f16m2(w_c + t_w[t], w_oc_stride_bytes, vl);
+                                a0 = __riscv_vfwmacc_vf_f32m4(a0, in_c[t_in[t]], vw, vl);
                             }
                         }
-
-                        size_t out_base = ((size_t)n * OC + oc_base) * OH * OW
-                                         + (size_t)oh * OW + ow;
-                        mb_f16_store_pixel(output, out_oc_stride_bytes, out_base, vacc, vl);
-
+                        const size_t ob = ((size_t)n * OC + oc_base) * OH * OW + (size_t)oh * OW + ow;
+                        mb_f16_store_pixel(output, out_oc_stride_bytes, ob, a0, vl);
                         oc_base += (int)vl;
                     }
                 }

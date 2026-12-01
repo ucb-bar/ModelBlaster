@@ -298,3 +298,36 @@ def get_sample_input(seed: int = 1) -> torch.Tensor:
         return materialize_calibration_samples(spec)[0]["x"]
     g = torch.Generator().manual_seed(seed)
     return torch.randn(1, 3, input_size, input_size, generator=g)
+
+
+def get_precision_spec() -> dict:
+    """PREDECLARE A18 mixed-precision plan (vsros_sweep FireSim / K1), opt-in with MODELBLASTER_FASTDEPTH_MIXED=1:
+    every depthwise conv and every decoder-stage op (upsample, NNConv5 convs, skip projections, decoder skip-adds,
+    head) in fp16; regular encoder convs, encoder residual adds and the encoder relu6 stay int8 (as declared, so the
+    relu6 after an fp16 encoder depthwise is int8 with a cast pair around it). The decoder convs' fused ReLUs are
+    materialized by extract_graph as explicit relu_f16 ops (dec*.0.relu / dec*.3.relu), since the _f16 conv kernels
+    take no activation. 'up' names all five upsamples (one shared nn.Upsample module). Unset: {} and the IR is
+    byte-identical to the all-int8 build. Names are the IR op names (FX node / module names)."""
+    if os.environ.get("MODELBLASTER_FASTDEPTH_MIXED", "0") != "1":
+        return {}
+    import torch.fx as fx
+    gm = fx.symbolic_trace(get_model())
+    mods = dict(gm.named_modules())
+    names: list[str] = []
+    in_decoder = False
+    for n in gm.graph.nodes:
+        if n.op == "call_module":
+            tgt = str(n.target); m = mods.get(tgt)
+            if tgt.startswith(("dec", "skip_proj", "head", "up")):
+                in_decoder = True
+            if isinstance(m, nn.Conv2d) and m.groups > 1 and m.groups == m.in_channels:
+                names.append(tgt)                       # depthwise (encoder and decoder)
+            elif in_decoder and isinstance(m, (nn.Conv2d, nn.Upsample)):
+                names.append(tgt)                       # decoder convs / upsample (BN is folded away)
+        elif n.op == "call_function" and in_decoder and "add" in str(n.target):
+            names.append(n.name)                        # decoder skip-adds (add_10 ..)
+    seen: list[str] = []
+    for x in names:
+        if x not in seen:
+            seen.append(x)
+    return {"fp16_ops": seen}

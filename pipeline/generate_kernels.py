@@ -646,6 +646,21 @@ def _check_algorithm_structure(candidate: str, algorithm_name: Optional[str]
     return None
 
 
+def _drift_atol_applies(io_path) -> bool:
+    """Does MB_DRIFT_ATOL (an allowance in int8 output LSBs) apply to this model?
+
+    Only when the golden output is an integer tensor. Unknown (no io file, or it
+    cannot be read) keeps the previous behaviour: applies."""
+    if not io_path:
+        return True
+    try:
+        import numpy as _np
+        with _np.load(io_path) as z:
+            return z["output"].dtype.kind in "iu"
+    except Exception:
+        return True
+
+
 def _verify(
     spec: KernelSpec, candidate: str, shapes: list[dict],
     *, backend: Backend,
@@ -747,6 +762,15 @@ def _verify(
                 print(f"  [{spec.op}] MB_DRIFT_ATOL ignored: integer golden and a "
                       f"{getattr(accuracy_class, 'value', accuracy_class)} candidate")
                 _drift_atol = None
+        if _drift_atol and not _drift_atol_applies(io_path):
+            # A25/A27: the LSB tolerance means int8 output LSBs. On a model whose
+            # output is floating point (a mixed int8/fp16 build ending in fp16)
+            # an absolute 2.0 is most of the output range: on FireSim it accepted
+            # gemmini_tiled_conv on mixed FastDepth with max_abs_err 1.13.
+            print(f"  [{spec.op}] MB_DRIFT_ATOL={_drift_atol} ignored: the model "
+                  f"output is floating point, so an int8-LSB drift allowance "
+                  f"does not apply")
+            _drift_atol = None
         if _drift_atol:
             try:
                 _da = float(_drift_atol)

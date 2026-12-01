@@ -83,8 +83,11 @@ def test_conv2d_f16_call_passes_dilation_and_compiles(tmp_path):
                            capture_output=True, text=True)
         assert r.returncode == 0, f"{args[0]} failed:\n{r.stdout}\n{r.stderr}"
 
+    # The model's own call: direct, or through the OC pool wrapper (C569), whose
+    # body forwards the dilation to the kernel. Wrapper definitions are skipped.
     call = next(ln for ln in (gen / "model.c").read_text().splitlines()
-                if "kernel_conv2d_f16_f16c(" in ln)
+                if ("kernel_conv2d_f16_f16c(" in ln or "parallel_conv2d_f16(" in ln)
+                and "buf_" in ln)
     assert call.rstrip().endswith("0, 0, 2, 2);"), call
 
     r = subprocess.run([CC, "-fsyntax-only", "-DMODELBLASTER_PLATFORM_LINUX", "-I.",

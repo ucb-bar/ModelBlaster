@@ -17,6 +17,7 @@ Specifically:
   * `model_<mid>_wall_cycles`      -> ...`_<bs>`
   * `model_<mid>_set_wall_cycles`  -> ...`_<bs>`
   * `model_<mid>_profile_records`  -> ...`_<bs>`
+  * `model_<mid>_pool_prepare`     -> ...`_<bs>`
   * `MODEL_<UMID>_DISPATCH_FNS`    -> `MODEL_<UMID>_DISPATCH_FNS_<BS>`
 
 What we DON'T rename (each backend's TU has its own copy, file-static
@@ -66,6 +67,7 @@ def rename_defs(model_name: str, used_ops: Iterable[str], backend: str
         f"model_{mid}_set_wall_cycles",
         f"model_{mid}_init",
         f"model_{mid}_profile_records",
+        f"model_{mid}_pool_prepare",
     ):
         defs.append(f"-D{fn}={fn}_{bs}")
     # The OH-window handshake between model.c and the gemmini tiled conv.

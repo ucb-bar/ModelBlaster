@@ -95,8 +95,15 @@ def apply_schedule_shards(ir: dict[str, Any], schedule: dict[str, Any],
                      if x.strip()])
         widths.setdefault(did, set()).add(width)
 
+    # Runtime-sliceable ops (cores/codegen_contract.json runtime_sliceable_ops:
+    # linear_s8, matmul_s8) may take a different width in every instance; only
+    # the other ops need one width across instances (vsros_sweep; the same
+    # narrowing as the k3_rt study's local change).
+    _sliceable = {int(op["dispatch_id"]) for op in out.get("ops", [])
+                  if op.get("dispatch_id") is not None
+                  and op.get("op") in ("linear_s8", "matmul_s8")}
     varying = {did: sorted(values) for did, values in widths.items()
-               if len(values) != 1}
+               if len(values) != 1 and did not in _sliceable}
     if varying:
         raise ValueError(
             f"{network}: periodic instances choose different widths for the "

@@ -11,6 +11,7 @@ fp32 IRs, and the fp16 / mixed int8 + fp16 builds that `f16_ir.py` derives from 
 make host                     # x86, reference kernels only (the numerics model of the C kernels)
 make k3    CROSS=<prefix>     # static riscv64 binary for the K3 (IME + RVV kernels)
 make spike CROSS=<prefix>     # static riscv64, reference + RVV kernels, no IME, no thread spawn (Spike + pk)
+make spike_ime CROSS=<prefix> # static riscv64, IME + RVV kernels, no thread spawn (Spike + pk + K3 IME extension)
 ```
 
 `CROSS` is the prefix of a riscv64 glibc toolchain with static libraries (default
@@ -64,5 +65,16 @@ Placement and kernels:
   Spike build at VLEN 1024 and 256 and compares its dump with the host's (`dumpdiff.py`).
 - `chunk_summary.py`: open-loop SmolVLA action error against the fp32 PyTorch chunk.
 - `tools/macs.py`, `tools/plandump.py`: MAC counts and op listing of a plan.
+
+- IME kernels without the board: `make spike_ime` builds the full K3 kernel set (vmadot, smt.vpack) with
+  `-DK3_SPIKE` (single thread, no TCM / AI DMA / placement) for Spike + pk with the K3 IME extension library
+  (`/scratch/dima/spike_ime`: `libsmtime.so`, ISA `..._zvl1024b_xsmtime` for the A100 kernels,
+  `_zvl256b_xsmtime` for the X100 kernels, plus `--misaligned`). Its `scripts/k3ir_spike_ime.sh run -b
+  build/k3ir_spike_ime [-c BOARD_OUT] -- <k3ir args>` runs a `--check` (per op in `feed` mode, or a whole
+  model) and optionally compares `--out` with a board output byte for byte. Validated 2026-11-29 against the
+  board probes (layout, signedness, smt.vpack maps) and the A9 board outputs: ViPlanner, CLIPSeg A100 / X100
+  and DA-V2 byte-identical; the student and SmolVLA outputs differ in fp32 ops that Spike does not compute like
+  the board (see the spike_ime RESULTS.md), so for those use `--check` (exact kinds vs the reference C), not a
+  board comparison. Functional only, no timing.
 
 The gate scripts read `tools/env.sh` (`PY`, `SPIKE`, `PK`, `SPIKE_ISA`, `K3IR_OUT`; all overridable).

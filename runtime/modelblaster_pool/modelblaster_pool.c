@@ -42,6 +42,46 @@
 #endif
 #include "mb_placement.h"  /* self-placement of helpers on hosted Linux (K3 A100) */
 
+/* Zephyr build (FireSim / spike): neither hosted-Linux port. The A28 controls
+ * (helper priority + start handshake, per-slice IRQ guard) exist only here. */
+#if !defined(MB_PLATFORM_POSIX) && !defined(MODELBLASTER_PLATFORM_LINUX)
+#define MB_POOL_ZEPHYR 1
+#else
+#define MB_POOL_ZEPHYR 0
+#endif
+
+static int mb_pool_last_error_;
+static unsigned mb_pool_late_packs_;
+static int mb_pool_run_window_;
+#if MB_POOL_ZEPHYR
+static int mb_pool_helper_prio_set_;
+static int mb_pool_helper_prio_;
+#endif
+
+int modelblaster_pool_last_error(void) { return mb_pool_last_error_; }
+void modelblaster_pool_set_run_window(int open)
+{
+	__atomic_store_n(&mb_pool_run_window_, open, __ATOMIC_SEQ_CST);
+}
+void modelblaster_pool_note_late_pack(void)
+{
+	if (__atomic_load_n(&mb_pool_run_window_, __ATOMIC_SEQ_CST))
+		__atomic_fetch_add(&mb_pool_late_packs_, 1u, __ATOMIC_SEQ_CST);
+}
+unsigned modelblaster_pool_late_packs(void)
+{
+	return __atomic_load_n(&mb_pool_late_packs_, __ATOMIC_SEQ_CST);
+}
+void modelblaster_pool_set_helper_prio(int prio)
+{
+#if MB_POOL_ZEPHYR
+	mb_pool_helper_prio_ = prio;
+	mb_pool_helper_prio_set_ = 1;
+#else
+	(void)prio;
+#endif
+}
+
 /* Hard cap so we can size the embedded sem arrays without dynamic
  * malloc per worker. The bench under modelblaster/microbench/threadpool/
  * uses 4 (CONFIG_MP_MAX_NUM_CPUS on the FireSim quad-rocket-saturn
@@ -63,6 +103,10 @@ struct modelblaster_pool_state {
 	void *ctx;
 	size_t range;
 	int n_active_slices;    /* may be < n_workers if range < n_workers */
+	int irq_guard;          /* Zephyr: lock IRQs per slice, master polls */
+	int helper_prio;        /* Zephyr: priority every helper runs at */
+	unsigned helper_slices; /* slices helpers have run (evidence of width > 1) */
+	int harts[MODELBLASTER_POOL_MAX_WORKERS];
 
 	/* Per-helper state. Index 0 is unused (= master); index w in
 	 * [1..n_workers-1] is the w'th helper. Sized for the max so we
@@ -79,6 +123,13 @@ struct modelblaster_pool_state {
 	struct k_sem   ready[MODELBLASTER_POOL_MAX_WORKERS];
 	int            place_rc[MODELBLASTER_POOL_MAX_WORKERS];
 #endif
+#if MB_POOL_ZEPHYR
+	/* Start handshake (A28): a helper gives `ready[w]` once it runs, at its
+	 * priority, on its hart; create waits for every helper, so a pool that
+	 * exists has all of them. `prio_rc[w]` is the helper's verdict. */
+	struct k_sem   zready[MODELBLASTER_POOL_MAX_WORKERS];
+	int            zrc[MODELBLASTER_POOL_MAX_WORKERS];
+#endif
 };
 
 /* Worker arg packs (pool_state*, my worker index) without forcing the
@@ -88,6 +139,7 @@ struct modelblaster_pool_worker_arg {
 	struct modelblaster_pool_state *pool;
 	int wid;
 	int hart;   /* CPU this helper must place itself on (Linux path) */
+	int prio;   /* Zephyr: priority this helper sets for itself */
 };
 
 static void *modelblaster_pool_worker_fn(void *arg_)
@@ -95,6 +147,11 @@ static void *modelblaster_pool_worker_fn(void *arg_)
 	struct modelblaster_pool_worker_arg *wa = (struct modelblaster_pool_worker_arg *)arg_;
 	struct modelblaster_pool_state *p = wa->pool;
 	int wid = wa->wid;
+#if defined(__ZEPHYR__) && defined(CONFIG_RISCV_V_DECOUPLED_LAZY)
+	/* vsros fig510 lazy-V gap (see generate_xpurt_main.py): enable VS for this helper thread before its first slice. */
+	{ unsigned long misa_; __asm__ volatile("csrr %0, misa" : "=r"(misa_));
+	  if (misa_ & (1UL << ('V' - 'A'))) __asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 0, e8, m1, ta, ma\n.option pop" ::: "memory"); }
+#endif
 
 #if MB_PLACEMENT_LINUX
 	/* Place first, then tell the creator how it went. Not via
@@ -107,6 +164,21 @@ static void *modelblaster_pool_worker_fn(void *arg_)
 	p->place_rc[wid] = prc;
 	k_sem_give(&p->ready[wid]);
 	if (prc != 0) {
+		free(wa);
+		return NULL;
+	}
+#endif
+#if MB_POOL_ZEPHYR
+	/* Run at the walker workers' priority (see modelblaster_pool.h), and
+	 * check we are on the hart the affinity mask names. */
+	k_thread_priority_set(k_current_get(), wa->prio);
+	{
+		int cpu_ = (int)arch_curr_cpu()->id;
+		/* 0 = on its hart; else 1 + the cpu it found itself on */
+		p->zrc[wid] = (wa->hart >= 0 && cpu_ != wa->hart) ? 1 + cpu_ : 0;
+	}
+	k_sem_give(&p->zready[wid]);
+	if (p->zrc[wid] != 0) {
 		free(wa);
 		return NULL;
 	}
@@ -132,9 +204,19 @@ static void *modelblaster_pool_worker_fn(void *arg_)
 			size_t s = (size_t)wid * per +
 				   (size_t)(wid < (int)rem ? wid : (int)rem);
 			size_t e = s + per + (wid < (int)rem ? 1 : 0);
+#if MB_POOL_ZEPHYR
+			/* Per-slice IRQ guard on this helper's own hart (the
+			 * XPU-RT per-dispatch guard covers only the master). */
+			unsigned int key_ = 0;
+			if (p->irq_guard) key_ = arch_irq_lock();
+#endif
 			for (size_t i = s; i < e; i++) {
 				p->fn(p->ctx, i);
 			}
+#if MB_POOL_ZEPHYR
+			if (p->irq_guard) arch_irq_unlock(key_);
+#endif
+			__atomic_fetch_add(&p->helper_slices, 1u, __ATOMIC_RELAXED);
 		}
 
 		k_sem_give(&p->done[wid]);
@@ -314,6 +396,14 @@ modelblaster_pool_t modelblaster_pool_create_on_harts(int n_workers,
 	}
 	p->n_workers = n_workers;
 	p->quit = 0;
+	p->helper_prio = INT32_MIN;
+	for (int w = 0; w < n_workers; w++) {
+		p->harts[w] = harts[w];
+	}
+#if MB_POOL_ZEPHYR
+	p->helper_prio = mb_pool_helper_prio_set_ ? mb_pool_helper_prio_
+			 : k_thread_priority_get(k_current_get());
+#endif
 
 	/* Init every sem up to n_workers-1 (helpers). Master doesn't use
 	 * its slot. */
@@ -322,6 +412,9 @@ modelblaster_pool_t modelblaster_pool_create_on_harts(int n_workers,
 		k_sem_init(&p->done[w], 0, 1);
 #if MB_PLACEMENT_LINUX
 		k_sem_init(&p->ready[w], 0, 1);
+#endif
+#if MB_POOL_ZEPHYR
+		k_sem_init(&p->zready[w], 0, 1);
 #endif
 	}
 
@@ -339,8 +432,13 @@ modelblaster_pool_t modelblaster_pool_create_on_harts(int n_workers,
 		wa->pool = p;
 		wa->wid = w;
 		wa->hart = harts[w];
+		wa->prio = p->helper_prio;
 
-		if (pthread_attr_init(&p->attrs[w]) != 0) {
+		int arc = pthread_attr_init(&p->attrs[w]);
+		if (arc != 0) {
+			mb_pool_last_error_ = arc;
+			printf("modelblaster_pool: helper %d (hart %d): pthread_attr_init rc=%d\n",
+			       w, harts[w], arc);
 			free(wa);
 			goto fail;
 		}
@@ -348,19 +446,39 @@ modelblaster_pool_t modelblaster_pool_create_on_harts(int n_workers,
 		cpu_set_t cs;
 		CPU_ZERO(&cs);
 		CPU_SET(harts[w], &cs);
-		if (pthread_attr_setaffinity_np(&p->attrs[w], sizeof(cs), &cs) != 0) {
+		int src = pthread_attr_setaffinity_np(&p->attrs[w], sizeof(cs), &cs);
+		if (src != 0) {
+			mb_pool_last_error_ = src;
+			printf("modelblaster_pool: helper %d (hart %d): "
+			       "pthread_attr_setaffinity_np rc=%d\n", w, harts[w], src);
 			pthread_attr_destroy(&p->attrs[w]);
 			free(wa);
 			goto fail;
 		}
 #endif
-		if (pthread_create(&p->tids[w], &p->attrs[w],
-				   modelblaster_pool_worker_fn, wa) != 0) {
+		int crc = pthread_create(&p->tids[w], &p->attrs[w],
+					 modelblaster_pool_worker_fn, wa);
+		if (crc != 0) {
+			/* EAGAIN on Zephyr = CONFIG_POSIX_THREAD_THREADS_MAX reached;
+			 * EINVAL = no stack (kernel heap exhausted). */
+			mb_pool_last_error_ = crc;
+			printf("modelblaster_pool: helper %d (hart %d): pthread_create rc=%d\n",
+			       w, harts[w], crc);
 			pthread_attr_destroy(&p->attrs[w]);
 			free(wa);
 			goto fail;
 		}
 		spawned++;
+#if MB_POOL_ZEPHYR
+		k_sem_take(&p->zready[w], K_FOREVER);
+		if (p->zrc[w] != 0) {
+			mb_pool_last_error_ = -1;
+			printf("modelblaster_pool: helper %d started on cpu %d, not hart %d\n",
+			       w, p->zrc[w] - 1, harts[w]);
+			/* exited on its own; joined below */
+			goto fail_spawned;
+		}
+#endif
 #if MB_PLACEMENT_LINUX
 		/* Wait for this helper's placement verdict. On failure the
 		 * helper has already exited its function (and freed `wa`);
@@ -376,6 +494,14 @@ modelblaster_pool_t modelblaster_pool_create_on_harts(int n_workers,
 	}
 	return p;
 
+#if MB_POOL_ZEPHYR
+fail_spawned:
+	/* helper `spawned` already returned; join it, then tear down the rest */
+	pthread_join(p->tids[spawned], NULL);
+	pthread_attr_destroy(&p->attrs[spawned]);
+	spawned--;
+	goto fail;
+#endif
 fail:
 	/* Tear down any helpers we already spawned: signal quit, post
 	 * their start sems so they wake and return, join. */
@@ -474,13 +600,48 @@ void modelblaster_pool_parallelize_1d(modelblaster_pool_t pool,
 		size_t rem = range % (size_t)n_slices;
 		size_t s = 0;
 		size_t e = per + (0 < (int)rem ? 1 : 0);
+#if MB_POOL_ZEPHYR
+		unsigned int key_ = 0;
+		if (pool->irq_guard) key_ = arch_irq_lock();
+#endif
 		for (size_t i = s; i < e; i++) {
 			fn(ctx, i);
 		}
+#if MB_POOL_ZEPHYR
+		if (pool->irq_guard) arch_irq_unlock(key_);
+#endif
 	}
 
-	/* Gather the helpers. */
+	/* Gather the helpers. With the IRQ guard the master polls: its caller
+	 * may hold the per-dispatch IRQ lock, and blocking in the scheduler
+	 * with interrupts locked is what the guard must never do. */
+#if MB_POOL_ZEPHYR
+	if (pool->irq_guard) {
+		for (int w = 1; w < n_slices; w++) {
+			while (k_sem_take(&pool->done[w], K_NO_WAIT) != 0) {
+			}
+		}
+		return;
+	}
+#endif
 	for (int w = 1; w < n_slices; w++) {
 		k_sem_take(&pool->done[w], K_FOREVER);
 	}
+}
+
+void modelblaster_pool_set_irq_guard(modelblaster_pool_t pool, int on)
+{
+	if (pool != NULL) {
+		pool->irq_guard = MB_POOL_ZEPHYR ? (on != 0) : 0;
+	}
+}
+
+unsigned modelblaster_pool_helper_slices(modelblaster_pool_t pool)
+{
+	return pool ? __atomic_load_n(&pool->helper_slices, __ATOMIC_RELAXED) : 0u;
+}
+
+int modelblaster_pool_helper_prio(modelblaster_pool_t pool)
+{
+	return pool ? pool->helper_prio : INT32_MIN;
 }

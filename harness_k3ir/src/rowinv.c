@@ -64,7 +64,9 @@ k3_rowinv *k3_rowinv_plan(k3_graph *g, const int *var_in, int nvar)
     for (int i = 0; i < nvar; i++) v[var_in[i]] = g->t[var_in[i]].nelem;
     for (int i = 0; i < g->n_ops; i++) {
         k3_op *op = &g->ops[i];
-        if (op->impl == 2) continue;                    /* runs inside its fusion head */
+        if (op->impl == 2 && !op->nfused) continue;     /* runs inside its fusion head (kern_neon.c heads come later:
+                                                           those producers are analysed as ordinary row ops) */
+        const int impl = op->nfused ? 1 : op->impl;
         k3_op *q = op->impl == 4 ? &g->ops[op->prep.npad] : NULL;
         int anyv = 0;
         for (int j = 0; j < op->nin; j++) anyv |= vin(g, v, op->in[j]) > 0;
@@ -75,7 +77,7 @@ k3_rowinv *k3_rowinv_plan(k3_graph *g, const int *var_in, int nvar)
             continue;
         }
         int64_t rows = -1, M = -1;                       /* variant rows of a row-wise op, its row count */
-        if (anyv && owned && op->impl <= 1 && gemm_kind(op->kind)) {
+        if (anyv && owned && impl <= 1 && gemm_kind(op->kind)) {
             M = op->ip[0];
             const int64_t K = op->ip[1];
             rows = (vin(g, v, op->in[0]) + K - 1) / K;
@@ -85,7 +87,7 @@ k3_rowinv *k3_rowinv_plan(k3_graph *g, const int *var_in, int nvar)
                 const int64_t N = op->ip[2], a = vin(g, v, op->in[2]);
                 if ((a + N - 1) / N > rows) rows = (a + N - 1) / N;
             }
-        } else if (anyv && owned && op->impl <= 1 && op->kind == K_QUANTIZE_ROWS_S8) {
+        } else if (anyv && owned && impl <= 1 && op->kind == K_QUANTIZE_ROWS_S8) {
             M = op->ip[0];
             const int64_t K = op->ip[1];
             rows = (vin(g, v, op->in[0]) + K - 1) / K;
@@ -99,7 +101,7 @@ k3_rowinv *k3_rowinv_plan(k3_graph *g, const int *var_in, int nvar)
             if (vin(g, v, q->in[1]) > 0) rows = M;
             if (op->kind != K_LAYER_NORM)              /* elementwise inputs must have the output's shape */
                 for (int j = 0; j < op->nin; j++) if (g->t[op->in[j]].nelem != M * K) rows = M;
-        } else if (anyv && owned && op->impl <= 1 && ew_kind(op->kind)) {
+        } else if (anyv && owned && impl <= 1 && ew_kind(op->kind)) {
             M = op->ip[0];                              /* elements */
             int64_t e = 0;
             for (int j = 0; j < op->nin; j++) {
@@ -107,7 +109,7 @@ k3_rowinv *k3_rowinv_plan(k3_graph *g, const int *var_in, int nvar)
                 if (vin(g, v, op->in[j]) > e) e = vin(g, v, op->in[j]);
             }
             rows = e;
-        } else if (anyv && owned && op->impl <= 1 && op->kind == K_LAYER_NORM) {
+        } else if (anyv && owned && impl <= 1 && op->kind == K_LAYER_NORM) {
             M = op->ip[0];
             rows = (vin(g, v, op->in[0]) + op->ip[1] - 1) / op->ip[1];
         } else if (anyv && owned && op->kind == K_CATN && op->ip[1] == 1) {

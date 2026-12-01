@@ -2708,6 +2708,10 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
             name="ime_vmadot_4x4x8",
             target_affinity=("ime", "ime_x60"),
             accuracy_class=AccuracyClass.BIT_EXACT,
+            # The kernel reads weight[k*OC + oc] (its header: "native IHWOC layout"), and the rvv
+            # algorithms ime_x60 inherits declare ihwoc: with the oihw default every ime_x60
+            # conv2d_s8 generation stopped in _conv_weight_layout_for_op ("algorithms disagree").
+            weight_layout="ihwoc",
             description=(
                 "SpaceMiT K1 IME conv2d_s8 via im2col -> smt.vmadot GEMM.\n"
                 "Builds the im2col matrix A[M=OH*OW, K=IC*KH*KW] on the fly\n"
@@ -2730,6 +2734,27 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
                 "Verify+bench: scripts/ime_conv_verify_bench.py."
             ),
             reference_impl="",  # curated: kernels/ime/ime_conv2d_s8_ime_vmadot_4x4x8.c
+        ),
+        AlgorithmCandidate(
+            # PREDECLARE A31 (Option A). Opt-in: only a build that passes
+            # --pin-algorithm conv2d_s8=ime_vmadot_tiled gets it, so every other ime_x60
+            # build keeps ime_vmadot_4x4x8.
+            name="ime_vmadot_tiled",
+            target_affinity=("ime_x60",),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            pin_only=True,
+            weight_layout="ihwoc",
+            description=(
+                "K1 IME conv2d_s8, latency-hiding: GEMM with the reduction reordered as\n"
+                "(kh, kw, ic), im2col packed with vector row loads + vsseg8e8 into a\n"
+                "slab-major buffer, 8x16 micro-tile = 8 independent smt.vmadot chains with\n"
+                "the next slab's operand loads issued ahead. Taken per dispatch for\n"
+                "symmetric KxK>1 convs with IC >= 32; every other dispatch runs an embedded\n"
+                "copy of the rvv_x60 int8 kernel. K1 board (ime2 bench, 165 cell shapes):\n"
+                "bit-exact on all; deep-3x3 shapes 157.7 -> 104.7 ms vs the rvv_x60 kernel.\n"
+                "CLUSTER 0 ONLY."
+            ),
+            reference_impl="",  # curated: kernels/ime/ime_conv2d_s8_ime_vmadot_tiled.c
         ),
         AlgorithmCandidate(
             name="x100_vmadot_4x4x8",
@@ -4759,6 +4784,52 @@ void kernel_add_s8(const int8_t *a, const int8_t *b, int8_t *output, int n,
         # gemmini-affined, so on an RVV target the curated probe had no
         # (op, algorithm) pair to look for and every residual add ran
         # the scalar reference inside a build labelled rvv_x60.
+        # A25 (2026-11-30). The float/RMM design described under rvv_frm_rmm
+        # below, installed only in the backend-own directories kernels/rvv_x60/
+        # and kernels/rvv_f16/ (probed before a backend's aliases), and listed
+        # before rvv_frm_rmm, so rvv_x60 (K1) and rvv_f16 (FireSim Saturn) pick
+        # it ahead of kernels/rvv/rvv_add_s8_rvv_frm_rmm.c. That
+        # file no longer holds the float kernel: it was replaced by an integer
+        # Q(S) rescale for cores without a scalar F unit, which is
+        # numeric_drift and failed the K1 on-board golden check (yolov8_nano_sf
+        # add_5: one element off by 1 LSB, max_abs_err=8 at the output). The
+        # integer file stays for rvv / rvv_k3* / ime_x60 and the integer-only
+        # cores. Kernels: kernels/{rvv_x60,rvv_f16}/<backend>_add_s8_rvv_f32_rmm.c
+        # (identical); gate: tests/test_rvv_f16_a25_kernels.py.
+        # A25 follow-up (2026-11-30): the fast integer formulation, made exact.
+        # Fixed-point a*ma + b*mb on the int32 datapath (as the integer
+        # rvv_frm_rmm file), plus an error-bound guard: a chunk with any lane
+        # within the bound of a rounding boundary is recomputed on the fp32
+        # chain (rvv_f32_rmm's arithmetic). Bit-exact, integer speed. Listed
+        # first; identical files in kernels/rvv, kernels/rvv_x60, kernels/rvv_f16
+        # (every backend that reaches them has F and Zve32f).
+        AlgorithmCandidate(
+            name="rvv_int_exact",
+            target_affinity=("rvv", "rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100"),
+            description=(
+                "int32 fixed-point rescale (ma, mb in Q(S), |m| < 2^23) with "
+                "round-half-away, guarded: lanes whose fixed-point value is "
+                "within E_int + E_fp of a half-integer force the chunk onto "
+                "the reference's separately rounded fp32 chain with roundf as "
+                "vfcvt RMM. Bit-exact."
+            ),
+            reference_impl="(use the curated kernel in kernels/rvv/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
+        AlgorithmCandidate(
+            name="rvv_f32_rmm",
+            target_affinity=("rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100"),
+            description=(
+                "The reference's fp32 chain on the vector unit, separately "
+                "rounded (vfmul, vfmul, vfadd, vfdiv under RNE; no vfmacc, no "
+                "reciprocal), then roundf as vfcvt.x.f with static rounding "
+                "mode RMM (ties away from zero) via the _rm intrinsic, clamp, "
+                "narrow. Bit-exact against the reference built with "
+                "-ffp-contract=off and against the C-float golden."
+            ),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         # Kernel: kernels/rvv/rvv_add_s8_rvv_frm_rmm.c
         AlgorithmCandidate(
             name="rvv_frm_rmm",
@@ -6120,6 +6191,17 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     ],
     argtypes_factory=_conv2d_f16_argtypes,
     algorithms=[
+        # K1 fp16 task: vectorised over output pixels (1x1/s1/p0 as one flat plane), 4 output
+        # channels per input load, fp32 register accumulators, taps in the reference's (ic, kh, kw)
+        # order -> bit-exact. Replaces oc_blocked's strided weight gathers / output scatters.
+        AlgorithmCandidate(
+            name="ow_vec",
+            target_affinity=("rvv_f16",),
+            description=("conv2d_f16 vectorised over output pixels; OCT output channels per "
+                         "input load; masked edge taps; bit-exact (ic, kh, kw) order."),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         AlgorithmCandidate(
             name="oc_blocked",
             target_affinity=("rvv_f16",),
@@ -6514,6 +6596,17 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     ],
     argtypes_factory=_depthwise_conv2d_f16_argtypes,
     algorithms=[
+        # K1 fp16 task: vectorised over output columns of one (n, c, oh), fp32 register
+        # accumulator, one unit-stride load + one vfwmacc.vf per tap, masked edge taps;
+        # bit-exact (kh, kw) order. Replaces oc_vec's plane-stride gathers.
+        AlgorithmCandidate(
+            name="ow_vec",
+            target_affinity=("rvv_f16",),
+            description=("depthwise_conv2d_f16 vectorised over output columns; masked edge "
+                         "taps; bit-exact (kh, kw) order."),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         AlgorithmCandidate(
             name="oc_vec",
             target_affinity=("rvv_f16",),
@@ -11660,6 +11753,28 @@ void kernel_conv2d_s8_pc(const int8_t *input, const int8_t *weight,
                 "output_shift) in the epilogue. A100 cores only."
             ),
             reference_impl="(use the scalar reference_impl)",
+        ),
+        # A27 / Q384: the per-tensor production rvv conv (tiled-direct over
+        # IHWOC weights) with a per-channel requant. Replaces the OIHW `direct`
+        # file on every lineage that reaches kernels/rvv/, which re-transposed
+        # the weights and gathered an im2col patch on every call (per-channel
+        # yolov8_nano 1.7x slower than per-tensor on one Saturn hart). Every
+        # lineage that reaches kernels/rvv/ (affinity also matches through
+        # backends.affined's lineage rule) now packs these weights IHWOC; the
+        # ime_k3_* backends keep their own IHWOC IME kernels, probed first.
+        AlgorithmCandidate(
+            name="rvv_vsmul_vnclip_pc",
+            target_affinity=("rvv", "rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100",
+                             "ime_x60", "zvt"),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            weight_layout="ihwoc",
+            description=(
+                "Tiled-direct conv over IHWOC weights (OC-vectorised, OC cache "
+                "blocking, 4/2/1 output-pixel register tiles), per-OC requant: "
+                "vsmul.vv, vsll.vv / vnclip.wv by the per-lane shift, saturating "
+                "offset add, clamp, vsse8."
+            ),
+            reference_impl="(use the curated kernel in kernels/rvv/)",
         ),
     ],
 )

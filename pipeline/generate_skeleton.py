@@ -18,6 +18,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+
+# MB_DATA_ALIGN64K=1: weights and intermediate buffers start on 64 KB boundaries
+# (opt-in; see the weights emitter). Read at import so one build is consistent.
+_DATA_ALIGN64K = os.environ.get("MB_DATA_ALIGN64K") == "1"
 import re
 from typing import Any, Optional
 
@@ -730,6 +734,161 @@ static inline void parallel_conv2d_s8(void *pool_,
 }}
 """
 
+_CONV2D_S8_PC_WRAPPER = """
+/* ---- conv2d_s8_pc: split outer OC, N==1 only (A25 / Q373) ---------------- */
+/* Same OC split as parallel_conv2d_s8, plus the two per-output-channel arrays
+ * (output_multiplier, output_shift), which move with the channels: shard t
+ * owns channels [oc0, oc1) and is handed `mult + oc0`, `shift + oc0`, the
+ * bias at `+ oc0`, its weight slice at `+ oc0*IC*KH*KW` and its output
+ * planes at `+ oc0*OH*OW`. Emitted with a pool path only where this op's
+ * weights are OIHW on the backend (the slice is then contiguous); elsewhere
+ * the serial-only form is emitted. Each shard computes exactly the channels
+ * the serial call would, with the same kernel, so the result is bit-identical
+ * to the serial call. */
+typedef struct {{
+    const int8_t  *in;
+    const int8_t  *w;
+    const int32_t *b;
+    int8_t        *out;
+    const int32_t *mult;
+    const int32_t *shift;
+    int N, IC, IH, IW, OC_total, KH, KW, SH, SW, PH, PW, OH, OW;
+    int input_offset, filter_offset, output_offset;
+    int activation_min, activation_max;
+    int chunks;
+}} parallel_conv2d_s8_pc_ctx_t;
+
+static void parallel_conv2d_s8_pc_fn(void *ctx_, size_t i) {{
+    parallel_conv2d_s8_pc_ctx_t *c = (parallel_conv2d_s8_pc_ctx_t *)ctx_;
+    int oc_per = (c->OC_total + c->chunks - 1) / c->chunks;
+    int oc0 = (int)i * oc_per;
+    int oc1 = oc0 + oc_per;
+    if (oc1 > c->OC_total) oc1 = c->OC_total;
+    if (oc0 >= oc1) return;
+    size_t per_filter = (size_t)c->IC * (size_t)c->KH * (size_t)c->KW;
+    size_t per_oc_out = (size_t)c->OH * (size_t)c->OW;
+    kernel_conv2d_s8_pc_{mid}(c->in,
+                              c->w + (size_t)oc0 * per_filter,
+                              c->b ? c->b + oc0 : NULL,
+                              c->out + (size_t)oc0 * per_oc_out,
+                              c->N, c->IC, c->IH, c->IW,
+                              oc1 - oc0, c->KH, c->KW,
+                              c->SH, c->SW, c->PH, c->PW,
+                              c->input_offset, c->filter_offset,
+                              c->output_offset,
+                              c->mult + oc0, c->shift + oc0,
+                              c->activation_min, c->activation_max);
+}}
+
+/* MB_SHARD_MACHINERY_END */
+static inline void parallel_conv2d_s8_pc(void *pool_,
+                                         const int8_t *in, const int8_t *w,
+                                         const int32_t *b, int8_t *out,
+                                         int N, int IC, int IH, int IW,
+                                         int OC, int KH, int KW,
+                                         int SH, int SW, int PH, int PW,
+                                         int input_offset, int filter_offset,
+                                         int output_offset,
+                                         const int32_t *mult, const int32_t *shift,
+                                         int activation_min, int activation_max) {{
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    size_t T = (pool == NULL || N != 1) ? 1 : modelblaster_pool_get_threads_count(pool);
+    if (T > 1 && (size_t)OC >= T) {{
+        int OH = (IH + 2 * PH - KH) / SH + 1;
+        int OW = (IW + 2 * PW - KW) / SW + 1;
+        parallel_conv2d_s8_pc_ctx_t ctx = {{
+            .in = in, .w = w, .b = b, .out = out, .mult = mult, .shift = shift,
+            .N = N, .IC = IC, .IH = IH, .IW = IW,
+            .OC_total = OC, .KH = KH, .KW = KW,
+            .SH = SH, .SW = SW, .PH = PH, .PW = PW, .OH = OH, .OW = OW,
+            .input_offset = input_offset, .filter_offset = filter_offset,
+            .output_offset = output_offset,
+            .activation_min = activation_min, .activation_max = activation_max,
+            .chunks = (int)T,
+        }};
+        modelblaster_pool_parallelize_1d(pool, parallel_conv2d_s8_pc_fn, &ctx, T, 0);
+        return;
+    }}
+#else
+    (void)pool_;
+#endif
+    kernel_conv2d_s8_pc_{mid}(in, w, b, out, N, IC, IH, IW,
+                              OC, KH, KW, SH, SW, PH, PW,
+                              input_offset, filter_offset, output_offset,
+                              mult, shift, activation_min, activation_max);
+}}
+"""
+
+_CONV2D_S8_PC_SHARD_WRAPPER = """
+/* ---- conv2d_s8_pc, sharded over OC with PRE-PACKED per-shard weights ----- */
+/* parallel_conv2d_s8_sharded plus the per-output-channel multiplier / shift
+ * arrays, which are 1-D and contiguous on every backend, so shard i reads them
+ * at `+ oc0` like the bias. Weights are the shard's own re-packed array. */
+typedef struct {{
+    const int8_t *in;
+    const int8_t *const *w_shards;
+    const int32_t *b;
+    const int32_t *mult;
+    const int32_t *shift;
+    int8_t *out;
+    int N, IC, IH, IW, oc_per, KH, KW, SH, SW, PH, PW, OH, OW;
+    int input_offset, filter_offset, output_offset;
+    int activation_min, activation_max;
+}} parallel_conv2d_s8_pc_shard_ctx_t;
+
+static void parallel_conv2d_s8_pc_shard_fn(void *ctx_, size_t i) {{
+    parallel_conv2d_s8_pc_shard_ctx_t *c = (parallel_conv2d_s8_pc_shard_ctx_t *)ctx_;
+    int oc0 = (int)i * c->oc_per;
+    size_t per_oc_out = (size_t)c->OH * (size_t)c->OW;
+    kernel_conv2d_s8_pc_{mid}(c->in, c->w_shards[i],
+                              c->b ? c->b + oc0 : NULL,
+                              c->out + (size_t)oc0 * per_oc_out,
+                              c->N, c->IC, c->IH, c->IW,
+                              c->oc_per, c->KH, c->KW,
+                              c->SH, c->SW, c->PH, c->PW,
+                              c->input_offset, c->filter_offset,
+                              c->output_offset,
+                              c->mult + oc0, c->shift + oc0,
+                              c->activation_min, c->activation_max);
+}}
+
+static inline void parallel_conv2d_s8_pc_sharded(
+        void *pool_, const int8_t *in, const int8_t *const *w_shards,
+        int n_shards, int oc_per, const int32_t *b, int8_t *out,
+        int N, int IC, int IH, int IW, int KH, int KW,
+        int SH, int SW, int PH, int PW,
+        int input_offset, int filter_offset, int output_offset,
+        const int32_t *mult, const int32_t *shift,
+        int activation_min, int activation_max) {{
+    int OH = (IH + 2 * PH - KH) / SH + 1;
+    int OW = (IW + 2 * PW - KW) / SW + 1;
+    parallel_conv2d_s8_pc_shard_ctx_t ctx = {{
+        .in = in, .w_shards = w_shards, .b = b, .mult = mult, .shift = shift,
+        .out = out,
+        .N = N, .IC = IC, .IH = IH, .IW = IW,
+        .oc_per = oc_per, .KH = KH, .KW = KW,
+        .SH = SH, .SW = SW, .PH = PH, .PW = PW, .OH = OH, .OW = OW,
+        .input_offset = input_offset, .filter_offset = filter_offset,
+        .output_offset = output_offset,
+        .activation_min = activation_min, .activation_max = activation_max,
+    }};
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    if (pool != NULL && N == 1
+        && modelblaster_pool_get_threads_count(pool) > 1) {{
+        modelblaster_pool_parallelize_1d(pool, parallel_conv2d_s8_pc_shard_fn,
+                                         &ctx, (size_t)n_shards, 0);
+        return;
+    }}
+#else
+    (void)pool_;
+#endif
+    for (size_t i = 0; i < (size_t)n_shards; i++)
+        parallel_conv2d_s8_pc_shard_fn(&ctx, i);
+}}
+"""
+
 _CONV2D_BN_SILU_S8_SHARD_WRAPPER = """
 /* ---- conv2d+BN+SiLU, sharded over OC with PRE-PACKED per-shard weights --- */
 
@@ -1175,7 +1334,10 @@ static const int8_t *mb_ihwoc_shards_{mid}(const int8_t *w, size_t per_filter,
     t = t.replace(marker, helper + marker)
     guard = "#ifdef MODELBLASTER_USE_POOL\n    modelblaster_pool_t pool"
     assert t.count(guard) == 1
-    t = t.replace(guard, "#if defined(MODELBLASTER_USE_POOL) && defined(MB_PLATFORM_POSIX)\n"
+    # A28: also on Zephyr (FireSim / spike), where the repack comes from
+    # _IHWOC_ZEPHYR_HELPER and is done before t=0 by model_<m>_pool_prepare.
+    t = t.replace(guard, "#if defined(MODELBLASTER_USE_POOL) && "
+                         "(defined(MB_PLATFORM_POSIX) || MB_IHWOC_POOL_ZEPHYR)\n"
                          "    modelblaster_pool_t pool")
     ctx = "    parallel_conv2d_s8_ctx_t ctx = {{\n        .in = in, .w = w,"
     assert t.count(ctx) == 1
@@ -1192,6 +1354,176 @@ static const int8_t *mb_ihwoc_shards_{mid}(const int8_t *w, size_t per_filter,
     parallel_conv2d_s8_ctx_t ctx = {{
         .in = in, .w = wpk,""")
     return t
+
+
+#: A28: is this model.c built for Zephyr (FireSim / spike)? The IHWOC pool
+#: paths below exist there and on hosted POSIX; MB_IHWOC_POOL_TEST lets a host
+#: test compile the Zephyr variant against a k_spinlock shim.
+_IHWOC_ZEPHYR_DEFINE = """
+#ifndef MB_IHWOC_POOL_ZEPHYR
+#if defined(__ZEPHYR__) || defined(MB_IHWOC_POOL_TEST)
+#define MB_IHWOC_POOL_ZEPHYR 1
+#else
+#define MB_IHWOC_POOL_ZEPHYR 0
+#endif
+#endif
+"""
+
+#: A28: the IHWOC weight repack for an OC-split pool path, Zephyr build. Same
+#: layout as the hosted-POSIX helper inside _conv2d_s8_ihwoc_wrapper (T
+#: contiguous OC chunks, chunk c at per_filter * oc0 with row stride oc1 - oc0),
+#: shared by conv2d_s8 and conv2d_s8_pc (both IHWOC on the rvv backends). The
+#: cache is filled before t=0 by model_<m>_pool_prepare(T) (the walker calls it
+#: for every composite width); a miss inside the run still builds the copy
+#: (correct, slower) and is counted (modelblaster_pool_late_packs). The lookup
+#: is a k_spinlock, not a mutex: the caller may hold the per-dispatch IRQ guard,
+#: and nothing may block there; malloc and the copy run outside the lock.
+_IHWOC_ZEPHYR_HELPER = """
+#if defined(MODELBLASTER_USE_POOL) && MB_IHWOC_POOL_ZEPHYR
+#include <stdlib.h>
+#include <string.h>
+#ifdef MB_IHWOC_POOL_TEST
+#include "mb_ihwoc_test_lock.h"
+#else
+#include <zephyr/kernel.h>
+#endif
+#define MB_IHWOC_CACHE_MAX_Z 256
+static struct {{ const int8_t *w; int T; int8_t *packed; }} mb_ihwoc_cache_{mid}[MB_IHWOC_CACHE_MAX_Z];
+static int mb_ihwoc_n_{mid};
+static struct k_spinlock mb_ihwoc_lock_{mid};
+
+static int8_t *mb_ihwoc_find_{mid}(const int8_t *w, int T) {{
+    for (int i = 0; i < mb_ihwoc_n_{mid}; i++)
+        if (mb_ihwoc_cache_{mid}[i].w == w && mb_ihwoc_cache_{mid}[i].T == T)
+            return mb_ihwoc_cache_{mid}[i].packed;
+    return NULL;
+}}
+
+/* IHWOC weights repacked into T contiguous OC chunks. NULL if the cache is
+ * full or malloc fails: the caller then runs serially. */
+static const int8_t *mb_ihwoc_shards_{mid}(const int8_t *w, size_t per_filter,
+                                           int OC, int T) {{
+    k_spinlock_key_t k_ = k_spin_lock(&mb_ihwoc_lock_{mid});
+    int8_t *p = mb_ihwoc_find_{mid}(w, T);
+    k_spin_unlock(&mb_ihwoc_lock_{mid}, k_);
+    if (p != NULL) return p;
+    modelblaster_pool_note_late_pack();
+    int8_t *np = (int8_t *)malloc(per_filter * (size_t)OC);
+    if (np == NULL) return NULL;
+    int oc_per = (OC + T - 1) / T;
+    for (int oc0 = 0; oc0 < OC; oc0 += oc_per) {{
+        int ocn = (OC - oc0 < oc_per) ? OC - oc0 : oc_per;
+        int8_t *dst = np + per_filter * (size_t)oc0;
+        for (size_t f = 0; f < per_filter; f++)
+            memcpy(dst + f * (size_t)ocn, w + f * (size_t)OC + oc0, (size_t)ocn);
+    }}
+    k_ = k_spin_lock(&mb_ihwoc_lock_{mid});
+    p = mb_ihwoc_find_{mid}(w, T);
+    if (p == NULL && mb_ihwoc_n_{mid} < MB_IHWOC_CACHE_MAX_Z) {{
+        mb_ihwoc_cache_{mid}[mb_ihwoc_n_{mid}].w = w;
+        mb_ihwoc_cache_{mid}[mb_ihwoc_n_{mid}].T = T;
+        mb_ihwoc_cache_{mid}[mb_ihwoc_n_{mid}].packed = np;
+        mb_ihwoc_n_{mid}++;
+        p = np;
+        np = NULL;
+    }}
+    k_spin_unlock(&mb_ihwoc_lock_{mid}, k_);
+    free(np);
+    return p;
+}}
+#endif
+"""
+
+#: A28: conv2d_s8_pc on a backend that packs its weights IHWOC (the Q373 kernel
+#: rvv_vsmul_vnclip_pc: rvv, rvv_x60, rvv_f16, ...). The OC split of
+#: _CONV2D_S8_PC_WRAPPER, on the chunk-repacked weights of _IHWOC_ZEPHYR_HELPER:
+#: shard t gets channels [oc0, oc1), its weight chunk (row stride oc1 - oc0 =
+#: the OC it is called with), bias / multiplier / shift at + oc0 and its output
+#: planes at + oc0*OH*OW. Each output channel is computed by the same kernel
+#: with the same inputs as in the serial call, so the result is bit-identical.
+#: Pool path on Zephyr only; elsewhere (hosted POSIX / K1 Linux) the call stays
+#: serial, as before.
+_CONV2D_S8_PC_IHWOC_WRAPPER = """
+/* ---- conv2d_s8_pc, IHWOC weights: OC split on repacked chunks (A28) ------ */
+#if defined(MODELBLASTER_USE_POOL) && MB_IHWOC_POOL_ZEPHYR
+typedef struct {{
+    const int8_t  *in;
+    const int8_t  *w;
+    const int32_t *b;
+    int8_t        *out;
+    const int32_t *mult;
+    const int32_t *shift;
+    int N, IC, IH, IW, OC_total, KH, KW, SH, SW, PH, PW, OH, OW;
+    int input_offset, filter_offset, output_offset;
+    int activation_min, activation_max;
+    int chunks;
+}} parallel_conv2d_s8_pc_ctx_t;
+
+static void parallel_conv2d_s8_pc_fn(void *ctx_, size_t i) {{
+    parallel_conv2d_s8_pc_ctx_t *c = (parallel_conv2d_s8_pc_ctx_t *)ctx_;
+    int oc_per = (c->OC_total + c->chunks - 1) / c->chunks;
+    int oc0 = (int)i * oc_per;
+    int oc1 = oc0 + oc_per;
+    if (oc1 > c->OC_total) oc1 = c->OC_total;
+    if (oc0 >= oc1) return;
+    size_t per_filter = (size_t)c->IC * (size_t)c->KH * (size_t)c->KW;
+    size_t per_oc_out = (size_t)c->OH * (size_t)c->OW;
+    kernel_conv2d_s8_pc_{mid}(c->in,
+                              c->w + (size_t)oc0 * per_filter,
+                              c->b ? c->b + oc0 : NULL,
+                              c->out + (size_t)oc0 * per_oc_out,
+                              c->N, c->IC, c->IH, c->IW,
+                              oc1 - oc0, c->KH, c->KW,
+                              c->SH, c->SW, c->PH, c->PW,
+                              c->input_offset, c->filter_offset,
+                              c->output_offset,
+                              c->mult + oc0, c->shift + oc0,
+                              c->activation_min, c->activation_max);
+}}
+#endif
+
+static inline void parallel_conv2d_s8_pc(void *pool_,
+                                         const int8_t *in, const int8_t *w,
+                                         const int32_t *b, int8_t *out,
+                                         int N, int IC, int IH, int IW,
+                                         int OC, int KH, int KW,
+                                         int SH, int SW, int PH, int PW,
+                                         int input_offset, int filter_offset,
+                                         int output_offset,
+                                         const int32_t *mult, const int32_t *shift,
+                                         int activation_min, int activation_max) {{
+#if defined(MODELBLASTER_USE_POOL) && MB_IHWOC_POOL_ZEPHYR
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    size_t T = (pool == NULL || N != 1) ? 1 : modelblaster_pool_get_threads_count(pool);
+    if (T > 1 && (size_t)OC >= T) {{
+        const int8_t *wpk = mb_ihwoc_shards_{mid}(
+            w, (size_t)IC * (size_t)KH * (size_t)KW, OC, (int)T);
+        if (wpk != NULL) {{
+            int OH = (IH + 2 * PH - KH) / SH + 1;
+            int OW = (IW + 2 * PW - KW) / SW + 1;
+            parallel_conv2d_s8_pc_ctx_t ctx = {{
+                .in = in, .w = wpk, .b = b, .out = out, .mult = mult, .shift = shift,
+                .N = N, .IC = IC, .IH = IH, .IW = IW,
+                .OC_total = OC, .KH = KH, .KW = KW,
+                .SH = SH, .SW = SW, .PH = PH, .PW = PW, .OH = OH, .OW = OW,
+                .input_offset = input_offset, .filter_offset = filter_offset,
+                .output_offset = output_offset,
+                .activation_min = activation_min, .activation_max = activation_max,
+                .chunks = (int)T,
+            }};
+            modelblaster_pool_parallelize_1d(pool, parallel_conv2d_s8_pc_fn, &ctx, T, 0);
+            return;
+        }}
+    }}
+#else
+    (void)pool_;
+#endif
+    kernel_conv2d_s8_pc_{mid}(in, w, b, out, N, IC, IH, IW,
+                              OC, KH, KW, SH, SW, PH, PW,
+                              input_offset, filter_offset, output_offset,
+                              mult, shift, activation_min, activation_max);
+}}
+"""
 
 
 _PARALLEL_WRAPPER_TEMPLATES = {
@@ -1211,6 +1543,132 @@ _SHARD_MACHINERY_END = "/* MB_SHARD_MACHINERY_END */"
 #: Correct only when that slice is contiguous, i.e. when the backend packs
 #: conv weights OIHW. See `_emit_parallel_wrappers`.
 _OC_WEIGHT_SLICING_OPS = {"conv2d", "conv2d_s8"}
+
+
+#: fp16 convolutions with an output-channel pool path (C569 / k1a27 shard mode). Their weights
+#: are OIHW on every backend that has them (_OIHW_ALWAYS_CONV_OPS; depthwise is [C, 1, KH, KW]),
+#: so a shard's slice is a pointer offset: no per-shard packing, any width, any remainder.
+#: Every output channel is computed independently of how channels are grouped (bias, then
+#: ic, kh, kw in order in all rvv_f16 kernels), so the split is bit-exact by construction.
+_F16_POOL_OPS = {"conv2d_f16", "depthwise_conv2d_f16"}
+
+_F16_CONV_POOL_WRAPPERS = {
+    "conv2d_f16": """
+/* ---- conv2d_f16: split OC across the pool, N==1 only (C569) ---------------- */
+typedef struct {{
+    const _Float16 *in; const _Float16 *w; const _Float16 *b; _Float16 *out;
+    int N, IC, IH, IW, OC_total, KH, KW, SH, SW, PH, PW, DH, DW, OH, OW, chunks;
+}} parallel_conv2d_f16_ctx_t;
+
+static void parallel_conv2d_f16_fn(void *ctx_, size_t i) {{
+    parallel_conv2d_f16_ctx_t *c = (parallel_conv2d_f16_ctx_t *)ctx_;
+    int oc_per = (c->OC_total + c->chunks - 1) / c->chunks;
+    int oc0 = (int)i * oc_per, oc1 = oc0 + oc_per;
+    if (oc1 > c->OC_total) oc1 = c->OC_total;
+    if (oc0 >= oc1) return;
+    kernel_conv2d_f16_{mid}(c->in, c->w + (size_t)oc0 * c->IC * c->KH * c->KW,
+                            c->b ? c->b + oc0 : NULL,
+                            c->out + (size_t)oc0 * c->OH * c->OW,
+                            c->N, c->IC, c->IH, c->IW, oc1 - oc0, c->KH, c->KW,
+                            c->SH, c->SW, c->PH, c->PW, c->DH, c->DW);
+}}
+
+static inline void parallel_conv2d_f16(void *pool_, const _Float16 *in, const _Float16 *w,
+                                       const _Float16 *b, _Float16 *out,
+                                       int N, int IC, int IH, int IW, int OC, int KH, int KW,
+                                       int SH, int SW, int PH, int PW, int DH, int DW) {{
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    size_t T = pool ? modelblaster_pool_get_threads_count(pool) : 1;
+    if (N == 1 && T > 1 && (size_t)OC >= T) {{
+        parallel_conv2d_f16_ctx_t ctx = {{
+            .in = in, .w = w, .b = b, .out = out, .N = N, .IC = IC, .IH = IH, .IW = IW,
+            .OC_total = OC, .KH = KH, .KW = KW, .SH = SH, .SW = SW, .PH = PH, .PW = PW,
+            .DH = DH, .DW = DW,
+            .OH = (IH + 2 * PH - DH * (KH - 1) - 1) / SH + 1,
+            .OW = (IW + 2 * PW - DW * (KW - 1) - 1) / SW + 1,
+            .chunks = (int)T,
+        }};
+        modelblaster_pool_parallelize_1d(pool, parallel_conv2d_f16_fn, &ctx, T, 0);
+        return;
+    }}
+#endif
+    (void)pool_;
+    kernel_conv2d_f16_{mid}(in, w, b, out, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW, DH, DW);
+}}
+""",
+    "depthwise_conv2d_f16": """
+/* ---- depthwise_conv2d_f16: split channels across the pool, N==1 only (C569) ---- */
+typedef struct {{
+    const _Float16 *in; const _Float16 *w; const _Float16 *b; _Float16 *out;
+    int N, C, IH, IW, KH, KW, SH, SW, PH, PW, OH, OW, chunks;
+}} parallel_depthwise_conv2d_f16_ctx_t;
+
+static void parallel_depthwise_conv2d_f16_fn(void *ctx_, size_t i) {{
+    parallel_depthwise_conv2d_f16_ctx_t *c = (parallel_depthwise_conv2d_f16_ctx_t *)ctx_;
+    int c_per = (c->C + c->chunks - 1) / c->chunks;
+    int c0 = (int)i * c_per, c1 = c0 + c_per;
+    if (c1 > c->C) c1 = c->C;
+    if (c0 >= c1) return;
+    kernel_depthwise_conv2d_f16_{mid}(c->in + (size_t)c0 * c->IH * c->IW,
+                                      c->w + (size_t)c0 * c->KH * c->KW,
+                                      c->b ? c->b + c0 : NULL,
+                                      c->out + (size_t)c0 * c->OH * c->OW,
+                                      c->N, c1 - c0, c->IH, c->IW, c1 - c0, c->KH, c->KW,
+                                      c->SH, c->SW, c->PH, c->PW);
+}}
+
+static inline void parallel_depthwise_conv2d_f16(void *pool_, const _Float16 *in,
+                                                 const _Float16 *w, const _Float16 *b,
+                                                 _Float16 *out, int N, int IC, int IH, int IW,
+                                                 int OC, int KH, int KW, int SH, int SW,
+                                                 int PH, int PW) {{
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    size_t T = pool ? modelblaster_pool_get_threads_count(pool) : 1;
+    if (N == 1 && IC == OC && T > 1 && (size_t)OC >= T) {{
+        parallel_depthwise_conv2d_f16_ctx_t ctx = {{
+            .in = in, .w = w, .b = b, .out = out, .N = N, .C = OC, .IH = IH, .IW = IW,
+            .KH = KH, .KW = KW, .SH = SH, .SW = SW, .PH = PH, .PW = PW,
+            .OH = (IH + 2 * PH - KH) / SH + 1, .OW = (IW + 2 * PW - KW) / SW + 1,
+            .chunks = (int)T,
+        }};
+        modelblaster_pool_parallelize_1d(pool, parallel_depthwise_conv2d_f16_fn, &ctx, T, 0);
+        return;
+    }}
+#endif
+    (void)pool_;
+    kernel_depthwise_conv2d_f16_{mid}(in, w, b, out, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW);
+}}
+""",
+}
+
+
+def _pool_prepare_src(mid: str, entries) -> str:
+    """model_<mid>_pool_prepare (A28): see the declaration in model.h."""
+    calls = "\n".join(
+        f"        if ({oc} >= T && mb_ihwoc_shards_{mid}({w}, {pf}u, {oc}, T) == NULL) miss_++;"
+        for w, pf, oc in entries)
+    body = (f"#if defined(MODELBLASTER_USE_POOL) && MB_IHWOC_POOL_ZEPHYR\n"
+            f"    if (T > 1) {{\n{calls}\n    }}\n#endif\n") if entries else ""
+    return (f"int model_{mid}_pool_prepare(int T) {{\n"
+            f"    int miss_ = 0;\n    (void)T;\n{body}    return miss_;\n}}\n")
+
+
+def _ihwoc_pool_ops(used_ops, backend: Optional[str]) -> set[str]:
+    """A28: ops of this model whose pool path runs on IHWOC weights repacked at
+    run time (mb_ihwoc_shards; prepared before t=0 by model_<m>_pool_prepare):
+    conv2d_s8 where the backend packs it IHWOC (not K3 matrix tiles, which the
+    hosted helper refuses), conv2d_s8_pc where its own layout is IHWOC and its
+    kernel is the Q373 rvv_vsmul_vnclip_pc (backends in _PC_SHARD_BACKENDS)."""
+    out: set[str] = set()
+    if "conv2d_s8" in used_ops and _conv_weight_layout_for_backend(backend) == "ihwoc" \
+            and not _k3_pool_ops.enabled(backend):
+        out.add("conv2d_s8")
+    if "conv2d_s8_pc" in used_ops and backend in _PC_SHARD_BACKENDS \
+            and _conv_weight_layout_for_op("conv2d_s8_pc", backend) == "ihwoc":
+        out.add("conv2d_s8_pc")
+    return out
 
 
 def _emit_parallel_wrappers(mid: str, used_ops: set[str],
@@ -1254,10 +1712,15 @@ def _emit_parallel_wrappers(mid: str, used_ops: set[str],
     parts.append("#endif")
     layout = _conv_weight_layout_for_backend(backend)
     oc_slice_is_contiguous = layout in (None, "oihw")
+    parts.append(_IHWOC_ZEPHYR_DEFINE)
+    if _ihwoc_pool_ops(used_ops, backend):
+        parts.append(_IHWOC_ZEPHYR_HELPER.format(mid=mid))
     if sharded and "conv2d_batchnorm2d_silu_s8" in used_ops:
         parts.append(_CONV2D_BN_SILU_S8_SHARD_WRAPPER.format(mid=mid))
     if sharded and "conv2d_batchnorm2d_s8" in used_ops:
         parts.append(_CONV2D_BN_S8_SHARD_WRAPPER.format(mid=mid))
+    if sharded and "conv2d_s8_pc" in used_ops:
+        parts.append(_CONV2D_S8_PC_SHARD_WRAPPER.format(mid=mid))
     if sharded and "conv2d_s8" in used_ops:
         # The SHARDED entry point is correct on a repacking backend precisely
         # because it does not slice the parent -- each shard has its own
@@ -1267,6 +1730,21 @@ def _emit_parallel_wrappers(mid: str, used_ops: set[str],
     if row_split and "conv2d_s8" in used_ops:
         # Convs split by output rows (row_split_convs): full weights, no shards.
         parts.append(_CONV2D_S8_ROWS_WRAPPER.format(mid=mid))
+    if "conv2d_s8_pc" in used_ops:
+        # Per-op layout, not the backend-wide one: on rvv / rvv_x60 / rvv_f16
+        # conv2d_s8 is packed IHWOC but conv2d_s8_pc stays OIHW.
+        if _conv_weight_layout_for_op("conv2d_s8_pc", backend) in (None, "oihw"):
+            parts.append(_CONV2D_S8_PC_WRAPPER.format(mid=mid))
+        elif "conv2d_s8_pc" in _ihwoc_pool_ops(used_ops, backend):
+            # A28: OC split on runtime-repacked chunks (Zephyr builds).
+            parts.append(_CONV2D_S8_PC_IHWOC_WRAPPER.format(mid=mid))
+        else:
+            body = _CONV2D_S8_PC_WRAPPER.format(mid=mid)
+            reason = ("#if 0 /* conv2d_s8_pc weights are not OIHW on this "
+                      "backend: the OC slice would be strided */")
+            head, _, tail = body.partition(_SHARD_MACHINERY_END)
+            parts.append(f"{reason}\n{head}#endif\n"
+                         + tail.replace("#ifdef MODELBLASTER_USE_POOL", reason, 1))
     for op in sorted(_PARALLELIZED_OPS & used_ops):
         if layout == "ihwoc" and op == "conv2d_s8":
             # Strided OC slice: shard on a repacked copy of the weights.
@@ -1285,6 +1763,9 @@ def _emit_parallel_wrappers(mid: str, used_ops: set[str],
             parts.append(_serial_only_wrapper(op, mid))
             continue
         parts.append(_PARALLEL_WRAPPER_TEMPLATES[op].format(mid=mid))
+    for op in sorted(_F16_POOL_OPS & used_ops):
+        if _conv_weight_layout_for_op(op, backend) in (None, "oihw"):
+            parts.append(_F16_CONV_POOL_WRAPPERS[op].format(mid=mid))
     return "\n".join(parts)
 
 
@@ -2010,7 +2491,12 @@ _SHARDABLE_CONV_OPS = _OC_SLICEABLE_CONV_OPS
 #: backend). They run on one core; they are not in `shareable_ops()` either. A pool path
 #: for conv2d_s8_pc would slice its multiplier / shift lists with the channels (k3-work
 #: TASK-019).
-_NO_SHARD_PATH_CONV_OPS = {"conv2d_s8_pc"}
+#: A25/A27 (Q373, Q384): conv2d_s8_pc has one (parallel_conv2d_s8_pc_sharded, which
+#: slices the multiplier / shift lists with the channels), but only on the backends
+#: whose conv2d_s8_pc kernel is the IHWOC rvv_vsmul_vnclip_pc; on the ime_k3_*
+#: backends (IME kernels, weight tiles) it stays a single plain call, as before.
+_NO_SHARD_PATH_CONV_OPS: set[str] = set()
+_PC_SHARD_BACKENDS = {"rvv", "rvv_x60", "rvv_f16", "rvv_k3", "rvv_k3_a100", "ime_x60", "zvt"}
 
 #: Conv kinds whose weights stay OIHW on EVERY backend. An OIHW OC slice is
 #: contiguous, so these tiles take the pointer-offset path into the parent array
@@ -2119,6 +2605,7 @@ def shard_conv_weights(
     ops = [op for op in ir.get("ops", [])
            if op.get("op") in _SHARDABLE_CONV_OPS
            and op.get("op") not in _NO_SHARD_PATH_CONV_OPS
+           and not (op.get("op") == "conv2d_s8_pc" and backend not in _PC_SHARD_BACKENDS)
            and _conv_weight_of(op)
            and not (op.get("split_from") or {})]
     # PER-OP WIDTH, model-wide default. `factor` is MB_SHARD_FACTOR, which
@@ -2194,6 +2681,14 @@ def row_split_convs(
 _SHARDED_FUSED_CONV_OPS = {"conv2d_batchnorm2d_s8", "conv2d_batchnorm2d_silu_s8"}
 
 
+#: A28: ops whose pool path exists only as the Zephyr runtime IHWOC split
+#: (_CONV2D_S8_PC_IHWOC_WRAPPER), keyed to the backend tags it is built for in
+#: XPU-RT module names: the FireSim Saturn rvv profile hw (V256D128_rvv). Not
+#: K1 / K3: their hosted builds keep conv2d_s8_pc serial (no schedule-shard
+#: path for it either).
+_RUNTIME_IHWOC_POOL_OPS = {"conv2d_s8_pc": ("V256D128_rvv",)}
+
+
 def shareable_ops() -> list[str]:
     """Ops a modelblaster_pool can spread over several cores: those with a
     `parallel_<op>` pool path in this file, plus the K3 simple-layer pool paths
@@ -2201,14 +2696,17 @@ def shareable_ops() -> list[str]:
     cores/codegen_contract.json rules.shareable_ops (a test keeps the two
     equal), and XPU-RT gives no other op a multi-core option: anything else
     runs on the first core of its group while the rest wait."""
-    return sorted(_PARALLELIZED_OPS | _SHARDED_FUSED_CONV_OPS | _k3_pool_ops.OPS)
+    return sorted(_PARALLELIZED_OPS | _SHARDED_FUSED_CONV_OPS | _F16_POOL_OPS | _k3_pool_ops.OPS
+                  | set(_RUNTIME_IHWOC_POOL_OPS))
 
 
 def shareable_op_backends() -> dict[str, list[str]]:
     """Shareable ops whose pool path exists on some backends only:
     {op: backend name prefixes}. Exported as rules.shareable_ops.backend_prefixes;
     XPU-RT reads the backend from the dispatch's module name."""
-    return {op: list(_k3_pool_ops.BACKEND_PREFIXES) for op in sorted(_k3_pool_ops.OPS)}
+    out = {op: list(_k3_pool_ops.BACKEND_PREFIXES) for op in _k3_pool_ops.OPS}
+    out.update({op: list(p) for op, p in _RUNTIME_IHWOC_POOL_OPS.items()})
+    return dict(sorted(out.items()))
 
 
 def _shard_key(base_key: str, shard: int) -> str:
@@ -2512,6 +3010,14 @@ def emit_weights(
         if k in k3_tiled:
             _al = max(64, int(_al or 0))
         _attr = f"__attribute__((aligned({int(_al)}))) " if _al else ""
+        if _DATA_ALIGN64K:
+            # MB_DATA_ALIGN64K=1: every weight array of this TU in one input section whose
+            # start is 64 KB aligned (the first array carries the alignment), so the
+            # arrays' addresses no longer move with the size of the code linked before
+            # them. Off by default: it changes every build's data layout.
+            _attr += '__attribute__((section(".rodata.mb_weights"))) '
+            if k == keys[0]:
+                _attr += "__attribute__((aligned(65536))) "
         c_lines.append(f"{_attr}const {c_type} {ident}[{arr_out.size}] = {{")
         if arr_out.dtype == np.float64:
             # repr() round-trips a double exactly
@@ -3067,6 +3573,12 @@ extern const model_{mid}_dispatch_fn
  * must call it once per inference. */
 void model_{mid}_reset_profile(void);
 
+/* A28: build, before t=0, the weight copies the pool paths of a T-thread
+ * pool (one composite dispatch over T harts) read. Returns how many could not
+ * be built (0 = all; those convs would run serially). A no-op returning 0 where
+ * no pool path repacks weights (OIHW backends, hosted Linux, T <= 1). */
+int model_{mid}_pool_prepare(int T);
+
 /* Set the wall-clock delta for the most recent inference. The
  * schedule-driven runtime measures it externally (since it owns the
  * outer loop) and reports it via this setter — keeps the
@@ -3155,10 +3667,16 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
     # baked in either way.
     _buf_align = (" __attribute__((aligned(64)))"
                   if os.environ.get("MB_BUF_ALIGN64") == "1" else "")
-    for t in intermediates:
+    for _bi, t in enumerate(intermediates):
         size = _prod(tensors[t]["shape"])
         c_type = _dtype_to_c(tensors[t]["dtype"])
-        buf_defs.append(f"{c_type} {_buf_name(mid, t)}[MB_N_BUF_SETS][{size}]{_buf_align};")
+        _sec = ""
+        if _DATA_ALIGN64K:
+            # see MB_DATA_ALIGN64K in the weights emitter: one 64 KB-aligned .bss block
+            _sec = ' __attribute__((section(".bss.mb_bufs")))'
+            if _bi == 0:
+                _sec += " __attribute__((aligned(65536)))"
+        buf_defs.append(f"{c_type} {_buf_name(mid, t)}[MB_N_BUF_SETS][{size}]{_buf_align}{_sec};")
         buf_externs.append(f"extern {c_type} {_buf_name(mid, t)}[MB_N_BUF_SETS][{size}];")
     # OH row-tile scratch: the pre-padded input window and the tile's own
     # output band, one pair per tile. They live in buffers.c with the
@@ -3233,6 +3751,11 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
     # sharded conv. File scope rather than inside the dispatch function so the
     # single-expression call site stays a single expression.
     shard_tables: list[str] = []
+    # A28: (weight expr, IC*KH*KW, OC) of every conv whose pool path repacks
+    # IHWOC weights at run time; model_<m>_pool_prepare(T) packs them before t=0.
+    pool_prepare: list[tuple[str, int, int]] = []
+    _ihwoc_ops = _ihwoc_pool_ops(
+        {o.get("op") for o in ir.get("ops", [])}, backend)
     invoke_table_rows: list[str] = []
     # Activation-layout shim state (docs/IR_TENSOR_LAYOUT_DESIGN.md section 8).
     # `layout_scratch_elems` is the high-water mark over every shimmed op; the
@@ -3994,6 +4517,9 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                     f"{q['activation_min']}, {q['activation_max']})"
                 )
             else:
+                if "conv2d_s8" in _ihwoc_ops and int(sh["N"]) == 1:
+                    pool_prepare.append(
+                        (w, int(sh["IC"]) * int(sh["KH"]) * int(sh["KW"]), int(sh["OC"])))
                 call = (
                     f"parallel_conv2d_s8(pool, {in_ptr}, {w}, {b}, {out_ptr}, "
                     f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
@@ -4493,16 +5019,47 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
             w, b, (mult, shift) = _oc_tile_operands(
                 op, sh, tile_w_plan, model_name, w, b,
                 per_oc=(mult, shift), backend=backend)
-            call = (
-                f"kernel_conv2d_s8_pc({in_ptr}, {w}, {b}, {out_ptr}, "
-                f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
-                f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
-                f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
-                f"{q['input_offset']}, {q['filter_offset']}, "
-                f"{q['output_offset']}, "
-                f"{mult}, {shift}, "
-                f"{q['activation_min']}, {q['activation_max']})"
-            )
+            sspec = shard_w_plan.get(op.get("dispatch_id"))
+            if sspec is not None:
+                # Sharded (IHWOC backends): per-shard pre-packed weight arrays,
+                # as conv2d_s8; the parent weight array is not emitted.
+                n_sh = int(sspec["n_shards"])
+                tbl = f"w_shards_d{op['dispatch_id']}"
+                shard_syms = ", ".join(
+                    _weight_name(model_name, _shard_key(op["weight"], t), backend)
+                    for t in range(n_sh))
+                shard_tables.append(
+                    f"static const int8_t *const {tbl}[{n_sh}] = "
+                    f"{{ {shard_syms} }};")
+                call = (
+                    f"parallel_conv2d_s8_pc_sharded(pool, {in_ptr}, {tbl}, "
+                    f"{n_sh}, {int(sspec['oc_per'])}, {b}, {out_ptr}, "
+                    f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                    f"{sh['KH']}, {sh['KW']}, "
+                    f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                    f"{q['input_offset']}, {q['filter_offset']}, "
+                    f"{q['output_offset']}, "
+                    f"{mult}, {shift}, "
+                    f"{q['activation_min']}, {q['activation_max']})"
+                )
+            else:
+                # Through the OC-split pool wrapper (serial when no pool / one
+                # thread, or where the weights are not OIHW -- see
+                # _emit_parallel_wrappers). A25 / Q373: the per-channel yolov8
+                # builds ran every conv on one hart while per-tensor scaled.
+                if "conv2d_s8_pc" in _ihwoc_ops and int(sh["N"]) == 1:
+                    pool_prepare.append(
+                        (w, int(sh["IC"]) * int(sh["KH"]) * int(sh["KW"]), int(sh["OC"])))
+                call = (
+                    f"parallel_conv2d_s8_pc(pool, {in_ptr}, {w}, {b}, {out_ptr}, "
+                    f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                    f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                    f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                    f"{q['input_offset']}, {q['filter_offset']}, "
+                    f"{q['output_offset']}, "
+                    f"{mult}, {shift}, "
+                    f"{q['activation_min']}, {q['activation_max']})"
+                )
         elif op["op"] == "linear_s8_pc":
             in_ptr = ptr_for(op["inputs"][0], "in")
             w = _weight_name(model_name, op["weight"], backend)
@@ -5148,6 +5705,12 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
             call = call.replace(
                 f"kernel_{op['op']}(", f"kernel_{op['op']}{_ksfx}_{mid}(", 1
             )
+        # fp16 convs: through their OC/channel pool wrapper (_F16_POOL_OPS), which calls the
+        # same kernel serially unless the build has a multi-thread pool. Graph-split tiles
+        # (split_from) and suffixed kernels keep the plain call.
+        if (op["op"] in _F16_POOL_OPS and not _ksfx and not (op.get("split_from") or {})
+                and _conv_weight_layout_for_op(op["op"], backend) in (None, "oihw")):
+            call = call.replace(f"kernel_{op['op']}_{mid}(", f"parallel_{op['op']}(pool, ", 1)
         # K3 simple layers: through their pool wrapper (pipeline/k3_pool_ops.py),
         # which splits over the dispatch's pool and calls the same kernel -- only
         # when the layer was given a width (its shard_factor from schedule_shards,
@@ -5511,6 +6074,8 @@ MODEL_{umid}_DISPATCH_FNS[MODEL_{umid}_OP_COUNT] = {{
 void model_{mid}_reset_profile(void) {{
     n_ = 0;
 }}
+
+{_pool_prepare_src(mid, pool_prepare)}
 
 void model_{mid}_set_wall_cycles(unsigned long c) {{
     wall_cycles_ = c;

@@ -167,9 +167,14 @@ static inline void mb_f16_store(_Float16 *p, float v)
 void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                        const _Float16 *bias, _Float16 *output,
                        int N, int IC, int IH, int IW, int OC,
-                       int KH, int KW, int SH, int SW, int PH, int PW) {
-    int OH = (IH + 2*PH - KH) / SH + 1;
-    int OW = (IW + 2*PW - KW) / SW + 1;
+                       int KH, int KW, int SH, int SW, int PH, int PW,
+                       int DH, int DW) {
+    /* Dilation (DH, DW) is part of the conv2d_f16 contract (spec, reference
+     * and both rvv_f16 kernels); this file predated it, so its 15-argument
+     * signature conflicted with kernels.h and every verify build that
+     * pre-seeded it failed to compile. Same loops otherwise. */
+    int OH = (IH + 2*PH - DH*(KH-1) - 1) / SH + 1;
+    int OW = (IW + 2*PW - DW*(KW-1) - 1) / SW + 1;
     for (int n = 0; n < N; n++) {
         for (int oc = 0; oc < OC; oc++) {
             float bias_v = bias ? mb_f16_load(&bias[oc]) : 0.0f;
@@ -180,10 +185,10 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                         const _Float16 *ip = input + ((size_t)(n*IC + ic)*IH)*IW;
                         const _Float16 *wp = weight + ((size_t)(oc*IC + ic)*KH)*KW;
                         for (int kh = 0; kh < KH; kh++) {
-                            int ih = oh * SH - PH + kh;
+                            int ih = oh * SH - PH + kh * DH;
                             if (ih < 0 || ih >= IH) continue;
                             for (int kw = 0; kw < KW; kw++) {
-                                int iw = ow * SW - PW + kw;
+                                int iw = ow * SW - PW + kw * DW;
                                 if (iw < 0 || iw >= IW) continue;
                                 float v = mb_f16_load(&ip[(size_t)ih*IW + iw]);
                                 float w = mb_f16_load(&wp[(size_t)kh*KW + kw]);

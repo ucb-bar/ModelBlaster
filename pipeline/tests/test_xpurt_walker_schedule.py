@@ -108,8 +108,12 @@ class UnknownCoreKindIsFatal(unittest.TestCase):
     def test_fatal_exits_non_zero_on_linux_and_reboots_on_zephyr(self):
         src = _emit()
         self.assertRegex(src, r"#ifdef MB_PLATFORM_POSIX\n#define XPURT_FATAL_EXIT\(\) "
-                              r"do \{ fflush\(stdout\); exit\(2\); \} while \(0\)\n#else\n"
-                              r"#define XPURT_FATAL_EXIT\(\) sys_reboot\(SYS_REBOOT_COLD\)")
+                              r"do \{ fflush\(stdout\); exit\(2\); \} while \(0\)\n"
+                              r"#elif defined\(CONFIG_UART_HTIF\)\n")
+        # A28: under FESVR (spike, FireSim) sys_reboot exits with code 0, which
+        # FireSim reports as PASSED; the walker writes the HTIF exit with code 1.
+        self.assertIn("tohost = ((uint64_t)1 << 1) | 1;", src)
+        self.assertRegex(src, r"#else\n#define XPURT_FATAL_EXIT\(\) sys_reboot\(SYS_REBOOT_COLD\)")
         # every FATAL path goes through it
         for m in re.finditer(r'printf\("FATAL:[^;]*;\s*\n\s*(\S+)', src):
             self.assertEqual(m.group(1), "XPURT_FATAL_EXIT();", m.group(0))

@@ -1,38 +1,46 @@
 /* source: curated */
 /* algorithm: direct */
-/* accuracy_class: numeric_drift */
-/* origin: vectorized RVV int8->fp16 dequantize cast. The reference scalar
- *   loop (`out[i] = (_Float16)((float)in[i] * scale)`) is a per-element
- *   scalar int->float convert + float multiply + float->half narrow -- ~18
- *   cyc/element measured on this core (fused_full: n=1536 costs 28,382 cyc).
- *   This kernel widens int8 -> int16 (vsext, pure-integer, always
- *   available), converts int16 -> _Float16 (vfcvt.f.x.v -- EXACT for the
- *   whole int8 range [-128,127], fp16 has an 11-bit mantissa), then
- *   multiplies by a fp16-rounded copy of `scale` (vfmul.vf). The whole
- *   vector hot loop stays SEW=16 with NO fp32 vector datapath, matching the
- *   fp16-tail design constraint used by linear_f16/lstm_f16 (curated notes:
- *   the FPGA target has no LUT area for a full fp32 vector ALU).
- *   Divergence from the reference: the int8->fp16 widen is exact, so the
- *   only extra error vs the reference is from rounding `scale` to fp16 ONCE
- *   up front instead of multiplying in fp32 and narrowing at the end --
- *   ~2^-11 relative, well inside the fp16 tail's existing numeric_drift
- *   envelope (same class as the reduction-order drift already declared by
- *   linear_f16/lstm_f16 "narrow"/"direct"). */
+/* accuracy_class: bit_exact */
+/* origin: vectorized RVV int8 -> _Float16 dequantize, bit-exact (A25). The
+ *   reference computes out[i] = (_Float16)((float)in[i] * scale): one fp32
+ *   multiply, then ONE rounding at the fp16 store. This kernel reproduces that
+ *   chain: widen int8 -> int16 (vsext.vf2), int16 -> fp32 (vfwcvt.f.x.v, exact),
+ *   multiply in fp32 (vfmul.vf, RNE), narrow to fp16 (vfncvt.f.f.w, RNE).
+ *
+ *   It replaces a numeric_drift version that rounded `scale` to fp16 and
+ *   multiplied in fp16. That rounds twice (scale, then product) and the error
+ *   in the fp16 scale (up to 2^-11 relative) is systematic across a whole
+ *   tensor: on FastDepth-224 mixed it moved the model output by 2.31 LSB, the
+ *   spike verify gate (MB_DRIFT_ATOL=2) rejected it, and because verify starts
+ *   from an all-curated baseline it also knocked add_f16 and add_s8 back to
+ *   reference_impl. Same algorithm as kernels/rvv/rvv_cast_i8_to_f16_direct.c
+ *   (which K1/rvv_x60 already picks); Zvfh implies Zve32f, so the fp32 vector
+ *   datapath exists on every core this backend targets.
+ *
+ *   One vsetvl per element width, all from the same element count: e8m1,
+ *   e16m2 and e32m4 have the same SEW/LMUL ratio, so the three vl values are
+ *   equal (see rvv_cast_i8_to_f16_direct.c for the GCC 13.2 vtype and GCC 14.3
+ *   AVL-chaining issues this pattern avoids). */
 
 #include <stddef.h>
+#include <stdint.h>
 #include <riscv_vector.h>
 
 void kernel_cast_i8_to_f16(const int8_t *in, _Float16 *out,
                            int n, float scale) {
-    const _Float16 hscale = (_Float16)scale;
     int i = 0;
-    while (i < n) {
-        size_t vl = __riscv_vsetvl_e8m2((size_t)(n - i));
-        vint8m2_t vi8 = __riscv_vle8_v_i8m2(in + i, vl);
-        vint16m4_t vi16 = __riscv_vsext_vf2_i16m4(vi8, vl);
-        vfloat16m4_t vf = __riscv_vfcvt_f_x_v_f16m4(vi16, vl);
-        vf = __riscv_vfmul_vf_f16m4(vf, hscale, vl);
-        __riscv_vse16_v_f16m4(out + i, vf, vl);
-        i += (int)vl;
+    size_t vl;
+    for (; i < n; i += (int)vl) {
+        const size_t n_elem = (size_t)(n - i);
+        vl = __riscv_vsetvl_e8m1(n_elem);
+        size_t vl8 = vl;
+        size_t vl16 = __riscv_vsetvl_e16m2(n_elem);
+        size_t vl32 = __riscv_vsetvl_e32m4(n_elem);
+        vint8m1_t v8 = __riscv_vle8_v_i8m1(in + i, vl8);
+        vint16m2_t v16 = __riscv_vsext_vf2_i16m2(v8, vl16);
+        vfloat32m4_t vf = __riscv_vfwcvt_f_x_v_f32m4(v16, vl32);
+        vf = __riscv_vfmul_vf_f32m4(vf, scale, vl32);
+        vfloat16m2_t vh = __riscv_vfncvt_f_f_w_f16m2(vf, vl16);
+        __riscv_vse16_v_f16m2(out + i, vh, vl16);
     }
 }

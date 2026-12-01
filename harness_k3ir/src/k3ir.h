@@ -68,6 +68,7 @@ typedef struct k3_op {
     void *s8;                     /* (k3_m5) kern_s8.c descriptor of a static int8 conv */
     int dcskip;                   /* (k3_m5) impl 2 set by the direct-conv plan (kern_dconv.c): the op's work is done by a
                                      direct conv or its producer; a walker cut before / after it is safe */
+    int nfused;                   /* kern_neon.c: computed inside a later op (the int8 GEMM's pack phase); impl 2 */
     int fuse3;                    /* fp16 x * sigmoid(c x) chain: > 0 on the mul_scalar (index of the final mul), -1 on
                                      the sigmoid and the mul (computed by the mul_scalar) */
 } k3_op;
@@ -114,7 +115,7 @@ int k3_pool2_start(const int *cpus, int n);     /* second pool on the other clus
 void k3_remote(int pool, void (*fn)(void *), void *arg);
 
 /* backends ---------------------------------------------------------------- */
-enum { BK_REF = 0, BK_A100 = 1, BK_X100 = 2 };
+enum { BK_REF = 0, BK_A100 = 1, BK_X100 = 2, BK_NEON = 3 };   /* BK_NEON: kern_neon.c (aarch64 builds) */
 extern int k3_backend;              /* which optimised kernels to use */
 extern int k3_opt_mask;             /* bit per kind: 1 = use optimised kernel when available */
 
