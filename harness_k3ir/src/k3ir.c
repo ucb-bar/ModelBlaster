@@ -39,7 +39,7 @@ const char *k3_kind_names[K_NKINDS] = {
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
     "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce",
     "topk", "row_gather", "msda", "wattn",
-    "conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8"};
+    "conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8", "qin_s8", "dq_s8"};
 
 int k3_backend = BK_REF;
 int k3_opt_mask = -1;

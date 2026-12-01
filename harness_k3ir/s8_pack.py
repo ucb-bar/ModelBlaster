@@ -5,7 +5,8 @@ K1 / FireSim codegen builds) into a K3 IR plan for the static int8 path (k3_m5, 
     python s8_pack.py IR_DIR OUT_PREFIX
 
 Lowering (activations NHWC int8 between layers; the graph input stays the IR's NCHW int8 `x`, the outputs are the
-IR's NCHW tensors, so the plan's input / output bytes are the IR's io.npz bytes):
+IR's NCHW tensors, so the plan's input / output bytes are the IR's io.npz bytes; with --f32-io the plan takes the fp32
+NCHW image and returns fp32 heads, the quantize / dequantize timed inside it as qin_s8 / dq_s8):
   conv2d_s8(_pc) [-> silu_s8]  -> conv_s8: int32 accumulation, the golden's fixed-point requantize (multiplier, shift,
                                   wrap) + clamp, then an optional 256-entry int8 table (the fused silu_s8)
   silu_s8 (unfused)             -> map_s8 with its table
@@ -33,7 +34,7 @@ import torch
 
 import pack_ir as P
 
-KINDS = P.KINDS + ["conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8"]
+KINDS = P.KINDS + ["conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8", "qin_s8", "dq_s8"]
 KID = {k: i for i, k in enumerate(KINDS)}
 C_FLOAT = os.environ.get("MB_INT8_GOLDEN_C_FLOAT", "0") == "1"
 V = np.arange(-128, 128, dtype=np.int8)
@@ -77,7 +78,7 @@ def compose(a, b):
     return b[(a.astype(np.int32) + 128)]
 
 
-def pack(ir_dir: str, out: str) -> dict:
+def pack(ir_dir: str, out: str, f32_io: bool = False, f32_in: str | None = None) -> dict:
     d = Path(ir_dir)
     g = json.loads((d / "graph.json").read_text())
     wz = np.load(d / "weights.npz")
@@ -104,6 +105,10 @@ def pack(ir_dir: str, out: str) -> dict:
         add_t(n, np.prod(shape[n]))
     for n in outs:
         add_t(n + "_nhwc", np.prod(shape[n]))
+    if f32_io:                         # (--f32-io) fp32 NCHW image in, fp32 dequantised heads out, both timed in the plan
+        add_t(xin + "_f32", np.prod(shape[xin]))
+        for n in outs:
+            add_t(n + "_f32", np.prod(shape[n]))
     tid = {n: i for i, n in enumerate(names)}
     nhwc = lambda n: n + "_nhwc" if n in outs else n   # noqa: E731  the NHWC buffer of an IR tensor
 
@@ -134,6 +139,8 @@ def pack(ir_dir: str, out: str) -> dict:
         assert len(rec) == P.OPW
         recs.append((name, rec))
 
+    if f32_io:                         # x = clamp(round_half_even(x_f32 / s_in), -127, 127), float32 (a21lib.quant_input)
+        emit("input.quantize", "qin_s8", [xin + "_f32"], [xin], [], [nel[xin], -127, 127], [T[xin]["quant"]["scale"]])
     fused = set()
     # conv [-> silu] whose output only a catN reads (once): the conv writes its slice of the cat's buffer through the
     # cat's requantize table composed with its own (NHWC slice, or the NCHW graph output when the cat is one; a
@@ -261,11 +268,14 @@ def pack(ir_dir: str, out: str) -> dict:
             continue
         c, h, w_ = chw(n)
         emit(n + ".nchw", "strided_copy", [n + "_nhwc"], [n], [], [0, 1, 1, 1, c, h * w_, 1, 0, 0, 0, 1, c, 0])
-    trec = [[1, 0, nel[n], 0, 0] for n in names]
+    if f32_io:                         # y = float32(q) * scale (a21lib.deq)
+        for n in outs:
+            emit(n + ".dequantize", "dq_s8", [n], [n + "_f32"], [], [nel[n]], [T[n]["quant"]["scale"]])
+    trec = [[0 if n.endswith("_f32") else 1, 0, nel[n], 0, 0] for n in names]
     words = [P.MAGIC, len(trec), len(recs), 1, len(outs), blob.size, cblob.size]
     for r in trec:
         words += r
-    words += [tid[xin]] + [tid[n] for n in outs]
+    words += [tid[xin + "_f32" if f32_io else xin]] + [tid[n + "_f32" if f32_io else n] for n in outs]
     for _, r in recs:
         words += r
     Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -275,8 +285,11 @@ def pack(ir_dir: str, out: str) -> dict:
             for p in b.parts:
                 f.write(p)
     io = np.load(d / "io.npz")
-    io["input"].astype(np.int8).tofile(out + ".in.bin")
-    io["output"].astype(np.int8).tofile(out + ".golden.bin")
+    if f32_io:                         # fp32 image (e.g. the default plan's in.bin); golden = the host k3ir reference run
+        np.fromfile(f32_in, np.float32).tofile(out + ".in.bin")
+    else:
+        io["input"].astype(np.int8).tofile(out + ".in.bin")
+        io["output"].astype(np.int8).tofile(out + ".golden.bin")
     meta = {"ir": str(d), "tensors": names, "ops": [n for n, _ in recs], "op_kinds": [KINDS[r[0]] for _, r in recs],
             "inputs": [xin], "outputs": outs, "c_float": C_FLOAT, "path": "static int8 per-tensor (k3_m5 s8)"}
     Path(out + ".names.json").write_text(json.dumps(meta))
@@ -288,5 +301,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("ir_dir")
     ap.add_argument("out")
+    ap.add_argument("--f32-io", default=None, metavar="F32_INPUT.bin",
+                    help="fp32 NCHW input + on-plan quantize, fp32 dequantised outputs (golden: host k3ir run)")
     a = ap.parse_args()
-    print(json.dumps(pack(a.ir_dir, a.out)))
+    print(json.dumps(pack(a.ir_dir, a.out, bool(a.f32_io), a.f32_io)))
