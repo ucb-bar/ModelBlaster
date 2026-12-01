@@ -1,0 +1,110 @@
+--- /scratch/dima/spike_ime/src/smtime.cc	2026-11-29 15:21:50.999686983 -0800
++++ spike_ime/src/smtime.cc	2026-11-30 20:43:21.095106527 -0800
+@@ -21,6 +21,7 @@
+ #include <cstring>
+ #include <cstdint>
+ #include <string>
++#include <cmath>
+ 
+ namespace {
+ 
+@@ -142,6 +143,85 @@
+   return pc + 4;
+ }
+ 
++
++// k3_dconv: sliding vmadot (funct7 0x73) and fp16 vfwmadot (funct7 0x4f), from the board probes
++// (k3_kernopt3 results/imevar_raw.txt; k3_dconv microbench/imeprobe.c):
++//   0x73: signedness f3[1:0] as 0x71; slide = 1 + f3[2] + 2 * vs1[0]; A rows s .. s+M-1 of vs1' | vs1'+1, vs1' = vs1 & ~1
++//         (SpacemiT binutils: vmadot1 f3 3 / vmadot2 f3 7 / vmadot3 f3 3 with vs1 odd)
++//   0x4f: f3 4 + slide (0..3), SEW 16, A100 only: tile M 8 x K 8 x N 8 binary16, C fp32 (vd | vd+1, row-major),
++//         C = round_f32(C + exact sum of the 8 products) per instruction (probe: 0 ulp over 192000 random sums)
++template <int F3>
++reg_t vmadot_slide(processor_t *p, insn_t insn, reg_t pc)
++{
++  require_vector_alu(p, insn);
++  require(P.VU.vsew == 8);
++  require(P.VU.vflmul == 1);
++  const reg_t vd = insn.rd(), vs1r = insn.rs1(), vs2 = insn.rs2();
++  require((vd & 1) == 0);
++  int M, N, K;
++  require(tile_shape(P.VU.VLEN, M, N, K));
++  const int slide = 1 + ((F3 >> 2) & 1) + 2 * (int)(vs1r & 1);
++  const reg_t vs1 = vs1r & ~(reg_t)1;
++  const reg_t vlenb = P.VU.vlenb;
++  uint8_t *rf = static_cast<uint8_t *>(P.VU.reg_file);
++  uint8_t A[1024], B[512];
++  memcpy(A, rf + vs1 * vlenb, 2 * vlenb);
++  memcpy(B, rf + vs2 * vlenb, vlenb);
++  int32_t C[256];
++  memcpy(C, rf + vd * vlenb, 2 * vlenb);
++  const int sg = F3 & 3;
++  const bool sa = (sg == 3 || sg == 2), sb = (sg == 3 || sg == 1);
++  for (int i = 0; i < M; i++)
++    for (int j = 0; j < N; j++) {
++      int32_t s = 0;
++      for (int k = 0; k < K; k++) {
++        const uint8_t ab = A[(i + slide) * K + k], bb = B[j * K + k];
++        s += (sa ? (int32_t)(int8_t)ab : (int32_t)ab) * (sb ? (int32_t)(int8_t)bb : (int32_t)bb);
++      }
++      C[i * N + j] = (int32_t)((uint32_t)C[i * N + j] + (uint32_t)s);
++    }
++  memcpy(rf + vd * vlenb, C, 2 * vlenb);
++  P.VU.vstart->write(0);
++  return pc + 4;
++}
++
++static double h2d(uint16_t h, bool daz = false)
++{
++  const int e = (h >> 10) & 31, m = h & 1023;
++  double v = e == 0 ? (daz ? 0.0 : m * (1.0 / 16777216.0)) : e == 31 ? (m ? NAN : INFINITY) : (1024 + m) * __builtin_ldexp(1.0, e - 25);
++  return (h & 0x8000) ? -v : v;
++}
++
++template <int F3>
++reg_t vfwmadot(processor_t *p, insn_t insn, reg_t pc)
++{
++  require_vector_alu(p, insn);
++  require(P.VU.VLEN == 1024);      // board: SIGILL on the X100
++  require(P.VU.vsew == 16);
++  require(P.VU.vflmul == 1);
++  const reg_t vd = insn.rd(), vs1 = insn.rs1(), vs2 = insn.rs2();
++  require((vd & 1) == 0);
++  const int M = 8, N = 8, K = 8, slide = F3 - 4;
++  const reg_t vlenb = P.VU.vlenb;
++  uint8_t *rf = static_cast<uint8_t *>(P.VU.reg_file);
++  uint16_t A[256], B[64];
++  memcpy(A, rf + vs1 * vlenb, 2 * vlenb);
++  memcpy(B, rf + vs2 * vlenb, vlenb);
++  float C[64];
++  memcpy(C, rf + vd * vlenb, 2 * vlenb);
++  for (int i = 0; i < M; i++)
++    for (int j = 0; j < N; j++) {
++      __float128 s = (__float128)C[i * N + j];
++      for (int k = 0; k < K; k++) s += (__float128)h2d(A[(i + slide) * K + k], true) * (__float128)h2d(B[j * K + k]);   // board: subnormal A -> 0 (fwprobe)
++      float r = (float)s;
++      if (r != r) { const uint32_t qn = 0x7fc00000u; memcpy(&r, &qn, 4); }   // RISC-V canonical NaN
++      C[i * N + j] = r;
++    }
++  memcpy(rf + vd * vlenb, C, 2 * vlenb);
++  P.VU.vstart->write(0);
++  return pc + 4;
++}
++
+ // Optional (SMTIME_REDUSUM=half|adj|reghalf): vfredusum.vs at SEW 32 with a tree order instead of Spike's
+ // sequential order. RVV leaves the order of the unordered sum to the implementation; the K3's order is not
+ // documented, and kernels whose fp32 softmax / norm rows use vfredusum differ in the last bits between
+@@ -221,7 +301,12 @@
+   {
+     std::vector<insn_desc_t> v = {DESC(enc(0x71, 0), vmadot<0>), DESC(enc(0x71, 1), vmadot<1>), DESC(enc(0x71, 2), vmadot<2>),
+             DESC(enc(0x71, 3), vmadot<3>), DESC(enc(0x33, 0), vpack<0>),  DESC(enc(0x33, 1), vpack<1>),
+-            DESC(enc(0x33, 2), vpack<2>),  DESC(enc(0x33, 3), vpack<3>)};
++            DESC(enc(0x33, 2), vpack<2>),  DESC(enc(0x33, 3), vpack<3>),
++            DESC(enc(0x73, 0), vmadot_slide<0>), DESC(enc(0x73, 1), vmadot_slide<1>), DESC(enc(0x73, 2), vmadot_slide<2>),
++            DESC(enc(0x73, 3), vmadot_slide<3>), DESC(enc(0x73, 4), vmadot_slide<4>), DESC(enc(0x73, 5), vmadot_slide<5>),
++            DESC(enc(0x73, 6), vmadot_slide<6>), DESC(enc(0x73, 7), vmadot_slide<7>),
++            DESC(enc(0x4f, 4), vfwmadot<4>), DESC(enc(0x4f, 5), vfwmadot<5>), DESC(enc(0x4f, 6), vfwmadot<6>),
++            DESC(enc(0x4f, 7), vfwmadot<7>)};
+     if (redusum_mode())   // vfredusum.vs: funct6 000001, OPFVV; custom instructions decode before built-ins
+       v.push_back(insn_desc_t{0x04001057, 0xFC00707F, vfredusum32, vfredusum32, vfredusum32, vfredusum32,
+                               vfredusum32, vfredusum32, vfredusum32, vfredusum32});

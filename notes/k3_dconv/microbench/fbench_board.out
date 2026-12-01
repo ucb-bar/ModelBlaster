@@ -1,0 +1,20 @@
+== A100
+cpu 8 vlmax e32m4 128
+vfmul.vv               vl=128 4.45 ns 8.0 cyc/insn 0.035 ns/elem
+vfmacc.vv              vl=128 4.72 ns 8.5 cyc/insn 0.037 ns/elem
+vfdiv.vv               vl=128 107.11 ns 192.8 cyc/insn 0.837 ns/elem
+vfrdiv.vf              vl=128 107.08 ns 192.7 cyc/insn 0.837 ns/elem
+vfrec7.v               vl=128 17.86 ns 32.1 cyc/insn 0.140 ns/elem
+vfcvt.x.f.v            vl=128 4.44 ns 8.0 cyc/insn 0.035 ns/elem
+vfsqrt.v               vl=128 106.99 ns 192.6 cyc/insn 0.836 ns/elem
+vle32+vse32            vl=128 5.91 ns 10.6 cyc/insn 0.046 ns/elem
+== X100
+cpu 0 vlmax e32m4 32
+vfmul.vv               vl=32 1.82 ns 4.0 cyc/insn 0.057 ns/elem
+vfmacc.vv              vl=32 1.82 ns 4.0 cyc/insn 0.057 ns/elem
+vfdiv.vv               vl=32 21.90 ns 48.2 cyc/insn 0.684 ns/elem
+vfrdiv.vf              vl=32 21.88 ns 48.1 cyc/insn 0.684 ns/elem
+vfrec7.v               vl=32 3.64 ns 8.0 cyc/insn 0.114 ns/elem
+vfcvt.x.f.v            vl=32 3.64 ns 8.0 cyc/insn 0.114 ns/elem
+vfsqrt.v               vl=32 21.92 ns 48.2 cyc/insn 0.685 ns/elem
+vle32+vse32            vl=32 2.73 ns 6.0 cyc/insn 0.085 ns/elem
