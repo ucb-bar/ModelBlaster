@@ -141,6 +141,7 @@ static int g_warm_cursor;
 /* k1a27 (C588 follow-up + start-lag fix): warm-pass and release audits, printed and gated. */
 static int g_warm_ran;              /* entries actually executed by the warm pass */
 static int g_rel_n, g_rel_before;   /* workers released / released before run_t0 */
+#define XPURT_HAVE_RELEASE_AUDIT 1        /* the release audit below exists only in warm-up builds */
 
 static void xpurt_warm_entry(const xpurt_sched_entry_t *e_)
 {
@@ -1536,7 +1537,9 @@ static int xs_init_locks_only(void)
 
     main_post = r'''    {
         uint64_t t_end_ = (uint64_t)k_cycle_get_64() - run_t0;
+#ifdef XPURT_HAVE_RELEASE_AUDIT
         printf("xpurt: workers released before t0: %d of %d\n", g_rel_before, g_rel_n);
+#endif
         printf("xpurt: static run_ticks=%llu ticks_per_sec=%llu\n",
                (unsigned long long)t_end_, (unsigned long long)XPURT_TICKS_PER_SEC);
         for (int w = 0; w < g_n_workers; w++) {

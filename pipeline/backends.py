@@ -232,7 +232,11 @@ RVV_K3 = Backend(
     description="SpaceMiT K3: rv64gcv zvl256b (X100 VLEN=256; the A100's "
                 "VLEN=1024 is covered by the zvl256b lower bound). Verified "
                 "on the board.",
-    kernel_cflags=RVV_X60.kernel_cflags,
+    # The X60's -march without zicbop (added for the K1 X60 only): the K3 keeps the
+    # -march it was built and verified with.
+    kernel_cflags=tuple(
+        "-march=rv64gcv_zvl256b_zfh_zvfh" if f.startswith("-march=") else f
+        for f in RVV_X60.kernel_cflags),
     kernel_includes=RVV_X60.kernel_includes,
     prj_conf_overlay=RVV_X60.prj_conf_overlay,
     spike_args=RVV_X60.spike_args,
