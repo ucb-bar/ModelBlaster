@@ -760,6 +760,7 @@ static void setup_flags(int argc, char **argv)
     k3_check_on = g_check;
     { extern int k3_dw_s2, k3_i2c1; k3_dw_s2 = atoi(argval(argc, argv, "--dw-s2", "2"));   /* Q427 (every build) */
       k3_i2c1 = atoi(argval(argc, argv, "--i2c1", "2")); }
+    { extern int k3_tseg; k3_tseg = atoi(argval(argc, argv, "--tseg", "-1")); }   /* every build (was IME-only) */
     { extern int k3_i2cq_enable; k3_i2cq_enable = atoi(argval(argc, argv, "--fuse-i2cq", "1")); }
     k3_frm_once = atoi(argval(argc, argv, "--frm-once", "-1"));
     k3_frm_a100 = atoi(argval(argc, argv, "--frm-a100", "4"));
@@ -785,7 +786,6 @@ static void setup_flags(int argc, char **argv)
 #endif
     { extern int k3_relufuse; k3_relufuse = atoi(argval(argc, argv, "--relufuse", "1")); }
     { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
-    { extern int k3_tseg; k3_tseg = atoi(argval(argc, argv, "--tseg", "-1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
     { extern int k3_mr3; k3_mr3 = atoi(argval(argc, argv, "--mr3", "0")); }
     { extern int k3_tcm_minmb; k3_tcm_minmb = atoi(argval(argc, argv, "--tcm-minmb", "16")); }
