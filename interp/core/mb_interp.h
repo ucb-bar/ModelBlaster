@@ -22,7 +22,7 @@ enum {
     K_SILU, K_RELU, K_MATMUL, K_LAYER_NORM_NOAFFINE, K_ATTENTION, K_SOFTMAX_DIM, K_MEAN_DIM, K_SUM_DIM,
     K_SOFTPLUS, K_TANH, K_MUL, K_SDPA, K_CONV_T2D, K_SIGMOID, K_IM2COL,
     K_CAST, K_MAXPOOL2D, K_UPSAMPLE_NEAREST, K_GATHER, K_CONV2D_GROUPED, K_CUMSUM, K_STRIDED_SCATTER, K_REDUCE,
-    K_CONV_S8, K_MAP_S8, K_CAT_S8, K_ADD_S8, K_MAXPOOL_S8, K_UPS_S8,   /* (k3_m5) static per-tensor int8 path (s8_pack.py, kern_s8.c) */
+    K_CONV_S8, K_MAP_S8, K_CAT_S8, K_ADD_S8, K_MAXPOOL_S8, K_UPS_S8, K_QIN_S8, K_DQ_S8,   /* (k3_m5) static per-tensor int8 path (s8_pack.py, kern_s8.c) */
     K_NKINDS
 };
 extern const char *mbpi_kind_names[K_NKINDS];

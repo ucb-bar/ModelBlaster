@@ -13,10 +13,13 @@
  *              (bit j: input j was written in place by its producing conv_s8) ld0..ld3 off0..off3 (input j read at
  *              pixel stride ld_j, channel offset off_j: a channel slice of a wider tensor)
  *   ups_s8     NHWC nearest upsampling by an integer factor; ip: C IH IW scale
+ *   qin_s8     fp32 -> int8: clamp(round half even(x / s), lo, hi) in float32 (a21lib.quant_input); ip: n lo hi; fp: s
+ *   dq_s8      int8 -> fp32: float32(q) * s (a21lib.deq); ip: n; fp: s
  *   add_s8     y = w0[(a + 128) * 256 + b + 128] over [P][C]; ip: P act_min act_max c_float C lda aoff ldb boff;
  *              fp: scale_a scale_b scale_out (for the kernels' arithmetic form, checked against the table)
  *   maxpool_s8 NHWC max over the window (out-of-range taps skipped); ip: C IH IW OH OW KH KW SH SW PH PW */
 #include <stdint.h>
+#include <math.h>
 #include <string.h>
 
 #include "mb_interp.h"
@@ -127,6 +130,23 @@ void k3_s8_ref(mbpi_graph *g, mbpi_op *op)
                     }
                     y[((size_t)oh * OW + ow) * C + c] = m;
                 }
+        break;
+    }
+    case K_QIN_S8: {
+        const float *x = (const float *)k3_ptr(g, op->in[0]), sc = (float)op->fp[0];
+        int8_t *y = OUT(0);
+        for (int64_t i = 0; i < P(0); i++) {
+            float v = nearbyintf(x[i] / sc);         /* default rounding mode: half even */
+            v = v < (float)P(1) ? (float)P(1) : (v > (float)P(2) ? (float)P(2) : v);
+            y[i] = (int8_t)v;
+        }
+        break;
+    }
+    case K_DQ_S8: {
+        const int8_t *x = IN(0);
+        float *y = (float *)k3_ptr(g, op->out[0]);
+        const float sc = (float)op->fp[0];
+        for (int64_t i = 0; i < P(0); i++) y[i] = (float)x[i] * sc;
         break;
     }
     case K_UPS_S8: {
