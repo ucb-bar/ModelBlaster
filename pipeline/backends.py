@@ -432,7 +432,10 @@ IME = Backend(
     # exactly as rvv_x60 reaches kernels/rvv/. "rvv_f16" last, as on rvv_x60:
     # the X60 has zvfh, so fp16 ops get vector kernels instead of the scalar
     # reference.
-    curated_aliases=("ime", "rvv", "rvv_f16"),
+    # k1_kernels (2026-12-01): "rvv_x60" after "ime", so the K1-only RVV kernels in kernels/rvv_x60/ (silu memo,
+    # separable SPPF maxpool, flat concat / upsample, pixel-vectorised conv2d_s8_pc, ...) serve every op the IME
+    # kernels do not, as they do on rvv_x60 itself; before, an ime_x60 build fell through to the generic rvv set.
+    curated_aliases=("ime", "rvv_x60", "rvv", "rvv_f16"),
     # Same reasoning as rvv_x60: the host is x86 and no simulator models
     # smt.vmadot, so generation cross-compiles and the board settles numerics.
     verify_method=VERIFY_CROSS_COMPILE,
