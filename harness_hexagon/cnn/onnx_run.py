@@ -71,6 +71,11 @@ class Graph:
                 y = X[0].repeat_interleave(f, 2).repeat_interleave(f, 3)
             elif op == "BatchNormalization":
                 y = F.batch_norm(X[0], X[3].float(), X[4].float(), X[1].float(), X[2].float(), False, 0.0, a.get("epsilon", 1e-5))
+            elif op == "Reshape":
+                sh = [int(v) if int(v) != 0 else X[0].shape[i] for i, v in enumerate(X[1].tolist())]
+                if sh[0] == 1:
+                    sh[0] = X[0].shape[0]                 # exports fix batch 1: keep the run's batch
+                y = X[0].reshape(sh)
             elif op == "Flatten":
                 y = X[0].reshape(X[0].shape[0], -1)
             elif op == "Gemm":

@@ -266,6 +266,12 @@ static int32_t *q8a_off;                 /* per tensor: hi, or 0 */
 static uint32_t *q8a_res;                /* per op: reserved bytes */
 static uint32_t q8a_bytes;
 static uint32_t q8_tgen;                 /* table generation (round 5, Q8V_PLC): DSP plan caches are keyed on it (mbh_op fp[6]) */
+static uint8_t *q8a_x;                   /* vq-fd-kernels: per op i, an arena tensor is live across the boundary before i */
+uint32_t htp_q8_arena_res(htp_graph *G, int i)    /* vq-fd-kernels cut map: 1 = a q8 VTCM-arena tensor lives across the
+                                                   * boundary before op i (produced before i, read at or after i) */
+{
+    return q8a_G == G && q8a_x && i >= 0 && i < G->g.n_ops ? q8a_x[i] : 0;
+}
 static void q8_arena_plan(htp_graph *G)
 {
     {
@@ -281,6 +287,8 @@ static void q8_arena_plan(htp_graph *G)
     q8a_off = calloc((size_t)nt, sizeof *q8a_off);
     free(q8a_res);
     q8a_res = calloc((size_t)g->n_ops, sizeof *q8a_res);
+    free(q8a_x);
+    q8a_x = calloc((size_t)g->n_ops + 1, 1);
     q8a_G = G;
     q8a_bytes = 0;
     if (!getenv("HTP_Q8X") || !((strtoul(getenv("HTP_Q8X"), NULL, 0) >> 1) & 1)) return;
@@ -305,6 +313,16 @@ static void q8_arena_plan(htp_graph *G)
             if (i > last[t]) last[t] = i;
             if (sub != Q8_CONV && sub != Q8_DCONV) ok[t] = 0;
         }
+    }
+    /* vq-fd-kernels: HTP_Q8ARENA_CUTS=i,j,..: planned preemption points (a range may end before op i while other graphs
+     * run): tensors live across one stay in DDR, so the cut is safe (src/htp_cut.c bit 8 clears there) */
+    if (getenv("HTP_Q8ARENA_CUTS")) {
+        char *cs = strdup(getenv("HTP_Q8ARENA_CUTS")), *tk, *sv;
+        for (tk = strtok_r(cs, ",", &sv); tk; tk = strtok_r(NULL, ",", &sv)) {
+            const int c = atoi(tk);
+            for (int t = 0; t < nt; t++) if (prod[t] >= 0 && prod[t] < c && last[t] >= c) ok[t] = 0;
+        }
+        free(cs);
     }
     /* opt-in RT layout (HTP_Q8X bit 6, arena plans): the stride-1 3x3 C = N = 64 phase-layout convs (layer 1) keep
      * their activations in row-tiled "cm" planes [cb][H + 2 rows][Tpr tiles of 64 px][32 ch], pixel x at column
@@ -333,6 +351,7 @@ static void q8_arena_plan(htp_graph *G)
             if (getenv("HTP_Q8ARENA_DUMP")) printf("Q8ARENA t%d prod %d last %d lo %u hi %u bytes %zu\n", t, i, last[t], at, at + sz, htp_tbytes(G, t));
             if (at + sz > q8a_bytes) q8a_bytes = at + sz;
             for (int q = i; q <= last[t]; q++) if (q8a_res[q] < at + sz) q8a_res[q] = at + sz;
+            for (int q = i + 1; q <= last[t]; q++) q8a_x[q] = 1;
         }
     if (getenv("HTP_VERBOSE")) {
         int n = 0;

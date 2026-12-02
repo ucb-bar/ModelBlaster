@@ -191,7 +191,7 @@ static inline void hmx_bias(const void *b) { __asm__ volatile("bias = mxmem2(%0)
 /* one output tile: n k-tiles of activation A and weight W (contiguous), deep loads of up to 32 tiles */
 static inline void hmx_tile(const uint8_t *A, const uint8_t *W, int n, uint8_t *O)
 {
-    __asm__ volatile("mxclracc.hf\n" ::: "memory");
+    MBH_HMX_CLRHF();
     for (int k = 0; k < n; k += 32) {
         const int m = n - k < 32 ? n - k : 32;
         const uint32_t rng = 2048u * (uint32_t)m - 1;
@@ -263,7 +263,7 @@ static void sm2_one(at_ctx *c, int cq)
 {
     const int S = c->S, nkt = c->nkt;
     const int npv = (S + 1) / 2;
-    while (atomic_load(&c->ready) <= cq) { }
+    while (atomic_load(&c->ready) <= cq) { MBH_SPIN(); }
     uint8_t *Pc = c->P + (size_t)cq * nkt * T16;
     const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;
     HVX_Vector s0 = Q6_V_vzero(), s1 = Q6_V_vzero(), s2 = s0, s3 = s0;
@@ -390,7 +390,7 @@ static void sm2_one(at_ctx *c, int cq)
 static void max_job(at_ctx *c, int cq)
 {
     const int S = c->S, nkt = c->nkt, npv = (S + 1) / 2;
-    while (atomic_load(&c->ready1) <= cq) { }
+    while (atomic_load(&c->ready1) <= cq) { MBH_SPIN(); }
     const uint8_t *T = c->P + (size_t)cq * nkt * T16;
     const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;     /* tile vector p at p * 128 */
     HVX_Vector m0 = Q6_V_vsplat_R(0xfc00fc00), m1 = m0;            /* -inf */
@@ -601,22 +601,22 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&c.ready1, cq + 1);
             }
             for (int cq = 0; cq < nqt; cq++) {
-                while (!atomic_load(&c.maxdone[cq])) { }
+                while (!atomic_load(&c.maxdone[cq])) { MBH_SPIN(); }
                 hmx_bias(B2s + (size_t)cq * 256);
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&c.ready, cq + 1);
             }
         } else
         for (int cq = 0; cq < nqt; cq++) {
             hmx_bias(B1);
             for (int rk = 0; rk < nkt; rk++) hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, T + (size_t)rk * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
             /* max over the valid keys of each query (pairs of keys interleaved in a vector) */
             HVX_Vector m = Q6_V_vsplat_R(0xfc00fc00);            /* -inf */
             for (int p = 0; p < npv; p++) {
@@ -632,7 +632,7 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
             hmx_bias(B2);
             for (int rk = 0; rk < nkt; rk++)
                 hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         uint64_t t2 = mbh_qt();
         g_astat[1] += t2 - t1;
@@ -654,7 +654,7 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
             for (int dt = 0; dt < ndt; dt++)
                 for (int cq = 0; cq < nqt; cq++) hmx_tile(Va + (size_t)dt * nkt * T16, P + (size_t)cq * nkt * T16, nkt, Oa + ((size_t)dt * nqt + cq) * T16);
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         up_ctx u = {Oa, Ot, nqt, Sp, 0, ndt};
         atomic_store(&u.next, 0);
         mbh_parallel(up_task, &u, mbh_nworkers());
@@ -731,7 +731,7 @@ int mbh_gemm_hmx(const uint16_t *A, int lda, const uint16_t *B, int bsk, int bsn
         hmx_bias(Bias);
         for (int rt = 0; rt < nrt; rt++)
             for (int ct = 0; ct < nct; ct++) hmx_tile(Aa + (size_t)rt * kt * T16, Bw + (size_t)ct * kt * T16, kt, Ct + ((size_t)rt * nct + ct) * T16);
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         cu_ctx u = {Ct, Cs, nct, Np, rp / 2};
         atomic_store(&u.next, 0);
         mbh_parallel(cu_task, &u, mbh_nworkers());
@@ -847,15 +847,15 @@ int mbh_attn16(const mbh_op *op, uint8_t *base)
         for (int cq = 0; cq < nqt; cq++) {
             for (int rk = 0; rk < nkt; rk++)
                 hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
             atomic_store(&c.ready1, cq + 1);
         }
         for (int cq = 0; cq < nqt; cq++) {
-            while (!atomic_load(&c.maxdone[cq])) { }
+            while (!atomic_load(&c.maxdone[cq])) { MBH_SPIN(); }
             hmx_bias(B2s + (size_t)cq * 256);
             for (int rk = 0; rk < nkt; rk++)
                 hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
             atomic_store(&c.ready, cq + 1);
         }
         uint64_t t2 = mbh_qt();
@@ -867,7 +867,7 @@ int mbh_attn16(const mbh_op *op, uint8_t *base)
             hmx_bias(B3s + (size_t)cq * 256);
             for (int dt = 0; dt < ndt; dt++) hmx_tile(Va + (size_t)dt * nkt * T16, P + (size_t)cq * nkt * T16, nkt, Oa + ((size_t)dt * nqt + cq) * T16);
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         up_ctx u = {Oa, Ot, nqt, Sqp, 0, ndt};
         atomic_store(&u.next, 0);
         mbh_parallel(up_task, &u, nw);
@@ -1083,7 +1083,7 @@ static void sm2_sp(at_ctx *c, int cq, HVX_Vector mv)
 static void sp_pre(at_ctx *c, int cq)
 {
     const int S = c->S, nkt = c->nkt, npv = (S + 1) / 2;
-    while (atomic_load(&c->ready) <= cq) { }
+    while (atomic_load(&c->ready) <= cq) { MBH_SPIN(); }
     uint8_t *T = c->P + (size_t)cq * nkt * T16;
     const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;
     HVX_Vector m0 = Q6_V_vsplat_R(0xfc00fc00), m1 = m0;
@@ -1237,18 +1237,18 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready1, cq + 1);
             }
         }
         for (int h = 0; h < g; h++) {
             uint8_t *hb = A.hb[h];
             for (int cq = 0; cq < nqt; cq++) {
-                while (!atomic_load(&ac[h].maxdone[cq])) { }
+                while (!atomic_load(&ac[h].maxdone[cq])) { MBH_SPIN(); }
                 hmx_bias(hb + L.B2s + (size_t)cq * 256);
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready, cq + 1);
             }
         }
@@ -1265,7 +1265,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
                     hmx_tile(hb + L.Va + (size_t)dt * nkt * T16, hb + L.P + (size_t)cq * nkt * T16, nkt, hb + L.Oa + ((size_t)dt * nqt + cq) * T16);
             }
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         atomic_store(&A.next, 0);
         mbh_parallel(ab_unpack_task, &A, nw);
         for (int h = 0; h < g; h++)
@@ -1386,7 +1386,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready1, cq + 1);
             }
         }
@@ -1394,12 +1394,12 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
             uint8_t *hb = A.hb[h];
             for (int cq = 0; cq < nqt; cq++) {
                 if (!sp) {
-                    while (!atomic_load(&ac[h].maxdone[cq])) { }
+                    while (!atomic_load(&ac[h].maxdone[cq])) { MBH_SPIN(); }
                     hmx_bias(hb + L.B2s + (size_t)cq * 256);
                 }
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready, cq + 1);
             }
         }
@@ -1423,7 +1423,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
                     hmx_tile(hb + L.Va + vcur + (size_t)dt * nkt * T16, hb + L.P + (size_t)cq * nkt * T16, nkt, hb + L.Oa + ((size_t)dt * nqt + cq) * T16);
             }
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         if (g1) mbh_join(ab_prep_task, &A);
         mbh_dma_wait(outl);                                        /* Os of the previous group drained */
         U.G = g;
@@ -1569,7 +1569,7 @@ static void ad_kc4(const uint16_t *Ks, uint16_t *Kc, const float *mean, int S, i
         }
     }
 }
-static inline void ad_spin(atomic_int *a, int v) { while (atomic_load(a) < v) { } }
+static inline void ad_spin(atomic_int *a, int v) { while (atomic_load(a) < v) { MBH_SPIN(); } }
 static void ad_prep_keys(ad_ctx *a, int g, int h, int w)
 {
     (void)w;
@@ -1867,7 +1867,7 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready1, cq + 1);
             }
         }
@@ -1899,13 +1899,13 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 if (!sp) {
                     uint64_t w0 = mbh_qt();
-                    while (!atomic_load(&ac[h].maxdone[cq])) { }
+                    while (!atomic_load(&ac[h].maxdone[cq])) { MBH_SPIN(); }
                     tw2 += mbh_qt() - w0;
                     hmx_bias(hb + L.B2s + (size_t)cq * 256);
                 }
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready, cq + 1);
             }
             atomic_store(&A->p2gen[h], gi + 1);
@@ -1930,12 +1930,12 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
             }
             for (int cq = 0; cq < nqt; cq++) {
                 uint64_t w0 = mbh_qt();
-                while (!atomic_load(&A->smd[gi & 1][h][cq])) { }
+                while (!atomic_load(&A->smd[gi & 1][h][cq])) { MBH_SPIN(); }
                 tw3 += mbh_qt() - w0;
                 hmx_bias(hb + L.B3s + (size_t)cq * 256);
                 for (int dt = 0; dt < ndt; dt++)
                     hmx_tile(hb + L.Va + vcur + (size_t)dt * nkt * T16, hb + L.P + (size_t)cq * nkt * T16, nkt, hb + L.Oa + ((size_t)dt * nqt + cq) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&A->p3seq[h], gi * nqt + cq + 1);
             }
         }

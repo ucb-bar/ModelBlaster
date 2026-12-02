@@ -318,7 +318,7 @@ static const int *g_wslot;              /* per-column-tile weight DMA slots of t
 static void hmx_run(const uint8_t *A, const uint8_t *W, const uint8_t *banks, int nbank, uint8_t *C, int nrt, int nct_all,
                     int c0, int c1, int kt, int np)
 {
-    const uint32_t orng = 0x3Fu << 5;
+    const uint32_t orng = 0x3Fu << 5; UT_HOPEN();
     for (int c = c0; c < c1; c++) {
         if (g_wslot) { uint64_t tw = g_q8cur ? mbh_qt() : 0; mbh_dma_wait(g_wslot[c]); if (g_q8cur) g_q8cur[4] += mbh_qt() - tw; }
         const uint8_t *b0 = W + (size_t)(c - c0) * kt * WT8, *bk = banks + (size_t)(c - c0) * nbank * BANK;
@@ -346,7 +346,7 @@ static void hmx_run(const uint8_t *A, const uint8_t *W, const uint8_t *banks, in
             }
         }
     }
-    __asm__ volatile("syncht\n" ::: "memory");
+    MBH_SYNCHT();
 }
 
 /* tile space -> NHWC rows. u8: tiles [r][c] (64 x 32 bytes) -> rows of nct*32 bytes (stride rs, 128-aligned when
@@ -498,7 +498,7 @@ static inline __attribute__((always_inline)) void phase_unit(const mbh_op *op, c
 static void hmx_run_ph(const uint8_t *B, const uint8_t *W, const uint8_t *banks, int nbank, uint8_t *Cout, int nrt, int nct,
                        int CB, int Wgp, int PL, int np)
 {
-    const int tpr = Wgp >> 4;
+    const int tpr = Wgp >> 4; UT_HOPEN();
     const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8);
     const uint32_t ard = 2048u * 3 * CB - 1, wrd = mbh_wt_range(3 * CB * WT8);
     const int kt = 9 * CB;
@@ -538,7 +538,7 @@ static void hmx_run_ph(const uint8_t *B, const uint8_t *W, const uint8_t *banks,
             }
         }
     }
-    __asm__ volatile("syncht\n" ::: "memory");
+    MBH_SYNCHT();
 }
 
 /* pack 8 groups (32 rows) of output row (oy) starting at group g0: fast path for C % 32 == 0 */
@@ -791,7 +791,7 @@ static inline __attribute__((always_inline)) void out_group_rt(const mbh_op *op,
  * (2 planes) */
 static void hmx_run_ds(const uint8_t *A, int kt, int k0, int dk, const uint8_t *W, const uint8_t *banks, uint8_t *C, int nrt, int nct)
 {
-    const uint32_t orng = 0x3Fu << 5, ar = 2048u * dk - 1, wr = mbh_wt_range(dk * WT8);
+    const uint32_t orng = 0x3Fu << 5, ar = 2048u * dk - 1, wr = mbh_wt_range(dk * WT8); UT_HOPEN();
     for (int c = 0; c < nct; c++) {
         const uint8_t *b0 = W + (size_t)c * dk * WT8, *bk = banks + (size_t)c * 2 * BANK;
         for (int r = 0; r < nrt; r++) {
@@ -807,7 +807,7 @@ static void hmx_run_ds(const uint8_t *A, int kt, int k0, int dk, const uint8_t *
             __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(o + TILE), "r"(orng) : "memory");
         }
     }
-    __asm__ volatile("syncht\n" ::: "memory");
+    MBH_SYNCHT();
 }
 
 /* stem32 layout (7x7 stride 2, C = 1 or 4, pad 3): K is (kh, 32 slots of (kw, c)), so the k-tile kh of output group g
@@ -880,7 +880,7 @@ static inline __attribute__((always_inline)) void stem_unit2(const cv_blk *b, in
 }
 static void hmx_run_st2(const uint8_t *Pp, const uint8_t *W, const uint8_t *banks, uint8_t *Cout, int nrt, int nct, int Wg)
 {
-    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8);
+    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8); UT_HOPEN();
     const int tpr = Wg >> 4;
     for (int c = 0; c < nct; c++) {
         const uint8_t *w0 = W + (size_t)c * 2 * WT8, *bk = banks + (size_t)c * BANK;
@@ -897,12 +897,12 @@ static void hmx_run_st2(const uint8_t *Pp, const uint8_t *W, const uint8_t *bank
             __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(Cout + ((size_t)r * nct + c) * TILE), "r"(orng) : "memory");
         }
     }
-    __asm__ volatile("syncht\n" ::: "memory");
+    MBH_SYNCHT();
 }
 
 static void hmx_run_st(const uint8_t *Pp, const uint8_t *W, const uint8_t *banks, uint8_t *Cout, int nrt, int nct, int Wg)
 {
-    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8);
+    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8); UT_HOPEN();
     const int tpr = Wg >> 4;
     for (int c = 0; c < nct; c++) {
         if (g_wslot) { uint64_t tw = g_q8cur ? mbh_qt() : 0; mbh_dma_wait(g_wslot[c]); if (g_q8cur) g_q8cur[4] += mbh_qt() - tw; }
@@ -924,7 +924,7 @@ static void hmx_run_st(const uint8_t *Pp, const uint8_t *W, const uint8_t *banks
             __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(Cout + ((size_t)r * nct + c) * TILE), "r"(orng) : "memory");
         }
     }
-    __asm__ volatile("syncht\n" ::: "memory");
+    MBH_SYNCHT();
 }
 
 /* fused 3x3 stride-2 maxpool (pad 1) of the stem's uint8 rows: pooled row pr of the block = max of stem rows 2pr - 1,
@@ -970,7 +970,7 @@ static void cv_task(void *vc, int w, int nw)
             if (lo < 0) lo = 0;
             if (hi > OH - 1) hi = OH - 1;
             for (int y = lo; y <= hi; y++)
-                while (atomic_load_explicit(&x->rdone[y], memory_order_acquire) < x->oupr) __asm__ volatile("pause(#8)");
+                while (atomic_load_explicit(&x->rdone[y], memory_order_acquire) < x->oupr) MBH_PAUSE(8);
             pack_fast_unit(b, &x->xpk, r, g0, g1);
         } else if (u < x->npk) {
             const int r = u / x->upr, c = u - r * x->upr, g0 = c * 8, g1 = g0 + 8 < gpr ? g0 + 8 : gpr;
@@ -1193,6 +1193,7 @@ static HVX_Vector rt_keepmask(int col)                      /* 0x00 on the 32 by
 
 static const mbh_op *g_rtnext;          /* Q8V_RTNX: RT conv whose phase buffer 0 the previous RT conv issued (slot g_rtph) */
 static int g_rtph;
+void mbh_q8_forget(void) { g_pfop = NULL; g_rtnext = NULL; }   /* vq-rt: VTCM owner changed (mbhtp_vown.c) */
 /* ---- Q8V_FRT (bit 24, round 4): flat RT planes (host q8_fpitch). A plane is one stream of 32-byte pixels with row
  * pitch P px, P = 64 m + 32 (layer 2: W = 80, P = 96, m = 1), pixel (y, x) at (y + 1) P + 32 + x; the 2048-byte HMX
  * tiles run across image rows (output tile t = stream pixels 64 t .. 64 t + 63; a block of an even number of rows
@@ -1394,7 +1395,7 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
             const int ta = BT0(b), tb = BT1(b);
             uint8_t *ot = otl[b & 1];
             const uint8_t *pha = PA[b & 1], *phb = PB[b & 1];
-            for (int t = ta; t < tb; t++) {
+            UT_HOPEN(); for (int t = ta; t < tb; t++) {
                 const int i = t - ta;
                 const uint8_t *a0 = phb + (size_t)i * NP * TILE, *a1 = pha + (size_t)i * NP * TILE, *a2 = phb + (size_t)(i + 2 * m + 1) * NP * TILE;
                 for (int c = 0; c < nct; c++) {
@@ -1419,7 +1420,7 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
                     }
                 }
             }
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[3] += t - tA; tA = t; }
         if (launched) mbh_join(frt_epi, &ex);
@@ -1565,7 +1566,7 @@ static int q8_conv_s2f(const mbh_op *op, uint8_t *base)
         if (b < nblk) {
             const int ta = BT0(b), tb = BT1(b);
             const uint8_t *ph = PH[b & 1];
-            for (int t = ta; t < tb; t++) {
+            UT_HOPEN(); for (int t = ta; t < tb; t++) {
                 const uint8_t *a = ph + (size_t)(t - ta) * KT * TILE;
                 for (int c = 0; c < nct; c++) {
                     __asm__ volatile("mxclracc\n" ::: "memory");
@@ -1587,7 +1588,7 @@ static int q8_conv_s2f(const mbh_op *op, uint8_t *base)
                         __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(o + TILE), "r"(orng) : "memory");
                     }
             }
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[3] += t - tA; tA = t; }
         if (launched) mbh_join(frt_epi, &ex);
@@ -1701,7 +1702,7 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
         if (b < nblk) {
             const int oy0 = BO[b], rows = BR[b];
             uint8_t *ot = otl[b & 1];
-            const uint8_t *ph = PH[b & 1];
+            const uint8_t *ph = PH[b & 1]; UT_HOPEN();
             for (int r = 0; r < rows; r++) {
                 const int oy = oy0 + r;
                 for (int j = 0; j < Tpr; j++)
@@ -1727,7 +1728,7 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
                         }
                     }
             }
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         if (g_q8cur) { const uint64_t t = mbh_qt(); g_q8cur[3] += t - tA; tA = t; }
         if (launched > 0) {

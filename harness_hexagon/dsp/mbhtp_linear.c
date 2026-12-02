@@ -318,7 +318,7 @@ static void epi_task(void *vc, int w, int nw)
 /* ---- HMX: row tiles [0, nrt) x column tiles [0, pc) of a compute panel ---- */
 static void hmx_panel(const uint8_t *A, const uint8_t *W, const uint8_t *banks, uint8_t *C, int nrt, int pc, int kt)
 {
-    const uint32_t keep = mbh_cvt_ctrl(0, 0, 1, 1), last = mbh_cvt_ctrl(0, 0, 1, 0), orng = 0x3Fu << 5;
+    const uint32_t keep = mbh_cvt_ctrl(0, 0, 1, 1), last = mbh_cvt_ctrl(0, 0, 1, 0), orng = 0x3Fu << 5; UT_HOPEN();
     for (int c = 0; c < pc; c++) {
         const uint8_t *b0 = W + (size_t)c * kt * WT8, *bk = banks + (size_t)c * 4 * BANK;
         for (int r = 0; r < nrt; r++) {
@@ -338,7 +338,7 @@ static void hmx_panel(const uint8_t *A, const uint8_t *W, const uint8_t *banks, 
             }
         }
     }
-    __asm__ volatile("syncht\n" ::: "memory");
+    MBH_SYNCHT();
 }
 
 /* async epilogue: workers 1..nw-1 start now, the executor joins after its next HMX panel */

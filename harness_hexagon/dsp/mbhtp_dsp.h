@@ -11,6 +11,7 @@
 #include <hexagon_protos.h>
 #include <hvx_hexagon_protos.h>
 #include "../src/mbhtp_ops.h"
+#include "mbhtp_ut.h"
 
 #define MBH_NSLOT 16
 #define MBH_MAXW 4                       /* HVX contexts: executor + 3 workers */

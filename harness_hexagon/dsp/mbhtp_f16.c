@@ -29,7 +29,7 @@ uint64_t g_f16stat[8];                     /* qtimer ticks: 0 stage+pack, 1 hmx,
 static inline void hmx_bias(const void *b) { __asm__ volatile("bias = mxmem2(%0)\n" ::"r"((uint32_t)(uintptr_t)b) : "memory"); }
 static inline void hmx_tile(const uint8_t *A, const uint8_t *W, int n, uint8_t *O)
 {
-    __asm__ volatile("mxclracc.hf\n" ::: "memory");
+    MBH_HMX_CLRHF();
     for (int k = 0; k < n; k += 32) {
         const int m = n - k < 32 ? n - k : 32;
         const uint32_t rng = 2048u * (uint32_t)m - 1;
@@ -697,7 +697,7 @@ int mbh_lin16(const mbh_op *op, uint8_t *base)
                     for (int rt = 0; rt < nrt; rt++)
                         hmx_tile(tiles + (size_t)rt * wtile, W + (size_t)(q + j) * wtile, kt, Cb[b] + ((size_t)rt * pcn + j) * T16);
                 }
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 g_f16stat[1] += mbh_qt() - th;
                 if (pending >= 0) {                        /* finish the previous panel, stage it out */
                     th = mbh_qt();
@@ -1361,7 +1361,7 @@ int mbh_conv16(const mbh_op *op, uint8_t *base)
         else
         for (int pt = 0; pt < Pt; pt++)
             for (int o = 0; o < oct; o++) hmx_tile(Wa + (size_t)o * kt * T16, Xw[b & 1] + (size_t)pt * kt * T16, kt, Ct[b & 1] + ((size_t)o * Pt + pt) * T16);
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         g_f16stat[1] += mbh_qt() - th;
         th = mbh_qt();
         mbh_join(cj16_task, &j);
@@ -1403,7 +1403,7 @@ int mbh_conv16(const mbh_op *op, uint8_t *base)
  * that holds nothing but the ones row is skipped. Slab UDMA: one descriptor per ic (conv16: one per (ic, kh)). */
 static inline void hmx_tile_kh(const uint8_t *A, uint32_t astr, const uint8_t *X, uint32_t xstr, int KH, int k0, int k1, uint8_t *O)
 {
-    __asm__ volatile("mxclracc.hf\n" ::: "memory");
+    MBH_HMX_CLRHF();
     for (int kh = 0; kh < KH; kh++) {
         const int n = kh ? k1 : k0;
         const uint8_t *a = A + (size_t)kh * astr, *x = X + (size_t)kh * xstr;
@@ -1477,7 +1477,10 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
     uint16_t *Ad2[2] = {NULL, NULL};
     if (add2) for (int b = 0; b < 2; b++) { Ad2[b] = (uint16_t *)(V + off); off = al(off + Ptm * oct * T16, 2048); }
     HVX_Vector *msk = (HVX_Vector *)(V + off);                    /* arena unpack pixel masks */
-    const int nmsk = OWq >= 64 ? OWq / 64 : 1;
+    /* vq-fd-kernels: the unpack walks 64-pixel vectors over rows of OWq pixels, so the mask pattern repeats every
+     * lcm(64, OWq) pixels: OWq / gcd(OWq, 64) masks (was OWq / 64: wrong whenever OWq is not a multiple of 64, e.g.
+     * OWq = 96 / 160 / 288 in DA-V2 252x448, where valid pixels were zeroed and margins kept garbage) */
+    const int nmsk = OWq / (OWq & 63 ? (OWq & 31 ? 1 : 32) : 64);
     off = al(off + (uint32_t)nmsk * 128, 2048);
     if (off + arA > g_vtcm_size) return AEE_ENOMEMORY;
     const int arun = aout || aadd;                                /* unpack through cj16_unpack_ar */
@@ -1527,10 +1530,12 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
         l_; })
     int sdma[2] = {-1, -1}, odma[2] = {-1, -1}, adma[2] = {-1, -1};
     /* addend rows of block bi: per oc, rr rows of OW at row stride OWq (the output staging layout) */
-    #define ADDK(bi) (aadd ? -1 : ADDK_(bi))
+    /* vq-fd-kernels: with the first addend in the VTCM arena (aadd) the add2 addend still comes from DDR (pass_arena
+     * never places an in1-read tensor); before this fix aadd skipped its UDMA and the unpack read stale Ad2 rows */
+    #define ADDK(bi) (aadd && !add2 ? -1 : ADDK_(bi))
     #define ADDK_(bi) ({ const int o0_ = (bi) * R, r_ = OH - o0_ < R ? OH - o0_ : R; int l_ = -1;                       \
         const int pt_ = r_ * tpr;                                                                                      \
-        for (int oc_ = 0; oc_ < OC; oc_++)                                                                             \
+        if (!aadd) for (int oc_ = 0; oc_ < OC; oc_++)                                                                  \
             l_ = mbh_dma_2d(Ad[(bi) & 1] + (size_t)oc_ * pt_ * 32, Xa + (size_t)oc_ * OH * OW + (size_t)o0_ * OW,      \
                             (uint32_t)OW * 2, (uint32_t)r_, (uint32_t)OWq * 2, (uint32_t)OW * 2);                      \
         if (add2)                                                                                                      \
@@ -1589,7 +1594,7 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
         for (int pt = 0; pt < Pt; pt++)
             for (int o = 0; o < oct; o++)
                 hmx_tile_kh(Wa + (size_t)o * ktx * T16, astr, Xb + (size_t)pt * ktx * T16, xstr, KH, ktx, k1, Ct[b & 1] + ((size_t)o * Pt + pt) * T16);
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         g_f16stat[1] += mbh_qt() - th;
         th = mbh_qt();
         mbh_join(cj16_task, &j);
@@ -1804,7 +1809,7 @@ static int mbh_lin16p(const mbh_op *op, uint8_t *base)
                 for (int rt = 0; rt < nrt; rt++)
                     hmx_tile(Tl + (size_t)rt * wtile + (size_t)k0 * T16, Wr + (size_t)ct * wtile + (size_t)k0 * T16, nk, Cc + ((size_t)rt * nt + ct) * T16);
             }
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         g_f16stat[1] += mbh_qt() - th;
         th = mbh_qt();
@@ -1967,7 +1972,7 @@ static void pk16s_run(pk16 *p, int nw)
 {
     extern int g_stu_flags;
     const int v = (g_stu_flags >> 8) & 15, lim = v == 0 ? 32 : v == 15 ? 0 : 1 << v;
-    if (p->npair * p->nseg <= lim) pk16_task(p, 0, 1);
+    if (p->npair * p->nseg <= lim) { UT_T(utk); pk16_task(p, 0, 1); UT_REC(0, MBH_UT_TASK, utk); }   /* unit trace: executor HVX */
     else mbh_parallel(pk16_task, p, nw);
 }
 static int mbh_lin16s(const mbh_op *op, uint8_t *base)
@@ -2071,7 +2076,7 @@ static int mbh_lin16s(const mbh_op *op, uint8_t *base)
             for (int rt = 0; rt < nrt; rt++)
                 hmx_tile(tiles + (size_t)rt * wtile, W + (size_t)(ct + j) * wtile, kt, Cb[b] + ((size_t)rt * pcn + j) * T16);
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         g_f16stat[1] += mbh_qt() - th;
         if (pending >= 0) {
             th = mbh_qt();
