@@ -790,6 +790,7 @@ static float ref_unary(int kind, int opc, float x, float p0, float p1)
     case K_GELU_EXACT: return 0.5f * x * (1.0f + tanhf(0.79788456080286536f * (x + 0.044715f * x * x * x)));
     case K_TANH: return tanhf(x);
     case K_SOFTPLUS: return x > 20.0f ? x : log1pf(expf(x));
+    case K_RELU: return x > 0 ? x : 0.0f;
     case K_EWISE1:
         switch (opc) {
         case 0: return -x;
@@ -1563,6 +1564,33 @@ static void col2im_range(void *vc, int64_t o0, int64_t o1, int wid)
     }
     free(acc);
 }
+/* vq-offload: kernel == stride, no padding / dilation: each output pixel gets exactly one column term, out = bias + col
+ * (the same two-operand sum as col2im_range), gathered in parallel over output rows (col2im_range parallelises over
+ * output channels only: CLIPSeg's last 4x4 / 4 transposed conv has one output channel) */
+static void col2im_nov_range(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    (void)wid;
+    convt_t *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t IH = P(2), IW = P(3), OC = P(4), OH = P(5), OW = P(6), KH = P(7), KW = P(8);
+    const float *b = wf(op, 1);
+    const int yh = DT(op->out[0]) == DT_F16;
+    float *row = amalloc((size_t)OW * 4 + 64);
+    for (int64_t rr = r0; rr < r1; rr++) {
+        const int64_t oc = rr / OH, oh = rr % OH, ih = oh / KH, kh = oh % KH;
+        const float bv = b ? b[oc] : 0.0f;
+        for (int64_t ow = 0; ow < OW; ow++) {
+            const int64_t iw = ow / KW, kw = ow % KW;
+            row[ow] = bv + c->col[((oc * KH + kh) * KW + kw) * IH * IW + ih * IW + iw];
+        }
+        void *y = (uint8_t *)OUT(0) + ((c->n * OC + oc) * OH + oh) * OW * (yh ? 2 : 4);
+        int64_t i = 0;
+        for (; i + 4 <= OW; i += 4) stx4(y, yh, i, vld1q_f32(row + i));
+        for (; i < OW; i++) stx1(y, yh, i, row[i]);
+    }
+    free(row);
+}
 static void convt_run(k3_graph *g, k3_op *op)
 {
     const int64_t N = P(0), IC = P(1), IH = P(2), IW = P(3), OC = P(4), KH = P(7), KW = P(8);
@@ -1577,7 +1605,11 @@ static void convt_run(k3_graph *g, k3_op *op)
         s.c = c.col; s.cms = PP; s.cns = 1; s.alpha = 1.0f;
         sgemm_par(&s);
         c.n = n;
-        par(OC, OC * P(5) * P(6) * 4, col2im_range, &c, 1);
+        if (P(7) == P(9) && P(8) == P(10) && !P(11) && !P(12) && P(13) == 1 && P(14) == 1 && P(5) == IH * KH &&
+            P(6) == IW * KW && !getenv("NEON_NOCONVTNOV"))
+            par(OC * P(5), OC * P(5) * P(6) * 4, col2im_nov_range, &c, 8);
+        else
+            par(OC, OC * P(5) * P(6) * 4, col2im_range, &c, 1);
     }
     free(c.col);
 }
@@ -2199,10 +2231,136 @@ static void attn_small_range(void *vc, int64_t u0, int64_t u1, int wid)
     }
 }
 
+/* vq-offload (2026-12-02): binary16 FMLA attention for small heads (D % 8 == 0, D <= 64, DV == 16; fp16 Q / K / V / O),
+ * opt-in numerics (NEON_ATTN16=1 at prepare, or --attn-h16k 1): S = Q K^T accumulated in binary16 over D (<= 64 terms),
+ * then fp32 scale / max / exp / sum; P stored as binary16 (row max 1); O = P V with binary16 FMLA over blocks of 32
+ * keys, each block's sums added in fp32; O / sum rounded once to binary16. Units = (head, 8-row block range); K^T and V
+ * of the unit's head packed once per unit (keys padded to 16). CLIPSeg's decoder (4 heads x 485 x 485, D = 16): the
+ * fp32 tile path (attn_unit_range) spends 1.39 ms per layer on 4 A78. */
+int k3_attn_h16k = -1;
+#define AHR 8
+#define AHU 8              /* units per head */
+typedef __fp16 hf_t;
+static void attn_h16_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    attnc_t *c = vc;
+    k3_graph *g = c->g;
+    attn_d *a = c->a;
+    const int64_t M = a->M, N = a->N, D = a->D, Np = (N + 15) & ~(int64_t)15;
+    const hf_t *Q = k3_ptr(g, a->qt), *K = k3_ptr(g, a->kt), *V = k3_ptr(g, a->vt);
+    hf_t *O = k3_ptr(g, a->ot);
+    hf_t *kt = amalloc((size_t)(D * Np) * 2 + 64), *vv = amalloc((size_t)(Np * 16) * 2 + 64);
+    hf_t *P = amalloc((size_t)(AHR * Np) * 2 + 64);
+    float *S = amalloc((size_t)(AHR * Np) * 4 + 64);
+    const int64_t rows_per = ((M + AHU - 1) / AHU + AHR - 1) / AHR * AHR;
+    for (int64_t u = u0; u < u1; u++) {
+        const int64_t b = u / AHU, r0 = (u % AHU) * rows_per, r1 = r0 + rows_per < M ? r0 + rows_per : M;
+        if (r0 >= r1) continue;
+        /* pack K^T [D][Np] and V [Np][16] (zero padding) */
+        for (int64_t n = 0; n < Np; n++) {
+            const hf_t *kr = n < N ? K + ak_off(a, b, n) : NULL;
+            for (int64_t d = 0; d < D; d++) kt[d * Np + n] = kr ? kr[d] : (hf_t)0;
+            const hf_t *vr = n < N ? V + av_off(a, b, n) : NULL;
+            if (vr) { vst1q_f16(vv + n * 16, vld1q_f16(vr)); vst1q_f16(vv + n * 16 + 8, vld1q_f16(vr + 8)); }
+            else { vst1q_f16(vv + n * 16, vdupq_n_f16(0)); vst1q_f16(vv + n * 16 + 8, vdupq_n_f16(0)); }
+        }
+        for (int64_t i0 = r0; i0 < r1; i0 += AHR) {
+            const int64_t mr = r1 - i0 < AHR ? r1 - i0 : AHR;
+            const hf_t *qr[AHR];
+            for (int r = 0; r < AHR; r++) qr[r] = Q + aq_off(a, b, i0 + (r < mr ? r : 0));
+            /* S = Q K^T (binary16 accumulation over D) */
+            for (int64_t n0 = 0; n0 < Np; n0 += 16) {
+                float16x8_t c0[AHR], c1[AHR];
+                for (int r = 0; r < AHR; r++) { c0[r] = vdupq_n_f16(0); c1[r] = vdupq_n_f16(0); }
+                for (int64_t d = 0; d < D; d++) {
+                    const float16x8_t k0 = vld1q_f16(kt + d * Np + n0), k1 = vld1q_f16(kt + d * Np + n0 + 8);
+                    for (int r = 0; r < AHR; r++) {
+                        const hf_t qv = qr[r][d];
+                        c0[r] = vfmaq_n_f16(c0[r], k0, qv);
+                        c1[r] = vfmaq_n_f16(c1[r], k1, qv);
+                    }
+                }
+                for (int r = 0; r < AHR; r++) {
+                    float *sr = S + r * Np + n0;
+                    vst1q_f32(sr, vcvt_f32_f16(vget_low_f16(c0[r])));
+                    vst1q_f32(sr + 4, vcvt_high_f32_f16(c0[r]));
+                    vst1q_f32(sr + 8, vcvt_f32_f16(vget_low_f16(c1[r])));
+                    vst1q_f32(sr + 12, vcvt_high_f32_f16(c1[r]));
+                }
+            }
+            /* softmax numerators (fp32), P in binary16 */
+            float sums[AHR];
+            const float32x4_t sca = vdupq_n_f32(a->scale);
+            for (int r = 0; r < AHR; r++) {
+                float *sr = S + r * Np;
+                float32x4_t mx = vdupq_n_f32(-INFINITY);
+                int64_t n = 0;
+                for (; n + 4 <= N; n += 4) mx = vmaxq_f32(mx, vld1q_f32(sr + n));
+                float m1 = vmaxvq_f32(mx);
+                for (; n < N; n++) m1 = sr[n] > m1 ? sr[n] : m1;
+                const float32x4_t vm = vdupq_n_f32(m1 * a->scale);
+                float32x4_t vs = vdupq_n_f32(0.0f);
+                hf_t *pr = P + r * Np;
+                for (n = 0; n + 4 <= N; n += 4) {
+                    const float32x4_t e = vexpq(vsubq_f32(vmulq_f32(vld1q_f32(sr + n), sca), vm));
+                    vs = vaddq_f32(vs, e);
+                    vst1_f16(pr + n, vcvt_f16_f32(e));
+                }
+                float ts = vaddvq_f32(vs);
+                for (; n < N; n++) { const float e = expf(sr[n] * a->scale - m1 * a->scale); ts += e; pr[n] = (hf_t)e; }
+                for (; n < Np; n++) pr[n] = (hf_t)0;
+                sums[r] = ts;
+            }
+            /* O = P V: binary16 FMLA over 32-key blocks, block sums added in fp32 */
+            float32x4_t o32[AHR][4];
+            for (int r = 0; r < AHR; r++) for (int j = 0; j < 4; j++) o32[r][j] = vdupq_n_f32(0.0f);
+            for (int64_t k0 = 0; k0 < Np; k0 += 32) {
+                const int64_t k1 = k0 + 32 < Np ? k0 + 32 : Np;
+                float16x8_t a0[AHR], a1[AHR];
+                for (int r = 0; r < AHR; r++) { a0[r] = vdupq_n_f16(0); a1[r] = vdupq_n_f16(0); }
+                for (int64_t n = k0; n < k1; n++) {
+                    const float16x8_t v0 = vld1q_f16(vv + n * 16), v1 = vld1q_f16(vv + n * 16 + 8);
+                    for (int r = 0; r < AHR; r++) {
+                        const hf_t pv = P[r * Np + n];
+                        a0[r] = vfmaq_n_f16(a0[r], v0, pv);
+                        a1[r] = vfmaq_n_f16(a1[r], v1, pv);
+                    }
+                }
+                for (int r = 0; r < AHR; r++) {
+                    o32[r][0] = vaddq_f32(o32[r][0], vcvt_f32_f16(vget_low_f16(a0[r])));
+                    o32[r][1] = vaddq_f32(o32[r][1], vcvt_high_f32_f16(a0[r]));
+                    o32[r][2] = vaddq_f32(o32[r][2], vcvt_f32_f16(vget_low_f16(a1[r])));
+                    o32[r][3] = vaddq_f32(o32[r][3], vcvt_high_f32_f16(a1[r]));
+                }
+            }
+            for (int64_t r = 0; r < mr; r++) {
+                const float32x4_t vi = vdupq_n_f32(1.0f / sums[r]);
+                hf_t *orow = O + ao_off(a, b, i0 + r);
+                vst1q_f16(orow, vcombine_f16(vcvt_f16_f32(vmulq_f32(o32[r][0], vi)), vcvt_f16_f32(vmulq_f32(o32[r][1], vi))));
+                vst1q_f16(orow + 8, vcombine_f16(vcvt_f16_f32(vmulq_f32(o32[r][2], vi)), vcvt_f16_f32(vmulq_f32(o32[r][3], vi))));
+            }
+        }
+    }
+    free(kt); free(vv); free(P); free(S);
+}
+static int attn_h16_ok(k3_graph *g, const attn_d *a)
+{
+    if (k3_attn_h16k < 0) k3_attn_h16k = getenv("NEON_ATTN16") ? atoi(getenv("NEON_ATTN16")) : 0;
+    if (k3_attn_h16k <= 0 || a->mode != 1 || a->mt >= 0) return 0;
+    if (a->D % 8 || a->D > 64 || a->DV != 16) return 0;
+    if (DT(a->qt) != DT_F16 || DT(a->kt) != DT_F16 || DT(a->vt) != DT_F16 || DT(a->ot) != DT_F16) return 0;
+    return 1;
+}
+
 void k3_attn_run(k3_graph *g, k3_op *op)
 {
     attn_d *a = op->prep.wpack;
     attnc_t c = {g, a};
+    if (attn_h16_ok(g, a)) {
+        par(a->NB * AHU, (int64_t)a->NB * a->M * a->N * (a->D + a->DV), attn_h16_range, &c, 1);
+        return;
+    }
     if (a->small) {
         const int64_t nrb = (a->M + ASR - 1) / ASR;
         par(a->NB * nrb, (int64_t)a->NB * a->M * a->N * (a->D + a->DV), attn_small_range, &c, 1);
@@ -2896,6 +3054,8 @@ static int hlin_fuse(k3_graph *g)
         if (lut_kind(q->kind) && q->in[0] == t && q->prep.wpack && (q->kind == K_EWISE1 ? q->ip[1] : q->ip[0]) == MN) {
             if (q->kind == K_EWISE1) continue;            /* ip[0] is the opcode: rowinv does not shorten it */
             L->lut = q->prep.wpack;
+        } else if (q->kind == K_RELU && q->in[0] == t && q->ip[0] == MN && !getenv("NEON_NORELUFUSE")) {
+            L->lut = lut_get(K_RELU, 0, 0.0f, 0.0f);      /* vq-offload: relu as an exact binary16 table */
         } else if (q->kind == K_ADD && q->ip[0] == MN && (q->in[0] == t) != (q->in[1] == t)) {
             const int r = q->in[0] == t ? q->in[1] : q->in[0];
             if (g->t[r].nelem != MN || g->t[r].dtype != DT_F16 || producer(g, r) >= i || overlap(g, q->out[0], r)) continue;
