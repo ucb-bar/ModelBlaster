@@ -221,7 +221,10 @@ RVV_K3 = Backend(
     description="SpaceMiT K3: rv64gcv zvl256b (X100 VLEN=256; the A100's "
                 "VLEN=1024 is covered by the zvl256b lower bound). Verified "
                 "on the board.",
-    kernel_cflags=RVV_X60.kernel_cflags,
+    # MB_CORE_X100 (idle-opt, 2026-12-02): the X100 compiles with the X60's flags, so kernels that need a per-core shape
+    # rule (rvv_f16 IC-blocked 1x1 on large planes: K1 / A100 gain, X100 loses) tell the two apart by this define. No
+    # kernel reads it except those rules; every other kernel compiles to the same code. ime_k3_x100 inherits it.
+    kernel_cflags=RVV_X60.kernel_cflags + ("-DMB_CORE_X100",),
     kernel_includes=RVV_X60.kernel_includes,
     prj_conf_overlay=RVV_X60.prj_conf_overlay,
     spike_args=RVV_X60.spike_args,
