@@ -2475,6 +2475,15 @@ static int hlin_prepare(k3_graph *g, k3_op *op)
 /* fp16 accumulation over k in [k0, k1): c[2r + j] += A[r][k] * B[k][8j .. 8j + 7]. The accumulators live in local
  * variables for the whole k loop (an array indexed through the caller's pointer was stored back after every lane step) */
 #define HACC(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+/* by-element FMLA: gcc (13) turns vfmaq_laneq_f16 into DUP + FMLA and spills; the asm keeps FMLA by element (the
+ * indexed register in v0-v15) in gcc builds (the board-native walker builds compile this file with gcc). Same bytes. */
+#if defined(__clang__)
+#define HFMA(c, b, a, L) c = vfmaq_laneq_f16(c, b, a, L)
+#define FFMA(c, b, a, L) c = vfmaq_laneq_f32(c, b, a, L)
+#else
+#define HFMA(c, b, a, L) __asm__("fmla %0.8h, %1.8h, %2.h[" #L "]" : "+w"(c) : "w"(b), "x"(a))
+#define FFMA(c, b, a, L) __asm__("fmla %0.4s, %1.4s, %2.s[" #L "]" : "+w"(c) : "w"(b), "w"(a))
+#endif
 static inline __attribute__((always_inline)) void hk16(const __fp16 *a, int64_t lda, const __fp16 *b, int64_t k0,
                                                        int64_t k1, float16x8_t *c, const int R)
 {
@@ -2488,7 +2497,165 @@ static inline __attribute__((always_inline)) void hk16(const __fp16 *a, int64_t 
         HACC(HLDA)
 #undef HLDA
         const __fp16 *bk = b + k * HN;
-#define HROW(r, L)                                                                                                         if ((r) < R) { c##r##0 = vfmaq_laneq_f16(c##r##0, b0, a##r, L); c##r##1 = vfmaq_laneq_f16(c##r##1, b1, a##r, L); }
+#if !defined(__clang__)
+        if (R == 8) {                       /* gcc: each 4-row half of the 8 x 8 k block as one asm statement */
+            float16x8_t t0, t1;
+            __asm__(
+                "ldp %q8, %q9, [%14, #0]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[0]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[0]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[0]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[0]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[0]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[0]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[0]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[0]\n\t"
+                "ldp %q8, %q9, [%14, #32]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[1]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[1]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[1]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[1]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[1]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[1]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[1]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[1]\n\t"
+                "ldp %q8, %q9, [%14, #64]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[2]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[2]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[2]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[2]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[2]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[2]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[2]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[2]\n\t"
+                "ldp %q8, %q9, [%14, #96]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[3]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[3]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[3]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[3]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[3]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[3]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[3]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[3]\n\t"
+                "ldp %q8, %q9, [%14, #128]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[4]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[4]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[4]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[4]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[4]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[4]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[4]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[4]\n\t"
+                "ldp %q8, %q9, [%14, #160]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[5]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[5]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[5]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[5]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[5]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[5]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[5]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[5]\n\t"
+                "ldp %q8, %q9, [%14, #192]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[6]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[6]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[6]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[6]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[6]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[6]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[6]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[6]\n\t"
+                "ldp %q8, %q9, [%14, #224]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[7]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[7]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[7]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[7]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[7]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[7]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[7]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[7]\n\t"
+                : "+w"(c00), "+w"(c01), "+w"(c10), "+w"(c11), "+w"(c20), "+w"(c21), "+w"(c30), "+w"(c31), "=&w"(t0), "=&w"(t1)
+                : "x"(a0), "x"(a1), "x"(a2), "x"(a3), "r"(bk)
+                : "memory");
+            __asm__(
+                "ldp %q8, %q9, [%14, #0]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[0]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[0]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[0]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[0]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[0]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[0]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[0]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[0]\n\t"
+                "ldp %q8, %q9, [%14, #32]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[1]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[1]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[1]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[1]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[1]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[1]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[1]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[1]\n\t"
+                "ldp %q8, %q9, [%14, #64]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[2]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[2]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[2]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[2]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[2]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[2]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[2]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[2]\n\t"
+                "ldp %q8, %q9, [%14, #96]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[3]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[3]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[3]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[3]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[3]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[3]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[3]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[3]\n\t"
+                "ldp %q8, %q9, [%14, #128]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[4]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[4]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[4]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[4]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[4]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[4]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[4]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[4]\n\t"
+                "ldp %q8, %q9, [%14, #160]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[5]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[5]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[5]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[5]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[5]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[5]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[5]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[5]\n\t"
+                "ldp %q8, %q9, [%14, #192]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[6]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[6]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[6]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[6]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[6]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[6]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[6]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[6]\n\t"
+                "ldp %q8, %q9, [%14, #224]\n\t"
+                "fmla %0.8h, %8.8h, %10.h[7]\n\t"
+                "fmla %1.8h, %9.8h, %10.h[7]\n\t"
+                "fmla %2.8h, %8.8h, %11.h[7]\n\t"
+                "fmla %3.8h, %9.8h, %11.h[7]\n\t"
+                "fmla %4.8h, %8.8h, %12.h[7]\n\t"
+                "fmla %5.8h, %9.8h, %12.h[7]\n\t"
+                "fmla %6.8h, %8.8h, %13.h[7]\n\t"
+                "fmla %7.8h, %9.8h, %13.h[7]\n\t"
+                : "+w"(c40), "+w"(c41), "+w"(c50), "+w"(c51), "+w"(c60), "+w"(c61), "+w"(c70), "+w"(c71), "=&w"(t0), "=&w"(t1)
+                : "x"(a4), "x"(a5), "x"(a6), "x"(a7), "r"(bk)
+                : "memory");
+            continue;
+        }
+#endif
+#define HROW(r, L)                                                                                                         if ((r) < R) { HFMA(c##r##0, b0, a##r, L); HFMA(c##r##1, b1, a##r, L); }
 #define HSTEP(L)                                                                                                           {                                                                                                                          const float16x8_t b0 = vld1q_f16(bk + (L) * HN), b1 = vld1q_f16(bk + (L) * HN + 8);                                 HROW(0, L) HROW(1, L) HROW(2, L) HROW(3, L) HROW(4, L) HROW(5, L) HROW(6, L) HROW(7, L)                           }
         HSTEP(0) HSTEP(1) HSTEP(2) HSTEP(3) HSTEP(4) HSTEP(5) HSTEP(6) HSTEP(7)
 #undef HSTEP
@@ -2515,7 +2682,7 @@ static inline __attribute__((always_inline)) void hk32(const __fp16 *a, int64_t 
 #define FDECL(r) float32x4_t c##r##0 = z, c##r##1 = z, c##r##2 = z, c##r##3 = z;
     FACC(FDECL)
 #undef FDECL
-#define FROW(r, A, L)                                                                                                      if ((r) < R) {                                                                                                             c##r##0 = vfmaq_laneq_f32(c##r##0, b0, A, L); c##r##1 = vfmaq_laneq_f32(c##r##1, b1, A, L);                           c##r##2 = vfmaq_laneq_f32(c##r##2, b2, A, L); c##r##3 = vfmaq_laneq_f32(c##r##3, b3, A, L);                       }
+#define FROW(r, A, L)                                                                                                      if ((r) < R) {                                                                                                             FFMA(c##r##0, b0, A, L); FFMA(c##r##1, b1, A, L);                           FFMA(c##r##2, b2, A, L); FFMA(c##r##3, b3, A, L);                       }
 #define FB(kk)                                                                                                             const float16x8_t h0 = vld1q_f16(b + (kk) * HN), h1 = vld1q_f16(b + (kk) * HN + 8);                                 const float32x4_t b0 = vcvt_f32_f16(vget_low_f16(h0)), b1 = vcvt_high_f32_f16(h0),                                                     b2 = vcvt_f32_f16(vget_low_f16(h1)), b3 = vcvt_high_f32_f16(h1);
     int64_t k = 0;
     for (; k + 4 <= K; k += 4) {
