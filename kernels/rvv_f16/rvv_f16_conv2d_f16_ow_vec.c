@@ -487,6 +487,16 @@ static int mb_cf16_gpk2(const _Float16 *input, const _Float16 *weight, const _Fl
     return 1;
 }
 
+/* (idle-opt) the deep small-plane 1x1 helpers (end of file) live in their own text section: emitted in front of
+ * kernel_conv2d_f16 they moved this function's code and the unchanged flat 1x1 path ran ~20 % slower in the FastDepth
+ * model (K1 runs new2 / new4 / new5, per-op cycles of dec3.3 / dec4.3 / dec5.3). */
+#ifdef MB_CF16_OCVEC
+#define MB_CF16_OCV_ATTR __attribute__((noinline, section(".text.mb_cf16_ocvec")))
+MB_CF16_OCV_ATTR static const _Float16 *mb_cf16_ocvec_weights(const _Float16 *w, int IC, int OC);
+MB_CF16_OCV_ATTR static void mb_cf16_ocvec1x1(const _Float16 *in, const _Float16 *wp, const _Float16 *bias, _Float16 *out,
+                                              int IC, int OC, size_t P);
+#endif
+
 void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                        const _Float16 *bias, _Float16 *output,
                        int N, int IC, int IH, int IW, int OC,
@@ -549,6 +559,17 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
          * the chunk's IC input vectors are read from DRAM once per group and then hit cache
          * for the group's other tiles (mb_cf16_flat1x1). Per output the accumulation is
          * still ic = 0..IC-1 in order: bit-exact. */
+#ifdef MB_CF16_OCVEC                          /* opt-in, see the helper's header */
+        if (IC >= 512 && out_plane <= 1024) {     /* deep small-plane 1x1 (idle-opt K1 bench c2.log) */
+            const _Float16 *wp = mb_cf16_ocvec_weights(weight, IC, OC);
+            if (wp) {
+                for (int n = 0; n < N; n++)
+                    mb_cf16_ocvec1x1(input + (size_t)n * IC * in_plane, wp, bias,
+                                     output + (size_t)n * OC * out_plane, IC, OC, out_plane);
+                return;
+            }
+        }
+#endif
         for (int n = 0; n < N; n++)
             mb_cf16_flat1x1(input + (size_t)n * IC * in_plane, weight, bias,
                             output + (size_t)n * OC * out_plane, IC, OC, (int)out_plane);
@@ -653,3 +674,98 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
 }
 #undef MB_CF16_ACC4
 #undef MB_CF16_ACC4_M
+
+#ifdef MB_CF16_OCVEC
+/* OPT-IN (-DMB_CF16_OCVEC). In the FastDepth model the 1280->512 layer gains 20-25 % (K1 runs new4-new7), but
+ * the unchanged large-plane flat 1x1 layers then ran 1-20 % slower (allocation / address placement; static pool new7:
+ * +1..+12 %), so the model total did not improve; off by default.
+ * Deep small-plane 1x1/s1/p0 (idle-opt, K1 hart-0 bench, 2026-12-02: 1280->512 @14x14 56.4 -> 41.4 ms, 512->256
+ * @28x28 19.0 -> 15.7 ms; slower on large planes, hence the IC >= 512 && plane <= 1024 rule): output channels as the
+ * vector (32 OC per e32m4), 6 output pixels per tile; per ic one unit-stride load of the repacked weights
+ * [32-OC block][ic][32] and 6 vfwmacc.vf with the pixels' input values. Per output the accumulator starts at the bias
+ * and adds ic = 0..IC-1 in order: bit-exact. The repack is made once per weight tensor and cached (constant weights;
+ * a lock-free table of MB_CF16_OCV_SLOTS entries keyed by the weight pointer, storage bump-allocated from a static
+ * pool of MB_CF16_OCV_POOL halves; a full table or pool falls back to flat1x1). */
+#ifndef MB_CF16_OCV_SLOTS
+#define MB_CF16_OCV_SLOTS 64
+#endif
+#ifndef MB_CF16_OCV_POOL
+#define MB_CF16_OCV_POOL (2u << 20)
+#endif
+static _Float16 mb_cf16_ocv_pool[MB_CF16_OCV_POOL] __attribute__((aligned(64)));
+static size_t mb_cf16_ocv_used;
+static const _Float16 *mb_cf16_ocv_key[MB_CF16_OCV_SLOTS];
+static _Float16 *mb_cf16_ocv_val[MB_CF16_OCV_SLOTS];
+MB_CF16_OCV_ATTR static const _Float16 *mb_cf16_ocvec_weights(const _Float16 *w, int IC, int OC)
+{
+    for (int i = 0; i < MB_CF16_OCV_SLOTS; i++) {
+        const _Float16 *k = __atomic_load_n(&mb_cf16_ocv_key[i], __ATOMIC_ACQUIRE);
+        if (k == w) {
+            _Float16 *v;
+            while (!(v = __atomic_load_n(&mb_cf16_ocv_val[i], __ATOMIC_ACQUIRE))) { }
+            return v;
+        }
+        if (k) continue;
+        const _Float16 *exp = NULL;
+        if (!__atomic_compare_exchange_n(&mb_cf16_ocv_key[i], &exp, w, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            i--;                                /* lost the slot: re-examine it */
+            continue;
+        }
+        const int nob = (OC + 31) / 32;
+        _Float16 *wp = NULL;                    /* bump allocation from a static pool (MB_CF16_OCV_POOL halves) */
+        {
+            const size_t need = ((size_t)nob * IC * 32 + 31) & ~(size_t)31;
+            const size_t at = __atomic_fetch_add(&mb_cf16_ocv_used, need, __ATOMIC_ACQ_REL);
+            if (at + need <= (size_t)MB_CF16_OCV_POOL) wp = mb_cf16_ocv_pool + at;
+        }
+        if (!wp) return NULL;                   /* the slot stays claimed and unusable: callers fall back */
+        for (int ob = 0; ob < nob; ob++)
+            for (int ic = 0; ic < IC; ic++)
+                for (int j = 0; j < 32; j++) {
+                    const int oc = ob * 32 + j;
+                    wp[((size_t)ob * IC + ic) * 32 + j] = oc < OC ? w[(size_t)oc * IC + ic] : (_Float16)0.0f;
+                }
+        __atomic_store_n(&mb_cf16_ocv_val[i], wp, __ATOMIC_RELEASE);
+        return wp;
+    }
+    return NULL;
+}
+MB_CF16_OCV_ATTR static void mb_cf16_ocvec1x1(const _Float16 *in, const _Float16 *wp, const _Float16 *bias, _Float16 *out, int IC, int OC,
+                             size_t P)
+{
+    const int nob = (OC + 31) / 32;
+    const ptrdiff_t os = (ptrdiff_t)P * (ptrdiff_t)sizeof(_Float16);
+    for (int ob = 0; ob < nob; ob++) {
+        const int oc0 = ob * 32, noc = OC - oc0 < 32 ? OC - oc0 : 32;
+        const size_t vl = __riscv_vsetvl_e32m4(noc);
+        const vfloat32m4_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + oc0, vl), vl)
+                                     : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        const _Float16 *wb = wp + (size_t)ob * IC * 32;
+        size_t p = 0;
+        for (; p + 6 <= P; p += 6) {
+            vfloat32m4_t a0 = bv, a1 = bv, a2 = bv, a3 = bv, a4 = bv, a5 = bv;
+            const _Float16 *xp = in + p, *wq = wb;
+            for (int ic = 0; ic < IC; ic++) {
+                const vfloat16m2_t wv = __riscv_vle16_v_f16m2(wq, vl);
+                a0 = __riscv_vfwmacc_vf_f32m4(a0, xp[0], wv, vl); a1 = __riscv_vfwmacc_vf_f32m4(a1, xp[1], wv, vl);
+                a2 = __riscv_vfwmacc_vf_f32m4(a2, xp[2], wv, vl); a3 = __riscv_vfwmacc_vf_f32m4(a3, xp[3], wv, vl);
+                a4 = __riscv_vfwmacc_vf_f32m4(a4, xp[4], wv, vl); a5 = __riscv_vfwmacc_vf_f32m4(a5, xp[5], wv, vl);
+                xp += P; wq += 32;
+            }
+            _Float16 *o = out + (size_t)oc0 * P + p;
+            __riscv_vsse16_v_f16m2(o + 0, os, __riscv_vfncvt_f_f_w_f16m2(a0, vl), vl);
+            __riscv_vsse16_v_f16m2(o + 1, os, __riscv_vfncvt_f_f_w_f16m2(a1, vl), vl);
+            __riscv_vsse16_v_f16m2(o + 2, os, __riscv_vfncvt_f_f_w_f16m2(a2, vl), vl);
+            __riscv_vsse16_v_f16m2(o + 3, os, __riscv_vfncvt_f_f_w_f16m2(a3, vl), vl);
+            __riscv_vsse16_v_f16m2(o + 4, os, __riscv_vfncvt_f_f_w_f16m2(a4, vl), vl);
+            __riscv_vsse16_v_f16m2(o + 5, os, __riscv_vfncvt_f_f_w_f16m2(a5, vl), vl);
+        }
+        for (; p < P; p++) {
+            vfloat32m4_t a0 = bv;
+            const _Float16 *xp = in + p, *wq = wb;
+            for (int ic = 0; ic < IC; ic++) { a0 = __riscv_vfwmacc_vf_f32m4(a0, xp[0], __riscv_vle16_v_f16m2(wq, vl), vl); xp += P; wq += 32; }
+            __riscv_vsse16_v_f16m2(out + (size_t)oc0 * P + p, os, __riscv_vfncvt_f_f_w_f16m2(a0, vl), vl);
+        }
+    }
+}
+#endif
