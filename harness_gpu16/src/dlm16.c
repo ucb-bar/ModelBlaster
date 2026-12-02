@@ -54,7 +54,7 @@ int main(int argc, char **argv)
             prev = t[5];
         }
         int to, ms; dlm16_spin_stats(C, &to, &ms);
-        printf("DLM16 spin timeouts=%d max_spins=%d\n", to, ms);
+        printf("DLM16 fallbacks=%d persistent_ok=%d\n", to, ms);
         dlm16_close(C);
         return 0;
     }
@@ -63,13 +63,13 @@ int main(int argc, char **argv)
         int nr = (int)(nb / (808 * 4));
         float eps[192];
         if (!strcmp(mode, "eval")) {
-            { int to, ms; dlm16_spin_stats(C, &to, &ms); printf("DLM16 after_open spin_timeouts=%d max_spins=%d\n", to, ms); fflush(stdout); }
+            { int to, ms; dlm16_spin_stats(C, &to, &ms); printf("DLM16 after_open fallbacks=%d persistent_ok=%d\n", to, ms); fflush(stdout); }
             float *out = malloc((size_t)nr * 192 * 4);
             for (int r = 0; r < nr; r++) { dlm16_step(C, rec + r * 808, rec + r * 808 + 192, rec + r * 808 + 448, out + r * 192); }
             /* determinism: record 0 again, byte compare */
             dlm16_step(C, rec, rec + 192, rec + 448, eps);
             int to, ms; dlm16_spin_stats(C, &to, &ms);
-            printf("DLM16 eval records=%d repeat_identical=%d gen=%d spin_timeouts=%d max_spins=%d\n", nr, !memcmp(eps, out, 768), dlm16_gen(C), to, ms);
+            printf("DLM16 eval records=%d repeat_identical=%d gen=%d fallbacks=%d persistent_ok=%d\n", nr, !memcmp(eps, out, 768), dlm16_gen(C), to, ms);
             FILE *f = fopen(argv[4], "wb"); fwrite(out, 4, (size_t)nr * 192, f); fclose(f);
         } else {
             double *t = malloc(sizeof(double) * (iters + 1)), *k = malloc(sizeof(double) * (iters + 1));
@@ -80,13 +80,18 @@ int main(int argc, char **argv)
                 t[i] = dlm16_now_ms() - a; k[i] = dlm16_last_kernel_ms(C);
             }
             stats("step_wall", t, iters); stats("step_kernel", k, iters);
+            { double *q = malloc(sizeof(double) * iters), *s = malloc(sizeof(double) * iters), *r = malloc(sizeof(double) * iters);
+              for (int i = 0; i < iters; i++) { dlm16_step(C, rec, rec + 192, rec + 448, eps); dlm16_last_event_ms(C, &q[i], &s[i], &r[i]); }
+              stats("ev_queued_to_submit", q, iters); stats("ev_submit_to_start", s, iters); stats("ev_run", r, iters);
+              for (int v = 0; v < 3; v++) { for (int i = 0; i < iters; i++) t[i] = dlm16_step_variant(C, v);
+                  char nm[64]; sprintf(nm, "variant%d_wall_noinput", v); stats(nm, t, iters); } }
             /* back-to-back launches, no host sync in between (launch-rate bound) */
             double a = dlm16_now_ms();
             for (int i = 0; i < iters; i++) dlm16_step_enqueue(C, rec, rec + 192, rec + 448);
             dlm16_finish(C);
             printf("DLM16 step_backtoback n=%d per_step=%.3f ms\n", iters, (dlm16_now_ms() - a) / iters);
             int to, ms; dlm16_spin_stats(C, &to, &ms);
-            printf("DLM16 spin timeouts=%d max_spins=%d\n", to, ms);
+            printf("DLM16 fallbacks=%d persistent_ok=%d\n", to, ms);
         }
     } else if (!strcmp(mode, "ddpm")) {
         long nw_b, sb, tb;
@@ -112,7 +117,8 @@ int main(int argc, char **argv)
                 } else dlm16_action(C, win + w * rec, out + (size_t)w * 192);
                 t[nt_] = dlm16_now_ms() - a; k[nt_++] = dlm16_last_kernel_ms(C);
             }
-        printf("DLM16 ddpm windows=%d steps=%d per_step=%d gen=%d\n", nw, steps, per_step, dlm16_gen(C));
+        { int to, ms; dlm16_spin_stats(C, &to, &ms);
+          printf("DLM16 ddpm windows=%d steps=%d per_step=%d fallbacks=%d persistent_ok=%d\n", nw, steps, per_step, to, ms); }
         stats("action_wall", t, nt_); stats("action_kernel", k, nt_);
         if (argc > 6 && argv[6][0] != '-') { FILE *f = fopen(argv[6], "wb"); fwrite(out, 4, (size_t)nw * 192, f); fclose(f); }
     } else { fprintf(stderr, "dlm16: unknown mode %s\n", mode); return 2; }

@@ -89,11 +89,15 @@ int main(int argc, char **argv) {
         qsort(du, M, sizeof(double), cmpd); qsort(gp + 1, M - 1, sizeof(double), cmpd);
         printf("LAUNCH %s event_dur_us med=%.2f gap_us med=%.2f p90=%.2f span_per_launch_us=%.2f\n", kn, du[M / 2], gp[M / 2], gp[M * 9 / 10], (pe - ps) * 1e-3 / M);
         return 0; }
-    size_t g = atol(argv[4]), l = atol(argv[5]); double ops = atof(argv[6]); double t[15];
-    for (int r = 0; r < 17; r++) { cl_event ev; { int z = 0; CK(clEnqueueFillBuffer(Q, out, &z, 4, 0, 4096, 0, NULL, NULL)); } CK(clEnqueueNDRangeKernel(Q, k, 1, NULL, &g, &l, 0, NULL, &ev)); clWaitForEvents(1, &ev);
+    size_t g = atol(argv[4]), l = atol(argv[5]); double ops = atof(argv[6]); double t[15], wl[15];
+    for (int r = 0; r < 17; r++) { cl_event ev; { int z = 0; CK(clEnqueueFillBuffer(Q, out, &z, 4, 0, 4096, 0, NULL, NULL)); clFinish(Q); }
+        double w0 = now_us();
+        CK(clEnqueueNDRangeKernel(Q, k, 1, NULL, &g, &l, 0, NULL, &ev)); clWaitForEvents(1, &ev);
+        if (r >= 2) wl[r - 2] = now_us() - w0;
         cl_ulong s, en; clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof s, &s, NULL);
         clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof en, &en, NULL); if (r >= 2) t[r - 2] = (en - s) * 1e-9; clReleaseEvent(ev); }
-    qsort(t, 15, sizeof(double), cmpd);
+    qsort(t, 15, sizeof(double), cmpd); qsort(wl, 15, sizeof(double), cmpd);
+    printf("LBWALL %s wall_us=%.1f event_us=%.1f overhead_us=%.1f\n", kn, wl[7], t[7] * 1e6, wl[7] - t[7] * 1e6);
     { int b[4]; clEnqueueReadBuffer(Q, out, CL_TRUE, 0, 16, b, 0, NULL, NULL); printf("LBBAR timeouts=%d maxspins=%d\n", b[1], b[2]); }
     printf("LB %s g=%zu l=%zu n=%d t_us=%.2f rate_G=%.2f opts=%s\n", kn, g, l, n, t[7] * 1e6, ops * n * (double)g / t[7] * 1e-9, opts);
     return 0; }

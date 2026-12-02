@@ -53,6 +53,8 @@ def params(w):
     add("P_CPOS", w["cond_pos_emb"]); add("P_ENC1B", w["enc1.bias"]); add("P_ENC2B", w["enc2.bias"])
     add("P_INW", w["input_emb.weight"]); add("P_INB", w["input_emb.bias"]); add("P_POS", w["pos_emb"])
     add("P_TMASK", w["tmask"]); add("P_MMASK", w["mmask"])
+    add("P_COND1WT", w["cond_obs_emb.weight"].T); add("P_COND2WT", w["cond_obs_emb_2.weight"].T)
+    add("P_INWT", w["input_emb.weight"].T)                     # transposed copies: coalesced embedding loads
     add("P_LNFG", w["ln_f.weight"]); add("P_LNFB", w["ln_f.bias"]); add("P_HEADW", w["head.weight"]); add("P_HEADB", w["head.bias"])
     L0 = sum(x.size for x in P)
     for l in range(6):

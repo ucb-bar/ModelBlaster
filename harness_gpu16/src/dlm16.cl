@@ -10,7 +10,7 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #define NWG 2
 #ifndef SPIN_MAX
-#define SPIN_MAX (1 << 24)
+#define SPIN_MAX 16384           /* legitimate waits measured <= 285 spins; a timeout = the work-groups are not co-resident */
 #endif
 #ifndef INL
 #define INL inline __attribute__((always_inline))
@@ -48,8 +48,9 @@ static INL void gbar(volatile __global atomic_int *cnt, int *gen)
     if (get_local_id(0) == 0) {
         atomic_fetch_add_explicit(cnt, 1, memory_order_acq_rel, memory_scope_device);
         int spins = 0;          /* bounded: if the other work-group is not resident the launch fails instead of hanging */
-        while (atomic_load_explicit(cnt, memory_order_acquire, memory_scope_device) < *gen)
-            if (++spins > SPIN_MAX) { atomic_fetch_add_explicit(cnt + 1, 1, memory_order_relaxed, memory_scope_device); break; }
+        if (!atomic_load_explicit(cnt + 1, memory_order_relaxed, memory_scope_device))       /* after a timeout: no more waits */
+            while (atomic_load_explicit(cnt, memory_order_acquire, memory_scope_device) < *gen)
+                if (++spins > SPIN_MAX) { atomic_fetch_add_explicit(cnt + 1, 1, memory_order_relaxed, memory_scope_device); break; }
         atomic_fetch_max_explicit(cnt + 2, spins, memory_order_relaxed, memory_scope_device);
     }
     barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
@@ -166,20 +167,28 @@ static INL void layernorm(__global const float *x, __global const float *p0, __g
  * Fibre f: head f / 32, query (f / 2) % 16, output dims 16 * (f % 2) .. +16. fp32 scores; online softmax (running max,
  * rescaled sums; no private arrays). ---- */
 #ifdef SKIP_ATT
-#define attention(q, qs, k, v, ks, nk, mask, dst) { dst[get_local_id(0)] = q[get_local_id(0)]; }
+#define attention(q, qs, k, v, ks, nk, mask, dst, stage) { dst[get_local_id(0)] = q[get_local_id(0)]; }
 #else
 static INL void attention(__global const half *q, int qs, __global const half *k, __global const half *v, int ks, int nk,
-                      __global const float *mask, __local half *dst)
+                          __global const float *mask, __local half *dst, __local half *stage)
 {
     int lid = get_local_id(0), h = lid >> 5, qi = (lid >> 1) & 15, dh = lid & 1;
+    __local half *LK = stage, *LV = stage + TM * D;            /* all heads' k, v: [nk][256] each (<= 17 KB) */
+    for (int i = lid; i < nk * 32; i += LS) {
+        int j = i >> 5, p = i & 31;
+        vstore8(vload8(0, k + j * ks + p * 8), 0, LK + j * D + p * 8);
+        vstore8(vload8(0, v + j * ks + p * 8), 0, LV + j * D + p * 8);
+    }
     __global const half *qr = q + qi * qs + h * 32;
-    half8 q0 = vload8(0, qr), q1 = vload8(1, qr), q2 = vload8(2, qr), q3 = vload8(3, qr);
+    float8 q0 = convert_float8(vload8(0, qr)), q1 = convert_float8(vload8(1, qr));
+    float8 q2 = convert_float8(vload8(2, qr)), q3 = convert_float8(vload8(3, qr));
+    LBAR();
     float m = -INFINITY, z = 0;
     float8 o0 = 0, o1 = 0;
     for (int j = 0; j < nk; j++) {
-        __global const half *kr = k + j * ks + h * 32, *vr = v + j * ks + h * 32 + dh * 16;
-        float8 a = convert_float8(q0) * convert_float8(vload8(0, kr)) + convert_float8(q1) * convert_float8(vload8(1, kr));
-        a += convert_float8(q2) * convert_float8(vload8(2, kr)) + convert_float8(q3) * convert_float8(vload8(3, kr));
+        __local const half *kr = LK + j * D + h * 32, *vr = LV + j * D + h * 32 + dh * 16;
+        float8 a = q0 * convert_float8(vload8(0, kr)) + q1 * convert_float8(vload8(1, kr));
+        a += q2 * convert_float8(vload8(2, kr)) + q3 * convert_float8(vload8(3, kr));
         float4 a4 = a.lo + a.hi;
         float sj = ((a4.x + a4.y) + (a4.z + a4.w)) * 0.17677669529663687f + mask[qi * nk + j];
         float mn = fmax(m, sj);
@@ -218,23 +227,23 @@ static INL void step_body(__read_only image2d_t W, __global const float *P, __gl
         float v = 0;
         if (r == 0) v = temb[c];
         else if (r <= 8) {
-            __global const float *cr = cond + (r - 1) * 45, *wr = P + P_COND1W + c * 42;
+            __global const float *cr = cond + (r - 1) * 45, *wt = P + P_COND1WT + c;
             float a = P[P_COND1B + c];
-            for (int k = 0; k < 6; k++) a = mad(cr[k], wr[k], a);
-            for (int k = 0; k < 36; k++) a = mad(cr[9 + k], wr[6 + k], a);
+            for (int k = 0; k < 6; k++) a = mad(cr[k], wt[k * D], a);
+            for (int k = 0; k < 36; k++) a = mad(cr[9 + k], wt[(6 + k) * D], a);
             v = a;
         } else if (r < TM) {
-            __global const float *cr = cond + (r - 9) * 45 + 6, *wr = P + P_COND2W + c * 3;
-            v = mad(cr[2], wr[2], mad(cr[1], wr[1], mad(cr[0], wr[0], P[P_COND2B + c])));
+            __global const float *cr = cond + (r - 9) * 45 + 6, *wt = P + P_COND2WT + c;
+            v = mad(cr[2], wt[2 * D], mad(cr[1], wt[D], mad(cr[0], wt[0], P[P_COND2B + c])));
         }
         if (r < TM) v += P[P_CPOS + r * D + c];
         LSM[e] = convert_half(v);
     }
     for (int e = lid; e < T * 128; e += LS) {
         int r = e / 128, c = w * 128 + e % 128;
-        __global const float *wr = P + P_INW + c * 12;
+        __global const float *wt = P + P_INWT + c;
         float a = P[P_INB + c];
-        for (int k = 0; k < 12; k++) a = mad(xin[r * 12 + k], wr[k], a);
+        for (int k = 0; k < 12; k++) a = mad(xin[r * 12 + k], wt[k * D], a);
         X[r * D + c] = a + P[P_POS + r * D + c];
     }
     LBAR();
@@ -301,7 +310,7 @@ static INL void step_body(__read_only image2d_t W, __global const float *P, __gl
         }
         gbar(bar, &gen);
         PH();
-        attention(QKV, 768, QKV + 256, QKV + 512, 768, T, P + P_TMASK, LSM);
+        attention(QKV, 768, QKV + 256, QKV + 512, 768, T, P + P_TMASK, LSM, LBIG);
         LBAR();
         PH();
         /* sa_o: this work-group's 128 columns, split-K 2 within the work-group; + bias + residual -> X */
@@ -343,7 +352,7 @@ static INL void step_body(__read_only image2d_t W, __global const float *P, __gl
         }
         gbar(bar, &gen);
         PH();
-        attention(CQ, D, MKV + l * TM * 512, MKV + l * TM * 512 + 256, 512, TM, P + P_MMASK, LSM);
+        attention(CQ, D, MKV + l * TM * 512, MKV + l * TM * 512 + 256, 512, TM, P + P_MMASK, LSM, LBIG);
         LBAR();
         PH();
 #define BIAS PL_CAOB
@@ -407,6 +416,25 @@ void dlm_step(__read_only image2d_t W, __global const float *P, __global float *
     step_body(W, P, S, I, I + 192, I + 448, bar, &gen, LBIG, LSM, red, stop);
     if (get_group_id(0) == 0 && lid < T * 12) O[lid] = S[S_EPS + lid];
     if (get_group_id(0) == 0 && lid == 0) { O[T * 12] = as_float(gen); O[T * 12 + 1] = as_float(atomic_load_explicit(bar + 1, memory_order_relaxed, memory_scope_device)); }
+}
+
+/* ---- DDPM glue between two dlm_step launches (the action path chains dlm_step + k_glue per step: dlm_step's binary is
+ * the reliably co-resident one). eps = O[0..191] (dlm_step's output), x = I[0..191]: x0 = clamp((x - c1 eps) / c2, -1, 1);
+ * x = c3 x0 + c4 x (+ c5 noise_s) -> I[0..191] and O[0..191]; the next step's temb row (tembs[sch[s+1].t]) -> I[192..447]. ---- */
+__kernel void k_glue(__global float *I, __global float *O, __global const float *win, __global const float *sch,
+                     __global const float *tembs, int s, int steps)
+{
+    int i = get_global_id(0);
+    __global const float *c = sch + s * 6;
+    if (i < T * 12) {
+        float x = I[i], e = O[i];
+        float x0 = (x - c[1] * e) / c[2];
+        x0 = x0 < -1.0f ? -1.0f : (x0 > 1.0f ? 1.0f : x0);
+        float m = c[3] * x0 + c[4] * x;
+        if (c[5] > 0) m = m + c[5] * win[360 + 192 + s * 192 + i];
+        I[i] = m; O[i] = m;
+    }
+    if (s + 1 < steps && i < D) I[192 + i] = tembs[(int)sch[(s + 1) * 6] * D + i];
 }
 
 /* ---- one 50 Hz action, or a range of its steps: DDPM steps s0 .. s1-1 with the glue of `htp ddpm` (htp_main.c cmd_ddpm)

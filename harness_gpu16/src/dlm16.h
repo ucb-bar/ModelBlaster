@@ -21,6 +21,8 @@ int dlm16_action_run(dlm16_ctx *C, int s0, int s1, float *xout);
 double dlm16_last_kernel_ms(dlm16_ctx *C);     /* event START..END of the last launch */
 int dlm16_gen(dlm16_ctx *C);                   /* device barrier counter after the last blocking call */
 double dlm16_now_ms(void);
+void dlm16_last_event_ms(dlm16_ctx *C, double *q2s, double *s2st, double *run);
+double dlm16_step_variant(dlm16_ctx *C, int mode);   /* timing study: 0 blocking read, 1 flush + spin, 2 finish */
 void dlm16_set_stop(dlm16_ctx *C, int stop);   /* profiler: dlm_step returns after phase `stop` (0 = all) */
 void dlm16_spin_stats(dlm16_ctx *C, int *timeouts, int *maxspins);   /* device barrier: timeouts, max spins so far */
 #endif
