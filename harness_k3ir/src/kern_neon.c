@@ -3063,6 +3063,113 @@ static void hlin_run(k3_graph *g, k3_op *op)
     par(np * h.nmg, work, hlin_range, &h, 1);
 }
 
+/* vq-offload: conv2d (N = 1, groups 1) and conv_transpose2d (stride == kernel, no padding) on the --neon-h16 GEMM: the
+ * conv is a linear over pixels (im2col rows, K = IC KH KW; transposed conv: K = IC, N = OC KH KW), y = f16(s + bias)
+ * rounded once as hlin, then a layout pass (transpose / pixel scatter, exact copies). Same mode as the linears; off with
+ * NEON_NOHCONV=1. CLIPSeg decoder: conv2d 0.57 ms and conv_transpose2d 0.38 + 0.52 ms per prompt on the fp32 path. */
+typedef struct { hlin_t L; int t; } hconv_t;
+static hconv_t *hconv_pack(int mode, const uint16_t *W, int64_t K, int64_t N, int64_t sn, int64_t sk, const float *bias, int64_t bdiv)
+{
+    hconv_t *H = calloc(1, sizeof *H);
+    hlin_t *L = &H->L;
+    const char *ekb = getenv("NEON_HKB");
+    const int kb = k3_neon_hkb > 0 ? k3_neon_hkb : ekb ? atoi(ekb) : 32;
+    L->mode = mode; L->post = -1; L->kb = kb >= 8 ? kb / 8 * 8 : 8;
+    L->K = K; L->N = N; L->Np = rup(N, HN);
+    uint16_t *bp = amalloc((size_t)(L->Np * K) * 2);
+    for (int64_t p = 0; p < L->Np / HN; p++)
+        for (int64_t k = 0; k < K; k++)
+            for (int j = 0; j < HN; j++) {
+                const int64_t n = p * HN + j;
+                bp[(p * K + k) * HN + j] = n < N ? W[n * sn + k * sk] : 0;
+            }
+    L->bp = (__fp16 *)bp;
+    L->bias = amalloc((size_t)L->Np * 4);
+    for (int64_t n = 0; n < L->Np; n++) L->bias[n] = bias && n < N ? bias[n / bdiv] : 0.0f;
+    return H;
+}
+static int hconv_prepare(k3_graph *g, k3_op *op)
+{
+    const char *e = getenv("NEON_H16");
+    const int mode = k3_neon_h16 ? k3_neon_h16 : e ? atoi(e) : 0;
+    if (mode < 1 || mode > 3 || getenv("NEON_NOHCONV") || !all_f16(g, op) || !op->wp[0] || !(P(K3_IP_WF16) & 1) || P(0) != 1) return 0;
+    const int64_t IC = P(1), OC = P(4), KH = P(7), KW = P(8);
+    hconv_t *H;
+    if (op->kind == K_CONV2D) {
+        if (P(15) > 1) return 0;                        /* groups */
+        H = hconv_pack(mode, op->wp[0], IC * KH * KW, OC, IC * KH * KW, 1, wf(op, 1), 1);
+        H->t = 0;
+    } else {
+        if (P(15) != 1 || P(9) != KH || P(10) != KW || P(11) || P(12) || P(13) != 1 || P(14) != 1 || P(5) != P(2) * KH ||
+            P(6) != P(3) * KW) return 0;
+        H = hconv_pack(mode, op->wp[0], IC, OC * KH * KW, 1, OC * KH * KW, wf(op, 1), KH * KW);
+        H->t = 1;
+    }
+    op->prep.wpack = H;
+    return 1;
+}
+typedef struct { k3_graph *g; k3_op *op; __fp16 *col, *yt; } hconvc_t;
+static void hcol_range(void *vc, int64_t p0, int64_t p1, int wid)      /* im2col rows (pixel-major) / x^T rows */
+{
+    (void)wid;
+    hconvc_t *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t IC = P(1), IH = P(2), IW = P(3), OW = P(6), KH = P(7), KW = P(8), SH = P(9), SW = P(10), PH = P(11),
+                  PW = P(12), DH = P(13), DW = P(14);
+    const __fp16 *x = IN(0);
+    const hconv_t *H = op->prep.wpack;
+    const int64_t K = H->L.K;
+    for (int64_t p = p0; p < p1; p++) {
+        __fp16 *r = c->col + p * K;
+        if (H->t) { for (int64_t ic = 0; ic < IC; ic++) r[ic] = x[ic * IH * IW + p]; continue; }
+        const int64_t oh = p / OW, ow = p % OW;
+        for (int64_t ic = 0; ic < IC; ic++)
+            for (int64_t kh = 0; kh < KH; kh++) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    const int64_t iw = ow * SW - PW + kw * DW;
+                    r[(ic * KH + kh) * KW + kw] = ih >= 0 && ih < IH && iw >= 0 && iw < IW ? x[(ic * IH + ih) * IW + iw] : (__fp16)0.0f;
+                }
+            }
+    }
+}
+static void hlay_range(void *vc, int64_t r0, int64_t r1, int wid)      /* yt [P][N] -> NCHW output */
+{
+    (void)wid;
+    hconvc_t *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const hconv_t *H = op->prep.wpack;
+    const int64_t IH = P(2), IW = P(3), OH = P(5), OW = P(6), KH = P(7), KW = P(8), N = H->L.N;
+    __fp16 *y = OUT(0);
+    for (int64_t r = r0; r < r1; r++) {                 /* r = output row (oc, oh) */
+        const int64_t oc = r / OH, oh = r % OH;
+        __fp16 *yr = y + (oc * OH + oh) * OW;
+        if (!H->t) { for (int64_t ow = 0; ow < OW; ow++) yr[ow] = c->yt[(oh * OW + ow) * N + oc]; continue; }
+        const int64_t ih = oh / KH, kh = oh % KH;
+        for (int64_t ow = 0; ow < OW; ow++) yr[ow] = c->yt[(ih * IW + ow / KW) * N + (oc * KH + kh) * KW + ow % KW];
+        (void)IH;
+    }
+}
+static void hconv_run(k3_graph *g, k3_op *op)
+{
+    const hconv_t *H = op->prep.wpack;
+    const int64_t PP = H->t ? P(2) * P(3) : P(5) * P(6);
+    hconvc_t c = {g, op, amalloc((size_t)(PP * H->L.K) * 2 + 64), amalloc((size_t)(PP * H->L.N) * 2 + 64)};
+    par(PP, PP * H->L.K, hcol_range, &c, 8);
+    hlin_multi_t h;
+    h.ns = 1;
+    h.s[0] = (hlin_run_t){c.col, c.yt, &H->L, PP, 0, 0, NULL};
+    h.pfx[0] = 0; h.pfx[1] = H->L.Np / HN;
+    const int nw = k3_cur_team ? k3mm_team_size(k3_cur_team) : k3_pool_size();
+    h.mg = PP; h.nmg = 1;
+    while (h.pfx[1] * h.nmg < 2 * nw && h.mg > 8) { h.mg = rup((h.mg + 1) / 2, 8); h.nmg = (PP + h.mg - 1) / h.mg; }
+    par(h.pfx[1] * h.nmg, PP * H->L.Np * H->L.K, hlin_range, &h, 1);
+    par(P(4) * P(5), P(4) * P(5) * P(6), hlay_range, &c, 4);
+    free(c.col); free(c.yt);
+}
+
 static int lut_kind(int k) { return k == K_SIGMOID || k == K_SILU || k == K_GELU || k == K_GELU_EXACT || k == K_TANH || k == K_SOFTPLUS || k == K_EWISE1; }
 static int producer(k3_graph *g, int t)
 {
@@ -3191,8 +3298,10 @@ static int neon_prepare(k3_graph *g, k3_op *op)
         if (hlin_prepare(g, op)) return 2;
         return float_io(g, op) && op->wp[0];
     case K_CONV2D:
+        if (hconv_prepare(g, op)) return 2;
         return float_io(g, op) && op->wp[0];
     case K_CONV_T2D:
+        if (hconv_prepare(g, op)) return 2;
         return float_io(g, op) && op->wp[0] && P(15) == 1;
     default:
         return 0;
@@ -3237,8 +3346,8 @@ static void neon_run(k3_graph *g, k3_op *op)
     case K_MATMUL: matmul_run(g, op); break;
     case K_SDPA: sdpa_run(g, op); break;
     case K_LINEAR: if (op->prep.wpack) hlin_run(g, op); else linear_run(g, op); break;
-    case K_CONV2D: conv_run(g, op); break;
-    case K_CONV_T2D: convt_run(g, op); break;
+    case K_CONV2D: if (op->prep.wpack) hconv_run(g, op); else conv_run(g, op); break;
+    case K_CONV_T2D: if (op->prep.wpack) hconv_run(g, op); else convt_run(g, op); break;
     default: k3_ref_run(g, op); break;
     }
 }
