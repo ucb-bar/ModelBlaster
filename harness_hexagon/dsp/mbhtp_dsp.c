@@ -368,6 +368,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     g_rr_stage = 1;
     if (m->slot >= MBH_NSLOT || !g_slot_va[m->slot]) return AEE_EBADPARM;
     uint8_t *base = g_slot_va[m->slot];
+    { extern void mbh_vtcm_owner(int); mbh_vtcm_owner((int)m->slot); }    /* vq-rt: another graph's range ran before (mbhtp_vown.c) */
     const mbh_op *tab = (const mbh_op *)(base + m->tab_off);
     uint64_t *ts = m->ts_off ? (uint64_t *)(base + m->ts_off) : NULL;
     int rc = 0;
@@ -745,6 +746,7 @@ int mbhtp_init(remote_handle64 h, int mode, int nworkers, int64 *info, int infoL
     g_tsclean = !((mode >> 10) & 1);
     g_execspin = (mode >> 12) & 1;
     g_wake = (mode >> 15) & 1;
+    { extern int g_vown_on; g_vown_on = !((mode >> 28) & 1); }   /* vq-rt: bit 28 = no VTCM owner tracking (mbhtp_vown.c) */
     if (((mode >> 16) & 0xfff) != 0) g_wake_ticks = (uint64_t)((mode >> 16) & 0xfff) * 192 / 10;
     if ((mode >> 11) & 1) mbh_pf_start();       /* opt-in: cross-op weight prefetch thread */
     int bad = power_set(c, mode & 0xff);

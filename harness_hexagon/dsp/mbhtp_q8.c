@@ -1193,6 +1193,7 @@ static HVX_Vector rt_keepmask(int col)                      /* 0x00 on the 32 by
 
 static const mbh_op *g_rtnext;          /* Q8V_RTNX: RT conv whose phase buffer 0 the previous RT conv issued (slot g_rtph) */
 static int g_rtph;
+void mbh_q8_forget(void) { g_pfop = NULL; g_rtnext = NULL; }   /* vq-rt: VTCM owner changed (mbhtp_vown.c) */
 /* ---- Q8V_FRT (bit 24, round 4): flat RT planes (host q8_fpitch). A plane is one stream of 32-byte pixels with row
  * pitch P px, P = 64 m + 32 (layer 2: W = 80, P = 96, m = 1), pixel (y, x) at (y + 1) P + 32 + x; the 2048-byte HMX
  * tiles run across image rows (output tile t = stream pixels 64 t .. 64 t + 63; a block of an even number of rows

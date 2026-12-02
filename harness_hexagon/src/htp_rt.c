@@ -79,6 +79,8 @@ int htp_init(int power_mode)
         const int us = getenv("HTP_WAKE_US") ? atoi(getenv("HTP_WAKE_US")) : 0;
         power_mode |= 0x8000 | (us > 0 && us < 4096 ? us << 16 : 0);
     }
+    /* vq-rt (2026-12-01): VTCM owner tracking across graphs is on (dsp/mbhtp_vown.c); HTP_VOWN=0 sets init bit 28 (off) */
+    if (getenv("HTP_VOWN") && !atoi(getenv("HTP_VOWN"))) power_mode |= 0x10000000;
     htp_power_mode = power_mode;
     struct remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
     remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um);
