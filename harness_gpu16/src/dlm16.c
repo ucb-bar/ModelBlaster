@@ -118,7 +118,7 @@ int main(int argc, char **argv)
                 t[nt_] = dlm16_now_ms() - a; k[nt_++] = dlm16_last_kernel_ms(C);
             }
         { int to, ms; dlm16_spin_stats(C, &to, &ms);
-          printf("DLM16 ddpm windows=%d steps=%d per_step=%d fallbacks=%d persistent_ok=%d\n", nw, steps, per_step, to, ms); }
+          printf("DLM16 ddpm windows=%d steps=%d per_step=%d fallbacks=%d persistent_ok=%d max_spins=%d\n", nw, steps, per_step, to, ms, dlm16_max_spins(C)); }
         stats("action_wall", t, nt_); stats("action_kernel", k, nt_);
         if (argc > 6 && argv[6][0] != '-') { FILE *f = fopen(argv[6], "wb"); fwrite(out, 4, (size_t)nw * 192, f); fclose(f); }
     } else { fprintf(stderr, "dlm16: unknown mode %s\n", mode); return 2; }

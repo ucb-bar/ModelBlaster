@@ -24,5 +24,6 @@ double dlm16_now_ms(void);
 void dlm16_last_event_ms(dlm16_ctx *C, double *q2s, double *s2st, double *run);
 double dlm16_step_variant(dlm16_ctx *C, int mode);   /* timing study: 0 blocking read, 1 flush + spin, 2 finish */
 void dlm16_set_stop(dlm16_ctx *C, int stop);   /* profiler: dlm_step returns after phase `stop` (0 = all) */
+int dlm16_max_spins(dlm16_ctx *C);             /* persistent path: the longest device-barrier wait so far (spins) */
 void dlm16_spin_stats(dlm16_ctx *C, int *timeouts, int *maxspins);   /* device barrier: timeouts, max spins so far */
 #endif

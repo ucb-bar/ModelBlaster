@@ -83,6 +83,9 @@ dlm16_ctx *dlm16_open(const char *weights, const char *opts)
     cl_mem *a[] = {&C->img, &C->P, &C->S, &C->I, &C->O, &C->bar};
     for (int i = 0; i < 6; i++) CKR(clSetKernelArg(C->ks, i, sizeof(cl_mem), a[i]), "args");
     CKR(clSetKernelArg(C->ks, 7, sizeof(int), &C->stop), "args");
+    { int z = 0; cl_mem nm = NULL;
+      CKR(clSetKernelArg(C->ks, 8, sizeof(int), &z), "args"); CKR(clSetKernelArg(C->ks, 9, sizeof(cl_mem), &nm), "args");
+      CKR(clSetKernelArg(C->ks, 10, sizeof(int), &z), "args"); }
     /* learn the barrier count of one step (warm-up on zero inputs) */
     float in0[808] = {0}, eps[192];
     dlm16_step(C, in0, in0 + 192, in0 + 448, eps);
@@ -194,6 +197,7 @@ int dlm16_action(dlm16_ctx *C, const float *win, float *xout)
     return dlm16_action_run(C, 0, C->steps, xout);
 }
 double dlm16_last_kernel_ms(dlm16_ctx *C) { return C->kms; }
+int dlm16_max_spins(dlm16_ctx *C) { int b[4] = {0}; clEnqueueReadBuffer(C->q, C->bar, CL_TRUE, 0, 16, b, 0, NULL, NULL); return b[2]; }
 /* last launch: QUEUED->SUBMIT, SUBMIT->START, START->END (ms) */
 void dlm16_last_event_ms(dlm16_ctx *C, double *q2s, double *s2st, double *run)
 {

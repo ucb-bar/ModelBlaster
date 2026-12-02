@@ -7,7 +7,10 @@
  * G16_IMPL=auto (default): persistent, and a call whose launch reported a timeout is recomputed with the multi chain (the
  * result is always the multi chain's or a complete persistent run's); persist: no fallback (timeouts are fatal); multi.
  * Env: G16_PERF (high / normal / low: cl_qcom_perf_hint), G16_PROF=1 (multi: events on every kernel, per-call-site table
- * at close), G16_WAIT=spin (flush + spin on the last event instead of a blocking read). */
+ * at close), G16_WAIT=block (default: blocking read) / spin (flush + spin on the last event: -0.8 ms per step, -0.4..-1.5 ms
+ * per action, one CPU busy) / hybrid (action ranges block until the second-to-last step is done, then spin: no gain measured), G16_HOIST=1 (opt-in: hoist the memory path across the steps
+ * of an action: 17.9 vs 21.0 ms of kernel per action when the two work-groups are co-resident, but the hoisted launches
+ * lose co-residency in ~60 % of actions (then the multi chain recomputes the action), measured 2026-12-01). */
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl.h>
 #include <stdio.h>
@@ -37,7 +40,8 @@ struct dlm16_ctx {
     int impl;                           /* 0 multi, 1 persistent only, 2 auto (persistent + multi fallback) */
     int persist;                        /* persistent path usable (probe passed) */
     cl_program pp; cl_kernel pks, pka, pkg; cl_mem S, bar, PO; cl_event pev, pev0;
-    int gen, xsync, dstep;
+    int gen, xsync, dstep, mkv_valid, hoist, waitmode;
+    cl_mem MT;
     float *temb_h; double *sch_h; int nt_h;
     float xwin[192], xhost[192], cond_h[360];
     long n_persist, n_fallback;
@@ -151,10 +155,11 @@ static void persist_open(dlm16_ctx *C, const char *opts)
     clGetKernelWorkGroupInfo(C->pks, C->d, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, NULL);
     if (wg < 256) return;
     C->S = buf(C, 512 << 10); C->bar = buf(C, 64); C->PO = buf(C, 256 * 4);
-    int stop = 0;
+    int stop = 0, mode = 0;
     cl_mem *a[] = {&C->img, &C->P, &C->S, &C->I, &C->PO, &C->bar};
     for (int i = 0; i < 6; i++) SA(C->pks, i, *a[i]);
-    SA(C->pks, 7, stop);
+    SA(C->pks, 7, stop); SA(C->pks, 8, mode);
+    { cl_mem z0 = NUL; int r0 = 0; SA(C->pks, 9, z0); SA(C->pks, 10, r0); }
     float o_[194];
     int bad = 0;
     for (int i = 0; i < 3; i++) { int g0 = C->gen; bad += persist_launch(C, C->pks, 6, o_); C->dstep = C->gen - g0; }   /* probe on zero inputs */
@@ -184,6 +189,7 @@ dlm16_ctx *dlm16_open(const char *weights, const char *opts)
     C->c = clCreateContext(cp, 1, &C->d, NULL, NULL, &e); CK(e, "context");
     C->prof = getenv("G16_PROF") && atoi(getenv("G16_PROF"));
     C->spin = getenv("G16_WAIT") && !strcmp(getenv("G16_WAIT"), "spin");
+    C->waitmode = getenv("G16_WAIT") && !strcmp(getenv("G16_WAIT"), "hybrid");   /* default: blocking read */
     cl_queue_properties qp[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0};
     C->q = clCreateCommandQueueWithProperties(C->c, C->d, qp, &e); CK(e, "queue");
     const char *src = dlm16m_cl_src;
@@ -338,6 +344,9 @@ int dlm16_step(dlm16_ctx *C, const float *x, const float *temb, const float *con
         CK(clEnqueueWriteBuffer(C->q, C->I, CL_FALSE, 0, 192 * 4, x, 0, NULL, NULL), "write x");
         CK(clEnqueueWriteBuffer(C->q, C->I, CL_FALSE, 192 * 4, 256 * 4, temb, 0, NULL, NULL), "write temb");
         CK(clEnqueueWriteBuffer(C->q, C->I, CL_FALSE, 448 * 4, 360 * 4, cond, 0, NULL, NULL), "write cond");
+        int mode = 0;
+        SA(C->pks, 8, mode);
+        C->mkv_valid = 0;
         if (!persist_launch(C, C->pks, 6, o)) { memcpy(eps, o, 192 * 4); return 0; }
     }
     dlm16_step_enqueue(C, x, temb, cond);
@@ -371,9 +380,34 @@ int dlm16_set_sched(dlm16_ctx *C, const double *sch, int steps, const float *tem
         for (int i = 0; i < 6; i++) SA(C->pka, i, *a[i]);
         SA(C->pka, 9, C->PO); SA(C->pka, 10, C->bar);
         SA(C->pkg, 0, C->I); SA(C->pkg, 1, C->PO); SA(C->pkg, 2, C->WIN); SA(C->pkg, 3, C->SCH); SA(C->pkg, 4, C->TEMB);
-        SA(C->pkg, 6, steps);
+        SA(C->pkg, 6, steps); SA(C->pkg, 7, C->S);
         C->temb_h = malloc((size_t)nt * 1024); memcpy(C->temb_h, temb, (size_t)nt * 1024); C->nt_h = nt;
         C->sch_h = malloc(steps * 48); memcpy(C->sch_h, sch, steps * 48);
+        /* memory hoisting: MT[s] = the memory row of temb[t_s] (k | v of all layers), computed by full steps on that temb
+         * (rows are independent: the same arithmetic as in any window) */
+        C->hoist = getenv("G16_HOIST") && atoi(getenv("G16_HOIST"));     /* opt-in: see the header */
+        cl_mem mt = NUL;
+        if (C->hoist) {
+            C->MT = buf(C, (size_t)steps * 6 * 512 * 2);
+            float in0[808] = {0}, o[194];
+            for (int i = 0; i < steps && C->hoist; i++) {
+                memcpy(in0 + 192, temb + (size_t)sch[i * 6] * 256, 1024);
+                int ok = 0;
+                for (int tries = 0; tries < 5 && !ok; tries++) {
+                    CK(clEnqueueWriteBuffer(C->q, C->I, CL_TRUE, 0, 808 * 4, in0, 0, NULL, NULL), "write");
+                    ok = !persist_launch(C, C->pks, 6, o);
+                }
+                if (!ok) { C->hoist = 0; break; }
+                for (int l = 0; l < 6; l++)       /* S_MKV = 26624 floats (dlm16.cl), layer stride 17 * 512 halves */
+                    CK(clEnqueueCopyBuffer(C->q, C->S, C->MT, 26624 * 4 + (size_t)l * 17 * 512 * 2, ((size_t)i * 6 + l) * 1024, 1024, 0, NULL, NULL), "copy");
+            }
+            clFinish(C->q);
+            if (C->hoist) mt = C->MT;
+        }
+        SA(C->pkg, 8, NUL);                 /* k_glue no longer writes the memory row: dlm_step (mode 1) does */
+        SA(C->pks, 9, mt);
+        C->mkv_valid = 0;
+        printf("DLM16 hoist=%d\n", C->hoist);
     }
     C->have_sched = 1;
     return 0;
@@ -383,6 +417,7 @@ void dlm16_action_begin(dlm16_ctx *C, const float *win)
 {
     CK(clEnqueueWriteBuffer(C->q, C->WIN, CL_FALSE, 0, (360 + 192 + C->steps * 192) * 4, win, 0, NULL, NULL), "write win");
     memcpy(C->xwin, win + 360, 192 * 4); memcpy(C->cond_h, win, 360 * 4);
+    C->mkv_valid = 0;
     C->init = 1;
 }
 
@@ -396,14 +431,27 @@ int dlm16_action_run(dlm16_ctx *C, int s0, int s1, float *xout)
         CK(clEnqueueWriteBuffer(C->q, C->I, CL_FALSE, 192 * 4, 1024, C->temb_h + (size_t)C->sch_h[s0 * 6] * 256, 0, NULL, NULL), "temb");
         CK(clEnqueueWriteBuffer(C->q, C->I, CL_FALSE, 448 * 4, 360 * 4, C->cond_h, 0, NULL, NULL), "cond");
         size_t g = 512, l = 256, gg = 256;
+        cl_event mid = NULL;
         for (int s = s0; s < s1; s++) {
+            int mode = C->hoist && C->mkv_valid;     /* 1: the memory path is hoisted (this window's MKV is resident) */
             CK(clSetKernelArg(C->pks, 6, sizeof(int), &C->gen), "gbase");
+            CK(clSetKernelArg(C->pks, 8, sizeof(int), &mode), "mode");
+            CK(clSetKernelArg(C->pks, 10, sizeof(int), &s), "mtrow");
             CK(clEnqueueNDRangeKernel(C->q, C->pks, 1, NULL, &g, &l, 0, NULL, s == s0 ? &C->pev0 : NULL), "step");
-            C->gen += C->dstep;
+            C->gen += mode ? C->dstep - 2 : C->dstep;      /* skip mode: one device barrier (2 arrivals) fewer */
+            C->mkv_valid = 1;
             SA(C->pkg, 5, s);
             if (C->pev) clReleaseEvent(C->pev);
             CK(clEnqueueNDRangeKernel(C->q, C->pkg, 1, NULL, &gg, &gg, 0, NULL, &C->pev), "glue");
+            if (s == s1 - 2) { mid = C->pev; clRetainEvent(mid); }
         }
+        if (C->waitmode == 1 && mid) {           /* hybrid: sleep until the second-to-last step is done, then spin */
+            clFlush(C->q);
+            clWaitForEvents(1, &mid);
+            cl_int st = 1;
+            while (st != CL_COMPLETE) clGetEventInfo(C->pev, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof st, &st, NULL);
+        }
+        if (mid) clReleaseEvent(mid);
         if (C->spin) {
             clFlush(C->q);
             cl_int st = 1;
@@ -426,6 +474,7 @@ int dlm16_action_run(dlm16_ctx *C, int s0, int s1, float *xout)
         CK(clEnqueueFillBuffer(C->q, C->bar, &z, 4, 4, 4, 0, NULL, NULL), "clear flag");
         C->n_fallback++;
         if (C->impl == 1) { fprintf(stderr, "dlm16: device barrier timed out (G16_IMPL=persist)\n"); exit(4); }
+        C->mkv_valid = 0;
         /* fallback: the multi chain from the range's start x */
         CK(clEnqueueWriteBuffer(C->q, C->XS, CL_FALSE, 0, 192 * 4, x0init ? C->xwin : C->xhost, 0, NULL, NULL), "write x");
     }
@@ -451,6 +500,12 @@ int dlm16_action(dlm16_ctx *C, const float *win, float *xout)
 double dlm16_last_kernel_ms(dlm16_ctx *C) { return C->kms; }
 int dlm16_gen(dlm16_ctx *C) { (void)C; return 0; }
 void dlm16_set_stop(dlm16_ctx *C, int stop) { (void)C; (void)stop; }
+int dlm16_max_spins(dlm16_ctx *C)
+{
+    int b[4] = {0};
+    if (C->bar) CK(clEnqueueReadBuffer(C->q, C->bar, CL_TRUE, 0, 16, b, 0, NULL, NULL), "read bar");
+    return b[2];
+}
 /* persistent path: launches that completed / fell back to the multi chain */
 void dlm16_spin_stats(dlm16_ctx *C, int *timeouts, int *maxspins) { *timeouts = (int)C->n_fallback; *maxspins = (int)C->n_persist; }
 void dlm16_last_event_ms(dlm16_ctx *C, double *q2s, double *s2st, double *run)

@@ -209,7 +209,8 @@ static INL void attention(__global const half *q, int qs, __global const half *k
  * fibres 0..191: the caller's glue runs in those fibres right after). ---- */
 static INL void step_body(__read_only image2d_t W, __global const float *P, __global float *S, __global const float *xin,
                       __global const float *temb, __global const float *cond, volatile __global atomic_int *bar, int *gen_,
-                      __local half *LBIG, __local half *LSM, __local float *red, int stop)
+                      __local half *LBIG, __local half *LSM, __local float *red, int stop, int skipmem,
+                      __global const half *MTrow)
 {
     int ph = 0;                                    /* phase profiler: return after phase `stop` (0 = run all) */
 #define PH() if (++ph == stop) { *gen_ = gen; return; }
@@ -222,7 +223,7 @@ static INL void step_body(__read_only image2d_t W, __global const float *P, __gl
 
     /* P0: memory input [temb; cond_obs_emb(8); cond_obs_emb_2(8)] + cond_pos -> LSM (half, rows 17..19 zero);
      *     X = input_emb(x) + pos (this work-group's column half) */
-    for (int e = lid; e < MR * D; e += LS) {
+    for (int e = lid; e < (skipmem ? 0 : MR * D); e += LS) {
         int r = e / D, c = e % D;
         float v = 0;
         if (r == 0) v = temb[c];
@@ -239,8 +240,10 @@ static INL void step_body(__read_only image2d_t W, __global const float *P, __gl
         if (r < TM) v += P[P_CPOS + r * D + c];
         LSM[e] = convert_half(v);
     }
-    for (int e = lid; e < T * 128; e += LS) {
-        int r = e / 128, c = w * 128 + e % 128;
+    /* x embedding: this work-group's column half; with skipmem every column (both work-groups write identical values),
+     * so LayerNorm 1 needs no device barrier and the first one comes after layer 0's qkv */
+    for (int e = lid; e < (skipmem ? T * D : T * 128); e += LS) {
+        int r = skipmem ? e / D : e / 128, c = skipmem ? e % D : w * 128 + e % 128;
         __global const float *wt = P + P_INWT + c;
         float a = P[P_INB + c];
         for (int k = 0; k < 12; k++) a = mad(xin[r * 12 + k], wt[k * D], a);
@@ -249,6 +252,15 @@ static INL void step_body(__read_only image2d_t W, __global const float *P, __gl
     LBAR();
     PH();
 
+    if (skipmem) {
+        /* memory path hoisted (action steps after the first): MKV rows 1..16 (cond) are this window's, row 0 (temb) was
+         * written by k_glue from the per-step table; only the x embedding above is new (no device barrier here) */
+        if (MTrow) {                    /* memory row 0 (temb) of this step, all layers (both work-groups write the same) */
+            __global half *MKVw = (__global half *)(S + S_MKV);
+            for (int j = lid; j < 6 * 512; j += LS) MKVw[(j / 512) * TM * 512 + j % 512] = MTrow[j];
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
+    } else {
     /* P1: enc1 (N 1024, this work-group's 512 columns), Mish -> LBIG [20][512] */
     for (int t = lid; t < 5 * 128; t += LS) {
         int rg = t / 128, cl = t % 128, n4 = w * 128 + cl;
@@ -290,6 +302,7 @@ static INL void step_body(__read_only image2d_t W, __global const float *P, __gl
     }
     /* (MKV is read after the next device barrier) */
 
+    }
     for (int l = 0; l < 6; l++) {
         __global const float *PL = P + P_LAYERS + l * PL_STRIDE;
         const int y = 512 * l;
@@ -407,13 +420,14 @@ static INL void step_body(__read_only image2d_t W, __global const float *P, __gl
 
 __kernel __attribute__((reqd_work_group_size(LS, 1, 1)))
 void dlm_step(__read_only image2d_t W, __global const float *P, __global float *S, __global const float *I,
-              __global float *O, volatile __global atomic_int *bar, int gbase, int stop)
+              __global float *O, volatile __global atomic_int *bar, int gbase, int stop, int mode, __global const half *MT,
+              int mtrow)
 {
     __local half LBIG[MR * 512];            /* 20 KB */
     __local half LSM[MR * D];               /* 10 KB */
     __local float red[LS];
     int gen = gbase, lid = get_local_id(0);
-    step_body(W, P, S, I, I + 192, I + 448, bar, &gen, LBIG, LSM, red, stop);
+    step_body(W, P, S, I, I + 192, I + 448, bar, &gen, LBIG, LSM, red, stop, mode, MT ? MT + mtrow * 6 * 512 : 0);
     if (get_group_id(0) == 0 && lid < T * 12) O[lid] = S[S_EPS + lid];
     if (get_group_id(0) == 0 && lid == 0) { O[T * 12] = as_float(gen); O[T * 12 + 1] = as_float(atomic_load_explicit(bar + 1, memory_order_relaxed, memory_scope_device)); }
 }
@@ -422,7 +436,7 @@ void dlm_step(__read_only image2d_t W, __global const float *P, __global float *
  * the reliably co-resident one). eps = O[0..191] (dlm_step's output), x = I[0..191]: x0 = clamp((x - c1 eps) / c2, -1, 1);
  * x = c3 x0 + c4 x (+ c5 noise_s) -> I[0..191] and O[0..191]; the next step's temb row (tembs[sch[s+1].t]) -> I[192..447]. ---- */
 __kernel void k_glue(__global float *I, __global float *O, __global const float *win, __global const float *sch,
-                     __global const float *tembs, int s, int steps)
+                     __global const float *tembs, int s, int steps, __global float *S, __global const half *MT)
 {
     int i = get_global_id(0);
     __global const float *c = sch + s * 6;
@@ -435,6 +449,10 @@ __kernel void k_glue(__global float *I, __global float *O, __global const float 
         I[i] = m; O[i] = m;
     }
     if (s + 1 < steps && i < D) I[192 + i] = tembs[(int)sch[(s + 1) * 6] * D + i];
+    if (s + 1 < steps && MT) {                               /* memory row 0 (temb) of step s+1, all layers */
+        __global half *MKV = (__global half *)(S + S_MKV);
+        for (int j = i; j < 6 * 512; j += get_global_size(0)) MKV[(j / 512) * TM * 512 + j % 512] = MT[(s + 1) * 6 * 512 + j];
+    }
 }
 
 /* ---- one 50 Hz action, or a range of its steps: DDPM steps s0 .. s1-1 with the glue of `htp ddpm` (htp_main.c cmd_ddpm)
@@ -457,7 +475,7 @@ void dlm_action(__read_only image2d_t W, __global const float *P, __global float
     }
     for (int s = s0; s < s1; s++) {
         __global const float *c = sch + s * 6;
-        step_body(W, P, S, xs, tembs + (int)c[0] * D, win, bar, &gen, LBIG, LSM, red, 0);
+        step_body(W, P, S, xs, tembs + (int)c[0] * D, win, bar, &gen, LBIG, LSM, red, 0, 0, 0);
         if (get_group_id(0) == 0 && lid < T * 12) {          /* same fibre wrote eps[lid] */
             float x = xs[lid], e = S[S_EPS + lid];
             float x0 = (x - c[1] * e) / c[2];
