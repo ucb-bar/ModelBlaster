@@ -50,7 +50,18 @@ int aocl_init(void)
     /* AOCL_ANYDEV=1: any device type (functional checks on a CPU OpenCL such as PoCL) */
     CK(clGetDeviceIDs(g_plat, getenv("AOCL_ANYDEV") ? CL_DEVICE_TYPE_ALL : CL_DEVICE_TYPE_GPU, 1, &aocl_dev, NULL), "clGetDeviceIDs");
     cl_int e;
-    aocl_ctx = clCreateContext(NULL, 1, &aocl_dev, NULL, NULL, &e);
+    /* AOCL_PERF_HINT=high|normal|low: cl_qcom_perf_hint context property (CL_CONTEXT_PERF_HINT_QCOM 0x40C2, HIGH 0x40C3,
+     * NORMAL 0x40C4, LOW 0x40C5): asks the GPU DCVS for a clock level for this context (periodic jobs otherwise start at
+     * the governor's idle clock); falls back to no hint if the driver rejects it */
+    const char *ph = getenv("AOCL_PERF_HINT");
+    aocl_ctx = NULL;
+    if (ph) {
+        cl_context_properties cp[] = {0x40C2, !strcmp(ph, "high") ? 0x40C3 : !strcmp(ph, "low") ? 0x40C5 : 0x40C4, 0};
+        aocl_ctx = clCreateContext(cp, 1, &aocl_dev, NULL, NULL, &e);
+        printf("AOCL_PERF_HINT %s: %s (%d)\n", ph, e == CL_SUCCESS ? "set" : "rejected", e);
+        if (e != CL_SUCCESS) aocl_ctx = NULL;
+    }
+    if (!aocl_ctx) aocl_ctx = clCreateContext(NULL, 1, &aocl_dev, NULL, NULL, &e);
     CK(e, "clCreateContext");
     cl_queue_properties qp[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0};
     aocl_q = clCreateCommandQueueWithProperties(aocl_ctx, aocl_dev, aocl_prof ? qp : NULL, &e);
