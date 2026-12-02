@@ -1028,6 +1028,27 @@ static int prep_lins8(aocl_graph *G, k3_op *op, aocl_op *o)
     return 1;
 }
 
+/* upsample_nearest on the GPU (pass 3; was the CPU reference: 2 YOLOv8n ops, the GPU idled behind each) */
+static int prep_ups(aocl_graph *G, k3_op *op, aocl_op *o)
+{
+    const int NC = (int)P(0), IH = (int)P(1), IW = (int)P(2), OH = (int)P(3), OW = (int)P(4);
+    char d[64];
+    snprintf(d, sizeof d, "-DET=%s", etype(k3_esz(G->g.t[op->in[0]].dtype)));
+    cl_kernel k = aocl_kernel("ups", "ups", d);
+    int a = 0;
+    aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
+    aocl_arg_ptr(k, a++, G->g.t[op->out[0]].data);
+    aocl_arg_i(k, a++, IH);
+    aocl_arg_i(k, a++, IW);
+    aocl_arg_i(k, a++, OH);
+    aocl_arg_i(k, a++, OW);
+    size_t g[3] = {(size_t)OW, (size_t)OH, (size_t)NC}, l[3] = {OW >= 64 ? 64 : (size_t)OW, 1, 1};
+    aocl_add(o, k, 3, g, l);
+    o->impl = "ups";
+    o->bytes = (double)(tb(G, op->in[0]) + tb(G, op->out[0]));
+    return 1;
+}
+
 int aocl_kern_prepare(aocl_graph *G, int idx)
 {
     k3_op *op = &G->g.ops[idx];
@@ -1084,6 +1105,7 @@ int aocl_kern_prepare(aocl_graph *G, int idx)
     case K_CONV2D: return prep_conv(G, op, o);
     case K_CONV_T2D: return prep_convt(G, op, o);
     case K_MAXPOOL2D: return prep_maxpool(G, op, o);
+    case K_UPSAMPLE_NEAREST: return getenv("AOCL_CPU_UPS") ? 0 : prep_ups(G, op, o);
     case K_IM2COL: return prep_im2col(G, op, o);
     case K_SDPA: return prep_sdpa(G, op, o);
     case K_QUANTIZE_ROWS_S8: return prep_quant(G, op, o);

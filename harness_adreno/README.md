@@ -34,7 +34,10 @@ TAG KIND` runs one measurement (`lat`, `acc`, `prof`, `feed`). Environment: `AOC
 `AOCL_CPU_KINDS=hex` (force kinds onto the CPU), `AOCL_CONV=i` (im2col-image conv), `AOCL_NOGEMM8`, `AOCL_NOCONVH`,
 `AOCL_NOBMM2`, `AOCL_SDPA_NAIVE`, `AOCL_CL_OPTS`, `AOCL_CACHE`, `AOCL_VERBOSE`; pass 2: `AOCL_CONV=h` (convh instead of
 im2col8 + convg), `AOCL_I2C_MB` (im2col scratch, default 96), `AOCL_NOBMMI`, `AOCL_SPLITK=1`, `AOCL_NOCOAL=1` (drop
-`-qcom-enable-aggressive-coalescing`), `AOCL_SHAPES=1` (PROFSHAPE lines with `--prof`).
+`-qcom-enable-aggressive-coalescing`), `AOCL_SHAPES=1` (PROFSHAPE lines with `--prof`); pass 3: `AOCL_CNN=1` (fused CNN
+path, below), `AOCL_CPU_UPS=1` (upsample_nearest back on the CPU), `AOCL_KINFO=1` (per-kernel private memory and
+work-group limit at kernel creation), `AOCL_ANYDEV=1` (any OpenCL device type: functional checks on a CPU OpenCL such
+as PoCL 7.2, which has cl_khr_fp16 but no image views of buffers, so the CNN path reads buffers there).
 
 ## Kernels
 
@@ -49,6 +52,7 @@ im2col8 + convg), `AOCL_I2C_MB` (im2col scratch, default 96), `AOCL_NOBMMI`, `AO
 | linear_dq_s8 / linear3_dq_s8 / linear_dq_add_s8 | `lins8` | `qcom_dot8_acc` (s8 x u8): weights stored as w + 128, corrected by 128 x rowsum(a); dequantisation emulates the reference's double product with error-free fp32 products; weights in an RGBA-uint32 image, 16 k per step, exact int32 sums to a scratch and a separate `dqepi` kernel (an inline epilogue was 2-8x slower) |
 | softmax, layer_norm, rms_norm | row kernels | one work-group per row, local-memory reductions |
 | elementwise, casts, copies, rope, im2col, maxpool, conv_transpose2d | simple kernels | |
+| upsample_nearest | `ups` | pass 3 (was the CPU reference) |
 | anything else | CPU reference | `AOCL_PREPARE ... cpu_kinds=` lists them |
 
 Lessons from tuning (tools/gbench.c + tools/gk.cl, all on the A623): see the exhaustion log in the VENTUNO
@@ -56,6 +60,25 @@ REPORT.md section 12; the main ones: buffer loads, not ALUs, bound every GEMM va
 reaches 334 GFLOP/s of the 375 peak); 8-halves texels (16-byte image reads) beat 4-halves texels and buffers; any
 private array in a kernel (even an epilogue's `float t[8]`) spills and costs up to 1.7x; 8-row tiles, local-memory
 A tiles and A as an image were slower.
+
+## Fused CNN path (pass 3, `AOCL_CNN=1`, `src/aocl_cnn.c`, kernels.cl section `cnn`)
+
+For a plan made only of conv2d / silu / add / catn / maxpool2d / upsample_nearest plus the fp32 input cast and the fp32
+output casts (YOLOv8n; any other op kind leaves the graph to the per-op path), prepare re-plans the whole graph:
+activations move into arenas (one buffer per activation width, 8-channel blocks as 16-byte texels, read through
+`cl_khr_image2d_from_buffer` views), conv2d becomes one direct-convolution kernel (`cconv`, no NHWC copy / im2col) with
+bias, the following SiLU and a following residual add in its epilogue, catn and chunk views are zero-copy (producers
+write at their channel offsets), and casts become import / export kernels. YOLOv8n: 151 ops -> 72 launches. Numerics:
+fp16 storage with one rounding per fused chain; `AOCL_CNN_HM` 0 (default, fp32 products and sums) / 1 (half `mad`,
+half sums) / 2 (half `mad` in chunks of `AOCL_CNN_HCH` = 4 channel blocks, fp32 sums). Tiles: `AOCL_CNN_TP` (pixels per
+work-item, default 2), `AOCL_CNN_OCFAST` (default 1), `AOCL_CNN_LWS` (64), `AOCL_CNN_BUF=1` (buffer reads instead of
+the image views).
+
+A623 findings (YOLOv8n sweeps; the slower variants are in commit 8b8cf914): half `mad` in conv-like patterns (varying
+operands, 4-16 accumulators; ckc.cl probes) runs at 350-430 GFLOP/s, the fp32 FMA rate (ck.cl a_f16x8's 785 has a
+loop-invariant multiplier and addend), so fp16 math saves registers and conversions, not half the ALU time; the kernel is bound by texture fetches (8 weight texels per 8-channel block); TP >= 3, weights in local memory /
+buffers / vload16 / sub-group broadcasts, software pipelining, dual accumulators, split K with a local reduction,
+channel-outer loops and a full-wave sub-group size were all slower than TP 2 with OC-fast work-items.
 
 ## Runtime interface (XPU-RT)
 

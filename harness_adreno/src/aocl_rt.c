@@ -47,9 +47,21 @@ int aocl_init(void)
         clGetPlatformInfo(ps[i], CL_PLATFORM_NAME, sizeof nm, nm, NULL);
         if ((want && strstr(nm, want)) || (!want && strstr(nm, "QUALCOMM"))) { g_plat = ps[i]; break; }
     }
-    CK(clGetDeviceIDs(g_plat, CL_DEVICE_TYPE_GPU, 1, &aocl_dev, NULL), "clGetDeviceIDs");
+    /* AOCL_ANYDEV=1: any device type (functional checks on a CPU OpenCL such as PoCL) */
+    CK(clGetDeviceIDs(g_plat, getenv("AOCL_ANYDEV") ? CL_DEVICE_TYPE_ALL : CL_DEVICE_TYPE_GPU, 1, &aocl_dev, NULL), "clGetDeviceIDs");
     cl_int e;
-    aocl_ctx = clCreateContext(NULL, 1, &aocl_dev, NULL, NULL, &e);
+    /* AOCL_PERF_HINT=high|normal|low: cl_qcom_perf_hint context property (CL_CONTEXT_PERF_HINT_QCOM 0x40C2, HIGH 0x40C3,
+     * NORMAL 0x40C4, LOW 0x40C5): asks the GPU DCVS for a clock level for this context (periodic jobs otherwise start at
+     * the governor's idle clock); falls back to no hint if the driver rejects it */
+    const char *ph = getenv("AOCL_PERF_HINT");
+    aocl_ctx = NULL;
+    if (ph) {
+        cl_context_properties cp[] = {0x40C2, !strcmp(ph, "high") ? 0x40C3 : !strcmp(ph, "low") ? 0x40C5 : 0x40C4, 0};
+        aocl_ctx = clCreateContext(cp, 1, &aocl_dev, NULL, NULL, &e);
+        printf("AOCL_PERF_HINT %s: %s (%d)\n", ph, e == CL_SUCCESS ? "set" : "rejected", e);
+        if (e != CL_SUCCESS) aocl_ctx = NULL;
+    }
+    if (!aocl_ctx) aocl_ctx = clCreateContext(NULL, 1, &aocl_dev, NULL, NULL, &e);
     CK(e, "clCreateContext");
     cl_queue_properties qp[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0};
     aocl_q = clCreateCommandQueueWithProperties(aocl_ctx, aocl_dev, aocl_prof ? qp : NULL, &e);
@@ -177,6 +189,13 @@ cl_kernel aocl_kernel(const char *sec, const char *name, const char *defines)
     cl_int e;
     cl_kernel k = clCreateKernel(p, name, &e);
     if (e != CL_SUCCESS) { fprintf(stderr, "aocl: kernel %s in %s: %d\n", name, sec, e); exit(4); }
+    if (getenv("AOCL_KINFO")) {             /* per-fibre footprint: the A623 reports registers as private memory */
+        size_t wg = 0;
+        cl_ulong pm = 0;
+        clGetKernelWorkGroupInfo(k, aocl_dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, NULL);
+        clGetKernelWorkGroupInfo(k, aocl_dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof pm, &pm, NULL);
+        printf("AOCL_KINFO %s %s priv=%llu wgmax=%zu [%s]\n", sec, name, (unsigned long long)pm, wg, defines ? defines : "");
+    }
     return k;
 }
 
@@ -336,6 +355,16 @@ void aocl_prepare(aocl_graph *G)
     int ngpu = 0, ncpu = 0;
     char miss[2048] = "";
     double t0 = aocl_now_ms();
+    /* pass 3: the fused CNN path re-plans the whole graph when every op is a CNN op it covers (aocl_cnn.c) */
+    if (getenv("AOCL_CNN") && atoi(getenv("AOCL_CNN")) && !g_cpu_kinds && aocl_cnn_prepare(G)) {
+        clFinish(aocl_q);
+        int nn = 0;
+        for (int i = 0; i < G->g.n_ops; i++) nn += G->ao[i].gpu == 2;
+        G->nfallback = 0;
+        printf("AOCL_PREPARE %s ops=%d gpu=%d cpu=0 fused_noop=%d cnn=1 prep_ms=%.0f\n", G->tag, G->g.n_ops, G->g.n_ops - nn, nn,
+               aocl_now_ms() - t0);
+        return;
+    }
     for (int i = 0; i < G->g.n_ops; i++) {
         k3_op *op = &G->g.ops[i];
         int r = ((g_cpu_kinds >> op->kind) & 1) ? 0 : aocl_kern_prepare(G, i);
