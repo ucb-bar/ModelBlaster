@@ -26,11 +26,12 @@ typedef struct {
 volatile int g_ut_on;
 uint32_t g_ut_op, g_ut_slot;
 int g_ut_hopen;
-static uint64_t g_ut_hs;
+uint64_t g_ut_hs;
 typedef struct {
     ut_ev *ev;
     uint32_t n, cap, drop, wopen, wtype;
-    uint64_t ws, wl;
+    uint32_t ltype, lop, lslot;          /* the last event (merge test without reading the buffer back) */
+    uint64_t ws, wl, lt0, lend;
 } __attribute__((aligned(64))) ut_thr;
 static ut_thr g_t[MBH_UT_NT];
 static ut_rng *g_rg;
@@ -56,14 +57,10 @@ static inline void put(ut_thr *T, int type, uint64_t t0, uint64_t t1)
 {
     const uint32_t op = g_ut_op, slot = g_ut_slot;
     if (t1 < t0) t1 = t0;
-    if (T->n) {
-        ut_ev *l = &T->ev[T->n - 1];
-        const uint64_t le = l->t0 + l->dur;
-        if (l->type == type && l->op == (uint16_t)op && l->slot == (uint8_t)slot && t0 >= le &&
-            t0 - le <= (type == MBH_UT_HMX ? 256u : 16u)) {
-            if (t1 > le) l->dur = (uint32_t)(t1 - l->t0);
-            return;
-        }
+    if (T->n && T->ltype == (uint32_t)type && T->lop == op && T->lslot == slot && t0 >= T->lend &&
+        t0 - T->lend <= (type == MBH_UT_HMX ? 256u : 16u)) {
+        if (t1 > T->lend) { T->lend = t1; T->ev[T->n - 1].dur = (uint32_t)(t1 - T->lt0); }
+        return;
     }
     if (T->n >= T->cap) { T->drop++; return; }
     ut_ev *e = &T->ev[T->n++];
@@ -72,6 +69,7 @@ static inline void put(ut_thr *T, int type, uint64_t t0, uint64_t t1)
     e->op = (uint16_t)op;
     e->type = (uint8_t)type;
     e->slot = (uint8_t)slot;
+    T->ltype = (uint32_t)type; T->lop = op; T->lslot = slot; T->lt0 = t0; T->lend = t1;
 }
 static inline void wclose(ut_thr *T)
 {
@@ -101,13 +99,11 @@ void mbh_ut_spin(int type)
 }
 void mbh_ut_hmx_open(void)
 {
-    if (ut_self() != 0) return;          /* HMX is issued by the executor only (the HMX lock holder) */
     g_ut_hs = mbh_ut_pc();
     g_ut_hopen = 1;
 }
-void mbh_ut_hmx_close(void)
+void mbh_ut_hmx_close(void)                 /* executor only (HMX lock holder) */
 {
-    if (ut_self() != 0) return;
     g_ut_hopen = 0;
     if (g_ut_on) mbh_ut_rec(0, MBH_UT_HMX, g_ut_hs, mbh_ut_pc());
 }
@@ -179,6 +175,40 @@ static void ut_flush(int64_t *st, int ns)
     if (ns > 5) st[5] = drops;
     mbh_clean(g_rg, g_nrg * (uint32_t)sizeof(ut_rng));
     mbh_clean(g_h, sizeof *g_h);
+}
+#include "HAP_power.h"
+int mbh_ut_power(void *ctx, int mode)
+{
+    const int core = mode == 2 ? HAP_DCVS_VCORNER_SVS : mode == 3 ? HAP_DCVS_VCORNER_SVS2 : HAP_DCVS_VCORNER_NOM;
+    const int hmx = mode == 2 ? HAP_DCVS_EXP_VCORNER_SVS : mode == 3 ? HAP_DCVS_EXP_VCORNER_LOW_SVS : HAP_DCVS_EXP_VCORNER_NOM;
+    int bad = 0;
+    HAP_power_request_t r;
+    memset(&r, 0, sizeof r);
+    r.type = HAP_power_set_DCVS_v3;
+    r.dcvs_v3.set_dcvs_enable = TRUE;
+    r.dcvs_v3.dcvs_enable = FALSE;
+    r.dcvs_v3.set_bus_params = TRUE;
+    r.dcvs_v3.bus_params.min_corner = core;
+    r.dcvs_v3.bus_params.max_corner = core;
+    r.dcvs_v3.bus_params.target_corner = core;
+    r.dcvs_v3.set_core_params = TRUE;
+    r.dcvs_v3.core_params.min_corner = core;
+    r.dcvs_v3.core_params.max_corner = core;
+    r.dcvs_v3.core_params.target_corner = core;
+    r.dcvs_v3.set_sleep_disable = TRUE;
+    r.dcvs_v3.sleep_disable = TRUE;
+    if (HAP_power_set(ctx, &r)) bad |= 32;
+    memset(&r, 0, sizeof r);
+    r.type = HAP_power_set_HMX_v2;
+    r.hmx_v2.set_power = TRUE;
+    r.hmx_v2.power_up = TRUE;
+    r.hmx_v2.set_clock = TRUE;
+    r.hmx_v2.target_corner = hmx;
+    r.hmx_v2.min_corner = hmx;
+    r.hmx_v2.max_corner = hmx;
+    r.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
+    if (HAP_power_set(ctx, &r)) bad |= 64;
+    return bad;
 }
 int mbh_ut_probe(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *st, int ns)
 {

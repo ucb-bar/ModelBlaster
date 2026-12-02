@@ -1972,7 +1972,7 @@ static void pk16s_run(pk16 *p, int nw)
 {
     extern int g_stu_flags;
     const int v = (g_stu_flags >> 8) & 15, lim = v == 0 ? 32 : v == 15 ? 0 : 1 << v;
-    if (p->npair * p->nseg <= lim) pk16_task(p, 0, 1);
+    if (p->npair * p->nseg <= lim) { UT_T(utk); pk16_task(p, 0, 1); UT_REC(0, MBH_UT_TASK, utk); }   /* unit trace: executor HVX */
     else mbh_parallel(pk16_task, p, nw);
 }
 static int mbh_lin16s(const mbh_op *op, uint8_t *base)

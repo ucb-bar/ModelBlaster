@@ -7,7 +7,9 @@ unchanged (XPU-RT main 40e3e737 sims/forest_dog/walker/optrace).
       OUTDIR/trace_NAME.json (traceEvents: pid 0, tid 256 = HMX, 512..515 = HVX threads 0..3, ts / dur in DSP
       cycles from the first event) + OUTDIR/trace_NAME_runtrace.json (one "Graph Execute": the range's qtimer ticks and
       pcycles, so her clock formula gives the DSP clock). --upper: tid 256 = the executor's whole non-HVX busy time
-      (HMX spans + UDMA waits + scalar / setup code), the analogue of QNN's HMX-thread row (an upper bound, as hers).
+      (HMX spans + UDMA / prefetch waits + scalar / setup code: the data movement feeding HMX), the analogue of QNN's
+      HMX-thread row (an upper bound, as hers); HVX rows = each thread's whole task time (its spin and UDMA waits included,
+      as a QNN HVX op's duration includes its internal waits).
   python3 unittrace.py summary PREFIX               per graph: ranges, events, state totals of the last range
 
 Unit states (innermost open event of a thread wins): executor (thread 0) HMX | HVX (task code) | DMA (UDMA / prefetch
@@ -130,22 +132,25 @@ def opt_trace(D, tag, outdir, name, upper=False, k=-1):
             if w == 0:
                 if upper and st in ("HMX", "DMA", "OTHER"):
                     tid = 256
+                elif upper and st == "WAIT":
+                    tid = 512
                 else:
                     tid = {"HMX": 256, "HVX": 512, "OTHER": 1, "DMA": 2, "WAIT": 640}[st]
+            elif upper:     # a worker's time inside its task (its spin / UDMA waits included), like a QNN HVX op
+                tid = 512 + w
             else:
                 tid = {"HVX": 512 + w, "DMA": 2, "WAIT": 640 + w}.get(st)
                 if tid is None:
                     continue
             rows.append((s, e, tid, st, w))
-    if upper:   # merge the executor's adjacent HMX / DMA / OTHER pieces into one row
-        ex = sorted([x for x in rows if x[2] == 256])
+    if upper:   # merge adjacent pieces of a row (executor HMX + DMA + OTHER; HVX task + waits)
         mg = []
-        for s, e, tid, st, w in ex:
-            if mg and s <= mg[-1][1]:
-                mg[-1] = (mg[-1][0], max(e, mg[-1][1]), tid, "HMX+DMA+OTHER", w)
+        for s, e, tid, st, w in sorted(rows, key=lambda x: (x[2], x[0])):
+            if mg and mg[-1][2] == tid and s <= mg[-1][1]:
+                mg[-1] = (mg[-1][0], max(e, mg[-1][1]), tid, "HMX+DMA+OTHER" if tid == 256 else "HVX+WAIT+DMA", w)
             else:
-                mg.append((s, e, tid, "HMX+DMA+OTHER", w))
-        rows = [x for x in rows if x[2] != 256] + mg
+                mg.append((s, e, tid, st, w))
+        rows = mg
     t0 = min(x[0] for x in rows if x[2] in (256, 512, 513, 514, 515))
     tev = []
     for s, e, tid, st, w in sorted(rows):

@@ -77,7 +77,7 @@ static int power_set(mbh_ctx *c, int mode)
         if (HAP_power_set(c, &r)) bad |= 16;
         c->burst = 1;
     }
-    return bad;
+    UT_POWER_FIXED(c, mode, bad); return bad;
 }
 
 static int vtcm_acquire(void)

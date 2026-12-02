@@ -231,7 +231,7 @@ int mbh_q8_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64
         if (nw < 1 || nw > 32 || na < 1 || na > 64) return AEE_EBADPARM;
         uint8_t *V = g_vtcm, *A = V, *W = V + 262144;
         const uint32_t wr = mbh_wt_range(nw * WT8);
-        MBH_HMX_CLR();
+        __asm__ volatile("mxclracc\n" ::: "memory");
         uint64_t t0 = mbh_qt();
         for (uint32_t i = 0; i < reps; i++) {
             const uint8_t *a = A + (i % na) * 4096;
@@ -240,7 +240,7 @@ int mbh_q8_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64
             else if (md == 2) __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a), "r"(ar), "r"(W), "r"(wr) : "memory");
             else __asm__ volatile("{\n activation.ub = mxmem(%0, %1):above\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a), "r"(ar), "r"(W), "r"(wr) : "memory");
         }
-        MBH_SYNCHT();
+        __asm__ volatile("syncht\n" ::: "memory");
         st[1] = (int64_t)(mbh_qt() - t0);
         (void)dst;
         return 0;
@@ -257,14 +257,14 @@ int mbh_q8_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64
         for (int j = 0; j < 32; j++) { bk[j] = 24u << 10; bk[32 + j] = 0; }
         memset(O, 0, 2048);
         const uint32_t wr = mbh_wt_range(nw * WT8), orng = 0x3Fu << 5;
-        MBH_HMX_CLR();
+        __asm__ volatile("mxclracc\n" ::: "memory");
         if (md == 0) __asm__ volatile("{\n activation.ub = mxmem(%0, %1):above:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(A), "r"(ar), "r"(W), "r"(wr) : "memory");
         else if (md == 1) __asm__ volatile("{\n activation.ub = mxmem(%0, %1):above\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(A), "r"(ar), "r"(W), "r"(wr) : "memory");
         else __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(A), "r"(ar), "r"(W), "r"(wr) : "memory");
         mbh_bias_bank(B);
         __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_SAT) : "memory");
         __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(O), "r"(orng) : "memory");
-        MBH_SYNCHT();
+        __asm__ volatile("syncht\n" ::: "memory");
         memcpy(dst, O, 2048);
         return 0;
     }
@@ -285,7 +285,7 @@ int mbh_q8_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64
     for (uint32_t i = 0; i < kt; i++) { memcpy(A + i * TILE, src, TILE); memcpy(W + i * WT8, src + 2048, WT8); }
     memcpy(B, src + 3072, 512);
     const uint32_t orng = 0x3Fu << 5, ar = 2048u * kt - 1, wr = mbh_wt_range(kt * WT8);
-    MBH_HMX_CLR();
+    __asm__ volatile("mxclracc\n" ::: "memory");
     __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
                      ::"r"(A), "r"(ar), "r"(W), "r"(wr) : "memory");
     for (uint32_t q = 0; q < nconv; q++) {
@@ -294,7 +294,7 @@ int mbh_q8_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64
         __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(c) : "memory");
         __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(O + q * TILE), "r"(orng) : "memory");
     }
-    MBH_SYNCHT();
+    __asm__ volatile("syncht\n" ::: "memory");
     memcpy(dst, O, nconv * TILE);
     return 0;
 }
@@ -318,14 +318,14 @@ static const int *g_wslot;              /* per-column-tile weight DMA slots of t
 static void hmx_run(const uint8_t *A, const uint8_t *W, const uint8_t *banks, int nbank, uint8_t *C, int nrt, int nct_all,
                     int c0, int c1, int kt, int np)
 {
-    const uint32_t orng = 0x3Fu << 5;
+    const uint32_t orng = 0x3Fu << 5; UT_HOPEN();
     for (int c = c0; c < c1; c++) {
         if (g_wslot) { uint64_t tw = g_q8cur ? mbh_qt() : 0; mbh_dma_wait(g_wslot[c]); if (g_q8cur) g_q8cur[4] += mbh_qt() - tw; }
         const uint8_t *b0 = W + (size_t)(c - c0) * kt * WT8, *bk = banks + (size_t)(c - c0) * nbank * BANK;
         for (int r = 0; r < nrt; r++) {
             const uint8_t *a0 = A + (size_t)r * kt * TILE;
             uint8_t *o = C + ((size_t)r * nct_all + c) * np * TILE;
-            MBH_HMX_CLR();
+            __asm__ volatile("mxclracc\n" ::: "memory");
             for (int k = 0; k < kt; k += 32) {
                 const int n = kt - k < 32 ? kt - k : 32;
                 const uint32_t ar = 2048u * n - 1, wr = mbh_wt_range(n * WT8);
@@ -498,7 +498,7 @@ static inline __attribute__((always_inline)) void phase_unit(const mbh_op *op, c
 static void hmx_run_ph(const uint8_t *B, const uint8_t *W, const uint8_t *banks, int nbank, uint8_t *Cout, int nrt, int nct,
                        int CB, int Wgp, int PL, int np)
 {
-    const int tpr = Wgp >> 4;
+    const int tpr = Wgp >> 4; UT_HOPEN();
     const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8);
     const uint32_t ard = 2048u * 3 * CB - 1, wrd = mbh_wt_range(3 * CB * WT8);
     const int kt = 9 * CB;
@@ -509,7 +509,7 @@ static void hmx_run_ph(const uint8_t *B, const uint8_t *W, const uint8_t *banks,
         for (int r = 0; r < nrt; r++) {
             uint8_t *o = Cout + ((size_t)r * nct + c) * np * TILE;
             const uint8_t *wk = w0;
-            MBH_HMX_CLR();
+            __asm__ volatile("mxclracc\n" ::: "memory");
             for (int kh = 0; kh < 3; kh++) {
                 const int oyr = r / tpr, j = r - oyr * tpr;
                 if (g_q8deep) {
@@ -791,12 +791,12 @@ static inline __attribute__((always_inline)) void out_group_rt(const mbh_op *op,
  * (2 planes) */
 static void hmx_run_ds(const uint8_t *A, int kt, int k0, int dk, const uint8_t *W, const uint8_t *banks, uint8_t *C, int nrt, int nct)
 {
-    const uint32_t orng = 0x3Fu << 5, ar = 2048u * dk - 1, wr = mbh_wt_range(dk * WT8);
+    const uint32_t orng = 0x3Fu << 5, ar = 2048u * dk - 1, wr = mbh_wt_range(dk * WT8); UT_HOPEN();
     for (int c = 0; c < nct; c++) {
         const uint8_t *b0 = W + (size_t)c * dk * WT8, *bk = banks + (size_t)c * 2 * BANK;
         for (int r = 0; r < nrt; r++) {
             uint8_t *o = C + ((size_t)r * nct + c) * 2 * TILE;
-            MBH_HMX_CLR();
+            __asm__ volatile("mxclracc\n" ::: "memory");
             __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
                              ::"r"(A + ((size_t)r * kt + k0) * TILE), "r"(ar), "r"(b0), "r"(wr) : "memory");
             mbh_bias_bank(bk);
@@ -880,14 +880,14 @@ static inline __attribute__((always_inline)) void stem_unit2(const cv_blk *b, in
 }
 static void hmx_run_st2(const uint8_t *Pp, const uint8_t *W, const uint8_t *banks, uint8_t *Cout, int nrt, int nct, int Wg)
 {
-    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8);
+    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8); UT_HOPEN();
     const int tpr = Wg >> 4;
     for (int c = 0; c < nct; c++) {
         const uint8_t *w0 = W + (size_t)c * 2 * WT8, *bk = banks + (size_t)c * BANK;
         for (int r = 0; r < nrt; r++) {
             const int oyr = r / tpr, j = r - oyr * tpr;
             const uint8_t *a0 = Pp + ((size_t)oyr * Wg + 16 * j) * 128;
-            MBH_HMX_CLR();
+            __asm__ volatile("mxclracc\n" ::: "memory");
             __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
                              ::"r"(a0), "r"(ar), "r"(w0), "r"(wr) : "memory");
             __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
@@ -902,14 +902,14 @@ static void hmx_run_st2(const uint8_t *Pp, const uint8_t *W, const uint8_t *bank
 
 static void hmx_run_st(const uint8_t *Pp, const uint8_t *W, const uint8_t *banks, uint8_t *Cout, int nrt, int nct, int Wg)
 {
-    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8);
+    const uint32_t orng = 0x3Fu << 5, ar = 2047, wr = mbh_wt_range(WT8); UT_HOPEN();
     const int tpr = Wg >> 4;
     for (int c = 0; c < nct; c++) {
         if (g_wslot) { uint64_t tw = g_q8cur ? mbh_qt() : 0; mbh_dma_wait(g_wslot[c]); if (g_q8cur) g_q8cur[4] += mbh_qt() - tw; }
         const uint8_t *w0 = W + (size_t)c * 7 * WT8, *bk = banks + (size_t)c * BANK;
         for (int r = 0; r < nrt; r++) {
             const int oyr = r / tpr, j = r - oyr * tpr;
-            MBH_HMX_CLR();
+            __asm__ volatile("mxclracc\n" ::: "memory");
             if (g_ststr) {                  /* Q8V_STD: the 7 kh tiles are consecutive */
                 __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n"
                                  ::"r"(Pp + ((size_t)j * g_ststr + 2 * oyr) * TILE), "r"(7u * TILE - 1), "r"(w0), "r"(mbh_wt_range(7 * WT8)) : "memory");
@@ -1395,12 +1395,12 @@ static int q8_conv_frt(const mbh_op *op, uint8_t *base)
             const int ta = BT0(b), tb = BT1(b);
             uint8_t *ot = otl[b & 1];
             const uint8_t *pha = PA[b & 1], *phb = PB[b & 1];
-            for (int t = ta; t < tb; t++) {
+            UT_HOPEN(); for (int t = ta; t < tb; t++) {
                 const int i = t - ta;
                 const uint8_t *a0 = phb + (size_t)i * NP * TILE, *a1 = pha + (size_t)i * NP * TILE, *a2 = phb + (size_t)(i + 2 * m + 1) * NP * TILE;
                 for (int c = 0; c < nct; c++) {
                     const uint8_t *wc = Wv + (size_t)c * kt * WT8;
-                    MBH_HMX_CLR();
+                    __asm__ volatile("mxclracc\n" ::: "memory");
                     __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a0), "r"(ar), "r"(wc), "r"(wrn) : "memory");
                     __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a1), "r"(ar), "r"(wc + (size_t)NP * WT8), "r"(wrn) : "memory");
                     __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a2), "r"(ar), "r"(wc + (size_t)2 * NP * WT8), "r"(wrn) : "memory");
@@ -1566,10 +1566,10 @@ static int q8_conv_s2f(const mbh_op *op, uint8_t *base)
         if (b < nblk) {
             const int ta = BT0(b), tb = BT1(b);
             const uint8_t *ph = PH[b & 1];
-            for (int t = ta; t < tb; t++) {
+            UT_HOPEN(); for (int t = ta; t < tb; t++) {
                 const uint8_t *a = ph + (size_t)(t - ta) * KT * TILE;
                 for (int c = 0; c < nct; c++) {
-                    MBH_HMX_CLR();
+                    __asm__ volatile("mxclracc\n" ::: "memory");
                     __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a), "r"(ar), "r"(Wv + (size_t)c * kt * WT8), "r"(wrn) : "memory");
                     mbh_bias_bank(Bv + (size_t)c * BANK);
                     __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_SAT) : "memory");
@@ -1578,7 +1578,7 @@ static int q8_conv_s2f(const mbh_op *op, uint8_t *base)
                 if (dsk)
                     for (int c = 0; c < nct; c++) {
                         uint8_t *o = dsY + ((size_t)t * nct + c) * 2 * TILE;
-                        MBH_HMX_CLR();
+                        __asm__ volatile("mxclracc\n" ::: "memory");
                         __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(a + (size_t)4 * CB * TILE), "r"(ard), "r"(dW + (size_t)c * dsk * WT8), "r"(wrd) : "memory");
                         mbh_bias_bank(dB + (size_t)c * 2 * BANK);
                         __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_WRAPK) : "memory");
@@ -1702,12 +1702,12 @@ static int q8_conv_rt(const mbh_op *op, uint8_t *base)
         if (b < nblk) {
             const int oy0 = BO[b], rows = BR[b];
             uint8_t *ot = otl[b & 1];
-            const uint8_t *ph = PH[b & 1];
+            const uint8_t *ph = PH[b & 1]; UT_HOPEN();
             for (int r = 0; r < rows; r++) {
                 const int oy = oy0 + r;
                 for (int j = 0; j < Tpr; j++)
                     for (int c = 0; c < nct; c++) {
-                        MBH_HMX_CLR();
+                        __asm__ volatile("mxclracc\n" ::: "memory");
                         const uint8_t *wc = Wv + (size_t)c * kt * WT8;
                         for (int kh = 0; kh < 3; kh++)
                             __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n"

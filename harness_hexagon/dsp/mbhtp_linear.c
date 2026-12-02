@@ -318,13 +318,13 @@ static void epi_task(void *vc, int w, int nw)
 /* ---- HMX: row tiles [0, nrt) x column tiles [0, pc) of a compute panel ---- */
 static void hmx_panel(const uint8_t *A, const uint8_t *W, const uint8_t *banks, uint8_t *C, int nrt, int pc, int kt)
 {
-    const uint32_t keep = mbh_cvt_ctrl(0, 0, 1, 1), last = mbh_cvt_ctrl(0, 0, 1, 0), orng = 0x3Fu << 5;
+    const uint32_t keep = mbh_cvt_ctrl(0, 0, 1, 1), last = mbh_cvt_ctrl(0, 0, 1, 0), orng = 0x3Fu << 5; UT_HOPEN();
     for (int c = 0; c < pc; c++) {
         const uint8_t *b0 = W + (size_t)c * kt * WT8, *bk = banks + (size_t)c * 4 * BANK;
         for (int r = 0; r < nrt; r++) {
             const uint8_t *a0 = A + (size_t)r * kt * TILE;
             uint8_t *o = C + ((size_t)(r * pc + c) * 4) * TILE;
-            MBH_HMX_CLR();
+            __asm__ volatile("mxclracc\n" ::: "memory");
             for (int k = 0; k < kt; k += 32) {
                 int n = kt - k < 32 ? kt - k : 32;
                 uint32_t ar = 2048u * n - 1, wr = mbh_wt_range(n * WT8);
