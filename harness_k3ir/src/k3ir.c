@@ -161,7 +161,7 @@ __thread void *k3_cur_team;
 int k3_pool_size(void) { return k3_cur_team ? k3mm_team_size(k3_cur_team) : tp->nw; }
 /* every unit of a k3_parallel(n == pool size, grain 1) call runs on its own worker, concurrently (static split or a
  * multi-model team): kernels may then synchronise inside the call (the BLIS GEMM's team barriers) */
-int k3_pool_is_static(void) { return k3_cur_team ? 1 : tp->mode == 1 || tp->nw == 1; }
+int k3_pool_is_static(void) { extern int k3mm_team_static(void); return k3_cur_team ? k3mm_team_static() : tp->mode == 1 || tp->nw == 1; }
 
 void k3_parallel(int64_t n, int64_t grain, k3_range_fn fn, void *ctx)
 {
@@ -393,6 +393,9 @@ static void prepare_tag(k3_graph *g, const char *tag)
         k3_attn_report(g, tag);
     }
     if (k3_backend != BK_REF && k3_rowq_mode) printf("ROWQ %s fused=%d\n", tag, k3_rowq_fuse(g));
+#if defined(__aarch64__)
+    { extern int k3_neon_fuse(k3_graph *); if (k3_backend == BK_NEON) printf("NEONFUSE %s fused=%d\n", tag, k3_neon_fuse(g)); }
+#endif
     if (k3_backend != BK_REF && k3_layout_mode) printf("LAYOUT %s packed_tensors=%d\n", tag, k3_layout_plan(g));
     { extern int k3_dconv, k3_dconv_plan(k3_graph *); if (k3_backend != BK_REF && k3_dconv && !g_check) printf("DCONV %s convs=%d\n", tag, k3_dconv_plan(g)); }
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
@@ -662,6 +665,19 @@ static void setup_flags(int argc, char **argv)
 {
     const char *be = argval(argc, argv, "--backend", "ref");
     k3_backend = !strcmp(be, "a100") ? BK_A100 : !strcmp(be, "x100") ? BK_X100 : BK_REF;
+#if defined(__aarch64__)
+    if (!strcmp(be, "neon") || !strcmp(be, "a78") || !strcmp(be, "a55")) k3_backend = BK_NEON;
+    { extern int k3_neon_gemm_cfg, k3_neon_f16math, k3_neon_lut, k3_neon_mc, k3_neon_nc;
+      k3_neon_gemm_cfg = atoi(argval(argc, argv, "--neon-gemm", "0")); k3_neon_f16math = atoi(argval(argc, argv, "--f16-math", "0"));
+      k3_neon_lut = atoi(argval(argc, argv, "--neon-lut", "1")); k3_neon_mc = atoi(argval(argc, argv, "--neon-mc", "0"));
+      k3_neon_nc = atoi(argval(argc, argv, "--neon-nc", "0"));
+      extern int k3_neon_epi32; k3_neon_epi32 = atoi(argval(argc, argv, "--epi-f32", "0"));
+      extern int k3_neon_kc; k3_neon_kc = atoi(argval(argc, argv, "--neon-kc", "2048"));
+      extern int k3_neon_kern; k3_neon_kern = atoi(argval(argc, argv, "--neon-kern", "-1"));
+      extern int k3_neon_fuse_mode; k3_neon_fuse_mode = atoi(argval(argc, argv, "--neon-fuse", "1"));
+      extern int k3_neon_h16, k3_neon_hkb; k3_neon_h16 = atoi(argval(argc, argv, "--neon-h16", "0"));
+      k3_neon_hkb = atoi(argval(argc, argv, "--neon-hkb", "0")); }
+#endif
     k3_opt_mask = (int)strtol(argval(argc, argv, "--opt-mask", "-1"), NULL, 0);
     g_check = argflag(argc, argv, "--check");
     k3_check_on = g_check;
@@ -1191,10 +1207,25 @@ static int cmd_bench(int argc, char **argv)
     }
     setup(argc, argv);
     op.impl = k3_backend == BK_REF ? 0 : f16 ? (k3_f16_prepare(&g, &op) ? 5 : 0) : k3_opt_prepare(&g, &op);
+    /* --wcopies C: C copies of the op with their own weights, run in turn (weights streamed from DRAM when C x the
+     * weight bytes exceeds the caches) */
+    const int nc = atoi(argval(argc, argv, "--wcopies", "1"));
+    k3_op *ops = calloc(nc > 1 ? nc : 1, sizeof(k3_op));
+    ops[0] = op;
+    for (int c = 1; c < nc; c++) {
+        ops[c] = op;
+        memset(&ops[c].prep, 0, sizeof ops[c].prep);
+        memset(ops[c].wf32, 0, sizeof ops[c].wf32);
+        void *wc = aligned_alloc(64, (size_t)N * K * 4 + 64);
+        memcpy(wc, w, (size_t)N * K * (f16 ? 2 : f32 ? 4 : 1));
+        ops[c].wp[0] = wc;
+        ops[c].impl = k3_backend == BK_REF ? 0 : f16 ? (k3_f16_prepare(&g, &ops[c]) ? 5 : 0) : k3_opt_prepare(&g, &ops[c]);
+    }
     uint64_t *t = calloc(iters, 8);
     for (int i = -2; i < iters; i++) {
+        k3_op *o = &ops[(i + 2) % (nc > 1 ? nc : 1)];
         uint64_t t0 = k3_now_ns();
-        if (op.impl == 5) k3_f16_run(&g, &op); else if (op.impl) k3_opt_run(&g, &op); else k3_ref_run(&g, &op);
+        if (o->impl == 5) k3_f16_run(&g, o); else if (o->impl) k3_opt_run(&g, o); else k3_ref_run(&g, o);
         if (i >= 0) t[i] = k3_now_ns() - t0;
     }
     if (g_check) check_op(&g, &op, 0);
