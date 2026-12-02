@@ -5,7 +5,7 @@
   * avgpool2d (the reference divides by KH KW: count_include_pad) -> conv2d_dw with weights 1 / (KH KW), no bias
     (sum(x / 9) instead of sum(x) / 9: rounding differences only);
   * elu -> ewise1 opcode 20 (alpha in p0), the generic lowering's form;
-  * conv2d with a stride above 2 (SegFormer's 7x7 / 4 patch embedding; the HTP conv16 takes strides 1 / 2 only) ->
+  * conv2d with a stride above 2 and kernel != stride (SegFormer's 7x7 / 4 patch embedding; the HTP conv16 takes strides 1 / 2 only) ->
     im2col + linear + transpose back to NCHW (int8_mixed.conv_as_linear's form, value-preserving up to summation order);
   * linear with one row and K > 16384 (the HTP fp16 linear's limit; the parkour encoder's 62400 -> 128 FC) -> split-K:
     linears over contiguous input views of <= 16384 columns (bias on the first) summed by adds (bounded: each partial
@@ -65,6 +65,7 @@ def fix(src: str, dst: str) -> dict:
                                           "PH": sh.get("PH", 0), "PW": sh.get("PW", 0)}}
             n["avgpool_as_dw"] += 1
         elif k == "conv2d" and max(op["shape"].get("SH", 1), op["shape"].get("SW", 1)) > 2 and op["shape"].get("N", 1) == 1 \
+                and (op["shape"]["KH"], op["shape"]["KW"]) != (op["shape"]["SH"], op["shape"]["SW"]) \
                 and op["shape"].get("G", 1) == 1:
             sh = op["shape"]
             IC, OC, KH, KW = sh["IC"], sh["OC"], sh["KH"], sh["KW"]
