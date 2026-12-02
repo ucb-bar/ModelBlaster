@@ -22,6 +22,7 @@ enum {
     MBH_CONVT = 11,        /* conv_transpose2d fp16, kernel == stride (bounded error) */
     MBH_LIN16 = 15,        /* opt-in: fp16 linear on HMX fp16 (+ fused act / addend), bounded error */
     MBH_CONV16 = 16,       /* opt-in: fp16 conv2d NCHW (stride-1 columns) on HMX fp16, bounded error */
+    MBH_DWC = 17,          /* vq-ports: grouped conv2d, one input channel per group (depthwise x m), NCHW fp16 on HVX, exact (dsp/mbhtp_dwc.c) */
     /* 32..47: fp16 HMX variant, model-level fusions (htp-dav2; host passes in src/htp_fuse16.c, kernels in
      * dsp/mbhtp_f16x.c) */
     MBH_RSZH = 32,         /* bilinear resize along H (transpose -> matmul -> transpose of a 2-tap matrix), exact */

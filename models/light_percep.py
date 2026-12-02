@@ -84,6 +84,87 @@ def _fold_bn(m):
     return n, left
 
 
+def _bisenet_rest(m):
+    """vq-ports: the two non-conv leftovers of BiSeNetV2 as kinds every backend runs. The CE block's BatchNorm before
+    conv_gap (a 1x1 conv on the 1x1 pooled vector) folds into that conv from the input side (W' = W s, b' = b + W t,
+    float64); BGA's AvgPool2d(3, 2, 1) (count_include_pad) becomes a depthwise conv with weights 1/9 (sum x / 9 vs
+    sum(x / 9): rounding differences only)."""
+    ce = m.segment.S5_5
+    bn, cv = ce.bn, ce.conv_gap.conv
+    s = (bn.weight.double() / torch.sqrt(bn.running_var.double() + bn.eps))
+    t = bn.bias.double() - bn.running_mean.double() * s
+    W = cv.weight.data.double()
+    b = cv.bias.data.double() if cv.bias is not None else torch.zeros(W.shape[0], dtype=torch.float64)
+    cv.bias = nn.Parameter((b + (W[:, :, 0, 0] * t[None, :]).sum(1)).float())
+    cv.weight.data = (W * s.view(1, -1, 1, 1)).float()
+    ce.bn = nn.Identity()
+    seq = m.bga.left2
+    for k, mod in list(seq._modules.items()):
+        if isinstance(mod, nn.AvgPool2d):
+            C = 128
+            dw = nn.Conv2d(C, C, mod.kernel_size, mod.stride, mod.padding, groups=C, bias=False)
+            dw.weight.data.fill_(1.0 / (dw.kernel_size[0] * dw.kernel_size[1]))
+            seq._modules[k] = dw
+
+
+class _Refl1(nn.Module):
+    """vq-ports: ReflectionPad2d(1) as slices + concatenations (x[1], x, x[-2] along W, then along H): the generic
+    lowering turns them into strided copies and catn (data movement every backend runs), exactly the same values."""
+
+    def forward(self, x):
+        x = torch.cat([x[:, :, :, 1:2], x, x[:, :, :, -2:-1]], dim=3)
+        return torch.cat([x[:, :, 1:2, :], x, x[:, :, -2:-1, :]], dim=2)
+
+
+def _refl_cat(m):
+    n = 0
+    for mod in m.modules():
+        for k, c in list(mod._modules.items()):
+            if isinstance(c, nn.ReflectionPad2d) and tuple(c.padding) == (1, 1, 1, 1):
+                mod._modules[k] = _Refl1(); n += 1
+    return n
+
+
+class _PadConv(nn.Module):
+    """vq-ports: a TF-'SAME' conv (geffnet Conv2dSameExport, which creates its ZeroPad2d lazily inside forward and so
+    breaks the FX tracer) with its pad fixed for the traced input size: symmetric pads fold into the conv's padding,
+    asymmetric ones stay an F.pad (the generic lowering's data movement)."""
+
+    def __init__(self, conv, pad):
+        super().__init__()
+        l, r, t, b = pad
+        self.pad = None if (l == r and t == b) else (l, r, t, b)
+        self.conv = nn.Conv2d(conv.in_channels, conv.out_channels, conv.kernel_size, conv.stride,
+                              (t, l) if self.pad is None else 0, conv.dilation, conv.groups, conv.bias is not None)
+        self.conv.weight.data = conv.weight.data
+        if conv.bias is not None:
+            self.conv.bias.data = conv.bias.data
+
+    def forward(self, x):
+        if self.pad is None:
+            return self.conv(x)
+        l, r, t, b = self.pad
+        if l == 0 and t == 0 and r <= 1 and b <= 1:        # SAME with stride 2: zeros after the last column / row, as
+            n, c, h, w = x.shape                           # concatenations (catn, data movement; F.pad became a gather)
+            if r:
+                x = torch.cat([x, torch.zeros(n, c, h, r, dtype=x.dtype)], dim=3)
+            if b:
+                x = torch.cat([x, torch.zeros(n, c, b, x.shape[3], dtype=x.dtype)], dim=2)
+            return self.conv(x)
+        return self.conv(F.pad(x, self.pad))
+
+
+def _midas_static_pads(m):
+    with torch.no_grad():
+        m(torch.zeros(1, 3, H, W))                     # eager pass: every Conv2dSameExport builds its pad for this size
+    n = 0
+    for mod in m.modules():
+        for k, c in list(mod._modules.items()):
+            if type(c).__name__ == "Conv2dSameExport" and c.pad is not None:
+                mod._modules[k] = _PadConv(c, tuple(int(v) for v in c.pad.padding)); n += 1
+    return n
+
+
 def get_model():
     if "m" in _M:
         return _M["m"]
@@ -94,14 +175,24 @@ def get_model():
         rid = {"segf_cs": "nvidia/segformer-b0-finetuned-cityscapes-1024-1024",
                "segf_ade": "nvidia/segformer-b0-finetuned-ade-512-512"}[NET]
         m = _Segf(P.SegformerHF("cpu", rid, (H, W)).m)
+        dh = m.m.decode_head                    # vq-ports: decode head BatchNorm folded into linear_fuse (1x1 conv)
+        bn, cv = dh.batch_norm, dh.linear_fuse
+        sc = bn.weight.data.double() / torch.sqrt(bn.running_var.double() + bn.eps)
+        b0 = cv.bias.data.double() if cv.bias is not None else torch.zeros(cv.weight.shape[0], dtype=torch.float64)
+        cv.weight.data = (cv.weight.data.double() * sc.view(-1, 1, 1, 1)).float()
+        cv.bias = nn.Parameter(((b0 - bn.running_mean.double()) * sc + bn.bias.data.double()).float())
+        dh.batch_norm = nn.Identity()
     elif NET == "bisenet":
         m = P.BiSeNetV2("cpu", (H, W)).m
         m.head.conv_out[2] = nn.Identity()      # the head's x8 bilinear upsample runs on the host (logits at H/8)
         print("bisenet bn folded / left", _fold_bn(m.eval()))
+        _bisenet_rest(m)
     elif NET == "midas":
         m = P.MidasSmall("cpu", (H, W)).m
+        print("midas same-pad convs made static", _midas_static_pads(m.eval()))
     elif NET == "litemono":
         lm = P.LiteMono("cpu", (H, W)); m = _Lite(lm.enc, lm.dec)
+        print("litemono reflection pads replaced", _refl_cat(m))
     _M["m"] = m.eval()
     return _M["m"]
 

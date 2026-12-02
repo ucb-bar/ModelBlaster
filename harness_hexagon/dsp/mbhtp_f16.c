@@ -1199,6 +1199,9 @@ int mbh_conv16(const mbh_op *op, uint8_t *base)
     uint8_t *Pst = NULL;
     if (s2d) {
         Ph = (uint16_t *)(V + off); off += phB;
+    } else if (SW == 2 && op->ip[22]) {                  /* vq-ports (HTP_C16DDR): phase planes in the op's DDR region */
+        Ph = (uint16_t *)(base + op->ip[22]);
+        Pst = V + off; off = al(off + (64u << 10) + 256, 2048);
     } else if (SW == 2) {
         Ph = (uint16_t *)(V + off); off = al(off + 2u * IC * IH * IWs * 2 + 256, 2048);
         Pst = V + off; off = al(off + (64u << 10) + 256, 2048);
@@ -1289,6 +1292,7 @@ int mbh_conv16(const mbh_op *op, uint8_t *base)
             atomic_store(&d.next, 0);
             mbh_parallel(dl16_task, &d, nw);
         }
+        if (op->ip[22]) mbh_clean(Ph, 2u * IC * IH * IWs * 2);      /* vq-ports: DDR planes, before the bypass slab UDMA */
         g_f16stat[5] += mbh_qt() - tp;
     }
     const int nb = (OH + R - 1) / R;

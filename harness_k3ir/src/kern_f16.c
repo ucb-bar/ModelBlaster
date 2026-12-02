@@ -3005,7 +3005,7 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     case K_BMM_STRIDED: return all_f16(g, op) && hbmm_ok(op);
     case K_CONV2D: return all_f16(g, op) && hconv_prepare(op);
     case K_CONV_T2D: return all_f16(g, op) && hconvt_prepare(op);
-    case K_SDPA: return all_f16(g, op);
+    case K_SDPA: return all_f16(g, op) && (P(3) == 0 || P(3) == P(1));   /* vq-ports: Skv != S -> kern_attn / reference */
     case K_CONV2D_GROUPED: return all_f16(g, op) && hdw_ok(op);
     case K_SOFTMAX: case K_ROPE_HALF: case K_SILU_MUL: case K_GELU_EXACT: case K_GELU: case K_ADD: case K_MUL:
     case K_MUL_SCALAR: case K_SILU: case K_TANH: case K_SOFTPLUS: case K_RELU: case K_SIGMOID: case K_STRIDED_COPY:

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include "htp_q8.h"
 #include "htp_fd.h"
@@ -108,14 +109,21 @@ static void lin16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     G->oi[idx].bytes = (double)M * K * 2 + (double)N * K * 2 + (double)M * N * 2;
 }
 
+/* vq-ports opt-in (HTP_C16DDR=1): a stride-2 conv16 whose column-phase planes exceed the 2 MB VTCM budget keeps them in
+ * the op's arena region (DDR) instead: dealt there by HVX, cleaned, then read by the slab UDMA as the stride-1 input */
+static int c16ddr(void) { static int v = -1; if (v < 0) v = getenv("HTP_C16DDR") && atoi(getenv("HTP_C16DDR")) ? 1 : 0; return v; }
+static int64_t c16_php(const int64_t *q) { return q[10] == 2 ? 2 * q[1] * q[2] * ((q[3] + 1) / 2) * 2 + (64 << 10) : 0; }
+static int c16_ddrph(const int64_t *q) { return q[10] == 2 && c16_php(q) > (2 << 20) && c16ddr(); }
+
 /* opt-in fp16 HMX conv2d (HTP_F16HMX=1): NCHW, stride-1 columns, transposed GEMM with a bias row */
 static int conv16_ok(k3_graph *g, k3_op *op)
 {
     if (!f16hmx() || op->kind != K_CONV2D || op->nin != 1) return 0;
     const int64_t *q = op->ip;     /* N IC IH IW OC OH OW KH KW SH SW PH PW DH DW G */
     if (q[0] != 1 || q[15] > 1 || (q[10] != 1 && q[10] != 2) || q[14] != 1) return 0;
-    const int64_t php = q[10] == 2 ? 2 * q[1] * q[2] * ((q[3] + 1) / 2) * 2 + (64 << 10) : 0;   /* phase planes + staging */
-    if (php > (2 << 20)) return 0;
+    int64_t php = q[10] == 2 ? 2 * q[1] * q[2] * ((q[3] + 1) / 2) * 2 + (64 << 10) : 0;   /* phase planes + staging */
+    if (php > (2 << 20) && !c16_ddrph(q)) return 0;
+    if (c16_ddrph(q)) php = (64 << 10) + 256;            /* vq-ports: planes in DDR, only the staging in VTCM */
     if (dt(g, op->in[0]) != DT_F16 || dt(g, op->out[0]) != DT_F16 || !op->wp[0] || !((op->ip[K3_IP_WF16] >> 0) & 1)) return 0;
     if (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1)) return 0;
     const int64_t K = q[1] * q[7] * q[8] + 1, Kp = (K + 63) / 64 * 64, oct = (q[4] + 31) / 32;
@@ -134,6 +142,7 @@ static size_t conv16_size(k3_op *op)
         const size_t ktx = (size_t)(q[1] * q[8] + 1 + 31) / 32;
         b = ((b + 4095) & ~(size_t)4095) + (size_t)q[7] * oct * ktx * 2048 + 4096;
     }
+    if (c16_ddrph(q)) b = ((b + 4095) & ~(size_t)4095) + (size_t)(c16_php(q) - (64 << 10)) + 4096;   /* vq-ports: DDR phase planes */
     return b;
 }
 static void conv16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
@@ -159,8 +168,116 @@ static void conv16_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             T[((size_t)(oc / 32) * kt + k / 32) * 1024 + (r / 2) * 64 + c * 2 + (r & 1)] = (_Float16)v;
         }
     t->w = doff;
+    if (c16_ddrph(q)) {                                   /* vq-ports: DDR phase planes at the end of the op's region */
+        const size_t K0 = (size_t)(q[1] * q[7] * q[8] + 1), kt0 = (K0 + 63) / 64 * 2, oct0 = (size_t)(q[4] + 31) / 32;
+        size_t b = oct0 * kt0 * 2048 + 4096;
+        if (q[7] > 1 && !getenv("HTP_NOCONVK")) {
+            const size_t ktx = (size_t)(q[1] * q[8] + 1 + 31) / 32;
+            b = ((b + 4095) & ~(size_t)4095) + (size_t)q[7] * oct0 * ktx * 2048 + 4096;
+        }
+        b = (b + 4095) & ~(size_t)4095;
+        t->ip[22] = (int32_t)(doff + b);
+    }
     G->oi[idx].impl = "hmx16_conv";
     G->oi[idx].macs = (double)OC * (K - 1) * q[5] * q[6];
+    G->oi[idx].bytes = (double)htp_tbytes(G, op->in[0]) + (double)htp_tbytes(G, op->out[0]);
+}
+
+/* vq-ports: grouped conv2d with one input channel per group (depthwise x m) on HVX (MBH_DWC, dsp/mbhtp_dwc.c), NCHW
+ * binary16, exact vs kern_ref. HTP_NODWC=1 leaves it on the CPU reference. */
+static int dwc_ok(k3_graph *g, k3_op *op)
+{
+    const int64_t *q = op->ip;     /* N IC IH IW OC OH OW KH KW SH SW PH PW DH DW G */
+    if (op->kind != K_CONV2D_GROUPED || op->nin != 1 || getenv("HTP_NODWC")) return 0;
+    if (q[0] != 1 || q[15] != q[1] || q[4] % q[1] || q[13] != q[14] || q[9] != q[10] || (q[9] != 1 && q[9] != 2)) return 0;
+    if (q[13] > 1 && (q[9] != 1 || q[13] > 16)) return 0;    /* dilation: stride 1 only */
+    if (q[7] > 7 || q[8] > 7 || q[11] >= (q[7] - 1) * q[13] + 1 || q[12] >= (q[8] - 1) * q[14] + 1) return 0;
+    if (g->t[op->in[0]].dtype != DT_F16 || g->t[op->out[0]].dtype != DT_F16 || !op->wp[0] || !((op->ip[K3_IP_WF16] >> 0) & 1)) return 0;
+    if (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1)) return 0;
+    /* one input plane + its m output planes must fit the VTCM plan (dsp/mbhtp_dwc.c) */
+    const int64_t OWp = (q[6] + 63) / 64 * 64, PR = q[2] + 2 * q[11];
+    int64_t RW = q[3] + 2 * q[12];
+    if (RW < q[9] * OWp + (q[8] - 1) * q[14] + 65) RW = q[9] * OWp + (q[8] - 1) * q[14] + 65;
+    RW = (RW + 63) / 64 * 64;
+    if (PR * RW * 2 + (q[4] / q[1]) * q[5] * OWp * 2 + q[4] * (q[7] * q[8] * 2 + 4) + 65536 > (6 << 20)) return 0;
+    return 1;
+}
+static size_t dwc_size(k3_op *op) { return (size_t)P(4) * P(7) * P(8) * 2 + 256 + (size_t)P(4) * 4 + 4096; }
+/* vq-ports: maxpool2d NCHW (layout ip[14] = 0) binary16 on the same kernel (ip[14] = 1: -inf border, max); HTP_NODWC=1 off */
+static int mpc_ok(k3_graph *g, k3_op *op)
+{
+    const int64_t *q = op->ip;     /* N C IH IW OH OW KH KW SH SW PH PW DH DW layout */
+    if (op->kind != K_MAXPOOL2D || q[14] != 0 || getenv("HTP_NODWC") || q[0] != 1 || q[12] != 1 || q[13] != 1) return 0;
+    if (q[8] != q[9] || (q[8] != 1 && q[8] != 2) || q[6] > 7 || q[7] > 7 || g->t[op->in[0]].dtype != DT_F16 || g->t[op->out[0]].dtype != DT_F16) return 0;
+    if ((q[4] - 1) * q[8] + q[6] > q[2] + 2 * q[10] || (q[5] - 1) * q[9] + q[7] > q[3] + 2 * q[11]) return 0;  /* no ceil-mode overhang */
+    const int64_t OWp = (q[5] + 63) / 64 * 64, PR = q[2] + 2 * q[10];
+    int64_t RW = q[3] + 2 * q[11];
+    if (RW < q[8] * OWp + q[7] + 64) RW = q[8] * OWp + q[7] + 64;
+    RW = (RW + 63) / 64 * 64;
+    return PR * RW * 2 + q[4] * OWp * 2 + 65536 <= (6 << 20);
+}
+/* vq-ports: upsample_nearest NCHW binary16 by 2 / 4 on the same kernel (ip[14] = 2), byte-identical; HTP_NODWC=1 off */
+static int ups_ok(k3_graph *g, k3_op *op)
+{
+    const int64_t *q = op->ip;     /* NC IH IW OH OW */
+    if (op->kind != K_UPSAMPLE_NEAREST || getenv("HTP_NODWC") || q[1] <= 0 || q[2] <= 0) return 0;
+    const int64_t f = q[3] / q[1];
+    if ((f != 2 && f != 4) || q[3] != f * q[1] || q[4] != f * q[2]) return 0;
+    if (g->t[op->in[0]].dtype != DT_F16 || g->t[op->out[0]].dtype != DT_F16) return 0;
+    return q[1] * q[2] * 2 + q[3] * q[4] * 2 + 16384 <= (6 << 20);
+}
+static void ups_prepare(htp_graph *G, int idx)
+{
+    k3_op *op = &G->g.ops[idx];
+    mbh_op *t = &G->tab[idx];
+    t->kind = MBH_DWC;
+    t->flags = MBH_F_IN16 | MBH_F_OUT16;
+    t->ip[0] = (int32_t)op->ip[0]; t->ip[1] = (int32_t)op->ip[1]; t->ip[2] = (int32_t)op->ip[2];
+    t->ip[4] = (int32_t)op->ip[3]; t->ip[5] = (int32_t)op->ip[4]; t->ip[14] = 2;
+    t->in0 = htp_off(G, op->in[0]);
+    t->out0 = htp_off(G, op->out[0]);
+    G->oi[idx].impl = "hvx_ups";
+    G->oi[idx].bytes = (double)htp_tbytes(G, op->in[0]) + (double)htp_tbytes(G, op->out[0]);
+}
+static void mpc_prepare(htp_graph *G, int idx)
+{
+    k3_op *op = &G->g.ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int64_t *q = op->ip;
+    t->kind = MBH_DWC;
+    t->flags = MBH_F_IN16 | MBH_F_OUT16;
+    const int32_t v[12] = {(int32_t)q[1], (int32_t)q[2], (int32_t)q[3], (int32_t)q[1], (int32_t)q[4], (int32_t)q[5], (int32_t)q[6],
+                           (int32_t)q[7], (int32_t)q[8], (int32_t)q[9], (int32_t)q[10], (int32_t)q[11]};
+    for (int i = 0; i < 12; i++) t->ip[i] = v[i];
+    t->ip[14] = 1;
+    t->in0 = htp_off(G, op->in[0]);
+    t->out0 = htp_off(G, op->out[0]);
+    G->oi[idx].impl = "hvx_mpc";
+    G->oi[idx].bytes = (double)htp_tbytes(G, op->in[0]) + (double)htp_tbytes(G, op->out[0]);
+}
+static void dwc_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int64_t *q = op->ip;
+    const int OC = (int)q[4], KK = (int)(q[7] * q[8]);
+    t->kind = MBH_DWC;
+    t->flags = MBH_F_IN16 | MBH_F_OUT16;
+    const int map[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    for (int i = 0; i < 12; i++) t->ip[i] = (int32_t)q[map[i]];
+    t->ip[12] = op->wp[1] != NULL;
+    t->ip[15] = (int32_t)q[13];                                 /* dilation */
+    const uint32_t boff = ((uint32_t)OC * KK * 2 + 127) & ~127u;
+    t->ip[13] = (int32_t)boff;
+    memcpy(dst, op->wp[0], (size_t)OC * KK * 2);                 /* binary16 [OC][1][KH][KW] as stored */
+    float *b = (float *)(dst + boff);
+    if (op->wp[1]) for (int c = 0; c < OC; c++) b[c] = wget(op, 1, c);
+    t->in0 = htp_off(G, op->in[0]);
+    t->out0 = htp_off(G, op->out[0]);
+    t->cs = doff;
+    G->oi[idx].impl = "hvx_dwc";
+    G->oi[idx].macs = (double)OC * KK * q[5] * q[6];
     G->oi[idx].bytes = (double)htp_tbytes(G, op->in[0]) + (double)htp_tbytes(G, op->out[0]);
 }
 
@@ -189,6 +306,8 @@ static int ew_code(k3_graph *g, k3_op *op, int *nin)
         switch (op->ip[0]) {
         case 6: return 12; case 7: return 7; case 8: return 6; case 12: return 8; case 13: return 9; case 14: return 10;
         case 30: return 13;
+        case 20: return getenv("HTP_ELU") && atoi(getenv("HTP_ELU")) ? 17 : -1;   /* vq-ports opt-in: elu on HVX (bounded, vexp) */
+        case 15: return getenv("HTP_ELU") && atoi(getenv("HTP_ELU")) && op->fp[0] == 0.0 && op->fp[1] == 6.0 ? 18 : -1;  /* relu6 (exact) */
         }
         return -1;
     }
@@ -351,6 +470,11 @@ static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
     }
     if (op->kind == K_SDPA) {
         for (int j = 0; j < 3; j++) if (!is16(g, op->in[j])) return 0;
+        if ((op->ip[3] && op->ip[3] != op->ip[1]) || (getenv("HTP_SDPA_VIAKV") && atoi(getenv("HTP_SDPA_VIAKV")))) {   /* vq-ports */
+            if (!is16(g, op->out[0]) || (op->ip[3] ? op->ip[3] : op->ip[1]) > 2048 || op->ip[2] > 128 || op->ip[1] > 16384) return 0;
+            *bytes = 4096;
+            return 1;
+        }
         if (!is16(g, op->out[0]) || op->ip[1] > 2048 || op->ip[2] > 256) return 0;
         *bytes = (size_t)op->ip[1] * op->ip[1] * 2 + 4096;
         return 1;
@@ -553,9 +677,30 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             t->ip[23] = 0; t->ip[12] = getenv("HTP_SDPA_NOPIPE") ? 0 : 1; t->ip[13] = getenv("HTP_SDPA_SFEXP") ? 1 : 0;
         }
         t->ip[0] = (int)op->ip[0]; t->ip[1] = (int)op->ip[1]; t->ip[2] = (int)op->ip[2];
+        if (op->ip[2] != 16 && op->ip[2] != 64) {          /* vq-ports C684: the HMX attention kernels default ip[11] = 0 to */
+            _Float16 hs = (_Float16)(1.0f / sqrtf((float)op->ip[2]));    /* 0.125 (D 64) or 0.25 (else): pass 1/sqrt(D) */
+            uint16_t hb; memcpy(&hb, &hs, 2); t->ip[11] = hb;           /* (D 16 / 64 plans keep ip[11] = 0: unchanged) */
+        }
         t->cs = doff;
         oi->impl = t->ip[23] ? "hvx_sdpa" : "hmx16_sdpa";
         oi->macs = 2.0 * op->ip[0] * op->ip[1] * op->ip[1] * op->ip[2];
+        /* vq-ports: unequal key / value length; HTP_SDPA_VIAKV=1 also routes equal-length sdpa through this path (the
+         * default HMX paths are wrong for SegFormer-B0's stage 4, S = 60, 8 heads, D = 32: check max_rel 0.52) */
+        if ((op->ip[3] && op->ip[3] != op->ip[1]) || (getenv("HTP_SDPA_VIAKV") && atoi(getenv("HTP_SDPA_VIAKV")))) {
+            const int S = (int)op->ip[1], T = op->ip[3] ? (int)op->ip[3] : S, D = (int)op->ip[2];
+            t->ip[21] = T; t->ip[23] = 1; t->ip[12] = 0; t->ip[13] = 0;
+            oi->impl = "hvx_sdpa_kv";
+            oi->macs = 2.0 * op->ip[0] * op->ip[1] * T * op->ip[2];
+            if (f16hmx() && !getenv("HTP_SDPA_KV_HVX") && T <= 1024 && D <= 128) {
+                /* the pipelined HMX attention (dsp mbh_attn16, Sk = ip[14]) over query chunks of <= 1024 rows; ip[16] keeps
+                 * the batched / cross-group variants (attn16b, htp_tf pass_attf) off; scale as a binary16 (bounded) */
+                t->ip[12] = 1; t->ip[23] = 0; t->ip[16] = 1; t->ip[14] = T;
+                t->ip[3] = D; t->ip[4] = S * D; t->ip[5] = D; t->ip[6] = T * D; t->ip[7] = D; t->ip[8] = T * D; t->ip[9] = D; t->ip[10] = S * D;
+                _Float16 hs = (_Float16)(1.0f / sqrtf((float)D));
+                uint16_t hb; memcpy(&hb, &hs, 2); t->ip[11] = hb;
+                oi->impl = "hmx16_attn_kv";
+            }
+        }
         return;
     }
 }
@@ -622,6 +767,8 @@ size_t htp_kern_size(htp_graph *G, int idx)
     if (quant_ok(g, op)) return 64;
     if (lin16_ok(g, op)) return lin16_size(op);
     if (conv16_ok(g, op)) return conv16_size(op);
+    if (dwc_ok(g, op)) return dwc_size(op);
+    if (mpc_ok(g, op) || ups_ok(g, op)) return 4096;
     size_t b;
     if (glue_ok(G, op, &b)) {
         if (op->kind == K_BMM_STRIDED && f16hmx())             /* mask tiles of a fused attention (htp_rt.c) */
@@ -724,6 +871,18 @@ int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     }
     if (conv16_ok(g, op)) {
         conv16_prepare(G, idx, dst, doff);
+        return 1;
+    }
+    if (dwc_ok(g, op)) {
+        dwc_prepare(G, idx, dst, doff);
+        return 1;
+    }
+    if (mpc_ok(g, op)) {
+        mpc_prepare(G, idx);
+        return 1;
+    }
+    if (ups_ok(g, op)) {
+        ups_prepare(G, idx);
         return 1;
     }
     size_t b;

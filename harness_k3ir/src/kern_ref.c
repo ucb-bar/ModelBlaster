@@ -330,25 +330,25 @@ static void ref_run32(k3_graph *g, k3_op *op)
         for (int64_t i = 0; i < P(0); i++) y[i] = 1.0f / (1.0f + expf(-x[i]));
         break;
     }
-    case K_SDPA: {
-        const int64_t BH = P(0), S = P(1), D = P(2);
+    case K_SDPA: {                     /* P(3): key / value length when it differs from S (vq-ports; 0 = S) */
+        const int64_t BH = P(0), S = P(1), D = P(2), T = P(3) ? P(3) : P(1);
         const float *q = IN(0), *k = IN(1), *v = IN(2);
-        float *y = OUT(0), *sc = malloc(sizeof(float) * S);
+        float *y = OUT(0), *sc = malloc(sizeof(float) * T);
         const float scale = 1.0f / sqrtf((float)D);
         for (int64_t b = 0; b < BH; b++)
             for (int64_t i = 0; i < S; i++) {
                 const float *qi = q + (b * S + i) * D;
                 float mx = -INFINITY, sum = 0.0f;
-                for (int64_t j = 0; j < S; j++) {
+                for (int64_t j = 0; j < T; j++) {
                     float a = 0.0f;
-                    for (int64_t d = 0; d < D; d++) a += qi[d] * k[(b * S + j) * D + d];
+                    for (int64_t d = 0; d < D; d++) a += qi[d] * k[(b * T + j) * D + d];
                     sc[j] = a * scale;
                     mx = sc[j] > mx ? sc[j] : mx;
                 }
-                for (int64_t j = 0; j < S; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
+                for (int64_t j = 0; j < T; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
                 for (int64_t d = 0; d < D; d++) {
                     float a = 0.0f;
-                    for (int64_t j = 0; j < S; j++) a += sc[j] * v[(b * S + j) * D + d];
+                    for (int64_t j = 0; j < T; j++) a += sc[j] * v[(b * T + j) * D + d];
                     y[(b * S + i) * D + d] = a / sum;
                 }
             }

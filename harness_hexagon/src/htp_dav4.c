@@ -29,6 +29,7 @@ static int pass_s2d(htp_graph *G)
     for (int i = 0; i < G->g.n_ops; i++) {
         mbh_op *t = &G->tab[i];
         if (G->oi[i].npu != 1 || t->kind != MBH_CONV16 || t->ip[20] || t->ip[9] != 2 || t->ip[10] != 2 || t->ip[13] != 1) continue;
+        if (t->ip[22]) continue;                         /* vq-ports HTP_C16DDR: DDR column-phase planes, not the VTCM s2d planes */
         t->ip[19] |= 1 | (getenv("HTP_DAV4_DBG") ? atoi(getenv("HTP_DAV4_DBG")) << 1 : 0);   /* debug bits 1.. */
         n++;
     }
@@ -93,7 +94,8 @@ static int ar_conv(htp_graph *G, int i)
 {
     const mbh_op *t = &G->tab[i];
     return G->oi[i].npu == 1 && t->kind == MBH_CONV16 && t->ip[20] && t->ip[7] == 3 && t->ip[8] == 3 && t->ip[11] == 1 && t->ip[12] == 1 &&
-           t->ip[5] == t->ip[2] && t->ip[6] == t->ip[3] && t->ip[9] == 1 && t->ip[10] == 1;
+           t->ip[5] == t->ip[2] && t->ip[6] == t->ip[3] && t->ip[9] == 1 && t->ip[10] == 1 &&
+           (t->ip[1] & 31) == 0 && (t->ip[4] & 31) == 0;   /* vq-ports C684: arena chains with 48 channels gave wrong outputs */
 }
 static int ovl(uint32_t a, uint32_t na, uint32_t b, uint32_t nb) { return a < b + nb && b < a + na; }
 static int pass_arena(htp_graph *G)

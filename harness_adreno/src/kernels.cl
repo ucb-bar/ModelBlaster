@@ -277,6 +277,19 @@ __kernel void scopy(__global const ET *x, __global ET *y, int off, int d1, int d
     int i0 = t;
     y[o * d5 + i5] = x[off + i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3 + i4 * s4 + i5 * s5];
 }
+// vq-ports: batched 2-D transpose of strided_copy (d0 d1 d2 = 1, s4 = 1): y[b][r][c] = x[off + b sb + r + c sc],
+// 16 x 16 tiles through local memory (reads coalesced along r, writes along c; scopy's gather ran at 1-2 GB/s)
+__kernel void trans(__global const ET *x, __global ET *y, int off, int R, int C, int sb, int sc)
+{
+    __local ET t[16][17];
+    const int lx = (int)get_local_id(0), ly = (int)get_local_id(1), b = (int)get_global_id(2);
+    const int r0 = (int)get_group_id(0) * 16, c0 = (int)get_group_id(1) * 16;
+    int r = r0 + lx, c = c0 + ly;
+    if (r < R && c < C) t[ly][lx] = x[off + b * sb + r + c * sc];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    r = r0 + ly; c = c0 + lx;
+    if (r < R && c < C) y[(b * R + r) * C + c] = t[lx][ly];
+}
 // rows x len elements: y[r * dst_ld + dst_off + i] = x[r * src_ld + i]
 __kernel void copy2d(__global const ET *x, __global ET *y, int len, int src_ld, int dst_ld, int dst_off, int rows)
 {
@@ -514,6 +527,33 @@ __kernel void convt(__global const T0 *x, __global const WT *w, __global const f
         }
     }
     y[((n * OC + oc) * OH + oh) * OW + ow] = CVU0(acc);
+}
+
+//@@ gconv
+// vq-ports: grouped conv2d (weight [OC, IC/G, KH, KW]; depthwise x m when IC/G = 1), NCHW, one output per work-item,
+// fp32 sums in the reference's (c, kh, kw) order (mad), bias last, one rounding
+__kernel void gconv(__global const T0 *x, __global const WT *w, __global const float *b, __global U0 *y,
+                    int IC, int IH, int IW, int OC, int OH, int OW, int KH, int KW, int SH, int SW, int PH, int PW,
+                    int DH, int DW, int G, int hasb)
+{
+    int ow = (int)get_global_id(0), oh = (int)get_global_id(1), oc = (int)get_global_id(2);
+    if (ow >= OW || oh >= OH || oc >= OC) return;
+    int icg = IC / G, ocg = OC / G, g = oc / ocg;
+    float acc = 0.0f;
+    for (int c = 0; c < icg; c++) {
+        int ic = g * icg + c;
+        for (int kh = 0; kh < KH; kh++) {
+            int ih = oh * SH - PH + kh * DH;
+            if (ih < 0 || ih >= IH) continue;
+            for (int kw = 0; kw < KW; kw++) {
+                int iw = ow * SW - PW + kw * DW;
+                if (iw < 0 || iw >= IW) continue;
+                acc = mad(LDF(x, (ic * IH + ih) * IW + iw), LDF(w, ((oc * icg + c) * KH + kh) * KW + kw), acc);
+            }
+        }
+    }
+    if (hasb) acc += b[oc];
+    y[(oc * OH + oh) * OW + ow] = CVU0(acc);
 }
 
 //@@ maxpool

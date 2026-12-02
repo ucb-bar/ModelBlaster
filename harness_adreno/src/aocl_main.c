@@ -8,6 +8,8 @@
  * AOCL_VERBOSE=1, AOCL_CACHE=dir (program binaries), AOCL_CL_OPTS (extra build options). */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -147,11 +149,16 @@ static int cmd_run(int argc, char **argv)
     aocl_prof = 0;
     for (int i = 0; i < warm; i++) { set_inputs(G, in); run_graph(G); }
     double *wall = calloc(iters, sizeof(double));
+    const double period = atof(argval(argc, argv, "--period-ms", "0"));   /* vq-ports: > 0: one run per period (idle gaps) */
     for (int i = 0; i < iters; i++) {
         set_inputs(G, in);
         double t0 = aocl_now_ms();
         run_graph(G);
         wall[i] = aocl_now_ms() - t0;
+        if (period > 0) {                                 /* sleep to the next release (no early wakeup) */
+            const double r = t0 + period - aocl_now_ms();
+            if (r > 0) { struct timespec ts = {(time_t)(r / 1e3), (long)(fmod(r, 1e3) * 1e6)}; nanosleep(&ts, NULL); }
+        }
     }
     if (pon) {
         aocl_prof = 1;

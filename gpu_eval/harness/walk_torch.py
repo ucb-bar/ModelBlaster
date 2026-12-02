@@ -104,8 +104,9 @@ OPS = {
     "layer_norm": lambda ir, op, ins, dev: [F.layer_norm(
         ins[0].reshape(op["shape"]["M"], op["shape"]["K"]), (op["shape"]["K"],),
         ir.weight(op["gamma_key"], dev), ir.weight(op["beta_key"], dev), op.get("eps", 1e-5))],
-    "sdpa": lambda ir, op, ins, dev: [F.scaled_dot_product_attention(
-        *[t.reshape(op["shape"]["BH"], op["shape"]["S"], op["shape"]["D"]) for t in ins])],
+    "sdpa": lambda ir, op, ins, dev: [F.scaled_dot_product_attention(       # Skv: unequal key / value length (vq-ports)
+        *[t.reshape(op["shape"]["BH"], op["shape"]["S"] if j == 0 else op["shape"].get("Skv", op["shape"]["S"]),
+                    op["shape"]["D"]) for j, t in enumerate(ins)])],
     # MB reference divides by KH*KW unconditionally == count_include_pad=True
     "avgpool2d": lambda ir, op, ins, dev: [F.avg_pool2d(
         ins[0], (op["shape"]["KH"], op["shape"]["KW"]), (op["shape"]["SH"], op["shape"]["SW"]),

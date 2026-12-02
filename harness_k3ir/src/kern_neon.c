@@ -1874,10 +1874,11 @@ static attn_d *match_sdpa(k3_graph *g, int i)
 {
     k3_op *o = &g->ops[i];
     attn_d a = {0};
-    const int BH = (int)o->ip[0], S = (int)o->ip[1], D = (int)o->ip[2];
-    a.B0 = 1; a.B1 = BH; a.M = S; a.N = S; a.D = D; a.DV = D;
+    const int BH = (int)o->ip[0], S = (int)o->ip[1], D = (int)o->ip[2], T = o->ip[3] ? (int)o->ip[3] : S;   /* T: Skv (vq-ports) */
+    a.B0 = 1; a.B1 = BH; a.M = S; a.N = T; a.D = D; a.DV = D;
     a.qt = o->in[0]; a.kt = o->in[1]; a.vt = o->in[2]; a.ot = o->out[0]; a.mt = -1;
-    a.qs1 = a.ks1 = a.vs1 = a.os1 = (int64_t)S * D;
+    a.qs1 = a.os1 = (int64_t)S * D;
+    a.ks1 = a.vs1 = (int64_t)T * D;
     a.qsm = a.ksn = a.vsn = a.osm = D;
     a.scale = 1.0f / sqrtf((float)D);
     a.ops[a.nops++] = i;
@@ -2982,8 +2983,9 @@ static int neon_prepare(k3_graph *g, k3_op *op)
         return float_io(g, op);
     case K_MAXPOOL2D:
         return float_io(g, op) && P(14) == 1;
-    case K_BMM_STRIDED: case K_MATMUL: case K_SDPA:
+    case K_BMM_STRIDED: case K_MATMUL:
         return float_io(g, op);
+    case K_SDPA: return float_io(g, op) && (P(3) == 0 || P(3) == P(1));     /* vq-ports: Skv != S -> reference */
     case K_LINEAR:
         if (hlin_prepare(g, op)) return 2;
         return float_io(g, op) && op->wp[0];

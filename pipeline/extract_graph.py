@@ -6324,10 +6324,14 @@ def extract(
                         f"sdpa at {node.name}: only [B,H,S,D] supported "
                         f"(got {q_shape})")
                 B, H, S, D = q_shape
+                sdpa_sh = {"BH": B * H, "S": S, "D": D}
+                Skv = int(tensors[k_name]["shape"][-2])
+                if Skv != S:        # vq-ports: unequal query / key-value lengths (SegFormer's spatial reduction)
+                    sdpa_sh["Skv"] = Skv
                 ops.append({
                     "name": node.name, "op": "sdpa",
                     "inputs": [q_name, k_name, v_name], "outputs": [out_name],
-                    "shape": {"BH": B * H, "S": S, "D": D},
+                    "shape": sdpa_sh,
                 })
             elif tname == "kl_div" or target is torch.nn.functional.kl_div:
                 # KL divergence, reduction='batchmean' (KernelBench 98). First
