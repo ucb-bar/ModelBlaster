@@ -485,7 +485,7 @@ long k3_hime_bad = 0, k3_hime_nchk = 0;
  * 2^-(s_m + s_n) in the epilogue (exact while the result is a normal fp32). The flush then only removes values below
  * 2^(-14 - s): the IME result equals the no-flush model round_f32(C + exact sum of 8) per instruction. */
 int k3_hime_sc = 3;
-int k3_hime_dbg = 0;        /* K3_HIME_DBG (timing decomposition only, outputs wrong): 1 no epilogue, 2 no MAC loop, 4 no A pack */
+int k3_hime_dbg = 0;        /* K3_HIME_DBG (timing decomposition only, outputs wrong): 1 no epilogue, 2 no MAC loop, 4 no A pack, 8 no bmm B pack */
 int k3_hime_tm = 0;         /* --hime-tm 2 / 3: m-tiles (8 rows each) per register tile (x 4 n-tiles of 8 columns); 0 auto */
 /* auto: the 3 x 4 tile moves 896 B of operands per 12 vfwmadots (2 x 4: 768 B per 8); board h8: MAC loop 0.80x of 2 x 4 at
  * one A100 core, 0.87x at 8; padding rows count fully */
@@ -495,7 +495,9 @@ static inline int hime_tm(int M)
     const double c2 = (double)((M + 15) / 16) * 16, c3 = (double)((M + 23) / 24) * 24 * 0.85;
     return c3 < c2 ? 3 : 2;
 }
-int k3_hime_pko = 0;        /* unused (h9: the slab-major order was slower; removed) */
+int k3_hime_tcm = 0;        /* --hime-tcm 1: own-mode units pack A into the worker's A100 TCM block and copy each B n-block behind it */
+int k3_hime_pkv = 0;        /* --hime-pkv 1: vector segment packing of full groups */
+int k3_hime_bt = 0;         /* --hime-bt 1: bmm [K, N] B operands transposed by scalar code instead of segment stores */
 int k3_hime_own = 1;        /* --hime-own 1: linear units = m-groups, each worker packs the A it consumes; used when there
                              * are at least as many m-groups as workers (h9: within 2 % of shared packing) */
 /* Packed layouts. A: [group of TM m-tiles][k-slab][TM][8 rows][8 k] (TM x 128 B per slab). B: [32-column n-block][k-slab]
@@ -556,6 +558,14 @@ static void hpack_rows(const h16 *x, int64_t lda, int nr, int R, int K, int nsl,
     const int nfull = K / 8;
     h16 pat[256] __attribute__((aligned(64)));
     int anys = 0;
+    /* --hime-pkv 1: full groups with 8-byte aligned rows: per slab one strided 2-field segment load of the R rows' chunks
+     * and one unit-stride segment store of the R x 16 contiguous bytes (h12: the A100's scalar stores ran ~0.45 GB/s) */
+    const int vec = k3_hime_pkv && nr == R && R <= 32 && ((uintptr_t)x & 7) == 0 && ((lda * 2) & 7) == 0;
+    if (vec)
+        for (int sl = 0; sl < nfull; sl++)
+            __asm__ volatile("vsetvli zero, %[r], e64, m2, ta, ma\n\t vlsseg2e64.v v0, (%[s]), %[ld]\n\t vsseg2e64.v v0, (%[d])\n\t"
+                             : : [r] "r"((long)R), [s] "r"(x + (size_t)sl * 8), [ld] "r"((long)lda * 2), [d] "r"(dst + (size_t)sl * dslab)
+                             : "memory", "v0", "v1", "v2", "v3");
     for (int r = 0; r < R; r++) {
         uint16_t *d = dst + (size_t)r * 8;
         int s = 0;
@@ -563,7 +573,7 @@ static void hpack_rows(const h16 *x, int64_t lda, int nr, int R, int K, int nsl,
         else {
             const h16 *sr = x + (size_t)r * lda;
             if (sc) s = hsc_shift(hrow_amax(sr, K));
-            for (int sl = 0; sl < nfull; sl++) hcopy16(d + (size_t)sl * dslab, sr + (size_t)sl * 8);
+            if (!vec) for (int sl = 0; sl < nfull; sl++) hcopy16(d + (size_t)sl * dslab, sr + (size_t)sl * 8);
             if (nfull < nsl) { h16 t[8] = {0}; memcpy(t, sr + (size_t)nfull * 8, sizeof(h16) * (K - nfull * 8)); memcpy(d + (size_t)nfull * dslab, t, 16); }
         }
         rs[r] = ldexpf(1.0f, -s);
@@ -750,7 +760,26 @@ static void hbmi_pack(void *vc, int64_t u0, int64_t u1, int wid)
         uint16_t *ap = c->ap + (size_t)bt * c->ng * nsl * TM * 64, *bp = c->bp + (size_t)bt * c->nblk * nsl * 256;
         float *as = c->as + (size_t)bt * c->ng * TM * 8, *cs = c->cs + (size_t)bt * c->nblk * 32;
         hpack_a(A, p[8], M, K, nsl, TM, 0, c->ng, ap, as, c->sc, c->rpat + (size_t)bt * c->ng * TM * 64);
-        if (p[14] != 1) {                       /* B (k, n) at n * p14 + k: rows n contiguous in k */
+        if (k3_hime_dbg & 8) { for (int n = 0; n < c->nblk * 32; n++) cs[n] = 1.0f; }
+        else if (p[14] == 1 && k3_hime_bt) {    /* B (k, n) at k * p13 + n: scalar transpose (--hime-bt 1) */
+            for (int nb = 0; nb < c->nblk; nb++) {
+                const int n0 = nb * 32, nn = N - n0 < 32 ? N - n0 : 32;
+                float am[32] = {0};
+                for (int k = 0; k < K; k++) { const h16 *r = Bm + (size_t)k * p[13] + n0; for (int j = 0; j < nn; j++) { const float v = fabsf((float)r[j]); if (v > am[j]) am[j] = v; } }
+                float f[32];
+                for (int j = 0; j < 32; j++) { const int sh = j < nn && c->sc ? hsc_shift(am[j]) : 0; f[j] = ldexpf(1.0f, sh); cs[n0 + j] = ldexpf(1.0f, -sh); }
+                uint16_t *d0 = bp + (size_t)nb * nsl * 256;
+                for (int sl = 0; sl < nsl; sl++) {
+                    h16 *d = (h16 *)(d0 + (size_t)sl * 256);
+                    for (int j = 0; j < 32; j++)
+                        for (int k = 0; k < 8; k++) {
+                            const int kk = sl * 8 + k;
+                            d[j * 8 + k] = j < nn && kk < K ? (h16)((float)Bm[(size_t)kk * p[13] + n0 + j] * f[j]) : (h16)0.0f;
+                        }
+                }
+            }
+        }
+        else if (p[14] != 1) {                       /* B (k, n) at n * p14 + k: rows n contiguous in k */
             for (int nb = 0; nb < c->nblk; nb++)
                 hpack_rows(Bm + (size_t)nb * 32 * p[14], p[14], N - nb * 32 < 32 ? N - nb * 32 : 32, 32, K, nsl,
                            bp + (size_t)nb * nsl * 256, 256, c->sc, cs + (size_t)nb * 32);
@@ -896,13 +925,33 @@ static void hime_own_range(void *vc, int64_t u0, int64_t u1, int wid)
     const hime_pk *pk = c->pk;
     const size_t gsz = (size_t)h->nsl * pk->TM * 64;
     if (hown_n < gsz) { free(hown_p); hown_n = gsz; hown_p = aligned_alloc(128, gsz * sizeof(uint16_t)); }
+    const size_t bsz = (size_t)h->nsl * 256;    /* halves per B n-block */
+    uint16_t *tcm = NULL;
+    if (k3_hime_tcm && (gsz + 2 * bsz) * sizeof(uint16_t) <= (size_t)0x60000) {
+        extern int8_t *k3_tcm_get(void);
+        tcm = (uint16_t *)k3_tcm_get();
+    }
     for (int64_t g = u0; g < u1; g++) {
-        /* as / rpat go to the shared arrays (each group owns its rows), A to the worker's buffer */
-        hpack_a(pk->x, pk->K, pk->M, pk->K, pk->nsl, pk->TM, (int)g, (int)g + 1, hown_p - (size_t)g * gsz, pk->as, pk->sc, pk->rpat);
-        for (int nb = 0; nb < h->nblk; nb++)
-            hime_block(hown_p, h->bp + (size_t)nb * h->nsl * 256, h->nsl, pk->TM, (int)g, (int)g + 1, c->y, h->N, pk->M, h->N, nb,
+        /* as / rpat go to the shared arrays (each group owns its rows), A to the worker's buffer (or its TCM block, with
+         * each B n-block copied behind it: both K-loop operands from the A100 pair's TCM, --hime-tcm 1) */
+        uint16_t *ag = tcm ? tcm : hown_p;
+        hpack_a(pk->x, pk->K, pk->M, pk->K, pk->nsl, pk->TM, (int)g, (int)g + 1, ag - (size_t)g * gsz, pk->as, pk->sc, pk->rpat);
+        for (int nb = 0; nb < h->nblk; nb++) {
+            const uint16_t *b0 = h->bp + (size_t)nb * bsz;
+            if (tcm) {                          /* double buffer: n-block nb into slot nb % 2 */
+                uint16_t *d = tcm + gsz + (size_t)(nb & 1) * bsz;
+                const uint8_t *src = (const uint8_t *)b0;
+                for (size_t i = 0, nby = bsz * 2; i < nby;) {
+                    const size_t vl = __riscv_vsetvl_e8m8(nby - i);
+                    __riscv_vse8_v_u8m8((uint8_t *)d + i, __riscv_vle8_v_u8m8(src + i, vl), vl);
+                    i += vl;
+                }
+                b0 = d;
+            }
+            hime_block(ag, b0, h->nsl, pk->TM, (int)g, (int)g + 1, c->y, h->N, pk->M, h->N, nb,
                        pk->sc ? pk->rpat + (size_t)g * pk->TM * 64 : NULL, h->anyc ? h->cp + (size_t)nb * 256 : NULL,
                        h->bq ? h->bq + (size_t)nb * 256 : NULL);
+        }
     }
 }
 
