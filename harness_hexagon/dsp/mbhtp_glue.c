@@ -702,8 +702,19 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base);
 int mbh_attn_tiny(const mbh_op *op, uint8_t *base);
 static int sdpa_op(const mbh_op *op, uint8_t *base)
 {
-    const int kvlen = op->ip[21];            /* vq-ports: Skv != S (the host sets it only then): the HVX path below */
-    if (kvlen) goto hvx;
+    const int kvlen = op->ip[21];            /* vq-ports: Skv != S (the host sets it only then) */
+    if (kvlen && op->ip[12]) {               /* HMX: mbh_attn16 (Sk = ip[14], explicit strides) over <= 1024-query chunks */
+        mbh_op o2 = *op;
+        int e = 0;
+        for (int q0 = 0; q0 < op->ip[1] && !e; q0 += 1024) {
+            o2.ip[1] = op->ip[1] - q0 < 1024 ? op->ip[1] - q0 : 1024;
+            o2.in0 = op->in0 + (uint32_t)q0 * op->ip[3] * 2;
+            o2.out0 = op->out0 + (uint32_t)q0 * op->ip[9] * 2;
+            e = mbh_attn16(&o2, base);
+        }
+        if (e != AEE_EUNSUPPORTED && e != AEE_ENOMEMORY) return e;
+    }
+    if (kvlen) goto hvx;                     /* the HVX path below (contiguous q / k / v / y) */
     if (op->ip[12] == 3) {                   /* opt-in fp16 HMX variant, tiny shapes: HVX fp32 (dsp/mbhtp_attn_tiny.c) */
         const int e = mbh_attn_tiny(op, base);
         if (e != AEE_EUNSUPPORTED && e != AEE_ENOMEMORY) return e;

@@ -4,7 +4,12 @@
     (W' = W s[oc], b' = b s + t, float64, stored fp32), as f16_ir.lower_cnn does for conv2d;
   * avgpool2d (the reference divides by KH KW: count_include_pad) -> conv2d_dw with weights 1 / (KH KW), no bias
     (sum(x / 9) instead of sum(x) / 9: rounding differences only);
-  * elu -> ewise1 opcode 20 (alpha in p0), the generic lowering's form.
+  * elu -> ewise1 opcode 20 (alpha in p0), the generic lowering's form;
+  * conv2d with a stride above 2 (SegFormer's 7x7 / 4 patch embedding; the HTP conv16 takes strides 1 / 2 only) ->
+    im2col + linear + transpose back to NCHW (int8_mixed.conv_as_linear's form, value-preserving up to summation order);
+  * linear with one row and K > 16384 (the HTP fp16 linear's limit; the parkour encoder's 62400 -> 128 FC) -> split-K:
+    linears over contiguous input views of <= 16384 columns (bias on the first) summed by adds (bounded: each partial
+    sum is a stored tensor).
 
     python ir_fixups.py IN_DIR OUT_DIR      (graph.json + weights.npz + io.npz; the golden output is re-walked)
 """
@@ -59,6 +64,56 @@ def fix(src: str, dst: str) -> dict:
                                           "OW": sh["OW"], "KH": KH, "KW": KW, "SH": sh["SH"], "SW": sh["SW"],
                                           "PH": sh.get("PH", 0), "PW": sh.get("PW", 0)}}
             n["avgpool_as_dw"] += 1
+        elif k == "conv2d" and max(op["shape"].get("SH", 1), op["shape"].get("SW", 1)) > 2 and op["shape"].get("N", 1) == 1 \
+                and op["shape"].get("G", 1) == 1:
+            sh = op["shape"]
+            IC, OC, KH, KW = sh["IC"], sh["OC"], sh["KH"], sh["KW"]
+            OHW, KK = sh["OH"] * sh["OW"], IC * KH * KW
+            nm, y = op["name"], op["outputs"][0]
+            col, lin = f"{y}__col", f"{y}__lin"
+            g["tensors"][col] = {"shape": [OHW, KK], "dtype": "f32", "quant": None}
+            g["tensors"][lin] = {"shape": [OHW, OC], "dtype": "f32", "quant": None}
+            wk = f"{op['weight']}.as_linear"
+            W[wk] = np.ascontiguousarray(np.asarray(W[op["weight"]], np.float32).reshape(OC, KK))
+            csh = {q: sh.get(q, 1 if q in ("DH", "DW") else 0) for q in
+                   ("IC", "IH", "IW", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW")}
+            ops.append({"name": f"{nm}__im2col", "op": "im2col", "inputs": [op["inputs"][0]], "outputs": [col], "shape": csh})
+            ops.append({"name": nm, "op": "linear", "inputs": [col], "outputs": [lin], "weight": wk, "bias": op.get("bias"),
+                        "shape": {"M": OHW, "K": KK, "N": OC}})
+            ops.append({"name": f"{nm}__nchw", "op": "strided_copy", "inputs": [lin], "outputs": [y],
+                        "shape": {"off": 0, "d0": 1, "d1": 1, "d2": 1, "d3": 1, "d4": OC, "d5": OHW,
+                                  "s0": 0, "s1": 0, "s2": 0, "s3": 0, "s4": 1, "s5": OC}})
+            n["conv_s4_as_im2col_linear"] += 1
+            continue
+        elif k == "linear" and op["shape"]["K"] > 16384 and op["shape"]["M"] == 1:
+            sh = op["shape"]
+            K, N = sh["K"], sh["N"]
+            nsp = -(-K // 16384)
+            Kc = -(-K // nsp + 63) // 64 * 64 if False else (-(-K // nsp) + 63) // 64 * 64
+            w = np.asarray(W[op["weight"]], np.float32)
+            nm, x, y = op["name"], op["inputs"][0], op["outputs"][0]
+            prev = None
+            for j in range(nsp):
+                k0, k1 = j * Kc, min(K, (j + 1) * Kc)
+                xv, yj = f"{x}__k{j}", (y if j == nsp - 1 and nsp == 1 else f"{y}__p{j}")
+                g["tensors"][xv] = {"shape": [1, k1 - k0], "dtype": "f32", "quant": None}
+                g["tensors"][yj] = {"shape": [1, N], "dtype": "f32", "quant": None}
+                ops.append({"name": f"{nm}__kview{j}", "op": "view", "inputs": [x], "outputs": [xv], "offset": k0,
+                            "shape": {"n": k1 - k0}})
+                wk = f"{op['weight']}.k{j}"
+                W[wk] = np.ascontiguousarray(w[:, k0:k1])
+                ops.append({"name": f"{nm}__k{j}", "op": "linear", "inputs": [xv], "outputs": [yj], "weight": wk,
+                            "bias": op.get("bias") if j == 0 else None, "shape": {"M": 1, "K": k1 - k0, "N": N}})
+                if prev is not None:
+                    s_out = y if j == nsp - 1 else f"{y}__s{j}"
+                    if s_out != y:
+                        g["tensors"][s_out] = {"shape": [1, N], "dtype": "f32", "quant": None}
+                    ops.append({"name": f"{nm}__ksum{j}", "op": "add", "inputs": [prev, yj], "outputs": [s_out], "shape": {"n": N}})
+                    prev = s_out
+                else:
+                    prev = yj
+            n["linear_split_k"] += 1
+            continue
         elif k == "elu":
             op = {"name": op["name"], "op": "ewise1", "opc": 20, "p0": float(op.get("alpha", 1.0)), "p1": 0.0,
                   "inputs": op["inputs"], "outputs": op["outputs"], "shape": {"n": op["shape"]["n"]}}
