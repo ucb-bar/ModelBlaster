@@ -58,6 +58,10 @@
 # configured to do.
 
 set -euo pipefail
+# K1 builds: weights and intermediate buffers on 64 KB boundaries by default (MB_DATA_ALIGN64K, Q408; idle-opt
+# penalty check 2026-12-02, dissertation tracker C707 / C708: 10 networks, no penalty beyond the run spread, FastDepth
+# -12.6 % at w1 and -27 % at w4; footprint +0.1-0.2 MB per binary). MB_DATA_ALIGN64K=0 restores the old layout.
+export MB_DATA_ALIGN64K="${MB_DATA_ALIGN64K:-1}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Board defaults. board_config.py is stdlib-only so it runs before PYTHONPATH
