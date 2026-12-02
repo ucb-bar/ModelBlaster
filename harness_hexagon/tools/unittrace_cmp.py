@@ -41,3 +41,34 @@ for m in NETS:
 open(OUT + ".md", "w").write("\n".join(rows) + "\n")
 json.dump(J, open(OUT + ".json", "w"), indent=1)
 print("\n".join(rows))
+
+# side-by-side share bars in Kris's plot_hmx_hvx.py style: per network vendor / ours strict / ours upper
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
+C = {"hmx_only": "#257de0", "both": "#6a4ce2", "hvx_only": "#f47230", "idle": "#c8c8c8"}
+NAME = {"hmx_only": "HMX only", "both": "HMX + HVX together", "hvx_only": "HVX only", "idle": "neither (sync / DMA wait / scalar)"}
+ORDER = ["dlm", "yolo", "vipl", "da2", "clip"]
+SRC = [("vendor", "vendor QNN (Kris, optrace, {g} GHz)"), ("ours", "ours, strict HMX ({g} GHz)"), ("ours_upper", "ours, HMX + data movement ({g} GHz)")]
+fig, ax = plt.subplots(figsize=(10, 6.2))
+y, ticks, labs = 0, [], []
+for m in ORDER:
+    for key, lab in SRC:
+        r = J[m][key]
+        x = 0
+        for k in ("hmx_only", "both", "hvx_only", "idle"):
+            w = 100 * r[k + "_ms"] / r["span_ms"]
+            ax.barh(y, w, left=x, color=C[k], edgecolor="white", linewidth=1.2, height=0.8, label=NAME[k] if y == 0 else None)
+            if w >= 7: ax.text(x + w / 2, y, f"{w:.0f}%", ha="center", va="center", fontsize=6.5, color="white" if k != "idle" else INK)
+            x += w
+        ticks.append(y); labs.append(f"{LAB[m]}: " + lab.format(g=f"{r['ghz']:.2f}") if key == "vendor" else lab.format(g=f"{r['ghz']:.2f}"))
+        y += 1
+    y += 0.6
+ax.set_yticks(ticks); ax.set_yticklabels(labs, fontsize=7, color=INK); ax.invert_yaxis()
+ax.set_xlim(0, 100); ax.set_xlabel("share of the network's NPU execution time, %", fontsize=8.5, color=INK2)
+for s in ("top", "right", "left"): ax.spines[s].set_visible(False)
+ax.spines["bottom"].set_color(INK2); ax.tick_params(colors=INK2, labelsize=8, length=0); ax.grid(axis="x", color=GRID, lw=0.8); ax.set_axisbelow(True)
+fig.suptitle("HMX / HVX occupancy: vendor QNN contexts vs our htp kernels (one inference each, VENTUNO Q NPU)", x=0.01, ha="left", fontsize=10.5, color=INK, y=1.03)
+fig.legend(loc="upper left", bbox_to_anchor=(0.01, 1.0), ncol=4, frameon=False, fontsize=7.5, labelcolor=INK, handlelength=1.1)
+fig.savefig(OUT + "_share.png", dpi=160, bbox_inches="tight", facecolor="white"); plt.close(fig)
