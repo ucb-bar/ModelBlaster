@@ -13,6 +13,7 @@
  * cost ~0.14 us each: 2D descriptors over thousands of 40-160 byte rows dominated the first version).
  *
  * ip: 0 IC, 1 IH, 2 IW, 3 OC, 4 OH, 5 OW, 6 KH, 7 KW, 8 SH, 9 SW, 10 PH, 11 PW, 12 bias (0 / 1), 13 bias byte offset in cs,
+ *     15 dilation (> 1: stride 1 only, generic loops; Lite-Mono's dilated depthwise convs),
  *     14 = 1: max pool instead (OC = IC, no weights: border -inf, binary16 max over the window; exact up to the sign of
  *     equal zeros)
  * cs: weights binary16 [OC][KH KW] | bias fp32 [OC] */
@@ -46,7 +47,7 @@ typedef struct {
     uint16_t *ys;                          /* VTCM [nc m][OH][OW] (dense: one 1D UDMA out) */
     const uint16_t *w;                     /* VTCM [OC][KK] (this block's first output channel at index 0) */
     const float *b;                        /* VTCM [OC] or NULL */
-    int m, OH, OWp, KH, KW, S, PR, RW, nrow, pool, OW;
+    int m, OH, OWp, KH, KW, S, PR, RW, nrow, pool, OW, DL;      /* DL: dilation (stride 1 only; generic loops) */
     atomic_int next;
 } dwc_ctx;
 
@@ -70,15 +71,17 @@ static void pool_row(const dwc_ctx *c, int r)                 /* vq-ports max po
     }
 }
 
-static inline __attribute__((always_inline)) void dwc_row(const dwc_ctx *c, int r, const int KH, const int KW, const int S)
+/* one output channel: the weight splats once, then every output row (the per-row version re-read 10 scalars per row) */
+static inline __attribute__((always_inline)) void dwc_chan(const dwc_ctx *c, int ocl, const int KH, const int KW, const int S)
 {
-    const int ocl = r / c->OH, oh = r % c->OH, icl = ocl / c->m;
+    const int icl = ocl / c->m;
     const uint16_t *pl = c->xs + (size_t)icl * c->PR * c->RW;
     const uint16_t *wr = c->w + (size_t)ocl * KH * KW;
     HVX_Vector wv[49];
 #pragma clang loop unroll(full)
     for (int t = 0; t < KH * KW; t++) { const uint32_t h = wr[t]; wv[t] = Q6_V_vsplat_R((int32_t)(h | h << 16)); }
     const HVX_Vector bv = fsplat(c->b ? c->b[ocl] : 0.0f), zero = Q6_V_vzero();
+    for (int oh = 0; oh < c->OH; oh++) {
     uint16_t *yr = c->ys + ((size_t)ocl * c->OH + oh) * c->OW;
     for (int o0 = 0; o0 < c->OWp; o0 += 64) {
         HVX_VectorPair acc = Q6_W_vcombine_VV(zero, zero);
@@ -97,24 +100,28 @@ static inline __attribute__((always_inline)) void dwc_row(const dwc_ctx *c, int 
         if (c->b) { lo = Q6_Vsf_vadd_VsfVsf(lo, bv); hi = Q6_Vsf_vadd_VsfVsf(hi, bv); }
         dw_st(yr, o0, c->OW, Q6_Vhf_vcvt_VsfVsf(lo, hi));  /* lo = even, hi = odd columns -> column order */
     }
+    }
 }
 
 static void dwc_task(void *vc, int w, int nw)
 {
     (void)w; (void)nw;
     dwc_ctx *c = vc;
-    for (;;) {                                                /* 16 rows per claim: one atomic per row cost ~0.14 us / row */
-        const int r0 = atomic_fetch_add(&c->next, 16);
-        if (r0 >= c->nrow) break;
-        for (int r = r0; r < r0 + 16 && r < c->nrow; r++) {
+    const int nch = c->nrow / c->OH;
+    for (;;) {                                                /* one output channel per claim */
+        const int ch = atomic_fetch_add(&c->next, 1);
+        if (ch >= nch) break;
+        if (!c->pool && c->DL == 1) {
+            if (c->KH == 3 && c->KW == 3 && c->S == 1) { dwc_chan(c, ch, 3, 3, 1); continue; }
+            if (c->KH == 3 && c->KW == 3) { dwc_chan(c, ch, 3, 3, 2); continue; }
+            if (c->KH == 5 && c->KW == 5 && c->S == 1) { dwc_chan(c, ch, 5, 5, 1); continue; }
+            if (c->KH == 5 && c->KW == 5) { dwc_chan(c, ch, 5, 5, 2); continue; }
+            if (c->KH == 7 && c->KW == 7 && c->S == 1) { dwc_chan(c, ch, 7, 7, 1); continue; }
+            if (c->KH == 7 && c->KW == 7) { dwc_chan(c, ch, 7, 7, 2); continue; }
+        }
+        for (int r = ch * c->OH; r < (ch + 1) * c->OH; r++) {
         if (c->pool) { pool_row(c, r); continue; }
-        if (c->KH == 3 && c->KW == 3 && c->S == 1) dwc_row(c, r, 3, 3, 1);
-        else if (c->KH == 3 && c->KW == 3) dwc_row(c, r, 3, 3, 2);
-        else if (c->KH == 5 && c->KW == 5 && c->S == 1) dwc_row(c, r, 5, 5, 1);
-        else if (c->KH == 5 && c->KW == 5) dwc_row(c, r, 5, 5, 2);
-        else if (c->KH == 7 && c->KW == 7 && c->S == 1) dwc_row(c, r, 7, 7, 1);
-        else if (c->KH == 7 && c->KW == 7) dwc_row(c, r, 7, 7, 2);
-        else if (c->S == 1) {                                 /* other sizes: generic loops (same arithmetic) */
+        if (c->S == 1) {                                 /* other sizes: generic loops (same arithmetic) */
             const int ocl = r / c->OH, oh = r % c->OH, icl = ocl / c->m, KH = c->KH, KW = c->KW;
             const uint16_t *pl = c->xs + (size_t)icl * c->PR * c->RW, *wr = c->w + (size_t)ocl * KH * KW;
             const HVX_Vector bv = fsplat(c->b ? c->b[ocl] : 0.0f), zero = Q6_V_vzero();
@@ -124,7 +131,7 @@ static void dwc_task(void *vc, int w, int nw)
                 for (int kh = 0; kh < KH; kh++)
                     for (int kw = 0; kw < KW; kw++) {
                         const uint32_t h = wr[kh * KW + kw];
-                        acc = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, *(const HVX_UVector *)(pl + (size_t)(oh + kh) * c->RW + o0 + kw),
+                        acc = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, *(const HVX_UVector *)(pl + (size_t)(oh + kh * c->DL) * c->RW + o0 + kw * c->DL),
                                                        Q6_V_vsplat_R((int32_t)(h | h << 16)));
                     }
                 HVX_Vector lo = Q6_V_lo_W(acc), hi = Q6_V_hi_W(acc);
@@ -220,10 +227,11 @@ int mbh_dwc(const mbh_op *op, uint8_t *base)
 {
     if (op->ip[14] == 2) return ups_op(op, base);
     const int IC = op->ip[0], IH = op->ip[1], IW = op->ip[2], OC = op->ip[3], OH = op->ip[4], OW = op->ip[5], KH = op->ip[6],
-              KW = op->ip[7], S = op->ip[8], PH = op->ip[10], PW = op->ip[11], hasb = op->ip[12], pool = op->ip[14];
+              KW = op->ip[7], S = op->ip[8], PH = op->ip[10], PW = op->ip[11], hasb = op->ip[12], pool = op->ip[14],
+              DL = op->ip[15] > 1 ? op->ip[15] : 1;
     const int m = OC / IC, KK = KH * KW, OWp = (OW + 63) & ~63, PR = IH + 2 * PH;
     int RW = IW + 2 * PW;
-    if (RW < S * OWp + KW + 64) RW = S * OWp + KW + 64;
+    if (RW < S * OWp + (KW - 1) * DL + 65) RW = S * OWp + (KW - 1) * DL + 65;
     RW = (RW + 63) & ~63;
     const uint32_t plane = (uint32_t)PR * RW * 2, oplane = (uint32_t)m * OH * OW * 2 + 256, inpl = (uint32_t)IH * IW * 2;
     const uint32_t wb = pool ? 0 : al((uint32_t)OC * KK * 2, 128), bb = al((uint32_t)OC * 4, 128);
@@ -258,7 +266,7 @@ int mbh_dwc(const mbh_op *op, uint8_t *base)
         pad_ctx pc = {xin, xs, n * IH, IH, IW, PR, RW, PH, PW};
         atomic_store(&pc.next, 0);
         mbh_parallel(pad_task, &pc, mbh_nworkers());
-        dwc_ctx c = {xs, ys, wv + (size_t)c0 * m * KK, hasb ? bv + (size_t)c0 * m : NULL, m, OH, OWp, KH, KW, S, PR, RW, n * m * OH, pool, OW};
+        dwc_ctx c = {xs, ys, wv + (size_t)c0 * m * KK, hasb ? bv + (size_t)c0 * m : NULL, m, OH, OWp, KH, KW, S, PR, RW, n * m * OH, pool, OW, DL};
         atomic_store(&c.next, 0);
         mbh_parallel(dwc_task, &c, mbh_nworkers());
         last = mbh_dma_1d(Y + (size_t)c0 * m * OH * OW, ys, (uint32_t)n * m * OH * OW * 2);

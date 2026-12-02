@@ -189,14 +189,15 @@ static int dwc_ok(k3_graph *g, k3_op *op)
 {
     const int64_t *q = op->ip;     /* N IC IH IW OC OH OW KH KW SH SW PH PW DH DW G */
     if (op->kind != K_CONV2D_GROUPED || op->nin != 1 || getenv("HTP_NODWC")) return 0;
-    if (q[0] != 1 || q[15] != q[1] || q[4] % q[1] || q[13] != 1 || q[14] != 1 || q[9] != q[10] || (q[9] != 1 && q[9] != 2)) return 0;
-    if (q[7] > 7 || q[8] > 7 || q[11] >= q[7] || q[12] >= q[8]) return 0;
+    if (q[0] != 1 || q[15] != q[1] || q[4] % q[1] || q[13] != q[14] || q[9] != q[10] || (q[9] != 1 && q[9] != 2)) return 0;
+    if (q[13] > 1 && (q[9] != 1 || q[13] > 16)) return 0;    /* dilation: stride 1 only */
+    if (q[7] > 7 || q[8] > 7 || q[11] >= (q[7] - 1) * q[13] + 1 || q[12] >= (q[8] - 1) * q[14] + 1) return 0;
     if (g->t[op->in[0]].dtype != DT_F16 || g->t[op->out[0]].dtype != DT_F16 || !op->wp[0] || !((op->ip[K3_IP_WF16] >> 0) & 1)) return 0;
     if (op->wp[1] && !((op->ip[K3_IP_WF16] >> 1) & 1)) return 0;
     /* one input plane + its m output planes must fit the VTCM plan (dsp/mbhtp_dwc.c) */
     const int64_t OWp = (q[6] + 63) / 64 * 64, PR = q[2] + 2 * q[11];
     int64_t RW = q[3] + 2 * q[12];
-    if (RW < q[9] * OWp + q[8] + 64) RW = q[9] * OWp + q[8] + 64;
+    if (RW < q[9] * OWp + (q[8] - 1) * q[14] + 65) RW = q[9] * OWp + (q[8] - 1) * q[14] + 65;
     RW = (RW + 63) / 64 * 64;
     if (PR * RW * 2 + (q[4] / q[1]) * q[5] * OWp * 2 + q[4] * (q[7] * q[8] * 2 + 4) + 65536 > (6 << 20)) return 0;
     return 1;
@@ -266,6 +267,7 @@ static void dwc_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     const int map[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     for (int i = 0; i < 12; i++) t->ip[i] = (int32_t)q[map[i]];
     t->ip[12] = op->wp[1] != NULL;
+    t->ip[15] = (int32_t)q[13];                                 /* dilation */
     const uint32_t boff = ((uint32_t)OC * KK * 2 + 127) & ~127u;
     t->ip[13] = (int32_t)boff;
     memcpy(dst, op->wp[0], (size_t)OC * KK * 2);                 /* binary16 [OC][1][KH][KW] as stored */
@@ -468,8 +470,8 @@ static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
     }
     if (op->kind == K_SDPA) {
         for (int j = 0; j < 3; j++) if (!is16(g, op->in[j])) return 0;
-        if (op->ip[3] && op->ip[3] != op->ip[1]) {           /* vq-ports: Skv != S -> the HVX path (dsp sdpa_op), keys in VTCM */
-            if (!is16(g, op->out[0]) || op->ip[3] > 2048 || op->ip[2] > 128 || op->ip[1] > 16384) return 0;
+        if ((op->ip[3] && op->ip[3] != op->ip[1]) || (getenv("HTP_SDPA_VIAKV") && atoi(getenv("HTP_SDPA_VIAKV")))) {   /* vq-ports */
+            if (!is16(g, op->out[0]) || (op->ip[3] ? op->ip[3] : op->ip[1]) > 2048 || op->ip[2] > 128 || op->ip[1] > 16384) return 0;
             *bytes = 4096;
             return 1;
         }
@@ -678,11 +680,13 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         t->cs = doff;
         oi->impl = t->ip[23] ? "hvx_sdpa" : "hmx16_sdpa";
         oi->macs = 2.0 * op->ip[0] * op->ip[1] * op->ip[1] * op->ip[2];
-        if (op->ip[3] && op->ip[3] != op->ip[1]) {           /* vq-ports: unequal key / value length */
-            const int S = (int)op->ip[1], T = (int)op->ip[3], D = (int)op->ip[2];
+        /* vq-ports: unequal key / value length; HTP_SDPA_VIAKV=1 also routes equal-length sdpa through this path (the
+         * default HMX paths are wrong for SegFormer-B0's stage 4, S = 60, 8 heads, D = 32: check max_rel 0.52) */
+        if ((op->ip[3] && op->ip[3] != op->ip[1]) || (getenv("HTP_SDPA_VIAKV") && atoi(getenv("HTP_SDPA_VIAKV")))) {
+            const int S = (int)op->ip[1], T = op->ip[3] ? (int)op->ip[3] : S, D = (int)op->ip[2];
             t->ip[21] = T; t->ip[23] = 1; t->ip[12] = 0; t->ip[13] = 0;
             oi->impl = "hvx_sdpa_kv";
-            oi->macs = 2.0 * op->ip[0] * op->ip[1] * op->ip[3] * op->ip[2];
+            oi->macs = 2.0 * op->ip[0] * op->ip[1] * T * op->ip[2];
             if (f16hmx() && !getenv("HTP_SDPA_KV_HVX") && T <= 1024 && D <= 128) {
                 /* the pipelined HMX attention (dsp mbh_attn16, Sk = ip[14]) over query chunks of <= 1024 rows; ip[16] keeps
                  * the batched / cross-group variants (attn16b, htp_tf pass_attf) off; scale as a binary16 (bounded) */
