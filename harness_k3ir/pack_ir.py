@@ -117,6 +117,9 @@ def pack(ir_dir: str, out: str) -> dict:
         elif k.endswith("_f16"):                   # fp16 storage: the tensors' and weights' dtypes say so
             k = k[:-4]
         sh = op.get("shape", {})
+        if k == "conv2d_dw":                         # vq-ports: depthwise = grouped conv with G = IC = OC
+            k = "conv2d_grouped"
+            sh = dict(sh, IC=sh["C"], OC=sh["C"], G=sh["C"])
         if k in ("cat2_c1", "cat3_c1", "cat4_c1"):   # the CNN extractor's 2..4-input channel concat (NCHW): a catn
             k = "catn"
             nhwc = sh.get("layout") == "nhwc"      # nhwc_ir.py: [H*W, C] rows, the channels interleave per pixel
@@ -191,6 +194,7 @@ def pack(ir_dir: str, out: str) -> dict:
             ip[13] = 1 if sh.get("layout") == "nhwc" else 0          # nhwc_ir.py: NHWC source, (kh, kw, ic) columns
         elif k == "sdpa":
             ip[:3] = [sh["BH"], sh["S"], sh["D"]]
+            ip[3] = sh.get("Skv", 0)              # vq-ports: key / value length when it differs from S (0: = S)
         elif k == "conv_transpose2d":
             keys = ["N", "IC", "IH", "IW", "OC", "OH", "OW", "KH", "KW", "SH", "SW", "PH", "PW", "DH", "DW", "G"]
             ip[:16] = [sh.get(x, 1 if x in ("DH", "DW", "N", "G") else 0) for x in keys]

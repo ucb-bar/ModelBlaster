@@ -2693,7 +2693,8 @@ int k3_opt_prepare(k3_graph *g, k3_op *op)
     case K_CONV2D: return conv_prepare(op);
     case K_SOFTMAX: case K_LAYER_NORM: case K_RMS_NORM: case K_ROPE_HALF: case K_SILU_MUL: case K_GELU_EXACT:
     case K_ADD: case K_MUL_SCALAR: case K_STRIDED_COPY: case K_SILU: case K_GELU: case K_TANH: case K_SOFTPLUS:
-    case K_MUL: case K_RELU: case K_SIGMOID: case K_MATMUL: case K_SDPA: return 1;
+    case K_MUL: case K_RELU: case K_SIGMOID: case K_MATMUL: return 1;
+    case K_SDPA: return P(3) == 0 || P(3) == P(1);     /* unequal key / value length (vq-ports): kern_attn or the reference */
     case K_CONV_T2D: return convt_ok(op);
     case K_IM2COL: return 1;
     case K_EWISE1: return P(0) == 14;

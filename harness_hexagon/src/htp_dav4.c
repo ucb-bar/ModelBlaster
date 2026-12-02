@@ -29,6 +29,7 @@ static int pass_s2d(htp_graph *G)
     for (int i = 0; i < G->g.n_ops; i++) {
         mbh_op *t = &G->tab[i];
         if (G->oi[i].npu != 1 || t->kind != MBH_CONV16 || t->ip[20] || t->ip[9] != 2 || t->ip[10] != 2 || t->ip[13] != 1) continue;
+        if (t->ip[22]) continue;                         /* vq-ports HTP_C16DDR: DDR column-phase planes, not the VTCM s2d planes */
         t->ip[19] |= 1 | (getenv("HTP_DAV4_DBG") ? atoi(getenv("HTP_DAV4_DBG")) << 1 : 0);   /* debug bits 1.. */
         n++;
     }

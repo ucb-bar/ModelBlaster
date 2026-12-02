@@ -836,6 +836,31 @@ static int prep_convt(aocl_graph *G, k3_op *op, aocl_op *o)
     return 1;
 }
 
+/* vq-ports: grouped conv2d (depthwise x m and general groups), N = 1, gather form */
+static int prep_gconv(aocl_graph *G, k3_op *op, aocl_op *o)
+{
+    if (P(0) != 1 || !isfloat(G, op->in[0]) || !isfloat(G, op->out[0]) || P(15) <= 0) return 0;
+    const int OC = (int)P(4), OH = (int)P(5), OW = (int)P(6);
+    float *bias = bias_pad(G, o, op, 1, OC, (int)rup(OC, 8));
+    char d[256];
+    iodefs(G, op, d, sizeof d);
+    snprintf(d + strlen(d), sizeof d - strlen(d), "-DWT=%s", wf16(op, 0) ? "half" : "float");
+    cl_kernel k = aocl_kernel("gconv", "gconv", d);
+    int a = 0;
+    aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
+    aocl_arg_ptr(k, a++, op->wp[0]);
+    aocl_arg_ptr(k, a++, bias);
+    aocl_arg_ptr(k, a++, G->g.t[op->out[0]].data);
+    for (int i = 1; i <= 15; i++) aocl_arg_i(k, a++, (int)P(i));
+    aocl_arg_i(k, a++, op->w[1] >= 0);
+    size_t g[3] = {(size_t)OW, (size_t)OH, (size_t)OC};
+    aocl_add(o, k, 3, g, NULL);
+    o->impl = "gconv";
+    o->flops = 2.0 * OC * OH * OW * (double)(P(1) / P(15)) * P(7) * P(8);
+    o->bytes = (double)(tb(G, op->in[0]) + tb(G, op->out[0]));
+    return 1;
+}
+
 static int prep_maxpool(aocl_graph *G, k3_op *op, aocl_op *o)
 {
     char d[256];
@@ -874,34 +899,34 @@ static int prep_im2col(aocl_graph *G, k3_op *op, aocl_op *o)
 
 static int prep_sdpa(aocl_graph *G, k3_op *op, aocl_op *o)
 {
-    const int64_t BH = P(0), S = P(1), D = P(2);
+    const int64_t BH = P(0), S = P(1), D = P(2), T = P(3) ? P(3) : P(1);     /* T: Skv (vq-ports) */
     static int naive = -1;
     if (naive < 0) naive = getenv("AOCL_SDPA_NAIVE") ? atoi(getenv("AOCL_SDPA_NAIVE")) : 0;
     char d[320];
     iodefs(G, op, d, sizeof d);
     if (!naive && D % 8 == 0 && D >= 8) {
         /* q k^T (fp32 scores) -> softmax(scale *) in place (fp32 P) -> P v: the reference's arithmetic in three kernels */
-        float *sc = aocl_svm((size_t)BH * S * S * 4 + 64);
+        float *sc = aocl_svm((size_t)BH * S * T * 4 + 64);
         o->own[0] = sc;
-        const int64_t pqk[21] = {BH, 1, S, D, S, 0, S * D, 0, D, 1, 0, S * D, 0, 1, D, 0, S * S, 0, S, 1, BH * S * S};
+        const int64_t pqk[21] = {BH, 1, S, D, T, 0, S * D, 0, D, 1, 0, T * D, 0, 1, D, 0, S * T, 0, T, 1, BH * S * T};
         bmm2_add(o, G->g.t[op->in[0]].data, tin(G, op, 0), G->g.t[op->in[1]].data, tin(G, op, 1), sc, "float", pqk, 1);
-        int lw = row_lws(S);
+        int lw = row_lws(T);
         char ds[160];
         snprintf(ds, sizeof ds, "-DT0=float -DU0=float -DLWS=%d -DSCALED=1", lw);
         cl_kernel k = aocl_kernel("softmax", "softmax", ds);
         aocl_arg_ptr(k, 0, sc);
         aocl_arg_ptr(k, 1, sc);
-        aocl_arg_i(k, 2, (int)S);
+        aocl_arg_i(k, 2, (int)T);
         aocl_arg_f(k, 3, 1.0f / sqrtf((float)D));
         size_t g = (size_t)(BH * S) * lw, l = (size_t)lw;
         aocl_add(o, k, 1, &g, &l);
-        const int64_t ppv[21] = {BH, 1, S, S, D, 0, S * S, 0, S, 1, 0, S * D, 0, D, 1, 0, S * D, 0, D, 1, BH * S * D};
+        const int64_t ppv[21] = {BH, 1, S, T, D, 0, S * T, 0, T, 1, 0, T * D, 0, D, 1, 0, S * D, 0, D, 1, BH * S * D};
         bmm2_add(o, sc, "float", G->g.t[op->in[2]].data, tin(G, op, 2), G->g.t[op->out[0]].data, tout(G, op, 0), ppv, 0);
         o->impl = "sdpa3";
         o->bytes = 4.0 * (double)tb(G, op->out[0]);
         return 1;
     }
-    if (S > 6144) return 0;
+    if (S > 6144 || T != S) return 0;
     snprintf(d + strlen(d), sizeof d - strlen(d), "-DLWS=64 -DSMAX=%d", (int)rup(S, 64));
     cl_kernel k = aocl_kernel("sdpa", "sdpa", d);
     for (int j = 0; j < 3; j++) aocl_arg_ptr(k, j, G->g.t[op->in[j]].data);
@@ -1105,6 +1130,7 @@ int aocl_kern_prepare(aocl_graph *G, int idx)
     case K_CONV2D: return prep_conv(G, op, o);
     case K_CONV_T2D: return prep_convt(G, op, o);
     case K_MAXPOOL2D: return prep_maxpool(G, op, o);
+    case K_CONV2D_GROUPED: return prep_gconv(G, op, o);
     case K_UPSAMPLE_NEAREST: return getenv("AOCL_CPU_UPS") ? 0 : prep_ups(G, op, o);
     case K_IM2COL: return prep_im2col(G, op, o);
     case K_SDPA: return prep_sdpa(G, op, o);

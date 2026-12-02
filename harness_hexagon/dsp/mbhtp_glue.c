@@ -78,6 +78,7 @@ static void ew_task(void *vc, int w, int nw)
     case EW_ADD_ALPHA: ew_rows(x, EW_ADD_ALPHA, 1); break;
     case EW_SUB_ALPHA: ew_rows(x, EW_SUB_ALPHA, 1); break;
     case EW_SOFTPLUS: ew_rows(x, EW_SOFTPLUS, 0); break;
+    case EW_ELU: ew_rows(x, EW_ELU, 0); break;
     }
 }
 
@@ -409,6 +410,7 @@ static int convt_op(const mbh_op *op, uint8_t *base);
 static int trans_op(const mbh_op *op, uint8_t *base);
 static int rope_op(const mbh_op *op, uint8_t *base);
 static int conv_op(const mbh_op *op, uint8_t *base);
+int mbh_dwc(const mbh_op *op, uint8_t *base);          /* dsp/mbhtp_dwc.c (vq-ports) */
 int mbh_glue(const mbh_op *op, uint8_t *base)
 {
     switch (op->kind) {
@@ -424,6 +426,7 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
     case MBH_TRANS: return trans_op(op, base);
     case MBH_ROPE: return rope_op(op, base);
     case MBH_CONV: return conv_op(op, base);
+    case MBH_DWC: return mbh_dwc(op, base);
     }
     if (op->kind >= 32 && op->kind < 48) return mbh_f16x(op, base);     /* dsp/mbhtp_f16x.c */
     if (op->kind >= 56 && op->kind < 64) return mbh_fd(op, base);       /* dsp/mbhtp_fd.c (FastDepth NHWC variant) */
@@ -601,8 +604,9 @@ typedef struct {
     const uint16_t *Vv;                    /* VTCM [S][Dp] */
     uint16_t *Y;                           /* VTCM staging [S][Dp] */
     float *sc;                             /* VTCM per worker [Sp] */
-    int S, D, Sp, Dp;
+    int S, D, Sp, Dp;                      /* S queries; Sp = padded key count */
     float scale;
+    int T;                                 /* keys / values (vq-ports: = S unless the plan gives Skv) */
     atomic_int next;
 } sdpa_ctx;
 
@@ -653,12 +657,12 @@ static void sdpa_task(void *vc, int w, int nw)
             }
         }
         HVX_Vector m = ninf;
-        for (int k = 0; k < c->Sp; k += 32) m = Q6_Vsf_vmax_VsfVsf(m, vtail(vld(sc + k), c->S - k, ninf));
+        for (int k = 0; k < c->Sp; k += 32) m = Q6_Vsf_vmax_VsfVsf(m, vtail(vld(sc + k), c->T - k, ninf));
         const HVX_Vector mv = fsplat(hmax(m));
         HVX_Vector s = zero;
         for (int k = 0; k < c->Sp; k += 64) {
-            HVX_Vector e0 = vtail(vexp(Q6_Vsf_vsub_VsfVsf(vld(sc + k), mv)), c->S - k, zero);
-            HVX_Vector e1 = vtail(vexp(Q6_Vsf_vsub_VsfVsf(vld(sc + k + 32), mv)), c->S - k - 32, zero);
+            HVX_Vector e0 = vtail(vexp(Q6_Vsf_vsub_VsfVsf(vld(sc + k), mv)), c->T - k, zero);
+            HVX_Vector e1 = vtail(vexp(Q6_Vsf_vsub_VsfVsf(vld(sc + k + 32), mv)), c->T - k - 32, zero);
             s = Q6_Vsf_vadd_VsfVsf(s, Q6_Vsf_vadd_VsfVsf(e0, e1));
             vst(pbuf + k, Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(e0, e1)));
         }
@@ -668,18 +672,18 @@ static void sdpa_task(void *vc, int w, int nw)
         if (ndb == 1) {
             HVX_VectorPair a0 = acc[0], a1 = acc[0];          /* two chains (even / odd j), summed at the end */
             int j = 0;
-            for (; j + 1 < c->S; j += 2) {
+            for (; j + 1 < c->T; j += 2) {
                 const uint32_t h0 = pbuf[j], h1 = pbuf[j + 1];
                 a0 = Q6_Wsf_vmpyacc_WsfVhfVhf(a0, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)), vld(c->Vv + (size_t)j * c->Dp));
                 a1 = Q6_Wsf_vmpyacc_WsfVhfVhf(a1, Q6_V_vsplat_R((int32_t)(h1 | h1 << 16)), vld(c->Vv + (size_t)(j + 1) * c->Dp));
             }
-            if (j < c->S) {
+            if (j < c->T) {
                 const uint32_t h0 = pbuf[j];
                 a0 = Q6_Wsf_vmpyacc_WsfVhfVhf(a0, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)), vld(c->Vv + (size_t)j * c->Dp));
             }
             acc[0] = Q6_W_vcombine_VV(Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(a0), Q6_V_hi_W(a1)), Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(a0), Q6_V_lo_W(a1)));
         } else
-            for (int j = 0; j < c->S; j++) {
+            for (int j = 0; j < c->T; j++) {
                 const uint32_t h = pbuf[j];
                 const HVX_Vector pv = Q6_V_vsplat_R((int32_t)(h | h << 16));
                 const uint16_t *vr = c->Vv + (size_t)j * c->Dp;
@@ -698,6 +702,8 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base);
 int mbh_attn_tiny(const mbh_op *op, uint8_t *base);
 static int sdpa_op(const mbh_op *op, uint8_t *base)
 {
+    const int kvlen = op->ip[21];            /* vq-ports: Skv != S (the host sets it only then): the HVX path below */
+    if (kvlen) goto hvx;
     if (op->ip[12] == 3) {                   /* opt-in fp16 HMX variant, tiny shapes: HVX fp32 (dsp/mbhtp_attn_tiny.c) */
         const int e = mbh_attn_tiny(op, base);
         if (e != AEE_EUNSUPPORTED && e != AEE_ENOMEMORY) return e;
@@ -711,8 +717,9 @@ static int sdpa_op(const mbh_op *op, uint8_t *base)
         const int e = mbh_sdpa_hmx(op, base);
         if (e != AEE_EUNSUPPORTED) return e;
     }
-    const int BH = op->ip[0], S = op->ip[1], D = op->ip[2];
-    const int Sp = (S + 63) & ~63, Dp = (D + 63) & ~63;
+hvx:;
+    const int BH = op->ip[0], S = op->ip[1], D = op->ip[2], T = kvlen ? kvlen : S;
+    const int Sp = (T + 63) & ~63, Dp = (D + 63) & ~63, Sy = kvlen ? S : Sp;      /* Sp: keys (padded); Sy: staged rows of Y */
     if (Dp > 128 || Sp > 2048) return AEE_EUNSUPPORTED;
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
@@ -722,22 +729,22 @@ static int sdpa_op(const mbh_op *op, uint8_t *base)
     uint16_t *Kt = (uint16_t *)V; off = al((uint32_t)Dp * Sp * 2, 2048);
     uint16_t *Ks = (uint16_t *)(V + off); off = al(off + (uint32_t)Sp * Dp * 2, 2048);
     uint16_t *Vv = (uint16_t *)(V + off); off = al(off + (uint32_t)Sp * Dp * 2, 2048);
-    uint16_t *Y = (uint16_t *)(V + off); off = al(off + (uint32_t)Sp * Dp * 2, 2048);
+    uint16_t *Y = (uint16_t *)(V + off); off = al(off + (uint32_t)Sy * Dp * 2, 2048);
     float *sc = (float *)(V + off); off = al(off + (uint32_t)Sp * 4 * MBH_MAXW, 2048);
     HVX_Vector *tbuf = (HVX_Vector *)(V + off); off = al(off + 128u * 128 * MBH_MAXW, 2048);
     if (off > g_vtcm_size) return AEE_ENOMEMORY;
     const float scale = 1.0f / sqrtf((float)D);
     for (int b = 0; b < BH; b++) {
-        const size_t o = (size_t)b * S * D;
-        mbh_dma_2d(Ks, k + o, (uint32_t)D * 2, (uint32_t)S, (uint32_t)Dp * 2, (uint32_t)D * 2);
-        mbh_dma_2d(Vv, v + o, (uint32_t)D * 2, (uint32_t)S, (uint32_t)Dp * 2, (uint32_t)D * 2);
+        const size_t o = (size_t)b * S * D, ok = (size_t)b * T * D;
+        mbh_dma_2d(Ks, k + ok, (uint32_t)D * 2, (uint32_t)T, (uint32_t)Dp * 2, (uint32_t)D * 2);
+        mbh_dma_2d(Vv, v + ok, (uint32_t)D * 2, (uint32_t)T, (uint32_t)Dp * 2, (uint32_t)D * 2);
         mbh_dma_drain();
-        if (D < Dp) for (int s0 = 0; s0 < S; s0++) for (int d = D; d < Dp; d++) Vv[(size_t)s0 * Dp + d] = 0;
+        if (D < Dp) for (int s0 = 0; s0 < T; s0++) for (int d = D; d < Dp; d++) Vv[(size_t)s0 * Dp + d] = 0;
         tr_ctx t = {tbuf, Ks, Kt, Sp, Dp, Sp, Dp};
         atomic_store(&t.next, 0);
         mbh_parallel(trans_task, &t, mbh_nworkers());
         mbh_inval(q + o, (uint32_t)S * D * 2);
-        sdpa_ctx c = {q + o, Kt, Vv, Y, sc, S, D, Sp, Dp, scale};
+        sdpa_ctx c = {q + o, Kt, Vv, Y, sc, S, D, Sp, Dp, scale, T};
         atomic_store(&c.next, 0);
         mbh_parallel(sdpa_task, &c, mbh_nworkers());
         mbh_dma_wait(mbh_dma_2d(y + o, Y, (uint32_t)D * 2, (uint32_t)S, (uint32_t)D * 2, (uint32_t)Dp * 2));

@@ -516,6 +516,33 @@ __kernel void convt(__global const T0 *x, __global const WT *w, __global const f
     y[((n * OC + oc) * OH + oh) * OW + ow] = CVU0(acc);
 }
 
+//@@ gconv
+// vq-ports: grouped conv2d (weight [OC, IC/G, KH, KW]; depthwise x m when IC/G = 1), NCHW, one output per work-item,
+// fp32 sums in the reference's (c, kh, kw) order (mad), bias last, one rounding
+__kernel void gconv(__global const T0 *x, __global const WT *w, __global const float *b, __global U0 *y,
+                    int IC, int IH, int IW, int OC, int OH, int OW, int KH, int KW, int SH, int SW, int PH, int PW,
+                    int DH, int DW, int G, int hasb)
+{
+    int ow = (int)get_global_id(0), oh = (int)get_global_id(1), oc = (int)get_global_id(2);
+    if (ow >= OW || oh >= OH || oc >= OC) return;
+    int icg = IC / G, ocg = OC / G, g = oc / ocg;
+    float acc = 0.0f;
+    for (int c = 0; c < icg; c++) {
+        int ic = g * icg + c;
+        for (int kh = 0; kh < KH; kh++) {
+            int ih = oh * SH - PH + kh * DH;
+            if (ih < 0 || ih >= IH) continue;
+            for (int kw = 0; kw < KW; kw++) {
+                int iw = ow * SW - PW + kw * DW;
+                if (iw < 0 || iw >= IW) continue;
+                acc = mad(LDF(x, (ic * IH + ih) * IW + iw), LDF(w, ((oc * icg + c) * KH + kh) * KW + kw), acc);
+            }
+        }
+    }
+    if (hasb) acc += b[oc];
+    y[(oc * OH + oh) * OW + ow] = CVU0(acc);
+}
+
 //@@ maxpool
 __kernel void maxpool(__global const T0 *x, __global U0 *y, int NC, int IH, int IW, int OH, int OW, int KH, int KW,
                       int SH, int SW, int PH, int PW, int DH, int DW, int nhwc)
