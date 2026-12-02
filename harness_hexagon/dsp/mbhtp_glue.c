@@ -79,6 +79,7 @@ static void ew_task(void *vc, int w, int nw)
     case EW_SUB_ALPHA: ew_rows(x, EW_SUB_ALPHA, 1); break;
     case EW_SOFTPLUS: ew_rows(x, EW_SOFTPLUS, 0); break;
     case EW_ELU: ew_rows(x, EW_ELU, 0); break;
+    case EW_RELU6: ew_rows(x, EW_RELU6, 0); break;
     }
 }
 

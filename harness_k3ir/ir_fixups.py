@@ -4,7 +4,7 @@
     (W' = W s[oc], b' = b s + t, float64, stored fp32), as f16_ir.lower_cnn does for conv2d;
   * avgpool2d (the reference divides by KH KW: count_include_pad) -> conv2d_dw with weights 1 / (KH KW), no bias
     (sum(x / 9) instead of sum(x) / 9: rounding differences only);
-  * elu -> ewise1 opcode 20 (alpha in p0), the generic lowering's form;
+  * elu -> ewise1 opcode 20 (alpha in p0), relu6 -> ewise1 clamp 15 [0, 6], the generic lowering's forms;
   * conv2d with a stride above 2 and kernel != stride (SegFormer's 7x7 / 4 patch embedding; the HTP conv16 takes strides 1 / 2 only) ->
     im2col + linear + transpose back to NCHW (int8_mixed.conv_as_linear's form, value-preserving up to summation order);
   * linear with one row and K > 16384 (the HTP fp16 linear's limit; the parkour encoder's 62400 -> 128 FC) -> split-K:
@@ -115,6 +115,10 @@ def fix(src: str, dst: str) -> dict:
                     prev = yj
             n["linear_split_k"] += 1
             continue
+        elif k == "relu6":
+            op = {"name": op["name"], "op": "ewise1", "opc": 15, "p0": 0.0, "p1": 6.0, "inputs": op["inputs"],
+                  "outputs": op["outputs"], "shape": {"n": op["shape"]["n"]}}
+            n["relu6_as_clamp"] += 1
         elif k == "elu":
             op = {"name": op["name"], "op": "ewise1", "opc": 20, "p0": float(op.get("alpha", 1.0)), "p1": 0.0,
                   "inputs": op["inputs"], "outputs": op["outputs"], "shape": {"n": op["shape"]["n"]}}

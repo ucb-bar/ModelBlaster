@@ -102,7 +102,7 @@ static inline HVX_Vector verf(HVX_Vector x)            /* Abramowitz-Stegun 7.1.
 
 enum { EW_ADD = 0, EW_SUB, EW_MUL, EW_MAX, EW_MIN, EW_MULS, EW_RELU, EW_SIGMOID, EW_GELU, EW_GELU_TANH, EW_SILU, EW_SILU_MUL,
        EW_TANH, EW_CAST, EW_ADD_ALPHA, EW_SUB_ALPHA, EW_SOFTPLUS,
-       EW_ELU };                                        /* vq-ports: elu (alpha = c), x > 0 ? x : alpha (e^x - 1) */
+       EW_ELU, EW_RELU6 };                              /* vq-ports: elu (alpha = c), x > 0 ? x : alpha (e^x - 1); relu6 */
 /* softplus = max(x, 0) + log1p(e^-|x|) (= x for x > 20 as in the reference); log1p(u) = 2 atanh(u / (2 + u)) */
 static inline HVX_Vector vsoftplus(HVX_Vector x)
 {
@@ -146,6 +146,7 @@ static inline HVX_Vector ew(int opc, HVX_Vector a, HVX_Vector b, HVX_Vector c)
     case EW_ADD_ALPHA: return Q6_Vsf_vadd_VsfVsf(a, Q6_Vsf_vmpy_VsfVsf(c, b));
     case EW_SUB_ALPHA: return Q6_Vsf_vsub_VsfVsf(a, Q6_Vsf_vmpy_VsfVsf(c, b));
     case EW_SOFTPLUS: return vsoftplus(a);
+    case EW_RELU6: return Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(a, Q6_V_vzero()), fsplat(6.0f));
     case EW_ELU: return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(a, Q6_V_vzero()), a,
                                       Q6_Vsf_vmpy_VsfVsf(c, Q6_Vsf_vsub_VsfVsf(vexp(Q6_Vsf_vmin_VsfVsf(a, Q6_V_vzero())), fsplat(1.0f))));
     }

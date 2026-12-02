@@ -302,8 +302,21 @@ static int prep_scopy(aocl_graph *G, k3_op *op, aocl_op *o)
     const size_t es = k3_esz(G->g.t[op->in[0]].dtype);
     char d[64];
     snprintf(d, sizeof d, "-DET=%s", etype(es));
-    cl_kernel k = aocl_kernel("scopy", "scopy", d);
     const int64_t *d6 = op->ip + 1, *s = op->ip + 7;
+    if (d6[0] * d6[1] * d6[2] == 1 && s[4] == 1 && s[5] != 1 && d6[4] >= 8 && d6[5] >= 8 && !getenv("AOCL_NOTRANS")) {
+        cl_kernel k = aocl_kernel("scopy", "trans", d);          /* vq-ports: tiled transpose (byte-identical copy) */
+        int a = 0;
+        aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
+        aocl_arg_ptr(k, a++, G->g.t[op->out[0]].data);
+        const int v[5] = {(int)P(0), (int)d6[4], (int)d6[5], (int)s[3], (int)s[5]};
+        for (int i = 0; i < 5; i++) aocl_arg_i(k, a++, v[i]);
+        size_t g[3] = {(size_t)(d6[4] + 15) / 16 * 16, (size_t)(d6[5] + 15) / 16 * 16, (size_t)d6[3]}, l[3] = {16, 16, 1};
+        aocl_add(o, k, 3, g, l);
+        o->impl = "trans";
+        o->bytes = 2.0 * (double)tb(G, op->out[0]);
+        return 1;
+    }
+    cl_kernel k = aocl_kernel("scopy", "scopy", d);
     int a = 0;
     aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
     aocl_arg_ptr(k, a++, G->g.t[op->out[0]].data);

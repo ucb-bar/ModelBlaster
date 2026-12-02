@@ -277,6 +277,19 @@ __kernel void scopy(__global const ET *x, __global ET *y, int off, int d1, int d
     int i0 = t;
     y[o * d5 + i5] = x[off + i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3 + i4 * s4 + i5 * s5];
 }
+// vq-ports: batched 2-D transpose of strided_copy (d0 d1 d2 = 1, s4 = 1): y[b][r][c] = x[off + b sb + r + c sc],
+// 16 x 16 tiles through local memory (reads coalesced along r, writes along c; scopy's gather ran at 1-2 GB/s)
+__kernel void trans(__global const ET *x, __global ET *y, int off, int R, int C, int sb, int sc)
+{
+    __local ET t[16][17];
+    const int lx = (int)get_local_id(0), ly = (int)get_local_id(1), b = (int)get_global_id(2);
+    const int r0 = (int)get_group_id(0) * 16, c0 = (int)get_group_id(1) * 16;
+    int r = r0 + lx, c = c0 + ly;
+    if (r < R && c < C) t[ly][lx] = x[off + b * sb + r + c * sc];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    r = r0 + ly; c = c0 + lx;
+    if (r < R && c < C) y[(b * R + r) * C + c] = t[lx][ly];
+}
 // rows x len elements: y[r * dst_ld + dst_off + i] = x[r * src_ld + i]
 __kernel void copy2d(__global const ET *x, __global ET *y, int len, int src_ld, int dst_ld, int dst_off, int rows)
 {

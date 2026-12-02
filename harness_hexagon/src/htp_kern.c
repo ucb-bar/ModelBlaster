@@ -305,6 +305,7 @@ static int ew_code(k3_graph *g, k3_op *op, int *nin)
         case 6: return 12; case 7: return 7; case 8: return 6; case 12: return 8; case 13: return 9; case 14: return 10;
         case 30: return 13;
         case 20: return getenv("HTP_ELU") && atoi(getenv("HTP_ELU")) ? 17 : -1;   /* vq-ports opt-in: elu on HVX (bounded, vexp) */
+        case 15: return getenv("HTP_ELU") && atoi(getenv("HTP_ELU")) && op->fp[0] == 0.0 && op->fp[1] == 6.0 ? 18 : -1;  /* relu6 (exact) */
         }
         return -1;
     }

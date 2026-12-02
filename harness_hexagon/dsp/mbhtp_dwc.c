@@ -235,11 +235,15 @@ int mbh_dwc(const mbh_op *op, uint8_t *base)
     uint16_t *xs = (uint16_t *)V;
     uint16_t *ys = (uint16_t *)(V + al((uint32_t)nc * plane, 2048));
     uint16_t *xin = (uint16_t *)(V + al((uint32_t)nc * plane, 2048) + al((uint32_t)nc * oplane, 2048));
-    uint16_t *wv = (uint16_t *)((uint8_t *)xin + al((uint32_t)nc * inpl + 256, 2048));
-    float *bv = (float *)((uint8_t *)wv + wb);
+    /* weights / bias stay in the op's DDR region, read through the cache: scalar loads from VTCM cost ~100 cycles each
+     * (the first version staged them in VTCM and spent ~1 us per output row on the 10 splats) */
+    const uint16_t *wv = (const uint16_t *)(base + op->cs);
+    const float *bv = (const float *)(base + op->cs + op->ip[13]);
+    (void)wb;
     const uint8_t *cs = base + op->cs;
-    if (!pool) mbh_dma_1d(wv, cs, (uint32_t)OC * KK * 2);
-    if (hasb) mbh_dma_1d(bv, cs + op->ip[13], (uint32_t)OC * 4);
+    if (!pool) mbh_inval(wv, (uint32_t)OC * KK * 2);
+    if (hasb) mbh_inval(bv, (uint32_t)OC * 4);
+    (void)cs;
     /* zero the staged planes once: the borders stay zero, the interiors are overwritten per block */
     const HVX_Vector z = pool ? Q6_Vh_vsplat_R(0xfc00) : Q6_V_vzero();     /* pool: -inf border */
     for (uint32_t o = 0; o < (uint32_t)nc * plane; o += 128) vst((uint8_t *)xs + o, z);

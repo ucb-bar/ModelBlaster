@@ -125,6 +125,36 @@ def _refl_cat(m):
     return n
 
 
+class _PadConv(nn.Module):
+    """vq-ports: a TF-'SAME' conv (geffnet Conv2dSameExport, which creates its ZeroPad2d lazily inside forward and so
+    breaks the FX tracer) with its pad fixed for the traced input size: symmetric pads fold into the conv's padding,
+    asymmetric ones stay an F.pad (the generic lowering's data movement)."""
+
+    def __init__(self, conv, pad):
+        super().__init__()
+        l, r, t, b = pad
+        self.pad = None if (l == r and t == b) else (l, r, t, b)
+        self.conv = nn.Conv2d(conv.in_channels, conv.out_channels, conv.kernel_size, conv.stride,
+                              (t, l) if self.pad is None else 0, conv.dilation, conv.groups, conv.bias is not None)
+        self.conv.weight.data = conv.weight.data
+        if conv.bias is not None:
+            self.conv.bias.data = conv.bias.data
+
+    def forward(self, x):
+        return self.conv(F.pad(x, self.pad) if self.pad is not None else x)
+
+
+def _midas_static_pads(m):
+    with torch.no_grad():
+        m(torch.zeros(1, 3, H, W))                     # eager pass: every Conv2dSameExport builds its pad for this size
+    n = 0
+    for mod in m.modules():
+        for k, c in list(mod._modules.items()):
+            if type(c).__name__ == "Conv2dSameExport" and c.pad is not None:
+                mod._modules[k] = _PadConv(c, tuple(int(v) for v in c.pad.padding)); n += 1
+    return n
+
+
 def get_model():
     if "m" in _M:
         return _M["m"]
@@ -149,6 +179,7 @@ def get_model():
         _bisenet_rest(m)
     elif NET == "midas":
         m = P.MidasSmall("cpu", (H, W)).m
+        print("midas same-pad convs made static", _midas_static_pads(m.eval()))
     elif NET == "litemono":
         lm = P.LiteMono("cpu", (H, W)); m = _Lite(lm.enc, lm.dec)
         print("litemono reflection pads replaced", _refl_cat(m))
