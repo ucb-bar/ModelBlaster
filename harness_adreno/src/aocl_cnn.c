@@ -119,6 +119,9 @@ static void add2(aocl_op *o, cl_kernel k, size_t g0, size_t g1, size_t LW)
     aocl_add(o, k, 2, g, l);
 }
 
+/* conv2d (+ SiLU + residual) as one cconv launch. Environment: AOCL_CNN_HM 0 (default: fp32 products and sums) /
+ * 1 (half mad and sums) / 2 (half mad in chunks of AOCL_CNN_HCH blocks, fp32 sums); AOCL_CNN_TP (pixels per
+ * work-item, default 2), AOCL_CNN_OCFAST (default 1), AOCL_CNN_LWS (work-group size, default 64) */
 static int prep_cconv(cnn_t *c, int i, int out, int res, int act)
 {
     aocl_graph *G = c->G;
@@ -127,18 +130,14 @@ static int prep_cconv(cnn_t *c, int i, int out, int res, int act)
     const int IC = (int)P(1), IH = (int)P(2), IW = (int)P(3), OC = (int)P(4), OH = (int)P(5), OW = (int)P(6), KH = (int)P(7),
               KW = (int)P(8), ICB = cb8(IC), OCB = cb8(OC), KR = KH * KW * ICB * 8;
     if (KR > 16384 || OCB > 16384) return 0;
-    /* AOCL_CNN_LOOPIC=1 (cconv only): input-channel blocks outer, taps inner, weights icb-major */
-    const int loopic = envi("AOCL_CNN_LOOPIC", 0) && !envi("AOCL_CNN_WLOC", 0) && !envi("AOCL_CNN_K2", 0);
-    /* weights: texel (ocb, ((kh * KW + kw) * ICB + icb) * 8 + j) = w[ocb * 8 .. + 7][icb * 8 + j][kh][kw]
-     * (loopic: texel (ocb, ((icb * KH + kh) * KW + kw) * 8 + j)) */
+    /* weights: texel (ocb, ((kh * KW + kw) * ICB + icb) * 8 + j) = w[ocb * 8 .. + 7][icb * 8 + j][kh][kw] */
     const uint16_t *w = (const uint16_t *)(G->wh + op->w[0]);
     uint16_t *t = calloc((size_t)KR * OCB * 8, 2);
     for (int oc = 0; oc < OC; oc++)
         for (int ic = 0; ic < IC; ic++)
             for (int kh = 0; kh < KH; kh++)
                 for (int kw = 0; kw < KW; kw++) {
-                    const size_t k = loopic ? (size_t)(((ic / 8) * KH + kh) * KW + kw) * 8 + ic % 8
-                                            : (size_t)((kh * KW + kw) * ICB + ic / 8) * 8 + ic % 8;
+                    const size_t k = (size_t)((kh * KW + kw) * ICB + ic / 8) * 8 + ic % 8;
                     t[(k * OCB + oc / 8) * 8 + oc % 8] = w[((size_t)(oc * IC + ic) * KH + kh) * KW + kw];
                 }
     cl_image_format fm = {CL_RGBA, CL_UNSIGNED_INT32};
@@ -149,17 +148,6 @@ static int prep_cconv(cnn_t *c, int i, int out, int res, int act)
     ds.image_height = (size_t)KR;
     cl_int e;
     cl_mem wimg = clCreateImage(aocl_ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fm, &ds, t, &e);
-    /* the same texels as a buffer (AOCL_CNN_WBUF=1 reads the weights through it) */
-    void *wbuf = aocl_svm((size_t)KR * OCB * 16 + 64);
-    if (envi("AOCL_CNN_W16", 0)) {          /* ocb-major copy: texel (ocb, k) at (ocb * KR + k) */
-        uint16_t *t2 = malloc((size_t)KR * OCB * 16);
-        for (int k = 0; k < KR; k++)
-            for (int ob = 0; ob < OCB; ob++) memcpy(t2 + ((size_t)ob * KR + k) * 8, t + ((size_t)k * OCB + ob) * 8, 16);
-        aocl_svm_write(wbuf, t2, (size_t)KR * OCB * 16);
-        free(t2);
-    } else
-        aocl_svm_write(wbuf, t, (size_t)KR * OCB * 16);
-    o->own[1] = wbuf;
     free(t);
     if (e != CL_SUCCESS) { fprintf(stderr, "aocl_cnn: weight image %dx%d: %d\n", OCB, KR, e); return 0; }
     o->img[0] = wimg;
@@ -173,48 +161,12 @@ static int prep_cconv(cnn_t *c, int i, int out, int res, int act)
     aocl_svm_write(bias, b, ((size_t)OCB * 8 + 8) * sizeof(float));
     free(b);
     o->own[0] = bias;
-    const int TP = envi("AOCL_CNN_TP", 4), HM = envi("AOCL_CNN_HM", 0), LW = envi("AOCL_CNN_LWS", 64);
+    const int TP = envi("AOCL_CNN_TP", 2), HM = envi("AOCL_CNN_HM", 0), LW = envi("AOCL_CNN_LWS", 64),
+              ocf = envi("AOCL_CNN_OCFAST", 1);
     char d[512];
-    snprintf(d, sizeof d, "-DKH=%d -DKW=%d -DSH=%d -DSW=%d -DPH=%d -DPW=%d -DTP=%d -DHM=%d -DHCH=%d -DACT=%d -DRES=%d -DRDIMG=%d -DPIL=%d",
-             KH, KW, (int)P(9), (int)P(10), (int)P(11), (int)P(12), TP, HM, envi("AOCL_CNN_HCH", 4), act, res >= 0, c->rdimg,
-             envi("AOCL_CNN_PIL", 1));
-    if (envi("AOCL_CNN_WFIRST", 0)) strcat(d, " -DWFIRST=1");
-    if (envi("AOCL_CNN_WNONE", 0)) strcat(d, " -DWSMP=smpw");
-    const int ocf = envi("AOCL_CNN_OCFAST", 0);
-    if (ocf) strcat(d, " -DOCFAST=1");
-    if (envi("AOCL_CNN_DBG", 0)) snprintf(d + strlen(d), sizeof d - strlen(d), " -DDBG=%d", envi("AOCL_CNN_DBG", 0));   /* timing probes only */
-    /* AOCL_CNN_WLOC=1: weights staged in local memory (cconvl), work-group LW pixel tiles x WLY channel blocks */
-    const int wloc = envi("AOCL_CNN_WLOC", 0) && !ocf;
-    size_t wl0 = 0, wl1 = 0;
-    if (wloc) {
-        const size_t g0 = (size_t)(OH * OW + TP - 1) / TP;
-        wl0 = (size_t)LW < g0 ? (size_t)LW : g0;
-        wl1 = (size_t)LW / wl0;
-        if (wl1 > (size_t)OCB) wl1 = (size_t)OCB;
-        if (wl1 < 1) wl1 = 1;
-        snprintf(d + strlen(d), sizeof d - strlen(d), " -DWLY=%d", (int)wl1);
-    }
-    /* AOCL_CNN_K2=1: the exploration kernel cconv2 (no residual, HM 0 / 1); AOCL_CNN_XDEF: extra defines for it */
-    const int k2 = envi("AOCL_CNN_K2", 0) && !wloc && res < 0 && HM != 2;
-    if (envi("AOCL_CNN_WBUF", 0) && !wloc && !k2) strcat(d, " -DWBUF=1");
-    if (envi("AOCL_CNN_W16", 0) && !wloc && !k2) strcat(d, " -DW16=1");
-    const int sgw = envi("AOCL_CNN_SGW", 0) && !wloc && !k2 && !ocf;
-    if (sgw) strcat(d, " -DSGW=1");
-    if (loopic && !wloc && !k2 && !sgw) strcat(d, " -DLOOPIC=1");
-    if (envi("AOCL_CNN_NOUNR", 0)) snprintf(d + strlen(d), sizeof d - strlen(d), " -DNOUNR=%d", envi("AOCL_CNN_NOUNR", 0));
-    if (envi("AOCL_CNN_UNRI", 0)) snprintf(d + strlen(d), sizeof d - strlen(d), " -DUNRI=%d", envi("AOCL_CNN_UNRI", 0));
-    if (envi("AOCL_CNN_HALFW", 0) && !wloc && !k2 && !sgw) strcat(d, " -DHALFW=1");
-    if (k2 && getenv("AOCL_CNN_XDEF")) snprintf(d + strlen(d), sizeof d - strlen(d), " %s", getenv("AOCL_CNN_XDEF"));
-    /* AOCL_CNN_KS=S (max S): split K over S work-items of a work-group (cconvk) when the plain launch has fewer
-     * than AOCL_CNN_KSMIN (2048) work-items and each slice keeps >= 2 input-channel blocks */
-    int KS = 1;
-    const int ksmax = envi("AOCL_CNN_KS", 0);
-    if (ksmax > 1 && !wloc && !k2 && !sgw && HM != 2) {
-        const long fib = (long)((OH * OW + TP - 1) / TP) * OCB;
-        while (KS * 2 <= ksmax && fib * KS * 2 <= envi("AOCL_CNN_KSMIN", 2048) && ICB / (KS * 2) >= 2) KS *= 2;
-    }
-    if (KS > 1) snprintf(d + strlen(d), sizeof d - strlen(d), " -DKS=%d -DKLW=%d", KS, LW);
-    cl_kernel k = aocl_kernel("cnn", wloc ? "cconvl" : k2 ? "cconv2" : KS > 1 ? "cconvk" : "cconv", d);
+    snprintf(d, sizeof d, "-DKH=%d -DKW=%d -DSH=%d -DSW=%d -DPH=%d -DPW=%d -DTP=%d -DHM=%d -DHCH=%d -DACT=%d -DRES=%d -DRDIMG=%d -DOCFAST=%d",
+             KH, KW, (int)P(9), (int)P(10), (int)P(11), (int)P(12), TP, HM, envi("AOCL_CNN_HCH", 4), act, res >= 0, c->rdimg, ocf);
+    cl_kernel k = aocl_kernel("cnn", "cconv", d);
     const chome hx = hof(c, op->in[0]), hy = hof(c, out), hr = res >= 0 ? hof(c, res) : hx;
     int a = 0;
     aocl_arg_mem(k, a++, rd(c, hx.ar));
@@ -225,7 +177,6 @@ static int prep_cconv(cnn_t *c, int i, int out, int res, int act)
     aocl_arg_i(k, a++, ICB);
     aocl_arg_mem(k, a++, wimg);
     aocl_arg_ptr(k, a++, bias);
-    if (!wloc && !k2) aocl_arg_ptr(k, a++, wbuf);
     aocl_arg_mem(k, a++, rd(c, hr.ar));
     aocl_arg_i(k, a++, hr.row);
     aocl_arg_i(k, a++, c->ar[hr.ar].Wp);
@@ -234,22 +185,10 @@ static int prep_cconv(cnn_t *c, int i, int out, int res, int act)
     aocl_arg_i(k, a++, OH);
     aocl_arg_i(k, a++, OW);
     aocl_arg_i(k, a++, c->ar[hy.ar].Wp);
-    if (wloc) {
-        size_t g[2] = {(size_t)(OH * OW + TP - 1) / TP, (size_t)OCB}, l[2] = {wl0, wl1};
-        aocl_add(o, k, 2, g, l);
-    } else if (KS > 1) {                  /* (x, y) as add2 with LW / KS work-items, z = the KS slices */
-        size_t g0 = ocf ? (size_t)OCB : (size_t)(OH * OW + TP - 1) / TP, g1 = ocf ? (size_t)(OH * OW + TP - 1) / TP : (size_t)OCB;
-        size_t lw = (size_t)LW / KS, l0 = lw < g0 ? lw : g0, l1 = lw / l0;
-        if (l1 > g1) l1 = g1;
-        if (l1 < 1) l1 = 1;
-        size_t g[3] = {g0, g1, (size_t)KS}, l[3] = {l0, l1, (size_t)KS};
-        aocl_add(o, k, 3, g, l);
-    } else if (sgw) {                     /* whole sub-groups along pixels: work-groups LW x 1 */
-        size_t g[2] = {(size_t)(OH * OW + TP - 1) / TP, (size_t)OCB}, l[2] = {(size_t)LW, 1};
-        aocl_add(o, k, 2, g, l);
-    } else if (ocf) add2(o, k, (size_t)OCB, (size_t)(OH * OW + TP - 1) / TP, (size_t)LW);
-    else add2(o, k, (size_t)(OH * OW + TP - 1) / TP, (size_t)OCB, (size_t)LW);
-    o->impl = wloc ? "cconvl" : k2 ? "cconv2" : KS > 1 ? "cconvk" : "cconv";
+    const size_t tiles = (size_t)(OH * OW + TP - 1) / TP;
+    if (ocf) add2(o, k, (size_t)OCB, tiles, (size_t)LW);
+    else add2(o, k, tiles, (size_t)OCB, (size_t)LW);
+    o->impl = "cconv";
     o->flops = 2.0 * OC * OH * OW * (double)IC * KH * KW;
     o->bytes = (double)IC * IH * IW * 2 + (double)OC * OH * OW * 2 * (res >= 0 ? 2 : 1) + (double)OC * IC * KH * KW * 2;
     return 1;
@@ -620,8 +559,9 @@ int aocl_cnn_prepare(aocl_graph *G)
         for (int a = 0; a < c->nar; a++) { rows += c->ar[a].rows; mem += (size_t)c->ar[a].rows * c->ar[a].Wp * 16; }
         int ncp = 0, nf = 0;
         for (int i = 0; i < g->n_ops; i++) { nf += nop[i]; for (int j = 0; j < K3_NIN; j++) ncp += cp[i * K3_NIN + j]; }
-        printf("AOCL_CNN %s arenas=%d rows=%d mem_kb=%zu fused_ops=%d concat_copies=%d rdimg=%d pitch_px=%d tp=%d hm=%d\n", G->tag,
-               c->nar, rows, mem >> 10, nf, ncp, c->rdimg, c->pitch_px, envi("AOCL_CNN_TP", 4), envi("AOCL_CNN_HM", 0));
+        printf("AOCL_CNN %s arenas=%d rows=%d mem_kb=%zu fused_ops=%d concat_copies=%d rdimg=%d pitch_px=%d tp=%d hm=%d ocfast=%d\n",
+               G->tag, c->nar, rows, mem >> 10, nf, ncp, c->rdimg, c->pitch_px, envi("AOCL_CNN_TP", 2), envi("AOCL_CNN_HM", 0),
+               envi("AOCL_CNN_OCFAST", 1));
     }
     free(wr); free(res); free(act); free(nop); free(cp);
 done:
