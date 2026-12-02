@@ -1477,7 +1477,10 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
     uint16_t *Ad2[2] = {NULL, NULL};
     if (add2) for (int b = 0; b < 2; b++) { Ad2[b] = (uint16_t *)(V + off); off = al(off + Ptm * oct * T16, 2048); }
     HVX_Vector *msk = (HVX_Vector *)(V + off);                    /* arena unpack pixel masks */
-    const int nmsk = OWq >= 64 ? OWq / 64 : 1;
+    /* vq-fd-kernels: the unpack walks 64-pixel vectors over rows of OWq pixels, so the mask pattern repeats every
+     * lcm(64, OWq) pixels: OWq / gcd(OWq, 64) masks (was OWq / 64: wrong whenever OWq is not a multiple of 64, e.g.
+     * OWq = 96 / 160 / 288 in DA-V2 252x448, where valid pixels were zeroed and margins kept garbage) */
+    const int nmsk = OWq / (OWq & 63 ? (OWq & 31 ? 1 : 32) : 64);
     off = al(off + (uint32_t)nmsk * 128, 2048);
     if (off + arA > g_vtcm_size) return AEE_ENOMEMORY;
     const int arun = aout || aadd;                                /* unpack through cj16_unpack_ar */
@@ -1527,10 +1530,12 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
         l_; })
     int sdma[2] = {-1, -1}, odma[2] = {-1, -1}, adma[2] = {-1, -1};
     /* addend rows of block bi: per oc, rr rows of OW at row stride OWq (the output staging layout) */
-    #define ADDK(bi) (aadd ? -1 : ADDK_(bi))
+    /* vq-fd-kernels: with the first addend in the VTCM arena (aadd) the add2 addend still comes from DDR (pass_arena
+     * never places an in1-read tensor); before this fix aadd skipped its UDMA and the unpack read stale Ad2 rows */
+    #define ADDK(bi) (aadd && !add2 ? -1 : ADDK_(bi))
     #define ADDK_(bi) ({ const int o0_ = (bi) * R, r_ = OH - o0_ < R ? OH - o0_ : R; int l_ = -1;                       \
         const int pt_ = r_ * tpr;                                                                                      \
-        for (int oc_ = 0; oc_ < OC; oc_++)                                                                             \
+        if (!aadd) for (int oc_ = 0; oc_ < OC; oc_++)                                                                  \
             l_ = mbh_dma_2d(Ad[(bi) & 1] + (size_t)oc_ * pt_ * 32, Xa + (size_t)oc_ * OH * OW + (size_t)o0_ * OW,      \
                             (uint32_t)OW * 2, (uint32_t)r_, (uint32_t)OWq * 2, (uint32_t)OW * 2);                      \
         if (add2)                                                                                                      \

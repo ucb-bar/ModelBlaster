@@ -37,6 +37,7 @@ static uint64_t g_cnn_t0;                /* LOAD time stamp: counter 14 = LOAD s
 static inline HVX_Vector *tscr(int w) { return (HVX_Vector *)VT(g_cnn_tscr + (uint32_t)w * CNN_TSCR); }
 static unsigned g_cnn_rctx;
 static uint8_t *g_cnn_vt;
+void mbh_cnn_forget(void) { g_cnn_id = -2147483647 - 1; g_cnn_vt = NULL; }   /* vq-rt: VTCM owner changed (mbhtp_vown.c) */
 uint64_t g_cnn_stat[8];                  /* 0 loads */
 extern uint64_t g_q8stat[16];            /* 8..15: cnn phase ticks (HTP_Q8STAT=1 with --prof) */
 #define ST(i, t0) (g_q8stat[i] += mbh_qt() - (t0))

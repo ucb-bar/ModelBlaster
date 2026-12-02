@@ -79,6 +79,8 @@ int htp_init(int power_mode)
         const int us = getenv("HTP_WAKE_US") ? atoi(getenv("HTP_WAKE_US")) : 0;
         power_mode |= 0x8000 | (us > 0 && us < 4096 ? us << 16 : 0);
     }
+    /* vq-rt (2026-12-01): VTCM owner tracking across graphs is on (dsp/mbhtp_vown.c); HTP_VOWN=0 sets init bit 28 (off) */
+    if (getenv("HTP_VOWN") && !atoi(getenv("HTP_VOWN"))) power_mode |= 0x10000000;
     htp_power_mode = power_mode;
     struct remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
     remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof um);
@@ -225,7 +227,48 @@ htp_graph *htp_load(const char *plan, const char *wb, const char *cb, const char
 
 static uint64_t g_cpu_kinds;            /* HTP_CPU_KINDS=hex: kinds forced onto the CPU reference */
 
+/* vq-fd-kernels opt-in arena liveness reuse (src/htp_reuse.c): HTP_REUSE=K prepares twice, the second time with the
+ * activation tensors placed by live interval (margin K ops); the first (dry) pass maps nothing */
+size_t htp_reuse_plan(htp_graph *G, int margin, size_t *place);
+void *htp_reuse_snap(htp_graph *G);
+int htp_reuse_same(htp_graph *G, const void *snap);
+static const size_t *g_place;           /* per tensor offset in the shared activation region (NULL: one slot each) */
+static size_t g_place_bytes;
+static int g_dry, g_mismatch;
+static const void *g_snap;
+static void prepare_impl(htp_graph *G);
 void htp_prepare(htp_graph *G)
+{
+    const int K = getenv("HTP_REUSE") ? atoi(getenv("HTP_REUSE")) : 0;
+    if (K <= 0) { prepare_impl(G); return; }
+    k3_graph *g = &G->g;
+    void *cb = malloc((size_t)g->cbytes + 64);
+    memcpy(cb, g->cblob, (size_t)g->cbytes);             /* prepare_impl frees cblob and points it into the arena */
+    g_dry = 1;
+    prepare_impl(G);
+    g_dry = 0;
+    size_t *place = calloc((size_t)g->n_tensors, sizeof(size_t));
+    const size_t pb = htp_reuse_plan(G, K, place);
+    void *snap = htp_reuse_snap(G);
+    const size_t dist = G->asize;
+    rpcmem_free(G->arena);
+    g->cblob = malloc((size_t)g->cbytes + 64);
+    memcpy(g->cblob, cb, (size_t)g->cbytes);
+    memset(G->oi, 0, sizeof(htp_opinfo) * (size_t)g->n_ops);
+    g_place = place; g_place_bytes = pb; g_snap = snap; g_mismatch = 0;
+    prepare_impl(G);
+    g_place = NULL; g_snap = NULL;
+    if (g_mismatch) {
+        printf("HTP_REUSE %s fallback: decisions differ on the shared layout, distinct tensors\n", G->tag);
+        rpcmem_free(G->arena);
+        g->cblob = cb; cb = NULL;
+        memset(G->oi, 0, sizeof(htp_opinfo) * (size_t)g->n_ops);
+        prepare_impl(G);
+    } else printf("HTP_REUSE %s arena_MB %.1f -> %.1f\n", G->tag, dist / 1048576.0, G->asize / 1048576.0);
+    free(cb); free(place); free(snap);
+}
+
+static void prepare_impl(htp_graph *G)
 {
     k3_graph *g = &G->g;
     if (getenv("HTP_CPU_KINDS")) g_cpu_kinds = strtoull(getenv("HTP_CPU_KINDS"), NULL, 16);
@@ -238,6 +281,10 @@ void htp_prepare(htp_graph *G)
     G->ts_off = (uint32_t)off;
     off += ((size_t)16 * g->n_ops + 4095) & ~(size_t)4095;
     size_t *toff = calloc(g->n_tensors, sizeof(size_t));
+    if (g_place) {                                       /* HTP_REUSE: the planned shared layout */
+        for (int i = 0; i < g->n_tensors; i++) if (g->t[i].kind == TK_BUF) toff[i] = off + g_place[i];
+        off += g_place_bytes;
+    } else
     for (int i = 0; i < g->n_tensors; i++) {
         k3_tensor *t = &g->t[i];
         if (t->kind != TK_BUF) continue;
@@ -697,6 +744,9 @@ void htp_prepare(htp_graph *G)
         nci1 += one;
     }
     if (getenv("HTP_VERBOSE")) printf("HTP_CI1 %s qfused_linears=%d col_inv_all_one=%d\n", G->tag, nqf, nci1);
+    G->nfallback = ncpu;
+    if (g_dry) return;                                   /* HTP_REUSE dry pass: decisions and offsets only */
+    if (g_snap && !htp_reuse_same(G, g_snap)) { g_mismatch = 1; return; }
     G->slot = g_nslot++;
     int e = fastrpc_mmap(CDSP_DOMAIN_ID, G->afd, G->arena, 0, G->asize, FASTRPC_MAP_FD);
     if (e) DIE("fastrpc_mmap failed 0x%x (size %zu)", e, G->asize);
