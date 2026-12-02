@@ -189,6 +189,10 @@ static void ms_task(void *vc, int w, int nw)
             }
             for (int s = 0; s < npair; s++) ms_phase_a(c, qa + i, s, tab + i * (MS_NH / 2) + s, NULL, rx, ry, cw, ch);
         }
+        for (int i = 0; i < qn * npair; i++) {                  /* the tables just written by HVX: into L1 before phase B */
+            const uint8_t *tp = (const uint8_t *)(tab + i);
+            for (int o = 0; o < (int)sizeof(ms_tab); o += 32) Q6_dcfetch_A((void *)(tp + o));
+        }
         if (c->tabmode && (c->dbg & 1))
             for (int i = 0; i < qn; i++)
                 for (int s = 0; s < npair; s++) vst(c->out + (size_t)(qa + i) * c->H * 64 + (size_t)(c->h0 + 2 * s) * 64, Q6_V_vzero());

@@ -61,15 +61,22 @@ static void wa_task(void *vc, int wk, int nw)
         wa_trans64(QT, TMP);                                         /* QT[d], d < 32: lanes = queries */
         const uint16_t *kd = c->xd + (size_t)wg * 49 * 3 * C + C + h * 32, *vd = kd + C;
         const uint8_t *bt = c->bt + ((size_t)cl * H + h) * 49 * 128;
+        for (int j = 0; j < 49; j++) {                               /* k / v rows of this head into L1 (async) */
+            Q6_dcfetch_A((void *)(kd + (size_t)j * 3 * C)); Q6_dcfetch_A((void *)(kd + (size_t)j * 3 * C + 16));
+            Q6_dcfetch_A((void *)(vd + (size_t)j * 3 * C)); Q6_dcfetch_A((void *)(vd + (size_t)j * 3 * C + 16));
+        }
         HVX_Vector mlo = ninf, mhi = ninf;
         for (int j = 0; j < 49; j++) {
             const uint16_t *kr = kd + (size_t)j * 3 * C;
             HVX_VectorPair acc = Q6_W_vcombine_VV(zero, zero), acc2 = acc;
-#pragma clang loop unroll_count(4)
-            for (int d = 0; d < 32; d += 2) {
-                const uint32_t hv = kr[d], hw = kr[d + 1];
-                acc = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, Q6_V_vsplat_R((int32_t)(hv | hv << 16)), QT[d]);
-                acc2 = Q6_Wsf_vmpyacc_WsfVhfVhf(acc2, Q6_V_vsplat_R((int32_t)(hw | hw << 16)), QT[d + 1]);
+#pragma clang loop unroll(full)
+            for (int d = 0; d < 32; d += 4) {                        /* four k values per 64-bit load */
+                const uint64_t kk = *(const uint64_t *)(kr + d);
+                const uint32_t h0 = (uint32_t)kk & 0xffff, h1 = (uint32_t)(kk >> 16) & 0xffff, h2 = (uint32_t)(kk >> 32) & 0xffff, h3 = (uint32_t)(kk >> 48);
+                acc = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)), QT[d]);
+                acc2 = Q6_Wsf_vmpyacc_WsfVhfVhf(acc2, Q6_V_vsplat_R((int32_t)(h1 | h1 << 16)), QT[d + 1]);
+                acc = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, Q6_V_vsplat_R((int32_t)(h2 | h2 << 16)), QT[d + 2]);
+                acc2 = Q6_Wsf_vmpyacc_WsfVhfVhf(acc2, Q6_V_vsplat_R((int32_t)(h3 | h3 << 16)), QT[d + 3]);
             }
             acc = Q6_W_vcombine_VV(Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(acc), Q6_V_hi_W(acc2)), Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(acc), Q6_V_lo_W(acc2)));
             const HVX_VectorPair b = Q6_Wsf_vcvt_Vhf(vld(bt + (size_t)j * 128));
@@ -90,7 +97,8 @@ static void wa_task(void *vc, int wk, int nw)
             for (int j = 0; j < 49; j++) {
                 const HVX_Vector e = ET[j];
                 const uint16_t *vr = vd + (size_t)j * 3 * C + db;
-                const uint32_t h0 = vr[0], h1 = vr[1], h2 = vr[2], h3 = vr[3];
+                const uint64_t vv = *(const uint64_t *)vr;        /* four v values per 64-bit load */
+                const uint32_t h0 = (uint32_t)vv & 0xffff, h1 = (uint32_t)(vv >> 16) & 0xffff, h2 = (uint32_t)(vv >> 32) & 0xffff, h3 = (uint32_t)(vv >> 48);
                 c0 = Q6_Wsf_vmpyacc_WsfVhfVhf(c0, e, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)));
                 c1 = Q6_Wsf_vmpyacc_WsfVhfVhf(c1, e, Q6_V_vsplat_R((int32_t)(h1 | h1 << 16)));
                 c2 = Q6_Wsf_vmpyacc_WsfVhfVhf(c2, e, Q6_V_vsplat_R((int32_t)(h2 | h2 << 16)));

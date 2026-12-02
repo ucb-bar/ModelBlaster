@@ -379,8 +379,28 @@ class FusionLayer(nn.Module):
         self.register_buffer("gt", hf.text_param.detach().clone(), persistent=False)
         self.heads, self.hd = a.num_heads, a.head_dim
         self.n, self.chunks = n_img, chunks
+        # MB_GD_FUSE2=1 (default): the bi-attention re-associated around the 16 text tokens (exact up to rounding):
+        #   S = v (Wq_h^T k_h^T) + bq_h k_h^T            (no 20906 x 1024 vision query projection)
+        #   dv = P [n, h*16] @ Z,  Z_h = (vt_h Wov_h^T)    (no vision value -> out projection chain on 20906 rows)
+        #   dt = (P^T_h v) G_h + c,  G_h = Wvv_h^T Wot_h^T (no 20906 x 1024 vision value projection)
+        self.fuse2 = os.environ.get("MB_GD_FUSE2", "1") == "1"
+        if self.fuse2:
+            h, d = self.heads, self.hd
+            Wq = self.vq.weight.detach().double().reshape(h, d, 256)              # scale folded
+            self.register_buffer("wqT", Wq.permute(0, 2, 1).float().contiguous(), persistent=False)   # [h, 256, d]
+            self.register_buffer("bq", self.vq.bias.detach().reshape(h, d, 1).clone(), persistent=False)
+            Wov = self.ov.weight.detach().double().reshape(256, h, d).permute(1, 2, 0)   # [h, d, 256] = Wov_h^T
+            self.register_buffer("wovT", Wov.float().contiguous(), persistent=False)
+            Wvv = self.vv.weight.detach().double().reshape(h, d, 256)              # [h, d(out), 256 in]
+            Wot = self.ot.weight.detach().double().reshape(256, h, d).permute(1, 2, 0)    # [h, d, 256] = Wot_h^T
+            G = torch.bmm(Wvv.permute(0, 2, 1), Wot)                                # [h, 256, 256] = Wvv_h^T Wot_h^T
+            self.register_buffer("G", G.reshape(h * 256, 256).float(), persistent=False)
+            cg = torch.einsum("hd,hdo->o", self.vv.bias.detach().double().reshape(h, d), Wot) + self.ot.bias.detach().double()
+            self.register_buffer("cg", cg.float().reshape(1, 256), persistent=False)
 
     def forward(self, v, t, tkey):
+        if self.fuse2:
+            return self.forward2(v, t, tkey)
         h, d, n = self.heads, self.hd, self.n
         v = self.lnv(v)
         t = self.lnt(t)
@@ -398,6 +418,30 @@ class FusionLayer(nn.Module):
             dt = part if dt is None else dt + part
         dt = dt.permute(1, 0, 2).reshape(T, h * d)
         return v + self.gv * self.ov(dv), t + self.gt * self.ot(dt)
+
+    def forward2(self, v, t, tkey):
+        h, d, n = self.heads, self.hd, self.n
+        v = self.lnv(v)
+        t = self.lnt(t)
+        kT = self.tk(t).reshape(T, h, d).permute(1, 2, 0)                       # [h, d, T]
+        M = torch.bmm(self.wqT, kT).permute(1, 0, 2).reshape(256, h * T)       # [256, h T]
+        c = torch.bmm(kT.permute(0, 2, 1), self.bq).reshape(1, h * T)          # bq_h . k_h[j]
+        mask = tkey.reshape(1, 1, T).expand(1, h, T).reshape(1, h * T)
+        s = torch.matmul(v, M) + (c + mask)                                     # [n, h T]
+        pv = F.softmax(s.reshape(n * h, T), dim=-1).reshape(n, h * T)
+        vt = self.tv(t).reshape(T, h, d).permute(1, 0, 2)                       # [h, T, d]
+        Z = torch.bmm(vt, self.wovT).reshape(h * T, 256)                        # [h T, 256]
+        dv = torch.matmul(pv, Z) + self.ov.bias
+        st = (torch.matmul(v, M) + c).t()                                       # [h T, n] (no text mask: HF masks none here)
+        pt = F.softmax(st, dim=-1).reshape(1, h * T, n)
+        vb = v.reshape(1, n, 256)
+        u = None
+        for k0, k1 in self.chunks:
+            part = torch.bmm(pt[:, :, k0:k1], vb[:, k0:k1])
+            u = part if u is None else u + part
+        u = u.reshape(h, T, 256).permute(1, 0, 2).reshape(T, h * 256)
+        dt = torch.matmul(u, self.G) + self.cg
+        return v + self.gv * dv, t + self.gt * dt
 
 
 class TextEnhancer(nn.Module):
@@ -587,6 +631,7 @@ class Image(nn.Module):
         lp = torch.where(ok, lp, torch.tensor(30.0))
         self.register_buffer("props", lp, persistent=False)
         self.register_buffer("pvalid", ok.float(), persistent=False)
+        self.vmask = RowGather(torch.where(ok[:, 0], torch.arange(ok.shape[0]), torch.tensor(-1)))   # UDMA, not a CPU broadcast
         self.register_buffer("query", m.query_position_embeddings.weight.detach().clone(), persistent=False)
         self.dec = nn.ModuleList([DecLayer(l, shapes) for l in m.decoder.layers])
         self.dec_ln = _ln(m.decoder.layer_norm)
@@ -623,7 +668,7 @@ class Image(nn.Module):
         tp, ts, tk = tpos.reshape(T, 256), tself.reshape(T, T), tkey.reshape(1, T)
         for layer in self.enc:
             v, t = layer(v, t, self.pos, tp, ts, tk)
-        oq = self.enc_ln(self.enc_out(v * self.pvalid))
+        oq = self.enc_ln(self.enc_out(self.vmask(v)))                          # invalid proposals: zero rows
         tt = t.permute(1, 0).reshape(256, T)
         cls = torch.matmul(oq, tt) + tk                                         # [n, T]
         best = cls.max(-1)[0]
