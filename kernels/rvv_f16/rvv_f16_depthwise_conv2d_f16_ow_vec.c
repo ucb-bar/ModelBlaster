@@ -346,6 +346,57 @@ __attribute__((noinline)) MB_DW5U_ATTR static void mb_dw5_unroll(const _Float16 
     }
 }
 
+#ifndef MB_DW_NO_S2SEG
+/* 3x3 stride-2 pad-1 depthwise, IH = 2*OH, IW = 2*OW (idle-opt, 2026-12-02). The generic path loads every tap with a
+ * stride-2 vlse16. Here, per (channel, output row, input row kh), ONE segment load (vlseg2e16) splits the input row
+ * into its even (E[j] = row[2j]) and odd (O[j] = row[2j+1]) columns: tap kw = 1 reads E, kw = 2 reads O and kw = 0 reads
+ * row[2ow - 1] = O[ow - 1], i.e. O slid up one lane (vfslide1up with the previous chunk's last odd element). The nine
+ * weights stay in FP registers. Per output: acc = bias, then (kh, kw) in the reference's order; the out-of-range taps
+ * (kh = 0 of output row 0, kw = 0 of output column 0) are skipped, the latter with a mask-undisturbed vfwmacc: bit-exact.
+ * LMUL: the smallest of m2 / m4 / m8 (fp32 accumulator) whose VLMAX covers OW, else m8 chunks (K1: m8 for 56 columns
+ * 1.08 ms vs two m4 chunks 2.34 ms). Hart benches dws2bench (dws2.log, k3dws2*.log), byte for byte equal, FastDepth's
+ * encoder.2/4/7/14 (C x IH = 96 x 112, 144 x 56, 192 x 28, 576 x 14): K1 X60 -72 / -83 / -89 / -83 %, K3 X100 -68 / -83 / -89 /
+ * -71 %, K3 A100 -94 / -94 / -94 / -87 % (the stride-2 vlse16 path took 38.7 ms there for the first). -DMB_DW_NO_S2SEG = old. */
+#define MB_DWS2_BODY(L, H, BN) \
+    for (int oh = 0; oh < OH; oh++) { \
+        size_t vl; \
+        for (int ow0 = 0; ow0 < OW; ow0 += (int)vl) { \
+            vl = __riscv_vsetvl_e32##L((size_t)(OW - ow0)); \
+            vfloat32##L##_t acc = __riscv_vfmv_v_f_f32##L(b, vl); \
+            const vbool##BN##_t m0 = __riscv_vmsne_vx_u32##L##_b##BN(__riscv_vid_v_u32##L(vl), 0, vl); /* lane >= 1 */ \
+            for (int kh = 0; kh < 3; kh++) { \
+                const int ih = 2 * oh - 1 + kh; \
+                if (ih < 0) continue; \
+                const _Float16 *row = plane + (size_t)ih * IW; \
+                const vfloat16##H##x2_t eo = __riscv_vlseg2e16_v_f16##H##x2(row + 2 * ow0, vl); \
+                const vfloat16##H##_t e = __riscv_vget_v_f16##H##x2_f16##H(eo, 0), o = __riscv_vget_v_f16##H##x2_f16##H(eo, 1); \
+                const _Float16 prev = ow0 ? row[2 * ow0 - 1] : (_Float16)0.0f; \
+                const vfloat16##H##_t op = __riscv_vfslide1up_vf_f16##H(o, prev, vl); \
+                const _Float16 w0 = kh == 0 ? k00 : kh == 1 ? k10 : k20, w1 = kh == 0 ? k01 : kh == 1 ? k11 : k21, \
+                               w2 = kh == 0 ? k02 : kh == 1 ? k12 : k22; \
+                if (ow0) acc = __riscv_vfwmacc_vf_f32##L(acc, w0, op, vl); \
+                else acc = __riscv_vfwmacc_vf_f32##L##_mu(m0, acc, w0, op, vl); \
+                acc = __riscv_vfwmacc_vf_f32##L(acc, w1, e, vl); \
+                acc = __riscv_vfwmacc_vf_f32##L(acc, w2, o, vl); \
+            } \
+            __riscv_vse16_v_f16##H(oplane + (size_t)oh * OW + ow0, __riscv_vfncvt_f_f_w_f16##H(acc, vl), vl); \
+        } \
+    }
+__attribute__((noinline, section(".text.mb_dw3s2"))) static void mb_dw3s2(const _Float16 *input, const _Float16 *weight, const _Float16 *bias, _Float16 *output, int C, int IH, int IW)
+{
+    const int OH = IH / 2, OW = IW / 2;
+    for (int c = 0; c < C; c++) {
+        const _Float16 *plane = input + (size_t)c * IH * IW, *wc = weight + (size_t)c * 9;
+        _Float16 *oplane = output + (size_t)c * OH * OW;
+        const float b = bias ? (float)bias[c] : 0.0f;
+        const _Float16 k00 = wc[0], k01 = wc[1], k02 = wc[2], k10 = wc[3], k11 = wc[4], k12 = wc[5], k20 = wc[6], k21 = wc[7], k22 = wc[8];
+        if ((size_t)OW <= __riscv_vsetvlmax_e32m2()) { MB_DWS2_BODY(m2, m1, 16) }
+        else if ((size_t)OW <= __riscv_vsetvlmax_e32m4()) { MB_DWS2_BODY(m4, m2, 8) }
+        else { MB_DWS2_BODY(m8, m4, 4) }
+    }
+}
+#endif
+
 void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                  const _Float16 *bias, _Float16 *output,
                                  int N, int IC, int IH, int IW, int OC,
@@ -364,6 +415,13 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
 #else
             mb_dw5_slide(input + (size_t)n * OC * IH * IW, weight, bias, output + (size_t)n * OC * IH * IW, OC, IH, IW);
 #endif
+        return;
+    }
+#endif
+#ifndef MB_DW_NO_S2SEG
+    if (KH == 3 && KW == 3 && SH == 2 && SW == 2 && PH == 1 && PW == 1 && IH == 2 * OH && IW == 2 * OW) {
+        for (int n = 0; n < N; n++)
+            mb_dw3s2(input + (size_t)n * OC * IH * IW, weight, bias, output + (size_t)n * OC * OH * OW, OC, IH, IW);
         return;
     }
 #endif
