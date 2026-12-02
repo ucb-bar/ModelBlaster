@@ -2,7 +2,7 @@
 the fewer-steps study, /scratch2/dima/dlm_fewstep). The denoiser plan is unchanged (the deployed dlm f16 plan); a
 schedule is a sched rows table ([t, c1, c2, c3, c4, sigma] float64 per denoiser pass, cmd_ddpm glue in htp_main.c)
 plus windows (cond[360] | x_T[192] | steps x noise[192] f32).
-  python fewstep_glue.py make WIN_5.bin TEMB.bin ONNX OUT_DIR   -> sched_<s>.bin, win_<s>.bin, ref_<s>.bin (host fp32 glue
+  python fewstep_glue.py make WIN_5.bin TEMB.bin ONNX OUT_DIR [FT3_ONNX]   -> sched_<s>.bin, win_<s>.bin, ref_<s>.bin (host fp32 glue
                                                                   with the fp32 ONNX denoiser on onnxruntime), temb.bin
   python fewstep_glue.py cmp OUT_DIR BOARD_DIR                  -> NPU (htp ddpm --out chk.<s>.h<0|1>.out) vs host
 Schedules: ddpm5 (deployed: rows of WIN_5's sched_5.bin), ddpm2_81 (DDPM, timesteps 8, 1, x_T ~ N(0, I): win_5's x_T and
@@ -20,6 +20,10 @@ ROWS = {
                  [1, 0.31826724726231514, 0.9480010333960973, 1.0, 0.0, 1e-10]],
     "ddim2_61z": [[6, 0.8926805316434334, 0.4506899914850529, 0.7873166027694432, 0.3565298401617229, 0.0],
                   [1, 0.31826724726231514, 0.9480010333960973, 1.0, 0.0, 0.0]],
+    # fine-tuned T = 3 student (dlm_fewstep ft_T3.pt, dlm_ft3_ddpm2.onnx md5 600d09f8), 2 passes, DDPM ts 1, 0, x_T ~ N(0, I);
+    # adopted 2026-12-02 (Q513). Needs its own plan (same structure, new weights) and FT3_ONNX for the host reference.
+    "ft3_ddpm2": [[1, 0.86807362929708, 0.4964354682322725, 0.764344714344026, 0.1965255518022187, 0.47750652174830915],
+                  [0, 0.5070664427406611, 0.8619069686725661, 1.0, 0.0, 0.0]],
 }
 
 def glue(sess, temb, win, rows):
@@ -42,20 +46,25 @@ def stats(a, b):
 if sys.argv[1] == "make":
     import onnxruntime as ort
     w5f, tf, onnx, O = sys.argv[2:6]; os.makedirs(O, exist_ok=True)
+    ft3 = sys.argv[6] if len(sys.argv) > 6 else None
     w5 = np.fromfile(w5f, np.float32).reshape(-1, NC + 6 * N); nw = w5.shape[0]
     temb = np.fromfile(tf, np.float32).reshape(-1, 256); temb.tofile(f"{O}/temb.bin")
     sess = ort.InferenceSession(onnx, providers=["CPUExecutionProvider"])
+    sess_ft3 = ort.InferenceSession(ft3, providers=["CPUExecutionProvider"]) if ft3 else None
     for name, rows in ROWS.items():
+        if name.startswith("ft3") and sess_ft3 is None: continue
         rows = np.array(rows, np.float64); st = len(rows)
         if name == "ddpm5": win = w5
         else:
             win = np.zeros((nw, NC + N + st * N), np.float32); win[:, :NC] = w5[:, :NC]
-            if name.startswith("ddpm"): win[:, NC:] = w5[:, NC:NC + N + st * N]
-        win.tofile(f"{O}/win_{name}.bin"); rows.tofile(f"{O}/sched_{name}.bin"); glue(sess, temb, win, rows).tofile(f"{O}/ref_{name}.bin")
+            if "ddpm" in name: win[:, NC:] = w5[:, NC:NC + N + st * N]
+        se = sess_ft3 if name.startswith("ft3") else sess
+        win.tofile(f"{O}/win_{name}.bin"); rows.tofile(f"{O}/sched_{name}.bin"); glue(se, temb, win, rows).tofile(f"{O}/ref_{name}.bin")
         print(name, "steps", st, "windows", nw)
 else:
     O, B = sys.argv[2:4]; r = {}
     for name in ROWS:
+        if not os.path.exists(f"{O}/ref_{name}.bin"): continue
         ref = np.fromfile(f"{O}/ref_{name}.bin", np.float32).reshape(-1, N)
         for h in (0, 1):
             f = f"{B}/chk.{name}.h{h}.out"
