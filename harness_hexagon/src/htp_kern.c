@@ -806,6 +806,10 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
             t->ip[23] = 0; t->ip[12] = getenv("HTP_SDPA_NOPIPE") ? 0 : 1; t->ip[13] = getenv("HTP_SDPA_SFEXP") ? 1 : 0;
         }
         t->ip[0] = (int)op->ip[0]; t->ip[1] = (int)op->ip[1]; t->ip[2] = (int)op->ip[2];
+        if (op->ip[2] != 16 && op->ip[2] != 64) {          /* vq-ports C684: the HMX attention kernels default ip[11] = 0 to */
+            _Float16 hs = (_Float16)(1.0f / sqrtf((float)op->ip[2]));    /* 0.125 (D 64) or 0.25 (else): pass 1/sqrt(D) */
+            uint16_t hb; memcpy(&hb, &hs, 2); t->ip[11] = hb;           /* (D 16 / 64 plans keep ip[11] = 0: unchanged) */
+        }
         t->cs = doff;
         oi->impl = t->ip[23] ? "hvx_sdpa" : "hmx16_sdpa";
         oi->macs = 2.0 * op->ip[0] * op->ip[1] * op->ip[1] * op->ip[2];
