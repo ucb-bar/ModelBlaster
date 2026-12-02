@@ -310,6 +310,16 @@ static void q8_arena_plan(htp_graph *G)
             if (sub != Q8_CONV && sub != Q8_DCONV) ok[t] = 0;
         }
     }
+    /* vq-fd-kernels: HTP_Q8ARENA_CUTS=i,j,..: planned preemption points (a range may end before op i while other graphs
+     * run): tensors live across one stay in DDR, so the cut is safe (src/htp_cut.c bit 8 clears there) */
+    if (getenv("HTP_Q8ARENA_CUTS")) {
+        char *cs = strdup(getenv("HTP_Q8ARENA_CUTS")), *tk, *sv;
+        for (tk = strtok_r(cs, ",", &sv); tk; tk = strtok_r(NULL, ",", &sv)) {
+            const int c = atoi(tk);
+            for (int t = 0; t < nt; t++) if (prod[t] >= 0 && prod[t] < c && last[t] >= c) ok[t] = 0;
+        }
+        free(cs);
+    }
     /* opt-in RT layout (HTP_Q8X bit 6, arena plans): the stride-1 3x3 C = N = 64 phase-layout convs (layer 1) keep
      * their activations in row-tiled "cm" planes [cb][H + 2 rows][Tpr tiles of 64 px][32 ch], pixel x at column
      * x + phi; HMX reads them with activation:above:cm (kw taps = row shifts) and writes its output tiles into them */
