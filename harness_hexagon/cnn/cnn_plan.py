@@ -13,6 +13,14 @@ space-to-depth phase planes (S2D op). Concat / split are views; per-channel scal
 the consumer weights.
 
   cnn_plan.py yolo|dronet QM.pkl OUT_PREFIX [--dump] [--fold=s2d,...]  (default all folds; --fold= none)
+  cnn_plan.py fdyolo QM.pkl OUT_PREFIX --live    forest_dog YOLOv8n (192 x 320, boxes / scores outputs)
+
+--live (vq-fd-small): activation planes, per-op pack / pool scratch and the input / output stages share VTCM by liveness
+(first fit over op steps; constants stay resident), so networks whose planes do not fit at once still run from one VTCM
+image. A plane's VTCM is then not pad-initialised by LOAD any more: a FILL op (subkind 46) before its producer rewrites
+the pads the producer does not write (top pad row + left pad of row 1, bottom pad row) for every plane whose pads a
+consumer reads. Rectangular inputs (IN d[9] = W), graph outputs as row-pitched [C, sum H W] tensors (OUTP, subkind 47:
+the export's head reshape + concat).
 """
 import json, os, pickle, struct, sys
 import numpy as np
@@ -23,6 +31,8 @@ NIN, NOUT, NW, NIP, NFP = 8, 4, 6, 40, 4
 OPW = 3 + NIN + NOUT + NW + NIP + NFP
 K_Q8 = 100
 SUB_LOAD, SUB_IN, SUB_CONV, SUB_S2D, SUB_ADD, SUB_POOL, SUB_UP2, SUB_OUT, SUB_HEAD = 32, 33, 34, 35, 36, 37, 38, 39, 40
+SUB_FILL, SUB_OUTP = 46, 47           # --live pad re-init; pitched graph output (mbhtp_cnn.c cnn_fill_op / cnn_outp)
+POOL_SCR = 8 * 65536                  # pool_one scratch: 64 KB per worker
 MODE_U8, MODE_LUT, MODE_V16 = 0, 1, 2
 FOLD_ALL = ()                # opt-in (--fold=s2d,add): measured slower on YOLOv8n (epilogue scatter lengthens the conv critical path)
 VTCM_BYTES = 8 << 20
@@ -140,8 +150,8 @@ def i32(*v):
 
 
 class Builder:
-    def __init__(self, qm, net, dump=False, fold=None):
-        self.qm, self.net, self.dump = qm, net, dump
+    def __init__(self, qm, net, dump=False, fold=None, live=False):
+        self.qm, self.net, self.dump, self.live = qm, net, dump, live
         self.fold = set(FOLD_ALL if fold is None else fold)    # compile-time layout folds (see emit)
         self.ir = qm.ir
         self.V = VImg()
@@ -306,12 +316,13 @@ class Builder:
         self.ops_pending = []
         # input / stem
         first = ir[0]
-        assert first["op"] == "conv" and first["src"] == "input" and first["stride"] == 2 and first["k"] == 3
+        assert first["op"] == "conv" and first["src"] == getattr(qm, "inp", "input") and first["stride"] == 2 and first["k"] == 3
         S = 160 if self.net == "yolo" else 112
         OH, OW = first["shape"][2:]
+        IH, IW = (S, S) if self.net in ("yolo", "dronet") else (2 * OH, 2 * OW)
         self.stem_plane = self.new_plane("stem_i2c", OH, OW, np.ones(32), np.zeros(32, np.int64))
         self.stem_plane.mt = -(-OH * (OW + 2) // 64)
-        self.recs.append(dict(kind="in", S=S, pl=self.stem_plane, OH=OH, OW=OW))
+        self.recs.append(dict(kind="in", S=S, H=IH, W=IW, pl=self.stem_plane, OH=OH, OW=OW))
         # lane offsets: a conv whose output is an add operand takes the partner's lanes
         for d in ir:
             if d["op"] == "add":
@@ -378,6 +389,14 @@ class Builder:
                     outs.append(o)
                 self.cmap[d["out"]] = [(outs[pa.index(pc)], ln) for pc, ln in cm]
                 self.recs.append(dict(kind=op, d=d, pa=pa, outs=outs))
+            elif op == "flatout":
+                C0, ncol = 0, 0
+                for t in d["srcs"]:
+                    cm = self.chans(t)
+                    sh_ = [x for x in ir if x.get("out") == t][0]["shape"]
+                    self.recs.append(dict(kind="outp", d=d, src=t, cm=cm, OH=sh_[2], OW=sh_[3], col=ncol))
+                    ncol += sh_[2] * sh_[3]
+                assert ncol == d["shape"][2], (ncol, d["shape"])
             elif op == "gemm":
                 if not any(r["kind"] == "head" for r in self.recs):
                     gs = [x for x in ir if x["op"] == "gemm"]
@@ -397,7 +416,11 @@ class Builder:
         outs_r = [r for r in self.recs if r["kind"] == "out"]
         for i, r in enumerate(outs_r):
             r["oi"], r["nout"] = i, len(outs_r)
-        self.alloc_all()
+        if self.live:
+            assert not self.fold, "--live: layout folds not supported"
+            self.alloc_live()
+        else:
+            self.alloc_all()
         self.emit()
 
     def fold_adds(self):
@@ -453,11 +476,135 @@ class Builder:
         V.alloc(65536, 2048)                                 # slack: reads past the last plane stay inside VTCM
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
 
+    def steps(self):
+        """execution step per rec: consecutive recs that emit() merges into one multi op (s2d of any planes, the items
+        of one add / pool / up2) run as one op and get one step"""
+        st, k, prev = [], -1, None
+        for r in self.recs:
+            key = r["kind"], (None if r["kind"] == "s2d" else id(r.get("d")))
+            if not (prev is not None and r["kind"] in ("s2d", "add", "maxpool", "up2") and key == prev):
+                k += 1
+            st.append(k)
+            prev = key
+        return st
+
+    def alloc_live(self):
+        """--live: constants resident; planes / scratch / stages placed first fit by their step intervals"""
+        V = self.V
+        for r in self.recs:
+            assert r["kind"] not in ("out", "head"), "--live: graph outputs as flatout (OUTP) only"
+            if r["kind"] == "conv":
+                r["wt_off"] = V.put(r["wt"], 2048)
+                r["bk_off"] = V.put(r["bk"], 256)
+                r["lut_off"] = V.put(r["lut"], 128) if "lut" in r else 0
+        for pl in self.planes:
+            pl.pat_off = V.put(np.tile(pl.pv.astype(np.uint8), 4), 128)
+        self.tscr = V.alloc(4 * 32768, 2048)
+        base = al(len(V.buf), 2048)
+        st = self.steps()
+        last = st[-1]
+        prod, used = {}, {}
+        objs = []                                            # [size, lead, s, e, setter]
+
+        def rd(pl, i):
+            used[id(pl)] = max(used.get(id(pl), -1), st[i])
+
+        def wr(pl, i):
+            assert id(pl) not in prod, pl.name
+            prod[id(pl)] = st[i]
+
+        for i, r in enumerate(self.recs):
+            k = r["kind"]
+            if k == "in":
+                wr(r["pl"], i)
+                H_, W_ = r["H"], r["W"]
+                r["qpitch"] = al(W_ + 2 + 128, 128)
+                n = al(3 * H_ * W_ * 4, 2048) + 3 * (H_ + 2) * r["qpitch"]
+                objs.append([n, 0, st[i], st[i], lambda o, r=r: r.update(stage=o, q=o + al(3 * r["H"] * r["W"] * 4, 2048))])
+            elif k == "s2d":
+                rd(r["src"], i)
+                for ph in r["src"].ph.values():
+                    wr(ph, i)
+            elif k == "conv":
+                for (src, shift, pl) in r["items"]:
+                    rd(src, i)
+                for lo, hi in r["outs"]:
+                    wr(lo, i)
+                    if hi is not None:
+                        wr(hi, i)
+                objs.append([r["MT"] * r["kt"] * 2048 + 2048, 0, st[i], st[i], lambda o, r=r: r.update(scr_off=o)])
+            elif k == "add":
+                for pl in r["pa"] + r["pb"]:
+                    rd(pl, i)
+                for pl in r["outs"]:
+                    wr(pl, i)
+            elif k in ("maxpool", "up2"):
+                assert not self.needs_pads(r["d"]["out"]), f"--live: {k} output pads are read ({r['d']['out']})"
+                for pl in r["pa"]:
+                    rd(pl, i)
+                for pl in r["outs"]:
+                    wr(pl, i)
+                if k == "maxpool":
+                    objs.append([POOL_SCR, 0, st[i], st[i], lambda o, r=r: r.update(scr_off=o)])
+            elif k == "outp":
+                for pl, _ in r["cm"]:
+                    rd(pl, i)
+                    rd([p for p in self.planes if p.name == pl.name + "hi"][0], i)
+                n = len(r["cm"]) * r["OH"] * r["OW"] * 4
+                objs.append([n + 256, 0, st[i], last, lambda o, r=r: r.update(stage=o)])
+        for pl in self.planes:
+            assert id(pl) in prod, f"plane {pl.name} has no producer"
+            Wp = pl.Wp
+            lead = (Wp + 1) * 32
+            tail = (max(pl.npix() - (Wp + 1), pl.mt * 64) + 2 * Wp + 8) * 32
+            s0 = prod[id(pl)]
+            objs.append([lead + tail, lead, s0, max(s0, used.get(id(pl), s0)), lambda o, pl=pl: setattr(pl, "p0", o)])
+        objs.sort(key=lambda o: (o[2], -o[0]))
+        placed = []
+        for n, lead, s0, e0, setter in objs:
+            conf = [(lo, hi) for lo, hi, s1, e1 in placed if s1 <= e0 and s0 <= e1]
+            at = base
+            while True:
+                start = (al(at + lead, 2048) - lead) if lead else al(at, 2048)
+                hit = [hi for lo, hi in conf if start < hi and start + n > lo]
+                if not hit:
+                    break
+                at = max(hit)
+            placed.append((start, start + n, s0, e0))
+            setter(start)
+        top = max(hi for _, hi, _, _ in placed)
+        for pl in self.planes:
+            pl.A0 = pl.p0 + (pl.Wp + 1) * 32
+            assert pl.A0 % 2048 == 0
+        V.buf += b"\0" * (al(top, 2048) - len(V.buf))
+        V.alloc(65536, 2048)                                 # slack: over-reads past the last region stay inside VTCM
+        self.pool = (base, top)
+        self.scr_off = 0
+        # pad re-init: planes whose pads a consumer reads, produced by conv / add (they write o-space + the pad fix):
+        # [p0, A0) (top pad row, left pad of row 1) and the bottom pad row
+        for r in self.recs:
+            if r["kind"] not in ("conv", "add"):
+                continue
+            outs = [lo for lo, _ in r["outs"]] if r["kind"] == "conv" else r["outs"]
+            if not self.needs_pads(r["d"]["out"]):
+                continue
+            f = []
+            for pl in outs:
+                f.append((pl.p0, pl.pat_off, pl.A0 - pl.p0))
+                b0 = pl.A0 + pl.H * pl.Wp * 32
+                b1 = pl.A0 + (pl.npix() - (pl.Wp + 1)) * 32
+                f.append((b0, pl.pat_off, b1 - b0))
+            r["fills"] = f
+        print(f"live VTCM: constants {base / 1e6:.2f} MB, pool {(top - base) / 1e6:.2f} MB (sum of planes "
+              f"{sum(o[0] for o in objs) / 1e6:.2f} MB), steps {last + 1}")
+
     # ---------------- descriptors ----------------
     def emit(self):
         P, V = self.P, self.V
         S = self.recs[0]["S"]
-        x_in = P.tensor("input", nf32=3 * S * S)
+        IH, IW = self.recs[0]["H"], self.recs[0]["W"]
+        x_in = P.tensor(getattr(self.qm, "inp", "input"), nf32=3 * IH * IW)
+        flat_t = {}
         outs_t = []
         ops = []
         pend = []
@@ -494,9 +641,17 @@ class Builder:
         P.op = collect                                       # collect: constants put into V while emitting go into the image
         for r in self.recs:
             k = r["kind"]
+            if r.get("fills"):
+                ws = [len(r["fills"])]
+                for f in r["fills"]:
+                    ws += list(f)
+                P.op(f"fill {r['d']['out']}", SUB_FILL, [], [], [], i32(*ws))
             if k == "in":
                 pl = r["pl"]
-                desc = i32(S, r["OH"], r["OW"], pl.Wp, pl.A0, self.in_stage, self.in_q, al(S + 2 + 128, 128), pl.mt)
+                if self.live or IH != IW:
+                    desc = i32(IH, r["OH"], r["OW"], pl.Wp, pl.A0, r["stage"], r["q"], r["qpitch"], pl.mt, IW)
+                else:
+                    desc = i32(S, r["OH"], r["OW"], pl.Wp, pl.A0, self.in_stage, self.in_q, al(S + 2 + 128, 128), pl.mt)
                 P.op("in", SUB_IN, [x_in], [], [], desc)
             elif k == "s2d":
                 if r.get("folded"):
@@ -511,7 +666,7 @@ class Builder:
             elif k == "conv":
                 d = r["d"]
                 hdr = [r["MT"], r["kt"], r["nct"], r["mode"], r["Wpo"], r["OH"], r["OW"], r["wt_off"], r["bk_off"],
-                       r["lut_off"], r["nb"], 1 if "thr" in r else 0, self.scr_off,
+                       r["lut_off"], r["nb"], 1 if "thr" in r else 0, r.get("scr_off", self.scr_off),
                        (0 if self.needs_pads(d["out"]) else 1) | (2 if r.get("phs") else 0) | (4 if r.get("adds") else 0), 0, 0]
                 ws = list(hdr)
                 for lo, hi in r["outs"]:
@@ -555,7 +710,7 @@ class Builder:
                 d = r["d"]
                 for i, (pa, po) in enumerate(zip(r["pa"], r["outs"])):
                     if k == "maxpool":
-                        ws = [pa.p0, pa.H, pa.W, pa.Wp, po.A0, po.H, po.W, po.Wp, d["k"], d["s"], d["p"], self.scr_off,
+                        ws = [pa.p0, pa.H, pa.W, pa.Wp, po.A0, po.H, po.W, po.Wp, d["k"], d["s"], d["p"], r.get("scr_off", self.scr_off),
                               po.pat_off]
                         multi(f"pool {d['out']}", SUB_POOL, ws)
                     else:
@@ -587,6 +742,30 @@ class Builder:
                 for it in items:
                     ws += list(it[6].view(np.int32))
                 P.op(f"out {d['out']}", SUB_OUT, [], [t], [], i32(*ws))
+            elif k == "outp":
+                # d: OH OW Wp stage nitems pitch col last {lo_A0 hi_A0 cbase lane0 n scale_word} x nitems, scales
+                d = r["d"]
+                if d["out"] not in flat_t:
+                    flat_t[d["out"]] = P.tensor(d["out"], nf32=d["shape"][1] * d["shape"][2])
+                    outs_t.append(flat_t[d["out"]])
+                cm = r["cm"]
+                items, c = [], 0
+                while c < len(cm):
+                    pl, ln = cm[c]
+                    n = 1
+                    while c + n < len(cm) and cm[c + n][0] is pl and cm[c + n][1] == ln + n:
+                        n += 1
+                    hi = [p for p in self.planes if p.name == pl.name + "hi"][0]
+                    items.append([pl.A0, hi.A0, c, ln, n, pl.s.astype(np.float32)])
+                    c += n
+                lastp = r is [x for x in self.recs if x["kind"] == "outp"][-1]
+                ws = [r["OH"], r["OW"], cm[0][0].Wp, r["stage"], len(items), d["shape"][2], r["col"], 1 if lastp else 0]
+                base_w = len(ws) + 6 * len(items)
+                for k_, it in enumerate(items):
+                    ws += it[:5] + [base_w + 32 * k_]
+                for it in items:
+                    ws += list(it[5].view(np.int32))
+                P.op(f"outp {d['out']} {r['src']}", SUB_OUTP, [], [flat_t[d["out"]]], [], i32(*ws))
             elif k == "head":
                 gs = r["gs"]
                 src = gs[0]["src"][1]
@@ -702,7 +881,9 @@ def main():
     for a in sys.argv:
         if a.startswith("--fold="):
             fold = [x for x in a[7:].split(",") if x]
-    B = Builder(qm, net, dump="--dump" in sys.argv, fold=fold)
+    if "--live" in sys.argv and fold is None:
+        fold = []
+    B = Builder(qm, net, dump="--dump" in sys.argv, fold=fold, live="--live" in sys.argv)
     B.build()
     B.P.write(out, [B.x_in], B.outputs, {"net": net, "qm": qmp, "vtcm_image": len(B.V.buf)})
     pickle.dump({pl.name: dict(p0=pl.p0, A0=pl.A0, Wp=pl.Wp, rows=pl.rows, H=pl.H, W=pl.W) for pl in B.planes},
