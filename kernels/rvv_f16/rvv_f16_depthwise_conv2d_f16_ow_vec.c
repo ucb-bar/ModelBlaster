@@ -397,6 +397,113 @@ __attribute__((noinline, section(".text.mb_dw3s2"))) static void mb_dw3s2(const 
 }
 #endif
 
+#ifndef MB_DW3_NORING
+/* 3x3 stride-1 pad-1 "same" depthwise, wide rows (idle-opt, 2026-12-02; FastDepth encoder.1 32 @112^2, encoder.3 144 @56^2,
+ * encoder.5/6 192 @28^2). Per column chunk, a rolling ring of three accumulators walks down the rows: input row r feeds
+ * output r+1 (kh 0), r (kh 1) and r-1 (kh 2), and output r-1 is stored after row r, so every input row segment is loaded
+ * once per kw (3 loads per output row instead of 9). The nine weights stay in FP registers; column-edge chunks (MODE bit 0
+ * left: kw 0 lane 0, bit 1 right: kw 2 last lane) mask those loads and FMAs (mask-undisturbed). Per output: acc = bias,
+ * then rows ascending (= kh) and kw ascending, out-of-range taps skipped: bit-exact to the reference. Before the column
+ * passes, the plane (or a 32-row band of it, halo rows included, when the plane exceeds 32 KB) is read once sequentially
+ * (vector loads into a discarded OR): the column passes otherwise take a demand miss per row on the in-order core (K1 hart
+ * bench dw3bench d35: 32 @112^2 1.196 ms with the input plane streamed vs 0.588 ms with it cache-resident; the sequential
+ * read streams at ~8 GB/s). LMUL: m8 when one e32m8 vector covers the row at >= 75 % fill and m4 does not (K1: 48 < W <= 64;
+ * 144 @56^2 1.29 -> 1.07 ms in dw3bench), else m4. Taken for W >= max(24, VLMAX(e32m4) / 2); narrower rows keep the
+ * packed-rows path (K3 X100: W 16 / 20 were +51 / +17 % on 20-row planes). Hart benches dw3ab (this function vs the previous
+ * file, 31 shapes incl. bands, H = 1..3, W = 15..513, byte for byte equal with and without bias): K1 X60 32 @112^2 2.53 ->
+ * 0.76 ms, 144 @56^2 3.13 -> 1.24, 192 @28^2 0.60 -> 0.40; K3 X100 0.72 -> 0.40, 1.16 -> 0.48, 0.17 -> 0.16; K3 A100 (VLEN
+ * 1024: W >= 64) 32 @112^2 1.41 -> 0.61, W 64..513 -38..-61 %. -DMB_DW3_NORING = the previous paths. */
+#define MB_DW3R_L1B 32768
+#define MB_DW3R_BAND 32
+#define MB_DW3R_MASKED(kw) (((MODE & 1) && (kw) == 0) || ((MODE & 2) && (kw) == 2))
+#define MB_DW3R_F(L, AI, kh, kw, XV) do { if (MB_DW3R_MASKED(kw)) \
+        AI = __riscv_vfwmacc_vf_f32##L##_mu((kw) == 0 ? mL : mR, AI, wr[(kh) * 3 + (kw)], XV, vl); \
+    else AI = __riscv_vfwmacc_vf_f32##L(AI, wr[(kh) * 3 + (kw)], XV, vl); } while (0)
+#define MB_DW3R_LD(H, xr, kw) ((kw) == 0 ? ((MODE & 1) ? __riscv_vle16_v_f16##H##_m(mL, (xr) - 1, vl) : __riscv_vle16_v_f16##H((xr) - 1, vl)) \
+    : (kw) == 1 ? __riscv_vle16_v_f16##H((xr), vl) \
+    : ((MODE & 2) ? __riscv_vle16_v_f16##H##_m(mR, (xr) + 1, vl) : __riscv_vle16_v_f16##H((xr) + 1, vl)))
+/* a halo row (above / below the band): its three taps (kh) into AI */
+#define MB_DW3R_ROW1(L, H, AI, xr, kh) do { MB_DW3R_F(L, AI, kh, 0, MB_DW3R_LD(H, xr, 0)); \
+    MB_DW3R_F(L, AI, kh, 1, MB_DW3R_LD(H, xr, 1)); MB_DW3R_F(L, AI, kh, 2, MB_DW3R_LD(H, xr, 2)); } while (0)
+/* row r, tap kw: P = output r-1 (kh 2), Q = output r (kh 1), N = output r+1 (kh 0) */
+#define MB_DW3R_K(L, H, P, Q, N, r, kw) do { const vfloat16##H##_t xk_ = MB_DW3R_LD(H, xr, kw); \
+    if ((r) >= 1) MB_DW3R_F(L, P, 2, kw, xk_); \
+    MB_DW3R_F(L, Q, 1, kw, xk_); \
+    if ((r) + 1 < Hh) MB_DW3R_F(L, N, 0, kw, xk_); } while (0)
+#define MB_DW3R_STEP(L, H, P, Q, N, r) do { const _Float16 *xr = x + (ptrdiff_t)(r) * W; \
+    MB_DW3R_K(L, H, P, Q, N, r, 0); MB_DW3R_K(L, H, P, Q, N, r, 1); MB_DW3R_K(L, H, P, Q, N, r, 2); \
+    if ((r) >= 1) { __riscv_vse16_v_f16##H(y + (ptrdiff_t)((r) - 1) * W, __riscv_vfncvt_f_f_w_f16##H(P, vl), vl); \
+                    P = __riscv_vfmv_v_f_f32##L(b, vl); } } while (0)
+#define MB_DW3R_ST(H, A) __riscv_vse16_v_f16##H(y + (ptrdiff_t)(r - 1) * W, __riscv_vfncvt_f_f_w_f16##H(A, vl), vl)
+/* one column chunk of a band of Hh output rows; top / bot: the halo row above / below exists */
+#define MB_DW3R_COL(NAME, L, H, BN) \
+static inline __attribute__((always_inline)) MB_DW5U_ATTR void \
+NAME(const int MODE, const _Float16 *x, const int Hh, const int W, const _Float16 *wr, const float b, _Float16 *y, \
+     const size_t vl, const vbool##BN##_t mL, const vbool##BN##_t mR, const int top, const int bot) \
+{ \
+    vfloat32##L##_t P = __riscv_vfmv_v_f_f32##L(b, vl), Q = P, N = P; \
+    if (top) MB_DW3R_ROW1(L, H, Q, x - W, 0); \
+    int r = 0; \
+    for (; r + 3 <= Hh; r += 3) { \
+        MB_DW3R_STEP(L, H, P, Q, N, r); MB_DW3R_STEP(L, H, Q, N, P, r + 1); MB_DW3R_STEP(L, H, N, P, Q, r + 2); \
+    } \
+    if (r < Hh) { \
+        MB_DW3R_STEP(L, H, P, Q, N, r); r++; \
+        if (r < Hh) { MB_DW3R_STEP(L, H, Q, N, P, r); r++; \
+                      if (bot) MB_DW3R_ROW1(L, H, N, x + (ptrdiff_t)Hh * W, 2); MB_DW3R_ST(H, N); } \
+        else { if (bot) MB_DW3R_ROW1(L, H, Q, x + (ptrdiff_t)Hh * W, 2); MB_DW3R_ST(H, Q); } \
+    } else { if (bot) MB_DW3R_ROW1(L, H, P, x + (ptrdiff_t)Hh * W, 2); MB_DW3R_ST(H, P); } \
+}
+#define MB_DW3R_DRV(NAME, COL, L, BN) \
+__attribute__((noinline)) MB_DW5U_ATTR static void NAME(const _Float16 *in, const _Float16 *w, const _Float16 *bias, \
+                                                       _Float16 *out, int C, int Hh, int W) \
+{ \
+    for (int c = 0; c < C; c++) { \
+        const _Float16 *x = in + (size_t)c * Hh * W, *wc = w + (size_t)c * 9; \
+        _Float16 *y = out + (size_t)c * Hh * W; \
+        const float b = bias ? (float)bias[c] : 0.0f; \
+        _Float16 wr[9]; \
+        _Pragma("GCC unroll 9") for (int k = 0; k < 9; k++) wr[k] = wc[k]; \
+        const int band = (size_t)Hh * W * sizeof(_Float16) > MB_DW3R_L1B ? MB_DW3R_BAND : Hh; \
+        for (int o_lo = 0; o_lo < Hh; o_lo += band) { \
+            const int hb = Hh - o_lo < band ? Hh - o_lo : band, top = o_lo > 0, bot = o_lo + hb < Hh; \
+            const _Float16 *xb = x + (size_t)o_lo * W; \
+            _Float16 *yb = y + (size_t)o_lo * W; \
+            mb_dw3r_touch(xb - (top ? W : 0), (size_t)(hb + top + bot) * W); \
+            for (int c0 = 0; c0 < W;) { \
+                const size_t vl = __riscv_vsetvl_e32##L((size_t)(W - c0)); \
+                const int mode = (c0 == 0) | ((c0 + (int)vl == W) << 1); \
+                const vbool##BN##_t mL = __riscv_vmsne_vx_u32##L##_b##BN(__riscv_vid_v_u32##L(vl), 0, vl); \
+                const vbool##BN##_t mR = __riscv_vmsne_vx_u32##L##_b##BN(__riscv_vid_v_u32##L(vl), (uint32_t)vl - 1, vl); \
+                switch (mode) { \
+                case 0: COL(0, xb + c0, hb, W, wr, b, yb + c0, vl, mL, mR, top, bot); break; \
+                case 1: COL(1, xb + c0, hb, W, wr, b, yb + c0, vl, mL, mR, top, bot); break; \
+                case 2: COL(2, xb + c0, hb, W, wr, b, yb + c0, vl, mL, mR, top, bot); break; \
+                default: COL(3, xb + c0, hb, W, wr, b, yb + c0, vl, mL, mR, top, bot); break; \
+                } \
+                c0 += (int)vl; \
+            } \
+        } \
+    } \
+}
+/* sequential read of n halves into L1 (the loaded values only feed a discarded OR) */
+static inline void mb_dw3r_touch(const _Float16 *p, size_t n)
+{
+    vuint16m8_t sk = __riscv_vmv_v_x_u16m8(0, __riscv_vsetvlmax_e16m8());
+    for (size_t o = 0; o < n;) {
+        const size_t tv = __riscv_vsetvl_e16m8(n - o);
+        sk = __riscv_vor_vv_u16m8_tu(sk, sk, __riscv_vle16_v_u16m8((const uint16_t *)p + o, tv), tv);
+        o += tv;
+    }
+    volatile uint16_t sink = __riscv_vmv_x_s_u16m8_u16(sk);
+    (void)sink;
+}
+MB_DW3R_COL(mb_dw3r4_col, m4, m2, 8)
+MB_DW3R_DRV(mb_dw3r4, mb_dw3r4_col, m4, 8)
+MB_DW3R_COL(mb_dw3r8_col, m8, m4, 4)
+MB_DW3R_DRV(mb_dw3r8, mb_dw3r8_col, m8, 4)
+#endif
+
 void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                  const _Float16 *bias, _Float16 *output,
                                  int N, int IC, int IH, int IW, int OC,
@@ -422,6 +529,16 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     if (KH == 3 && KW == 3 && SH == 2 && SW == 2 && PH == 1 && PW == 1 && IH == 2 * OH && IW == 2 * OW) {
         for (int n = 0; n < N; n++)
             mb_dw3s2(input + (size_t)n * OC * IH * IW, weight, bias, output + (size_t)n * OC * OH * OW, OC, IH, IW);
+        return;
+    }
+#endif
+#ifndef MB_DW3_NORING
+    if (KH == 3 && KW == 3 && SH == 1 && SW == 1 && PH == 1 && PW == 1 && OH == IH && OW == IW &&
+        OW >= 24 && (size_t)OW * 2 >= __riscv_vsetvlmax_e32m4()) {
+        const size_t v4 = __riscv_vsetvlmax_e32m4(), v8 = __riscv_vsetvlmax_e32m8();
+        const int m8 = (size_t)OW > v4 && (size_t)OW <= v8 && (size_t)OW * 4 > v8 * 3;
+        for (int n = 0; n < N; n++)
+            (m8 ? mb_dw3r8 : mb_dw3r4)(input + (size_t)n * OC * IH * IW, weight, bias, output + (size_t)n * OC * IH * IW, OC, IH, IW);
         return;
     }
 #endif
