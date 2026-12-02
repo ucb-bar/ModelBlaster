@@ -508,7 +508,11 @@ class DecLayer(nn.Module):
         sa, ca = hf.self_attn, hf.encoder_attn_text
         self.heads = sa.num_attention_heads
         sc = sa.attention_head_size ** -0.5
+        # self-attention kept out of the HTP attention fusion (every HMX attention path -- fused bmm chain, sdpa default,
+        # sdpa explicit-stride -- returns NaN on decoder layers 3-5 here: 900 queries, 8 heads, D 32): the scores pass
+        # through max(s, -60000) (a no-op on these values), so bmm / softmax / bmm run as separate kinds
         self.sq, self.sk, self.sv, self.so = _lin(sa.query, sc), _lin(sa.key), _lin(sa.value), _lin(sa.out_proj)
+        self.register_buffer("sfloor", torch.full((1, 1, 900), -60000.0), persistent=False)   # row broadcast (HVX ewise2)
         self.cq, self.ck, self.cv, self.co = _lin(ca.query, sc), _lin(ca.key), _lin(ca.value), _lin(ca.out_proj)
         self.ln1, self.ln2 = _ln(hf.self_attn_layer_norm), _ln(hf.encoder_attn_text_layer_norm)
         self.ln3, self.ln4 = _ln(hf.encoder_attn_layer_norm), _ln(hf.final_layer_norm)
@@ -517,7 +521,13 @@ class DecLayer(nn.Module):
 
     def forward(self, h, qpos, ref, mem, t, tkey):
         qk = h + qpos
-        h = self.ln1(h + self.so(mha(self.sq(qk), self.sk(qk), self.sv(h), self.heads, 900, 900)))
+        nh = self.heads
+        qh = self.sq(qk).reshape(900, nh, 32).permute(1, 0, 2)
+        kh = self.sk(qk).reshape(900, nh, 32).permute(1, 2, 0)
+        vh = self.sv(h).reshape(900, nh, 32).permute(1, 0, 2)
+        sc = torch.maximum(torch.bmm(qh, kh), self.sfloor)
+        a = torch.bmm(F.softmax(sc, dim=-1), vh).permute(1, 0, 2).reshape(900, 256)
+        h = self.ln1(h + self.so(a))
         h = self.ln2(h + self.co(mha(self.cq(h + qpos), self.ck(t), self.cv(t), self.heads, 900, T, 256, tkey)))
         h = self.ln3(h + self.attn(h + qpos, mem, ref))
         return self.ln4(h + self.fc2(F.relu(self.fc1(h))))
