@@ -32,7 +32,8 @@ KINDS = ["view", "strided_copy", "catn", "ewise1", "ewise2", "mul_scalar", "add"
          "quantize_rows_s8", "linear_dq_s8", "linear3_dq_s8", "linear_dq_add_s8", "gelu", "ewise_scalar",
          "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
          "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
-         "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce"]
+         "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce",
+         "topk", "row_gather", "msda", "wattn"]            # vq-lang-gd
 KID = {k: i for i, k in enumerate(KINDS)}
 NIN, NOUT, NW, NIP, NFP = 8, 4, 6, 40, 4
 OPW = 3 + NIN + NOUT + NW + NIP + NFP
@@ -239,6 +240,16 @@ def pack(ir_dir: str, out: str) -> dict:
             ip[:14] = [sh["off"]] + [sh[f"d{i}"] for i in range(6)] + [sh[f"s{i}"] for i in range(6)] + [sh["n"]]
         elif k == "reduce":
             ip[:4] = [sh["outer"], sh["R"], sh["inner"], op["opc"]]
+        elif k == "topk":                         # vq-lang-gd: values + int32 indices, ties: lower index first
+            ip[:5] = [sh["outer"], sh["A"], sh["inner"], sh["K"], sh["largest"]]
+        elif k == "row_gather":                   # vq-lang-gd: y[j] = x[idx[j]] (rows of inner), -1 = zero row
+            ip[:3] = [sh["A"], sh["J"], sh["inner"]]
+        elif k == "msda":                         # vq-lang-gd: multi-scale deformable attention core
+            ip[:7] = [sh[x] for x in ("Nv", "Nq", "H", "D", "L", "P", "mode")]
+            for l in range(sh["L"]):
+                ip[7 + 2 * l], ip[8 + 2 * l] = sh[f"h{l}"], sh[f"w{l}"]
+        elif k == "wattn":                        # vq-lang-gd: Swin window attention (in: qkv, bias, class)
+            ip[:5] = [sh["nW"], sh["H"], sh["D"], sh["S"], sh["ncls"]]
         elif k == "cast":
             ip[0] = nel(op["outputs"][0])
             assert nel(op["inputs"][0]) == ip[0], op["name"]

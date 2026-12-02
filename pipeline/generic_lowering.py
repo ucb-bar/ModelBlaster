@@ -1279,6 +1279,7 @@ def _topk(g, node, x, k, dim, largest, want=(0, 1)):
     d, outer, A, inner = _dim_split(xs, dim)
     oshape = xs[:d] + [k] + xs[d + 1:]
     vals, inds = g._new(node.name, oshape), g._new(node.name, oshape)
+    g.tensors[inds]["dtype"] = "i32"          # vq-lang-gd: integer indices (exact past 2048 in fp16 builds)
     g._emit(node.name, "topk", [x], [vals, inds],
             {"outer": outer, "A": A, "inner": inner, "K": int(k), "largest": int(bool(largest))})
     return vals, inds
@@ -1574,6 +1575,38 @@ def _f_rms_norm(g: GenericLowering, node):
     r = g.ewise1(node.name, _add_eps(g, node.name, ms, eps), "rsqrt")
     y = g.reshape(node.name, g.ewise2(node.name, x2, r, "mul"), xs)
     _affine_tail(g, node, y, w, None, ns, g._out(node))
+
+
+def _m_row_gather(g: GenericLowering, node, mod):
+    """vq-lang-gd RowGather leaf (models/gdino.py): y[j] = x[idx[j]] (rows), zero row where idx[j] = -1"""
+    x = g._tensor_arg(node.args[0])
+    xs = g._shape(x)
+    A, C = xs[0], _prod(xs[1:])
+    idx = mod.idx.detach().cpu().numpy().astype(np.int32)
+    key = g._const(f"{node.name}__idx", idx, dtype=np.int32)
+    g._emit(node.name, "row_gather", [x, key], [g._out(node)], {"A": A, "J": int(idx.size), "inner": C})
+
+
+def _m_wattn(g: GenericLowering, node, mod):
+    """vq-lang-gd WAttn leaf (models/gdino.py): Swin window attention, per-window class bias"""
+    x = g._tensor_arg(node.args[0])
+    nW = int(mod.cls.numel())
+    ncls = int(mod.bias.shape[0])
+    b = g._const(f"{node.name}__bias", mod.bias.detach().reshape(ncls, mod.heads, 49, 49))
+    c = g._const(f"{node.name}__cls", mod.cls.detach().cpu().numpy().astype(np.int32), dtype=np.int32)
+    g._emit(node.name, "wattn", [x, b, c], [g._out(node)], {"nW": nW, "H": mod.heads, "D": mod.d, "S": 49, "ncls": ncls})
+
+
+def _m_msda(g: GenericLowering, node, mod):
+    """vq-lang-gd MSDA leaf (models/gdino.py): multi-scale deformable attention core"""
+    ins = [g._tensor_arg(a) for a in node.args if a is not None]
+    Nv, HD = g._shape(ins[0])[-2:]
+    Nq = g._shape(ins[1])[-2]
+    sh = {"Nv": Nv, "Nq": Nq, "H": mod.heads, "D": HD // mod.heads, "L": len(mod.shapes), "P": mod.points,
+          "mode": mod.mode}
+    for l, (h, w) in enumerate(mod.shapes):
+        sh[f"h{l}"], sh[f"w{l}"] = int(h), int(w)
+    g._emit(node.name, "msda", ins, [g._out(node)], sh)
 
 
 def _m_rms_norm(g: GenericLowering, node, mod):
@@ -2021,6 +2054,7 @@ _MODULES = {
     "Hardswish": _m_act("hardswish"), "Mish": _m_act("mish"),
     "Hardtanh": _m_act("clamp", "min_val", "max_val"),
     "RMSNorm": _m_rms_norm,
+    "RowGather": _m_row_gather, "MSDA": _m_msda, "WAttn": _m_wattn,
 }
 
 

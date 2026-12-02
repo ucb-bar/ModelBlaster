@@ -656,6 +656,134 @@ static void ref_run32(k3_graph *g, k3_op *op)
             }
         break;
     }
+    case K_TOPK: {                    /* vq-lang-gd: per (outer, inner) the K largest (smallest) of A values, sorted,
+                                         ties: lower index first; out0 values, out1 int32 indices */
+        const int64_t outer = P(0), A = P(1), inner = P(2), K = P(3), largest = P(4);
+        const float *x = IN(0);
+        float *yv = OUT(0);
+        int32_t *yi = OUT(1);
+        int32_t *ord = malloc(sizeof(int32_t) * A);
+        for (int64_t o = 0; o < outer; o++)
+            for (int64_t i = 0; i < inner; i++) {
+                const float *xs = x + o * A * inner + i;
+                for (int64_t a = 0; a < A; a++) ord[a] = (int32_t)a;
+                /* bottom-up merge sort (stable) by value, descending when largest */
+                int32_t *tmp = malloc(sizeof(int32_t) * A), *src = ord, *dst = tmp;
+                for (int64_t w = 1; w < A; w *= 2) {
+                    for (int64_t lo = 0; lo < A; lo += 2 * w) {
+                        int64_t m = lo + w < A ? lo + w : A, hi = lo + 2 * w < A ? lo + 2 * w : A, a = lo, b = m, k = lo;
+                        while (a < m && b < hi) {
+                            const float va = xs[src[a] * inner], vb = xs[src[b] * inner];
+                            const int takeb = largest ? vb > va : vb < va;
+                            dst[k++] = takeb ? src[b++] : src[a++];
+                        }
+                        while (a < m) dst[k++] = src[a++];
+                        while (b < hi) dst[k++] = src[b++];
+                    }
+                    int32_t *t = src; src = dst; dst = t;
+                }
+                for (int64_t k = 0; k < K; k++) {
+                    yv[(o * K + k) * inner + i] = xs[src[k] * inner];
+                    yi[(o * K + k) * inner + i] = src[k];
+                }
+                free(tmp);
+            }
+        free(ord);
+        break;
+    }
+    case K_WATTN: {                   /* vq-lang-gd: Swin window attention. in: qkv [nW*S][3 H D] (q pre-scaled), bias
+                                         [ncls][H][S][S], class [nW] (int32) -> y [nW*S][H D]; fp32 math */
+        const int64_t nW = P(0), H = P(1), D = P(2), S = P(3), C = H * D;
+        const float *x = IN(0), *bias = IN(1);
+        const int32_t *cls = IN(2);
+        float *y = OUT(0), *sc = malloc(sizeof(float) * S);
+        for (int64_t w = 0; w < nW; w++)
+            for (int64_t h = 0; h < H; h++) {
+                const float *bb = bias + ((int64_t)cls[w] * H + h) * S * S;
+                for (int64_t i = 0; i < S; i++) {
+                    const float *q = x + (w * S + i) * 3 * C + h * D;
+                    float mx = -INFINITY, sum = 0.0f;
+                    for (int64_t j = 0; j < S; j++) {
+                        const float *k = x + (w * S + j) * 3 * C + C + h * D;
+                        float a = 0.0f;
+                        for (int64_t d = 0; d < D; d++) a += q[d] * k[d];
+                        sc[j] = a + bb[i * S + j];
+                        mx = sc[j] > mx ? sc[j] : mx;
+                    }
+                    for (int64_t j = 0; j < S; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
+                    for (int64_t d = 0; d < D; d++) {
+                        float a = 0.0f;
+                        for (int64_t j = 0; j < S; j++) a += sc[j] * x[(w * S + j) * 3 * C + 2 * C + h * D + d];
+                        y[(w * S + i) * C + h * D + d] = a / sum;
+                    }
+                }
+            }
+        free(sc);
+        break;
+    }
+    case K_ROW_GATHER: {              /* vq-lang-gd: y[j] = idx[j] >= 0 ? x[idx[j]] : 0, rows of inner elements */
+        const int64_t J = P(1), inner = P(2);
+        const size_t es = k3_esz(g->t[op->in[0]].dtype), rb = (size_t)inner * es;
+        const uint8_t *x = IN(0);
+        const int32_t *idx = IN(1);
+        uint8_t *y = OUT(0);
+        for (int64_t j = 0; j < J; j++) {
+            if (idx[j] >= 0) memcpy(y + j * rb, x + (size_t)idx[j] * rb, rb);
+            else memset(y + j * rb, 0, rb);
+        }
+        break;
+    }
+    case K_MSDA: {                    /* vq-lang-gd: multi-scale deformable attention core (grid_sample bilinear, zero
+                                         padding, align_corners 0). in: value [Nv, H*D], offsets [Nq, H, L, P, 2],
+                                         weights [Nq, H, L*P] (softmaxed), mode 1: ref boxes [Nq, 4] (cx cy w h);
+                                         mode 0: the reference point of query q is the centre of its own level cell */
+        const int64_t Nv = P(0), Nq = P(1), H = P(2), D = P(3), L = P(4), NP = P(5), mode = P(6);
+        const float *val = IN(0), *off = IN(1), *aw = IN(2), *ref = mode ? (const float *)IN(3) : NULL;
+        float *y = OUT(0);
+        int64_t hl[4], wl[4], st[5];
+        st[0] = 0;
+        for (int l = 0; l < L; l++) { hl[l] = P(7 + 2 * l); wl[l] = P(8 + 2 * l); st[l + 1] = st[l] + hl[l] * wl[l]; }
+        (void)Nv;
+        float *acc = malloc(sizeof(float) * D);
+        for (int64_t q = 0; q < Nq; q++) {
+            float rx = 0, ry = 0, rw = 0, rh = 0;
+            if (!mode) {
+                int lq = 0;
+                while (lq + 1 < L && q >= st[lq + 1]) lq++;
+                const int64_t t = q - st[lq], yq = t / wl[lq], xq = t % wl[lq];
+                rx = ((float)xq + 0.5f) / (float)wl[lq];
+                ry = ((float)yq + 0.5f) / (float)hl[lq];
+            } else {
+                rx = ref[q * 4]; ry = ref[q * 4 + 1]; rw = ref[q * 4 + 2]; rh = ref[q * 4 + 3];
+            }
+            for (int64_t h = 0; h < H; h++) {
+                for (int64_t d = 0; d < D; d++) acc[d] = 0.0f;
+                for (int64_t l = 0; l < L; l++)
+                    for (int64_t p = 0; p < NP; p++) {
+                        const float *o2 = off + (((q * H + h) * L + l) * NP + p) * 2;
+                        const float a = aw[(q * H + h) * L * NP + l * NP + p];
+                        float lx, ly;
+                        if (!mode) { lx = rx + o2[0] / (float)wl[l]; ly = ry + o2[1] / (float)hl[l]; }
+                        else { lx = rx + o2[0] / (float)NP * rw * 0.5f; ly = ry + o2[1] / (float)NP * rh * 0.5f; }
+                        const float px = lx * (float)wl[l] - 0.5f, py = ly * (float)hl[l] - 0.5f;
+                        const float fx0 = floorf(px), fy0 = floorf(py);
+                        const int64_t x0 = (int64_t)fx0, y0 = (int64_t)fy0;
+                        const float fx = px - fx0, fy = py - fy0;
+                        const float wc[4] = {(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
+                        for (int c = 0; c < 4; c++) {
+                            const int64_t xx = x0 + (c & 1), yy = y0 + (c >> 1);
+                            if (xx < 0 || yy < 0 || xx >= wl[l] || yy >= hl[l]) continue;
+                            const float w = a * wc[c];
+                            const float *v = val + (st[l] + yy * wl[l] + xx) * H * D + h * D;
+                            for (int64_t d = 0; d < D; d++) acc[d] += w * v[d];
+                        }
+                    }
+                for (int64_t d = 0; d < D; d++) y[q * H * D + h * D + d] = acc[d];
+            }
+        }
+        free(acc);
+        break;
+    }
     case K_REDUCE: {                  /* opc 0 sum, 1 mean, 2 max, 3 min, 5 sum of squares, 6 l2 norm */
         const int64_t outer = P(0), R = P(1), inner = P(2), opc = P(3);
         const float *x = IN(0);
@@ -731,7 +859,7 @@ void k3_ref_run(k3_graph *g, k3_op *op)
 {
     if (op->kind == K_CAST) { cast_ref(g, op); return; }
     if (!op->f16 || op->kind == K_STRIDED_COPY || op->kind == K_CATN || op->kind == K_INDEX_SELECT ||
-        op->kind == K_UPSAMPLE_NEAREST || op->kind == K_GATHER || op->kind == K_STRIDED_SCATTER) {
+        op->kind == K_UPSAMPLE_NEAREST || op->kind == K_GATHER || op->kind == K_STRIDED_SCATTER || op->kind == K_ROW_GATHER) {
         ref_run32(g, op);
         return;
     }

@@ -80,6 +80,7 @@ static void ew_task(void *vc, int w, int nw)
     case EW_SOFTPLUS: ew_rows(x, EW_SOFTPLUS, 0); break;
     case EW_ELU: ew_rows(x, EW_ELU, 0); break;
     case EW_RELU6: ew_rows(x, EW_RELU6, 0); break;
+    case EW_SIN: ew_rows(x, EW_SIN, 0); break;              /* vq-lang-gd */
     }
 }
 
@@ -412,6 +413,8 @@ static int trans_op(const mbh_op *op, uint8_t *base);
 static int rope_op(const mbh_op *op, uint8_t *base);
 static int conv_op(const mbh_op *op, uint8_t *base);
 int mbh_dwc(const mbh_op *op, uint8_t *base);          /* dsp/mbhtp_dwc.c (vq-ports) */
+int mbh_msda(const mbh_op *op, uint8_t *base);         /* dsp/mbhtp_msda.c (vq-lang-gd) */
+int mbh_wattn(const mbh_op *op, uint8_t *base);        /* dsp/mbhtp_wattn.c (vq-lang-gd) */
 int mbh_glue(const mbh_op *op, uint8_t *base)
 {
     switch (op->kind) {
@@ -428,6 +431,8 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
     case MBH_ROPE: return rope_op(op, base);
     case MBH_CONV: return conv_op(op, base);
     case MBH_DWC: return mbh_dwc(op, base);
+    case MBH_MSDA: return mbh_msda(op, base);
+    case MBH_WATTN: return mbh_wattn(op, base);
     }
     if (op->kind >= 32 && op->kind < 48) return mbh_f16x(op, base);     /* dsp/mbhtp_f16x.c */
     if (op->kind >= 56 && op->kind < 64) return mbh_fd(op, base);       /* dsp/mbhtp_fd.c (FastDepth NHWC variant) */

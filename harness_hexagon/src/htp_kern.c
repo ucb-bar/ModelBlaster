@@ -306,6 +306,7 @@ static int ew_code(k3_graph *g, k3_op *op, int *nin)
         switch (op->ip[0]) {
         case 6: return 12; case 7: return 7; case 8: return 6; case 12: return 8; case 13: return 9; case 14: return 10;
         case 30: return 13;
+        case 9: return getenv("HTP_NOSIN") ? -1 : 19;    /* vq-lang-gd: sin on HVX (bounded, |err| < 4e-6) */
         case 20: return getenv("HTP_ELU") && atoi(getenv("HTP_ELU")) ? 17 : -1;   /* vq-ports opt-in: elu on HVX (bounded, vexp) */
         case 15: return getenv("HTP_ELU") && atoi(getenv("HTP_ELU")) && op->fp[0] == 0.0 && op->fp[1] == 6.0 ? 18 : -1;  /* relu6 (exact) */
         }
@@ -386,6 +387,116 @@ static int64_t dma_entries(htp_graph *G, k3_op *op, dmae *out)
 #undef EMIT
 }
 
+/* vq-lang-gd: K_ROW_GATHER with a constant index as a UDMA list. Runs of consecutive source rows -> one descriptor
+ * each, consecutive runs of the same length with constant source / destination steps (>= the run size) -> one 2D
+ * descriptor; zero rows (-1) as 1D descriptors from a zero region (RG_ZB bytes at zoff, the arena is zeroed at prepare
+ * and nothing writes it). out == NULL: count only. */
+#define RG_ZB (64u << 10)
+static int64_t rg_entries(htp_graph *G, k3_op *op, dmae *out, uint32_t zoff)
+{
+    k3_graph *g = &G->g;
+    const int64_t J = op->ip[1], inner = op->ip[2];
+    const size_t es = k3_esz(g->t[op->in[0]].dtype), R = (size_t)inner * es;
+    const int32_t *idx = (const int32_t *)(g->cblob + g->t[op->in[1]].a);
+    const uint32_t si = out ? htp_off(G, op->in[0]) : 0, so = out ? htp_off(G, op->out[0]) : 0;
+    int64_t n = 0;
+    dmae cur = {0, 0, 0, 0, 0, 0};
+    int have = 0;
+#define RG_FLUSH() do { if (have) { if (out) out[n] = cur; n++; have = 0; } } while (0)
+    if (R >= (1u << 22) || R == 0) return -1;
+    for (int64_t j = 0; j < J;) {
+        int64_t k = j + 1;
+        if (idx[j] < 0) {
+            while (k < J && idx[k] < 0) k++;
+            RG_FLUSH();
+            size_t bytes = (size_t)(k - j) * R;
+            uint32_t d = so + (uint32_t)(j * R);
+            while (bytes) {
+                const uint32_t c = bytes > RG_ZB ? RG_ZB : (uint32_t)bytes;
+                dmae z = {zoff, d, c, 1, c, c};
+                if (out) out[n] = z;
+                n++;
+                d += c; bytes -= c;
+            }
+        } else {
+            while (k < J && idx[k] == idx[k - 1] + 1) k++;
+            const uint32_t rb = (uint32_t)((k - j) * R), s0 = si + (uint32_t)((size_t)idx[j] * R), d0 = so + (uint32_t)(j * R);
+            if (rb >= (1u << 24)) return -1;
+            if (have && cur.rb == rb && cur.nr < 65535) {
+                const int64_t ss = (int64_t)s0 - (int64_t)(cur.so + (uint64_t)(cur.nr - 1) * (cur.nr > 1 ? cur.ss : 0));
+                const int64_t ds = (int64_t)d0 - (int64_t)(cur.d_o + (uint64_t)(cur.nr - 1) * (cur.nr > 1 ? cur.ds : 0));
+                if (cur.nr == 1 && ss >= rb && ds >= rb && ss < (1 << 24) && ds < (1 << 24)) {
+                    cur.ss = (uint32_t)ss; cur.ds = (uint32_t)ds; cur.nr = 2;
+                } else if (cur.nr > 1 && ss == cur.ss && ds == cur.ds) {
+                    cur.nr++;
+                } else {
+                    RG_FLUSH();
+                }
+            } else {
+                RG_FLUSH();
+            }
+            if (!have) { dmae e = {s0, d0, rb, 1, rb, rb}; cur = e; have = 1; }
+        }
+        j = k;
+        if (n > 400000) return -1;
+    }
+    RG_FLUSH();
+#undef RG_FLUSH
+    return n;
+}
+
+/* vq-lang-gd: K_MSDA on HVX (dsp/mbhtp_msda.c): D = 32, L P = 16, L <= 4, even head count, binary16 tensors */
+static int msda_ok(k3_graph *g, k3_op *op)
+{
+    if (op->kind != K_MSDA || getenv("HTP_NOMSDA")) return 0;
+    const int64_t *p = op->ip;
+    if (p[3] != 32 || p[4] * p[5] != 16 || p[4] > 4 || (p[2] & 1) || p[2] > 64 || (p[6] == 1 && p[5] != 4)) return 0;
+    for (int j = 0; j < op->nin; j++) if (g->t[op->in[j]].dtype != DT_F16) return 0;
+    if (g->t[op->out[0]].dtype != DT_F16) return 0;
+    const size_t maps = 4 * (((size_t)(p[0] + 2) * 64 + 127) & ~(size_t)127) + 256;
+    return maps + (size_t)128 * p[2] * 64 * 2 + (size_t)128 * p[2] * 160 + 4096 < (8u << 20);
+}
+
+/* vq-lang-gd: K_WATTN on HVX (dsp/mbhtp_wattn.c): S = 49, D = 32, binary16 qkv / bias / output, int32 classes */
+static int wattn_ok(k3_graph *g, k3_op *op)
+{
+    if (op->kind != K_WATTN || getenv("HTP_NOWATTN")) return 0;
+    const int64_t *p = op->ip;
+    if (p[2] != 32 || p[3] != 49) return 0;
+    if (g->t[op->in[0]].dtype != DT_F16 || g->t[op->in[1]].dtype != DT_F16 || g->t[op->out[0]].dtype != DT_F16) return 0;
+    if (g->t[op->in[1]].kind != TK_CONST || g->t[op->in[2]].kind != TK_CONST || g->t[op->in[2]].dtype != DT_I32) return 0;
+    const size_t bt = (size_t)p[4] * p[1] * 49 * 128, rowb = (size_t)p[1] * 32 * 6, orow = (size_t)p[1] * 64;
+    return bt + 4 * 285 * 128 + 2 * 49 * (rowb + orow) + 16384 < (8u << 20);
+}
+static size_t wattn_size(k3_op *op) { return (size_t)op->ip[4] * op->ip[1] * 49 * 128 + (size_t)op->ip[0] * 4 + 4096; }
+static void wattn_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
+{
+    k3_graph *g = &G->g;
+    k3_op *op = &g->ops[idx];
+    mbh_op *t = &G->tab[idx];
+    const int nW = (int)op->ip[0], H = (int)op->ip[1], ncls = (int)op->ip[4];
+    const uint16_t *b = (const uint16_t *)(g->cblob + g->t[op->in[1]].a);
+    uint16_t *bt = (uint16_t *)dst;                         /* [ncls][H][j][64 queries] */
+    memset(bt, 0, (size_t)ncls * H * 49 * 128);
+    for (int c = 0; c < ncls; c++)
+        for (int h = 0; h < H; h++)
+            for (int i = 0; i < 49; i++)
+                for (int j = 0; j < 49; j++)
+                    bt[(((size_t)c * H + h) * 49 + j) * 64 + i] = b[(((size_t)c * H + h) * 49 + i) * 49 + j];
+    const size_t btb = (size_t)ncls * H * 49 * 128;
+    memcpy(dst + btb, g->cblob + g->t[op->in[2]].a, (size_t)nW * 4);
+    t->kind = MBH_WATTN;
+    t->flags = MBH_F_IN16 | MBH_F_OUT16;
+    t->in0 = htp_off(G, op->in[0]);
+    t->out0 = htp_off(G, op->out[0]);
+    t->cs = doff;
+    t->w = doff + (uint32_t)btb;
+    for (int i = 0; i < 5; i++) t->ip[i] = (int32_t)op->ip[i];
+    G->oi[idx].impl = "hvx_wattn";
+    G->oi[idx].macs = 2.0 * nW * H * 49 * 49 * 32;
+    G->oi[idx].bytes = (double)nW * 49 * H * 32 * 2 * 4;
+}
+
 static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
 {
     k3_graph *g = &G->g;
@@ -438,7 +549,14 @@ static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
     if (op->kind == K_ROPE_HALF)
         return op->ip[2] == 32 && is16(g, op->in[0]) && is16(g, op->in[1]) && is16(g, op->in[2]) && is16(g, op->out[0]) &&
                op->ip[0] * op->ip[1] * 64 * 2 * 2 < (6 << 20);
-    if (op->kind == K_SOFTMAX) return isf(g, op->in[0]) && isf(g, op->out[0]) && op->ip[1] <= 16384;
+    if (op->kind == K_SOFTMAX) return isf(g, op->in[0]) && isf(g, op->out[0]) && op->ip[1] <= 32768;   /* vq-lang-gd: 16384 -> 32768 */
+    if (op->kind == K_ROW_GATHER) {                         /* vq-lang-gd: constant index -> UDMA list */
+        if (g->t[op->in[1]].kind != TK_CONST || g->t[op->in[1]].dtype != DT_I32) return 0;
+        const int64_t n = rg_entries(G, op, NULL, 0);
+        if (n < 0) return 0;
+        *bytes = ((4 + (size_t)n * 24 + 4095) & ~(size_t)4095) + RG_ZB;
+        return 1;
+    }
     if (op->kind == K_IM2COL && op->ip[13] == 0) {
         if (!is16(g, op->in[0]) || op->ip[8] > 2 || op->ip[10] > 64) return 0;
         return 1;
@@ -643,6 +761,16 @@ static void glue_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         oi->bytes = (double)htp_tbytes(G, op->out[0]) * 2;
         return;
     }
+    if (op->kind == K_ROW_GATHER) {                         /* vq-lang-gd */
+        uint32_t *L = (uint32_t *)dst;
+        const size_t lb = (4 + (size_t)rg_entries(G, op, NULL, 0) * 24 + 4095) & ~(size_t)4095;
+        L[0] = (uint32_t)rg_entries(G, op, (dmae *)(L + 1), doff + (uint32_t)lb);
+        t->kind = MBH_COPY2D;
+        t->cs = doff;
+        oi->impl = "udma_rowgather";
+        oi->bytes = (double)htp_tbytes(G, op->out[0]) * 2;
+        return;
+    }
     if (op->kind == K_STRIDED_COPY || op->kind == K_CATN || op->kind == K_IM2COL) {
         uint32_t *L = (uint32_t *)dst;
         int64_t n = dma_entries(G, op, (dmae *)(L + 1));
@@ -764,6 +892,8 @@ size_t htp_kern_size(htp_graph *G, int idx)
     if (lin16_ok(g, op)) return lin16_size(op);
     if (conv16_ok(g, op)) return conv16_size(op);
     if (dwc_ok(g, op)) return dwc_size(op);
+    if (msda_ok(g, op)) return 4096;                       /* vq-lang-gd */
+    if (wattn_ok(g, op)) return wattn_size(op);
     if (mpc_ok(g, op) || ups_ok(g, op)) return 4096;
     size_t b;
     if (glue_ok(G, op, &b)) {
@@ -871,6 +1001,22 @@ int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     }
     if (dwc_ok(g, op)) {
         dwc_prepare(G, idx, dst, doff);
+        return 1;
+    }
+    if (wattn_ok(g, op)) {                                 /* vq-lang-gd: dsp/mbhtp_wattn.c */
+        wattn_prepare(G, idx, dst, doff);
+        return 1;
+    }
+    if (msda_ok(g, op)) {                                  /* vq-lang-gd: dsp/mbhtp_msda.c */
+        t->kind = MBH_MSDA;
+        t->flags = MBH_F_IN16 | MBH_F_OUT16;
+        t->in0 = htp_off(G, op->in[0]); t->in1 = htp_off(G, op->in[1]); t->in2 = htp_off(G, op->in[2]);
+        if (op->nin > 3) t->w = htp_off(G, op->in[3]);
+        t->out0 = htp_off(G, op->out[0]);
+        for (int i = 0; i < 15; i++) t->ip[i] = (int32_t)op->ip[i];
+        oi->impl = "hvx_msda";
+        oi->macs = (double)op->ip[1] * op->ip[2] * 16 * 4 * op->ip[3];
+        oi->bytes = (double)op->ip[0] * op->ip[2] * op->ip[3] * 2 * 2 + (double)op->ip[1] * op->ip[2] * (64 + 32 + 64);
         return 1;
     }
     if (mpc_ok(g, op)) {

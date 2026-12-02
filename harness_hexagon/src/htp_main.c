@@ -159,6 +159,13 @@ static void run_check(htp_graph *G)
         k3_op *op = &g->ops[i];
         if (!G->oi[i].npu) { htp_enqueue_ops(G, i, i + 1); htp_finish(); continue; }
         if (G->oi[i].npu == 2) { htp_ref_run(G, i); continue; }     /* fused quantize: reference values for the walk */
+        if (getenv("HTP_CHECK_KINDS")) {     /* vq-lang-gd: check only these kinds (comma separated names); others run on the NPU */
+            char kn[64];
+            snprintf(kn, sizeof kn, ",%s,", htp_kind_name(op->kind));
+            char lst[512];
+            snprintf(lst, sizeof lst, ",%s,", getenv("HTP_CHECK_KINDS"));
+            if (!strstr(lst, kn)) { htp_enqueue_ops(G, i, i + 1); htp_finish(); continue; }
+        }
         /* an op whose output was redirected to a later fused op's output (epilogue / model-level fusion): the group
          * i .. jl is compared on that tensor, with the reference run over the whole group */
         int jl = i, tgt = op->out[0];
