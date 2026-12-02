@@ -266,6 +266,10 @@ static int32_t *q8a_off;                 /* per tensor: hi, or 0 */
 static uint32_t *q8a_res;                /* per op: reserved bytes */
 static uint32_t q8a_bytes;
 static uint32_t q8_tgen;                 /* table generation (round 5, Q8V_PLC): DSP plan caches are keyed on it (mbh_op fp[6]) */
+uint32_t htp_q8_arena_res(htp_graph *G, int i)    /* vq-fd-kernels cut map: arena bytes live at op i (0: none) */
+{
+    return q8a_G == G && q8a_res && i >= 0 && i < G->g.n_ops ? q8a_res[i] : 0;
+}
 static void q8_arena_plan(htp_graph *G)
 {
     {
