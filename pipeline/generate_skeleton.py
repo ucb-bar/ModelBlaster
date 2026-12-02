@@ -20,7 +20,7 @@ import json
 import os
 
 # MB_DATA_ALIGN64K=1: weights and intermediate buffers start on 64 KB boundaries
-# (opt-in; see the weights emitter). Read at import so one build is consistent.
+# (see the weights emitter; on by default for K1 builds through scripts/run_model_k1.sh, opt-in elsewhere). Read at import so one build is consistent.
 _DATA_ALIGN64K = os.environ.get("MB_DATA_ALIGN64K") == "1"
 import re
 from typing import Any, Optional
