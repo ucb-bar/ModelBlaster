@@ -178,6 +178,13 @@ cl_kernel aocl_kernel(const char *sec, const char *name, const char *defines)
     cl_int e;
     cl_kernel k = clCreateKernel(p, name, &e);
     if (e != CL_SUCCESS) { fprintf(stderr, "aocl: kernel %s in %s: %d\n", name, sec, e); exit(4); }
+    if (getenv("AOCL_KINFO")) {             /* per-fibre footprint: the A623 reports registers as private memory */
+        size_t wg = 0;
+        cl_ulong pm = 0;
+        clGetKernelWorkGroupInfo(k, aocl_dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, NULL);
+        clGetKernelWorkGroupInfo(k, aocl_dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof pm, &pm, NULL);
+        printf("AOCL_KINFO %s %s priv=%llu wgmax=%zu [%s]\n", sec, name, (unsigned long long)pm, wg, defines ? defines : "");
+    }
     return k;
 }
 
@@ -337,6 +344,16 @@ void aocl_prepare(aocl_graph *G)
     int ngpu = 0, ncpu = 0;
     char miss[2048] = "";
     double t0 = aocl_now_ms();
+    /* pass 3: the fused CNN path re-plans the whole graph when every op is a CNN op it covers (aocl_cnn.c) */
+    if (getenv("AOCL_CNN") && atoi(getenv("AOCL_CNN")) && !g_cpu_kinds && aocl_cnn_prepare(G)) {
+        clFinish(aocl_q);
+        int nn = 0;
+        for (int i = 0; i < G->g.n_ops; i++) nn += G->ao[i].gpu == 2;
+        G->nfallback = 0;
+        printf("AOCL_PREPARE %s ops=%d gpu=%d cpu=0 fused_noop=%d cnn=1 prep_ms=%.0f\n", G->tag, G->g.n_ops, G->g.n_ops - nn, nn,
+               aocl_now_ms() - t0);
+        return;
+    }
     for (int i = 0; i < G->g.n_ops; i++) {
         k3_op *op = &G->g.ops[i];
         int r = ((g_cpu_kinds >> op->kind) & 1) ? 0 : aocl_kern_prepare(G, i);

@@ -73,6 +73,7 @@ size_t aocl_tbytes(aocl_graph *G, int tid);
 
 /* kernel table (aocl_kern.c) ----------------------------------------------------------------------------------- */
 int aocl_kern_prepare(aocl_graph *G, int idx);          /* 1 if the GPU takes op idx (fills G->ao[idx]) */
+int aocl_cnn_prepare(aocl_graph *G);                    /* fused CNN path for the whole graph (aocl_cnn.c), 1 if taken */
 cl_kernel aocl_kernel(const char *section, const char *name, const char *defines);
 void *aocl_svm(size_t bytes);                            /* SVM allocation, zeroed */
 void aocl_svm_write(void *dst, const void *src, size_t n);

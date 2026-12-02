@@ -1,7 +1,7 @@
 # aocl: Adreno OpenCL backend of the ModelBlaster IR runtime. Built on the board (Ubuntu arm64, gcc, the vendor
 # libOpenCL through the ICD loader):   make  -> build/aocl (CLI), build/libaocl.a (backend for the XPU-RT walker)
 K3      := ../harness_k3ir/src
-LIBSRCS := src/aocl_rt.c src/aocl_kern.c src/xk_aocl.c
+LIBSRCS := src/aocl_rt.c src/aocl_kern.c src/aocl_cnn.c src/xk_aocl.c
 SRCS    := $(LIBSRCS) $(K3)/kern_ref.c src/aocl_main.c
 CFLAGS  ?= -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wno-unused-function
 all: build/aocl build/libaocl.a
