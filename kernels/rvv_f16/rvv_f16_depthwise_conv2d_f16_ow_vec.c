@@ -231,6 +231,49 @@ static void mb_dw_2row(const _Float16 *input, const _Float16 *weight, const _Flo
 }
 
 
+/* 5x5 stride-1 "same" depthwise, OW > 32 (idle-opt, K1 hart-0 bench dw1.log, 2026-12-02: 64 @224^2 38.4 -> 31.3 ms,
+ * 128 @112^2 22.8 -> 20.1, 256 @56^2 14.8 -> 10.8; 28^2 stays on the packed-rows path): row sliding. Per column chunk
+ * (e32m4) and group of 5 output rows, each in-range input row segment is loaded once per kw (masked at the column edges)
+ * and feeds every output row of the group that uses it (a0..a4). Per output the taps arrive in (kh, kw) order from the
+ * bias (rows ascending = kh ascending), out-of-range taps skipped as in the reference: bit-exact. */
+static inline vbool8_t mb_dw5_mask(int c0, int kw, int P, int W, size_t vl)
+{
+    const vuint32m4_t lane = __riscv_vid_v_u32m4(vl);
+    const int lo = P - kw - c0, hi = W + P - kw - c0;
+    return __riscv_vmand_mm_b8(__riscv_vmsgeu_vx_u32m4_b8(lane, lo < 0 ? 0u : (unsigned)lo, vl),
+                               __riscv_vmsltu_vx_u32m4_b8(lane, hi < 0 ? 0u : (unsigned)hi, vl), vl);
+}
+#define MB_DW5_ACC(I, AI) do { const int o_ = o0 + (I), kh_ = r - o_ + 2; \
+    if (kh_ >= 0 && kh_ < 5 && o_ < H) { const _Float16 wt_ = wc[kh_ * 5 + kw]; \
+        AI = full ? __riscv_vfwmacc_vf_f32m4(AI, wt_, xv, vl) : __riscv_vfwmacc_vf_f32m4_mu(mk, AI, wt_, xv, vl); } } while (0)
+#define MB_DW5_ST(I, AI) do { if (o0 + (I) < H) __riscv_vse16_v_f16m2(y + (size_t)(o0 + (I)) * W + c0, __riscv_vfncvt_f_f_w_f16m2(AI, vl), vl); } while (0)
+__attribute__((noinline)) static void mb_dw5_slide(const _Float16 *in, const _Float16 *w, const _Float16 *bias, _Float16 *out, int C, int H, int W)
+{
+    for (int c = 0; c < C; c++) {
+        const _Float16 *x = in + (size_t)c * H * W, *wc = w + (size_t)c * 25;
+        _Float16 *y = out + (size_t)c * H * W;
+        const float b = bias ? (float)bias[c] : 0.0f;
+        for (int c0 = 0; c0 < W;) {
+            const size_t vl = __riscv_vsetvl_e32m4(W - c0);
+            for (int o0 = 0; o0 < H; o0 += 5) {
+                vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(b, vl), a1 = a0, a2 = a0, a3 = a0, a4 = a0;
+                const int r0 = o0 - 2 < 0 ? 0 : o0 - 2, r1 = o0 + 6 < H - 1 ? o0 + 6 : H - 1;
+                for (int r = r0; r <= r1; r++) {
+                    const _Float16 *xr = x + (size_t)r * W + c0;
+                    for (int kw = 0; kw < 5; kw++) {
+                        const int full = c0 + kw - 2 >= 0 && c0 + (int)vl + kw - 2 <= W;
+                        const vbool8_t mk = full ? __riscv_vmset_m_b8(vl) : mb_dw5_mask(c0, kw, 2, W, vl);
+                        const vfloat16m2_t xv = full ? __riscv_vle16_v_f16m2(xr + kw - 2, vl) : __riscv_vle16_v_f16m2_m(mk, xr + kw - 2, vl);
+                        MB_DW5_ACC(0, a0); MB_DW5_ACC(1, a1); MB_DW5_ACC(2, a2); MB_DW5_ACC(3, a3); MB_DW5_ACC(4, a4);
+                    }
+                }
+                MB_DW5_ST(0, a0); MB_DW5_ST(1, a1); MB_DW5_ST(2, a2); MB_DW5_ST(3, a3); MB_DW5_ST(4, a4);
+            }
+            c0 += (int)vl;
+        }
+    }
+}
+
 void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                  const _Float16 *bias, _Float16 *output,
                                  int N, int IC, int IH, int IW, int OC,
@@ -241,6 +284,13 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     const int OH = (IH + 2 * PH - KH) / SH + 1;
     const int OW = (IW + 2 * PW - KW) / SW + 1;
     if (OH <= 0 || OW <= 0) return;
+#ifndef MB_DW_NO_SLIDE5
+    if (KH == 5 && KW == 5 && SH == 1 && SW == 1 && PH == 2 && PW == 2 && OH == IH && OW == IW && OW > 32) {
+        for (int n = 0; n < N; n++)
+            mb_dw5_slide(input + (size_t)n * OC * IH * IW, weight, bias, output + (size_t)n * OC * IH * IW, OC, IH, IW);
+        return;
+    }
+#endif
     if (SH == 1 && SW == 1 && OH == IH && OW == IW &&
         mb_dw_packed_rows(input, weight, bias, output, N, OC, IH, IW, KH, KW, PH, PW))
         return;
