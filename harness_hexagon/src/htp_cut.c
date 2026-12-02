@@ -3,7 +3,8 @@
  *
  * htp_cut_unsafe(G, i) for the boundary before op i (0 < i < n_ops) returns a reason bit set, 0 = safe:
  *   1  CPU: op i - 1 or op i runs on the CPU reference (cuts only between NPU ops)
- *   2  FUSED: op i - 1 or op i is fused into another op (its work is done by a chain leader; conservative: both sides)
+ *   (fused neighbours are data-safe: a fused op is a no-op, its leader writes the chain's tensors; vq-fd-clip gate:
+ *   CLIPSeg with a range per op, interleaved with the student, byte-identical. cutmap prints them as `fused 1`.)
  *   4  DAV4: both neighbours (fused ops skipped) are dav4 VTCM-arena convs (conv16 ip[19] bit 5: a tensor may live in
  *      VTCM across the boundary)
  *   8  Q8ARENA: a q8 VTCM-arena tensor (HTP_Q8X bit 1) is live across the boundary (q8a_res of both neighbours > 0)
@@ -30,7 +31,6 @@ int htp_cut_unsafe(htp_graph *G, int i)
     if (i <= 0 || i >= g->n_ops) return 0;
     int r = 0;
     if (!G->oi[i - 1].npu || !G->oi[i].npu) r |= 1;
-    if (G->oi[i - 1].npu == 2 || G->oi[i].npu == 2) r |= 2;
     if (cut_dav4(G, cut_prev_real(G, i - 1)) && cut_dav4(G, cut_next_real(G, i))) r |= 4;
     if (htp_q8_arena_res(G, i - 1) && htp_q8_arena_res(G, i)) r |= 8;
     for (int j = 0; j < g->n_ops; j++)
@@ -50,7 +50,7 @@ int htp_cmd_cutmap(int argc, char **argv)
     for (int i = 0; i < G->g.n_ops; i++) {
         const int u = htp_cut_unsafe(G, i);
         if (i > 0) ns += !u;
-        printf("CUT %d unsafe %d kind %s impl %s\n", i, u, htp_kind_name(G->g.ops[i].kind),
+        printf("CUT %d unsafe %d fused %d kind %s impl %s\n", i, u, i > 0 && (G->oi[i - 1].npu == 2 || G->oi[i].npu == 2), htp_kind_name(G->g.ops[i].kind),
                G->oi[i].npu ? (G->oi[i].impl ? G->oi[i].impl : "?") : "CPU");
     }
     printf("RESULT_CUTMAP ops=%d safe_cuts=%d\n", G->g.n_ops, ns);
