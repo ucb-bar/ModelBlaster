@@ -8,7 +8,9 @@
  * binary16 unary transcendental ops (65536-entry tables built with the reference's libm calls), layer_norm (fp64 sums;
  * exact unless the fp64 sum order matters, see k3_f16_exact_kind). Not exact (fp32 islands, as on the K3): softmax,
  * rms_norm, silu_mul, rope_half (exact), bmm_strided / matmul / sdpa / conv2d (fp32 FMA GEMM, different summation order),
- * fp32-storage transcendental ops.
+ * fp32-storage transcendental ops. Opt-in (--neon-h16 1|2|3 or NEON_H16 at prepare): binary16 linears on fp16 FMLA
+ * (fp16 / blocked fp32 / fp32 accumulation, not exact), fused into them in graphs that use them: the next op's LUT or
+ * residual add (exact), sibling linears on the same input (exact), small fused attention heads (fp32 island).
  * Threads: k3_parallel (k3ir.c pool or the k3mm team of the calling thread). */
 #include <arm_neon.h>
 #include <math.h>
@@ -1089,7 +1091,9 @@ static void norm_range(void *vc, int64_t m0, int64_t m1, int wid)
     void *Y = OUT(0);
     const float eps = (float)op->fp[0];
     const float *ga = op->kind == K_LAYER_NORM ? wf(op, 0) : NULL, *be = op->kind == K_LAYER_NORM ? wf(op, 1) : NULL;
-    float *b = amalloc((size_t)K * 4 + 64);
+    float sb[2048 + 16] __attribute__((aligned(16)));
+    const int onstack = c->x == (void *)1 && K <= 2048;   /* hlin_fuse marked this norm (--neon-h16 graphs) */
+    float *b = onstack ? sb : amalloc((size_t)K * 4 + 64);
     for (int64_t m = m0; m < m1; m++) {
         widen(b, (const uint8_t *)X + m * K * (xh ? 2 : 4), xh, K);
         if (op->kind == K_LAYER_NORM) {
@@ -1137,7 +1141,7 @@ static void norm_range(void *vc, int64_t m0, int64_t m1, int wid)
             for (; k < K; k++) stx1(Y, yh, m * K + k, b[k] / dd);
         }
     }
-    free(b);
+    if (!onstack) free(b);
 }
 
 /* rope_half (exact: same fp32 ops) */
@@ -1678,10 +1682,12 @@ static int overlap(k3_graph *g, int a, int b)
     return pa < pb + nb && pb < pa + na;
 }
 int k3_neon_fuse_mode = 1;           /* --neon-fuse 0: off */
+static int hlin_fuse(k3_graph *g);
 int k3_neon_fuse(k3_graph *g)
 {
     int nf = 0;
     if (!k3_neon_fuse_mode) return 0;
+    nf += hlin_fuse(g);
     for (int i = 1; i < g->n_ops; i++) {
         k3_op *op = &g->ops[i], *q = &g->ops[i - 1];
         if (!op->impl || (op->kind != K_LINEAR_DQ_S8 && op->kind != K_LINEAR3_DQ_S8 && op->kind != K_LINEAR_DQ_ADD_S8)) continue;
@@ -1734,6 +1740,8 @@ typedef struct {
     int8_t *k8, *v8;               /* int8 mode: per batch B panels (keys x Dp4), (dv x Np4) */
     float *sk, *sv, *kmean;        /* per batch key scales [Np], V channel scales [DVp], K channel means [D] */
     int32_t *vcs;                  /* int8 mode, 16-bit P: per batch column sums of V8 [DVp] */
+    int small;                     /* fp32 mode, set by hlin_fuse (--neon-h16 graphs): heads of <= 64 x 64 x 64 in one
+                                      dispatch, operands widened per head (attn_small_range) */
 } attn_d;
 /* ======================================================================== matching */
 static int64_t tbytes(k3_graph *g, int id) { return g->t[id].nelem * (int64_t)k3_esz(g->t[id].dtype); }
@@ -2104,10 +2112,102 @@ int k3_attn_fuse(k3_graph *g)
     }
     return n;
 }
+/* small heads: one unit per batch; Q, K, V rows widened into local fp32 arrays; scores by vector dot products (scaled,
+ * mask added), softmax with the vector exp, P V row by row, output times 1 / sum (the mode-1 arithmetic up to the
+ * summation order inside the dot products) */
+#define ASM 64
+#define ASR 8          /* query rows per unit */
+static void attn_small_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    attnc_t *c = vc;
+    k3_graph *g = c->g;
+    attn_d *a = c->a;
+    const int64_t M = a->M, N = a->N, D = a->D, DV = a->DV;
+    const int qh = DT(a->qt) == DT_F16, kh = DT(a->kt) == DT_F16, vh = DT(a->vt) == DT_F16, oh = DT(a->ot) == DT_F16;
+    const int mh = a->mt >= 0 && DT(a->mt) == DT_F16;
+    const void *Q = k3_ptr(g, a->qt), *Kt = k3_ptr(g, a->kt), *V = k3_ptr(g, a->vt), *Mk = a->mt >= 0 ? k3_ptr(g, a->mt) : NULL;
+    void *O = k3_ptr(g, a->ot);
+    float k[ASM * ASM] __attribute__((aligned(16))), v[ASM * ASM] __attribute__((aligned(16)));
+    float q[ASM + 4] __attribute__((aligned(16))), sc[ASM + 4] __attribute__((aligned(16))), o[ASM + 4] __attribute__((aligned(16)));
+    const int64_t D4 = (D + 3) / 4 * 4, DV4 = (DV + 3) / 4 * 4, N4 = (N + 3) / 4 * 4;
+    const float32x4_t sca = vdupq_n_f32(a->scale);
+    const int64_t nrb = (M + ASR - 1) / ASR;
+    for (int64_t u = u0; u < u1; u++) {
+        const int64_t b = u / nrb, i0 = (u % nrb) * ASR, i1 = i0 + ASR < M ? i0 + ASR : M;
+        for (int64_t n = 0; n < N; n++) {
+            widen(k + n * D4, (const uint8_t *)Kt + ak_off(a, b, n) * (kh ? 2 : 4), kh, D);
+            for (int64_t d = D; d < D4; d++) k[n * D4 + d] = 0.0f;
+            widen(v + n * DV4, (const uint8_t *)V + av_off(a, b, n) * (vh ? 2 : 4), vh, DV);
+            for (int64_t d = DV; d < DV4; d++) v[n * DV4 + d] = 0.0f;
+        }
+        for (int64_t i = i0; i < i1; i++) {
+            widen(q, (const uint8_t *)Q + aq_off(a, b, i) * (qh ? 2 : 4), qh, D);
+            for (int64_t d = D; d < D4; d++) q[d] = 0.0f;
+            for (int64_t n = 0; n < N; n++) {
+                float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0;
+                const float *kr = k + n * D4;
+                int64_t d = 0;
+                for (; d + 8 <= D4; d += 8) {
+                    s0 = vfmaq_f32(s0, vld1q_f32(q + d), vld1q_f32(kr + d));
+                    s1 = vfmaq_f32(s1, vld1q_f32(q + d + 4), vld1q_f32(kr + d + 4));
+                }
+                if (d < D4) s0 = vfmaq_f32(s0, vld1q_f32(q + d), vld1q_f32(kr + d));
+                sc[n] = vaddvq_f32(vaddq_f32(s0, s1));
+            }
+            for (int64_t n = 0; n < N4; n += 4) vst1q_f32(sc + n, vmulq_f32(vld1q_f32(sc + n), sca));
+            if (Mk) {
+                const int64_t mo = a->mrow[b * a->M + i];
+                for (int64_t n = 0; n < N; n++) sc[n] += ldx1(Mk, mh, mo + n * a->msn);
+            }
+            for (int64_t n = N; n < N4; n++) sc[n] = -INFINITY;
+            float32x4_t mx = vdupq_n_f32(-INFINITY);
+            for (int64_t n = 0; n < N4; n += 4) mx = vmaxq_f32(mx, vld1q_f32(sc + n));
+            const float32x4_t vm = vdupq_n_f32(vmaxvq_f32(mx));
+            float32x4_t vs = vdupq_n_f32(0.0f);
+            for (int64_t n = 0; n < N4; n += 4) { const float32x4_t e = vexpq(vsubq_f32(vld1q_f32(sc + n), vm)); vst1q_f32(sc + n, e); vs = vaddq_f32(vs, e); }
+            const float32x4_t vi = vdupq_n_f32(1.0f / vaddvq_f32(vs));
+            for (int64_t d0 = 0; d0 < DV4; d0 += 32) {  /* 8 independent accumulators, keys outer */
+                float32x4_t o0 = vdupq_n_f32(0.0f), o1 = o0, o2 = o0, o3 = o0, o4 = o0, o5 = o0, o6 = o0, o7 = o0;
+                if (DV4 - d0 >= 32)
+                    for (int64_t n = 0; n < N; n++) {
+                        const float *vr = v + n * DV4 + d0;
+                        const float p = sc[n];
+                        o0 = vfmaq_n_f32(o0, vld1q_f32(vr), p); o1 = vfmaq_n_f32(o1, vld1q_f32(vr + 4), p);
+                        o2 = vfmaq_n_f32(o2, vld1q_f32(vr + 8), p); o3 = vfmaq_n_f32(o3, vld1q_f32(vr + 12), p);
+                        o4 = vfmaq_n_f32(o4, vld1q_f32(vr + 16), p); o5 = vfmaq_n_f32(o5, vld1q_f32(vr + 20), p);
+                        o6 = vfmaq_n_f32(o6, vld1q_f32(vr + 24), p); o7 = vfmaq_n_f32(o7, vld1q_f32(vr + 28), p);
+                    }
+                else
+                    for (int64_t d = d0; d < DV4; d += 4) {
+                        float32x4_t acc = vdupq_n_f32(0.0f);
+                        for (int64_t n = 0; n < N; n++) acc = vfmaq_n_f32(acc, vld1q_f32(v + n * DV4 + d), sc[n]);
+                        vst1q_f32(o + d, vmulq_f32(acc, vi));
+                    }
+                if (DV4 - d0 >= 32) {
+                    vst1q_f32(o + d0, vmulq_f32(o0, vi)); vst1q_f32(o + d0 + 4, vmulq_f32(o1, vi));
+                    vst1q_f32(o + d0 + 8, vmulq_f32(o2, vi)); vst1q_f32(o + d0 + 12, vmulq_f32(o3, vi));
+                    vst1q_f32(o + d0 + 16, vmulq_f32(o4, vi)); vst1q_f32(o + d0 + 20, vmulq_f32(o5, vi));
+                    vst1q_f32(o + d0 + 24, vmulq_f32(o6, vi)); vst1q_f32(o + d0 + 28, vmulq_f32(o7, vi));
+                }
+            }
+            const int64_t oo = ao_off(a, b, i);
+            int64_t d = 0;
+            for (; d + 4 <= DV; d += 4) stx4(O, oh, oo + d, vld1q_f32(o + d));
+            for (; d < DV; d++) stx1(O, oh, oo + d, o[d]);
+        }
+    }
+}
+
 void k3_attn_run(k3_graph *g, k3_op *op)
 {
     attn_d *a = op->prep.wpack;
     attnc_t c = {g, a};
+    if (a->small) {
+        const int64_t nrb = (a->M + ASR - 1) / ASR;
+        par(a->NB * nrb, (int64_t)a->NB * a->M * a->N * (a->D + a->DV), attn_small_range, &c, 1);
+        return;
+    }
     par(a->NB, (int64_t)a->NB * a->N * a->D * 8, attn_prep_range, &c, 1);
     const int64_t nrb = (a->M + ARB - 1) / ARB;
     par(a->NB * nrb, (int64_t)a->NB * a->M * a->N * (a->D + a->DV), attn_unit_range, &c, 1);
@@ -2324,6 +2424,365 @@ static int float_io(k3_graph *g, k3_op *op)   /* every operand fp32 or binary16 
     return 1;
 }
 
+/* ======================================================================= binary16 FMLA GEMM (--neon-h16) ====== */
+/* linear with binary16 activations, weights and output (the fp16 plans, ModelBlaster's _f16 contract as kern_f16.c on
+ * the K3). Opt-in (--neon-h16 0, the default, keeps the fp32 sgemm path above, unchanged). Weights packed at load
+ * time into panels of HN = 16 columns, [panel][k][16] binary16; activations read row-major in place, 8 k per load and
+ * one by-element FMLA per lane; tiles of up to 8 rows x 16 columns (16 accumulators).
+ *   --neon-h16 1  fp16 accumulation: FMLA .8h, 16 MAC per instruction
+ *   --neon-h16 2  fp16 FMLA over k blocks of --neon-hkb (default 32; multiple of 8), each block's sums added in fp32
+ *   --neon-h16 3  fp32 accumulation: operands widened in registers, FMLA .4s (the reference's arithmetic up to order)
+ * Bias added in fp32, one RNE rounding to binary16 at the store. Units: n panels (x 8-row groups when there are few
+ * panels) over k3_parallel; one dispatch per linear, no packing of activations. */
+int k3_neon_h16 = 0, k3_neon_hkb = 0;
+#define HN 16
+typedef struct {
+    __fp16 *bp; float *bias; int64_t N, Np, K, kb; int mode;
+    int nsib, sib[3];         /* k3_neon_fuse: later linears on the same input computed in this op's dispatch */
+    int post;                 /* k3_neon_fuse: index of a fused consumer (gelu-type LUT op or residual add), -1 none */
+    const uint16_t *lut;      /* fused LUT op: y = lut[f16(acc + bias)] */
+} hlin_t;
+typedef struct { const __fp16 *a; __fp16 *y; const hlin_t *L; int64_t M, mg, nmg; const __fp16 *res; } hlin_run_t;
+
+static int hlin_prepare(k3_graph *g, k3_op *op)
+{
+    /* mode: --neon-h16, else the environment's NEON_H16 at prepare time (per plan, e.g. a walker models file env line) */
+    const char *e = getenv("NEON_H16"), *ekb = getenv("NEON_HKB");
+    const int mode = k3_neon_h16 ? k3_neon_h16 : e ? atoi(e) : 0;
+    if (mode < 1 || mode > 3 || !all_f16(g, op) || !op->wp[0] || !(P(K3_IP_WF16) & 1)) return 0;
+    hlin_t *L = calloc(1, sizeof *L);
+    L->mode = mode;
+    L->post = -1;
+    const int kb = k3_neon_hkb > 0 ? k3_neon_hkb : ekb ? atoi(ekb) : 32;
+    L->kb = kb >= 8 ? kb / 8 * 8 : 8;
+    L->K = P(1); L->N = P(2); L->Np = rup(L->N, HN);
+    const uint16_t *W = op->wp[0];
+    uint16_t *bp = amalloc((size_t)(L->Np * L->K) * 2);
+    for (int64_t p = 0; p < L->Np / HN; p++)
+        for (int64_t k = 0; k < L->K; k++)
+            for (int j = 0; j < HN; j++) {
+                const int64_t n = p * HN + j;
+                bp[(p * L->K + k) * HN + j] = n < L->N ? W[n * L->K + k] : 0;
+            }
+    L->bp = (__fp16 *)bp;
+    const float *b = wf(op, 1);
+    L->bias = amalloc((size_t)L->Np * 4);
+    for (int64_t n = 0; n < L->Np; n++) L->bias[n] = b && n < L->N ? b[n] : 0.0f;
+    op->prep.wpack = L;
+    return 1;
+}
+
+/* fp16 accumulation over k in [k0, k1): c[2r + j] += A[r][k] * B[k][8j .. 8j + 7]. The accumulators live in local
+ * variables for the whole k loop (an array indexed through the caller's pointer was stored back after every lane step) */
+#define HACC(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+static inline __attribute__((always_inline)) void hk16(const __fp16 *a, int64_t lda, const __fp16 *b, int64_t k0,
+                                                       int64_t k1, float16x8_t *c, const int R)
+{
+    const float16x8_t z = vdupq_n_f16(0);
+#define HDECL(r) float16x8_t c##r##0 = (r) < R ? c[2 * (r)] : z, c##r##1 = (r) < R ? c[2 * (r) + 1] : z;
+    HACC(HDECL)
+#undef HDECL
+    int64_t k = k0;
+    for (; k + 8 <= k1; k += 8) {
+#define HLDA(r) const float16x8_t a##r = (r) < R ? vld1q_f16(a + (r) * lda + k) : z;
+        HACC(HLDA)
+#undef HLDA
+        const __fp16 *bk = b + k * HN;
+#define HROW(r, L)                                                                                                         if ((r) < R) { c##r##0 = vfmaq_laneq_f16(c##r##0, b0, a##r, L); c##r##1 = vfmaq_laneq_f16(c##r##1, b1, a##r, L); }
+#define HSTEP(L)                                                                                                           {                                                                                                                          const float16x8_t b0 = vld1q_f16(bk + (L) * HN), b1 = vld1q_f16(bk + (L) * HN + 8);                                 HROW(0, L) HROW(1, L) HROW(2, L) HROW(3, L) HROW(4, L) HROW(5, L) HROW(6, L) HROW(7, L)                           }
+        HSTEP(0) HSTEP(1) HSTEP(2) HSTEP(3) HSTEP(4) HSTEP(5) HSTEP(6) HSTEP(7)
+#undef HSTEP
+#undef HROW
+    }
+    for (; k < k1; k++) {
+        const float16x8_t b0 = vld1q_f16(b + k * HN), b1 = vld1q_f16(b + k * HN + 8);
+#define HTAIL(r) if ((r) < R) { const __fp16 x = a[(r) * lda + k]; c##r##0 = vfmaq_n_f16(c##r##0, b0, x); c##r##1 = vfmaq_n_f16(c##r##1, b1, x); }
+        HACC(HTAIL)
+#undef HTAIL
+    }
+#define HOUT(r) if ((r) < R) { c[2 * (r)] = c##r##0; c[2 * (r) + 1] = c##r##1; }
+    HACC(HOUT)
+#undef HOUT
+}
+#undef HACC
+
+/* fp32 accumulation over all k: c[4r + j] += A[r][k] * B[k][4j .. 4j + 3], R <= 4 (local accumulators as hk16) */
+#define FACC(X) X(0) X(1) X(2) X(3)
+static inline __attribute__((always_inline)) void hk32(const __fp16 *a, int64_t lda, const __fp16 *b, int64_t K,
+                                                       float32x4_t *c, const int R)
+{
+    const float32x4_t z = vdupq_n_f32(0.0f);
+#define FDECL(r) float32x4_t c##r##0 = z, c##r##1 = z, c##r##2 = z, c##r##3 = z;
+    FACC(FDECL)
+#undef FDECL
+#define FROW(r, A, L)                                                                                                      if ((r) < R) {                                                                                                             c##r##0 = vfmaq_laneq_f32(c##r##0, b0, A, L); c##r##1 = vfmaq_laneq_f32(c##r##1, b1, A, L);                           c##r##2 = vfmaq_laneq_f32(c##r##2, b2, A, L); c##r##3 = vfmaq_laneq_f32(c##r##3, b3, A, L);                       }
+#define FB(kk)                                                                                                             const float16x8_t h0 = vld1q_f16(b + (kk) * HN), h1 = vld1q_f16(b + (kk) * HN + 8);                                 const float32x4_t b0 = vcvt_f32_f16(vget_low_f16(h0)), b1 = vcvt_high_f32_f16(h0),                                                     b2 = vcvt_f32_f16(vget_low_f16(h1)), b3 = vcvt_high_f32_f16(h1);
+    int64_t k = 0;
+    for (; k + 4 <= K; k += 4) {
+#define FLDA(r) const float32x4_t a##r = (r) < R ? vcvt_f32_f16(vld1_f16(a + (r) * lda + k)) : z;
+        FACC(FLDA)
+#undef FLDA
+#define FSTEP(L) { FB(k + (L)) FROW(0, a0, L) FROW(1, a1, L) FROW(2, a2, L) FROW(3, a3, L) }
+        FSTEP(0) FSTEP(1) FSTEP(2) FSTEP(3)
+#undef FSTEP
+    }
+    for (; k < K; k++) {
+        FB(k)
+#define FT(r) const float32x4_t t##r = vdupq_n_f32((r) < R ? (float)a[(r) * lda + k] : 0.0f);
+        FACC(FT)
+#undef FT
+        FROW(0, t0, 0) FROW(1, t1, 0) FROW(2, t2, 0) FROW(3, t3, 0)
+    }
+#undef FB
+#undef FROW
+#define FOUT(r) if ((r) < R) { c[4 * (r)] = c##r##0; c[4 * (r) + 1] = c##r##1; c[4 * (r) + 2] = c##r##2; c[4 * (r) + 3] = c##r##3; }
+    FACC(FOUT)
+#undef FOUT
+}
+#undef FACC
+
+/* store R rows x nn columns: t = f16(s + bias) (one RNE narrowing); fused consumers: y = lut[t] (binary16 unary op) or
+ * y = f16(t + res) (residual add: fp32 add, one RNE narrowing), the bytes of the unfused op pair */
+static inline void hstore(const hlin_run_t *c, const float *s, int64_t m0, int R, int64_t n0)
+{
+    const int64_t N = c->L->N, nn = N - n0 < HN ? N - n0 : HN;
+    const float *bias = c->L->bias + n0;
+    const uint16_t *T = c->L->lut;
+    for (int r = 0; r < R; r++) {
+        __fp16 *y = c->y + (m0 + r) * N + n0;
+        const __fp16 *res = c->res ? c->res + (m0 + r) * N + n0 : NULL;
+        const float *t = s + r * HN;
+        if (nn == HN && !T) {
+            for (int j = 0; j < HN; j += 4) {
+                float16x4_t h = vcvt_f16_f32(vaddq_f32(vld1q_f32(t + j), vld1q_f32(bias + j)));
+                if (res) h = vcvt_f16_f32(vaddq_f32(vcvt_f32_f16(h), vcvt_f32_f16(vld1_f16(res + j))));
+                vst1_f16(y + j, h);
+            }
+            continue;
+        }
+        if (nn == HN && !res) {                  /* LUT epilogue: vector narrowing, table lookups */
+            uint16_t hb[HN] __attribute__((aligned(16)));
+            uint16_t *yu = (uint16_t *)y;
+            for (int j = 0; j < HN; j += 4)
+                vst1_u16(hb + j, vreinterpret_u16_f16(vcvt_f16_f32(vaddq_f32(vld1q_f32(t + j), vld1q_f32(bias + j)))));
+            for (int j = 0; j < HN; j += 4) { yu[j] = T[hb[j]]; yu[j + 1] = T[hb[j + 1]]; yu[j + 2] = T[hb[j + 2]]; yu[j + 3] = T[hb[j + 3]]; }
+            continue;
+        }
+        for (int64_t j = 0; j < nn; j++) {
+            __fp16 h = (__fp16)(t[j] + bias[j]);
+            if (T) { uint16_t u; memcpy(&u, &h, 2); u = T[u]; memcpy(&h, &u, 2); }
+            if (res) h = (__fp16)((float)h + (float)res[j]);
+            y[j] = h;
+        }
+    }
+}
+
+static inline __attribute__((always_inline)) void htile(const hlin_run_t *c, int64_t m0, int64_t p, const int R)
+{
+    const hlin_t *L = c->L;
+    const int64_t K = L->K;
+    const __fp16 *a = c->a + m0 * K, *b = L->bp + p * K * HN;
+    float s[8 * HN] __attribute__((aligned(64)));
+    if (L->mode == 3) {
+        for (int r0 = 0; r0 < R; r0 += 4) {
+            const int r4 = R - r0 < 4 ? R - r0 : 4;
+            float32x4_t acc[16];
+            for (int i = 0; i < 16; i++) acc[i] = vdupq_n_f32(0.0f);
+            switch (r4) {
+            case 4: hk32(a + r0 * K, K, b, K, acc, 4); break;
+            case 3: hk32(a + r0 * K, K, b, K, acc, 3); break;
+            case 2: hk32(a + r0 * K, K, b, K, acc, 2); break;
+            default: hk32(a + r0 * K, K, b, K, acc, 1); break;
+            }
+            for (int r = 0; r < r4; r++)
+                for (int j = 0; j < 4; j++) vst1q_f32(s + (r0 + r) * HN + 4 * j, acc[4 * r + j]);
+        }
+        hstore(c, s, m0, R, p * HN);
+        return;
+    }
+    float16x8_t acc[16];
+    if (L->mode == 1) {
+        for (int i = 0; i < 2 * R; i++) acc[i] = vdupq_n_f16(0);
+        hk16(a, K, b, 0, K, acc, R);
+        for (int r = 0; r < R; r++)
+            for (int j = 0; j < 2; j++) {
+                vst1q_f32(s + r * HN + 8 * j, vcvt_f32_f16(vget_low_f16(acc[2 * r + j])));
+                vst1q_f32(s + r * HN + 8 * j + 4, vcvt_high_f32_f16(acc[2 * r + j]));
+            }
+        hstore(c, s, m0, R, p * HN);
+        return;
+    }
+    const int64_t kb = L->kb;
+    for (int i = 0; i < R * HN; i++) s[i] = 0.0f;
+    for (int64_t k0 = 0; k0 < K; k0 += kb) {
+        for (int i = 0; i < 2 * R; i++) acc[i] = vdupq_n_f16(0);
+        hk16(a, K, b, k0, k0 + kb < K ? k0 + kb : K, acc, R);
+        for (int r = 0; r < R; r++)
+            for (int j = 0; j < 2; j++) {
+                float *t = s + r * HN + 8 * j;
+                vst1q_f32(t, vaddq_f32(vld1q_f32(t), vcvt_f32_f16(vget_low_f16(acc[2 * r + j]))));
+                vst1q_f32(t + 4, vaddq_f32(vld1q_f32(t + 4), vcvt_high_f32_f16(acc[2 * r + j])));
+            }
+    }
+    hstore(c, s, m0, R, p * HN);
+}
+
+static void htile_any(const hlin_run_t *c, int64_t m0, int64_t p, int R)
+{
+    switch (R) {
+    case 8: htile(c, m0, p, 8); break;
+    case 7: htile(c, m0, p, 7); break;
+    case 6: htile(c, m0, p, 6); break;
+    case 5: htile(c, m0, p, 5); break;
+    case 4: htile(c, m0, p, 4); break;
+    case 3: htile(c, m0, p, 3); break;
+    case 2: htile(c, m0, p, 2); break;
+    default: htile(c, m0, p, 1); break;
+    }
+}
+
+/* one dispatch for a linear and its fused siblings: units = (n panel of sub j, row group of mg rows); pfx = first
+ * panel of each sub */
+typedef struct { hlin_run_t s[4]; int ns; int64_t pfx[5], mg, nmg; } hlin_multi_t;
+static void hlin_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    const hlin_multi_t *h = vc;
+    for (int64_t u = u0; u < u1; u++) {
+        const int64_t pg = u / h->nmg;
+        int j = 0;
+        while (pg >= h->pfx[j + 1]) j++;
+        const hlin_run_t *c = &h->s[j];
+        const int64_t p = pg - h->pfx[j], g0 = (u % h->nmg) * h->mg, g1 = g0 + h->mg < c->M ? g0 + h->mg : c->M;
+        for (int64_t m0 = g0; m0 < g1; m0 += 8) htile_any(c, m0, p, g1 - m0 < 8 ? (int)(g1 - m0) : 8);
+    }
+}
+
+static void hlin_sub(k3_graph *g, k3_op *op, hlin_run_t *c)
+{
+    const hlin_t *L = op->prep.wpack;
+    *c = (hlin_run_t){IN(0), OUT(0), L, P(0), 0, 0, NULL};
+    if (L->post >= 0) {                          /* fused consumer: its output, its rows (rowinv may keep more) */
+        const k3_op *q = &g->ops[L->post];
+        c->y = k3_ptr(g, q->out[0]);
+        const int64_t qm = (q->ip[0] + L->N - 1) / L->N;
+        if (qm > c->M) c->M = qm;
+        if (q->kind == K_ADD) c->res = k3_ptr(g, q->in[0] == op->out[0] ? q->in[1] : q->in[0]);
+    }
+}
+
+static void hlin_run(k3_graph *g, k3_op *op)
+{
+    const hlin_t *L = op->prep.wpack;
+    hlin_multi_t h;
+    h.ns = 1 + L->nsib;
+    hlin_sub(g, op, &h.s[0]);
+    for (int j = 0; j < L->nsib; j++) hlin_sub(g, &g->ops[L->sib[j]], &h.s[1 + j]);
+    int64_t M = 0, work = 0;
+    h.pfx[0] = 0;
+    for (int j = 0; j < h.ns; j++) {
+        const hlin_t *Lj = h.s[j].L;
+        if (h.s[j].M > M) M = h.s[j].M;
+        h.pfx[j + 1] = h.pfx[j] + (h.s[j].M > 0 ? Lj->Np / HN : 0);
+        work += h.s[j].M * Lj->Np * Lj->K;
+    }
+    if (M <= 0) return;
+    const int nw = k3_cur_team ? k3mm_team_size(k3_cur_team) : k3_pool_size();
+    const int64_t np = h.pfx[h.ns];
+    /* split rows into 8-row groups only while there are fewer than 2 units per worker */
+    h.mg = M; h.nmg = 1;
+    while (np * h.nmg < 2 * nw && h.mg > 8) { h.mg = rup((h.mg + 1) / 2, 8); h.nmg = (M + h.mg - 1) / h.mg; }
+    par(np * h.nmg, work, hlin_range, &h, 1);
+}
+
+static int lut_kind(int k) { return k == K_SIGMOID || k == K_SILU || k == K_GELU || k == K_GELU_EXACT || k == K_TANH || k == K_SOFTPLUS || k == K_EWISE1; }
+static int producer(k3_graph *g, int t)
+{
+    for (int i = g->n_ops - 1; i >= 0; i--)
+        for (int j = 0; j < g->ops[i].nout; j++) if (g->ops[i].out[j] == t) return i;
+    return -1;
+}
+/* --neon-h16 linears: the next op, when it is the only reader of the linear's output and is a binary16 LUT op of the
+ * same shape or a residual add whose other operand exists before the linear, is computed in the linear's store
+ * (impl 2, nfused = 1: rowinv analyses it as a row op). Layer norms of such graphs: parallel rows, no per-call malloc. */
+static int hlin_fuse(k3_graph *g)
+{
+    int nf = 0, h = 0;
+    for (int i = 0; i < g->n_ops; i++) h |= g->ops[i].kind == K_LINEAR && g->ops[i].impl == 5 && g->ops[i].prep.wpack;
+    if (!h) return 0;
+    for (int i = 0; i < g->n_ops; i++)
+        if (g->ops[i].kind == K_LAYER_NORM && g->ops[i].impl == 5 && !g->ops[i].prep.wpack) g->ops[i].prep.wpack = (void *)1;
+    for (int i = 0; i < g->n_ops; i++)
+        if (g->ops[i].impl == 3 && g->ops[i].prep.wpack) {
+            attn_d *a = g->ops[i].prep.wpack;
+            a->small = a->mode == 1 && a->M <= ASM && a->N <= ASM && a->D <= ASM && a->DV <= ASM && getenv("NEON_ASMALL") == NULL;
+        }
+    if (k3_check_on) return 0;
+    for (int i = 0; i + 1 < g->n_ops; i++) {
+        k3_op *op = &g->ops[i], *q = &g->ops[i + 1];
+        if (op->kind != K_LINEAR || op->impl != 5 || !op->prep.wpack) continue;
+        hlin_t *L = op->prep.wpack;
+        const int t = op->out[0];
+        const int64_t MN = op->ip[0] * L->N;
+        if (q->impl != 5 || q->nout != 1 || n_readers(g, t) != 1 || g->t[q->out[0]].kind != TK_BUF || g->t[q->out[0]].dtype != DT_F16) continue;
+        if (g->t[q->out[0]].nelem != MN || overlap(g, q->out[0], op->in[0])) continue;
+        if (lut_kind(q->kind) && q->in[0] == t && q->prep.wpack && (q->kind == K_EWISE1 ? q->ip[1] : q->ip[0]) == MN) {
+            if (q->kind == K_EWISE1) continue;            /* ip[0] is the opcode: rowinv does not shorten it */
+            L->lut = q->prep.wpack;
+        } else if (q->kind == K_ADD && q->ip[0] == MN && (q->in[0] == t) != (q->in[1] == t)) {
+            const int r = q->in[0] == t ? q->in[1] : q->in[0];
+            if (g->t[r].nelem != MN || g->t[r].dtype != DT_F16 || producer(g, r) >= i || overlap(g, q->out[0], r)) continue;
+        } else continue;
+        L->post = i + 1;
+        q->impl = 2;
+        q->nfused = 1;
+        nf++;
+    }
+    /* siblings: up to 3 more linears right after, on the same input with the same rows, K and mode, run in this op's
+     * dispatch (impl 2, nfused = 1) */
+    for (int i = 0; i < g->n_ops; i++) {
+        k3_op *op = &g->ops[i];
+        if (op->kind != K_LINEAR || op->impl != 5 || !op->prep.wpack) continue;
+        hlin_t *L = op->prep.wpack;
+        for (int j = i + 1; j < g->n_ops && L->nsib < 3; j++) {
+            k3_op *q = &g->ops[j];
+            if (q->impl == 2) continue;               /* an epilogue-fused consumer of an earlier sibling */
+            if (q->kind != K_LINEAR || q->impl != 5 || !q->prep.wpack || q->in[0] != op->in[0] || q->ip[0] != op->ip[0] ||
+                q->ip[1] != op->ip[1] || ((hlin_t *)q->prep.wpack)->mode != L->mode || ((hlin_t *)q->prep.wpack)->kb != L->kb)
+                break;
+            int bad = 0;                              /* no sibling reads what an earlier member (or its consumer) writes */
+            for (int e = 0; e <= L->nsib; e++) {
+                const k3_op *m = e ? &g->ops[L->sib[e - 1]] : op;
+                const hlin_t *Lm = m->prep.wpack;
+                bad |= overlap(g, m->out[0], q->in[0]) || (Lm->post >= 0 && overlap(g, g->ops[Lm->post].out[0], q->in[0]));
+            }
+            if (bad) break;
+            L->sib[L->nsib++] = j;
+            q->impl = 2;
+            q->nfused = 1;
+            nf++;
+        }
+        i += L->nsib;
+    }
+    return nf;
+}
+
+/* rowinv.c hook: rows of these binary16 kernels are independent and computed with the same code at any row count, so
+ * the DDPM loop may shorten them to their variant rows (byte-identical). Only in graphs whose linears run on the
+ * --neon-h16 kernels (the default fp16 / int8 paths keep their rowinv plan). */
+int k3_f16_rowwise(k3_graph *g, k3_op *op)
+{
+    int h = 0;
+    for (int i = 0; i < g->n_ops && !h; i++) h = g->ops[i].kind == K_LINEAR && g->ops[i].impl == 5 && g->ops[i].prep.wpack;
+    if (!h) return 0;
+    switch (op->kind) {
+    case K_LINEAR: return op->prep.wpack != NULL;
+    case K_LAYER_NORM: case K_ADD: case K_MUL: case K_MUL_SCALAR: case K_RELU: return 1;
+    case K_SIGMOID: case K_SILU: case K_GELU: case K_GELU_EXACT: case K_TANH: case K_SOFTPLUS: return op->prep.wpack != NULL;
+    default: return 0;
+    }
+}
+
 static int neon_prepare(k3_graph *g, k3_op *op)
 {
     switch (op->kind) {
@@ -2359,6 +2818,7 @@ static int neon_prepare(k3_graph *g, k3_op *op)
     case K_BMM_STRIDED: case K_MATMUL: case K_SDPA:
         return float_io(g, op);
     case K_LINEAR:
+        if (hlin_prepare(g, op)) return 2;
         return float_io(g, op) && op->wp[0];
     case K_CONV2D:
         return float_io(g, op) && op->wp[0];
@@ -2396,14 +2856,17 @@ static void neon_run(k3_graph *g, k3_op *op)
         break;
     }
     case K_SOFTMAX: par(P(0), P(0) * P(1) * 4, softmax_range, &c, 1); break;
-    case K_LAYER_NORM: case K_RMS_NORM: par(P(0), P(0) * P(1) * 2, norm_range, &c, 1); break;
+    case K_LAYER_NORM: case K_RMS_NORM:
+        /* marked norms (--neon-h16 graphs): rows over the pool from 8 rows of 256 */
+        par(P(0), P(0) * P(1) * (op->prep.wpack == (void *)1 ? 16 : 2), norm_range, &c, 1);
+        break;
     case K_ROPE_HALF: par(P(0), P(0) * P(1) * P(2) * 2, rope_range, &c, 1); break;
     case K_SILU_MUL: par(P(0), P(0) * 4, silumul_range, &c, 4096); break;
     case K_MAXPOOL2D: par(P(4) * P(5), P(4) * P(5) * P(0) * P(1) * P(6) * P(7), maxpool_range, &c, 1); break;
     case K_BMM_STRIDED: bmm_run(g, op); break;
     case K_MATMUL: matmul_run(g, op); break;
     case K_SDPA: sdpa_run(g, op); break;
-    case K_LINEAR: linear_run(g, op); break;
+    case K_LINEAR: if (op->prep.wpack) hlin_run(g, op); else linear_run(g, op); break;
     case K_CONV2D: conv_run(g, op); break;
     case K_CONV_T2D: convt_run(g, op); break;
     default: k3_ref_run(g, op); break;
