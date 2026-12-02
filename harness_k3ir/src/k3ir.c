@@ -43,6 +43,11 @@ const char *k3_kind_names[K_NKINDS] = {
 int k3_backend = BK_REF;
 int k3_opt_mask = -1;
 static int g_check = 0;
+static void hime_report(void)
+{
+    extern long k3_hime_bad, k3_hime_nchk;
+    printf("HIME_CHECK checked=%ld mismatches=%ld\n", k3_hime_nchk, k3_hime_bad);
+}
 int k3_check_on;                       /* --check, for kernels that skip writing fused intermediates */
 
 uint64_t k3_host_ns(void)
@@ -807,6 +812,9 @@ static void setup_flags(int argc, char **argv)
         { extern int k3_s8, k3_s8_pw; k3_s8 = atoi(argval(argc, argv, "--s8", "1")); k3_s8_pw = atoi(argval(argc, argv, "--s8-pw", "1"));
           extern int k3_s8_vst; k3_s8_vst = atoi(argval(argc, argv, "--s8-vst", "1")); } }
       k3_dc_ops = argval(argc, argv, "--dc-ops", NULL); }
+    { extern int k3_hime, k3_hime_check; k3_hime = g_check ? 0 : atoi(argval(argc, argv, "--hime", "0"));   /* idle-opt: opt-in, off under --check */
+      k3_hime_check = atoi(argval(argc, argv, "--hime-check", "0"));
+      { extern int k3_hime_sc, k3_hime_tm; k3_hime_sc = atoi(argval(argc, argv, "--hime-sc", "3")); k3_hime_tm = atoi(argval(argc, argv, "--hime-tm", "0")); { extern int k3_hime_pko, k3_hime_own; k3_hime_pko = atoi(argval(argc, argv, "--hime-pko", "0")); k3_hime_own = atoi(argval(argc, argv, "--hime-own", "1")); } { extern int k3_hime_dbg; const char *e = getenv("K3_HIME_DBG"); k3_hime_dbg = e ? atoi(e) : 0; } } if (k3_hime_check) atexit(hime_report); }
     { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
     { extern int k3_mr3; k3_mr3 = atoi(argval(argc, argv, "--mr3", "0")); }
