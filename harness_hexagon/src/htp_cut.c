@@ -7,7 +7,8 @@
  *   CLIPSeg with a range per op, interleaved with the student, byte-identical. cutmap prints them as `fused 1`.)
  *   4  DAV4: both neighbours (fused ops skipped) are dav4 VTCM-arena convs (conv16 ip[19] bit 5: a tensor may live in
  *      VTCM across the boundary)
- *   8  Q8ARENA: a q8 VTCM-arena tensor (HTP_Q8X bit 1) is live across the boundary (q8a_res of both neighbours > 0)
+ *   8  Q8ARENA: a q8 VTCM-arena tensor (HTP_Q8X bit 1) is live across the boundary (produced before op i, read at or
+ *      after it); HTP_Q8ARENA_CUTS=i keeps such tensors in DDR
  *  16  CNN: the cnn whole-network VTCM image (q8 subkinds >= 32): planes live in VTCM across every op
  * WPF weight prefetch and VTCM forwarding are range-scoped on the DSP (mbhtp_pf.c), so they do not make a cut unsafe
  * (a cut only loses their overlap). `htp cutmap PREFIX [IN.bin]` prints CUT lines (after htp_prepare with the process'
@@ -32,7 +33,7 @@ int htp_cut_unsafe(htp_graph *G, int i)
     int r = 0;
     if (!G->oi[i - 1].npu || !G->oi[i].npu) r |= 1;
     if (cut_dav4(G, cut_prev_real(G, i - 1)) && cut_dav4(G, cut_next_real(G, i))) r |= 4;
-    if (htp_q8_arena_res(G, i - 1) && htp_q8_arena_res(G, i)) r |= 8;
+    if (htp_q8_arena_res(G, i)) r |= 8;
     for (int j = 0; j < g->n_ops; j++)
         if (g->ops[j].kind == K_Q8 && g->ops[j].ip[0] >= 32) { r |= 16; break; }
     return r;
