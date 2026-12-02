@@ -1036,13 +1036,13 @@ static int trans_op(const mbh_op *op, uint8_t *base)
     return 0;
 }
 
-/* ======================= rope_half, binary16, half = 32 =======================
+/* ======================= rope_half, binary16, half = 32 or 64 (vq-lang: Qwen2 head dim 128) =======================
  * y[j] = x[j] c - x[h+j] s, y[h+j] = x[h+j] c + x[j] s with the reference's fp32 products and one rounding each:
  * byte-identical. ip: R, H, half; in0 x [R][H][2 half], in1 cos [R][half], in2 sin [R][half] */
 static int rope_op(const mbh_op *op, uint8_t *base)
 {
-    const int R = op->ip[0], H = op->ip[1];
-    const uint32_t nx = (uint32_t)R * H * 64 * 2, nc = (uint32_t)R * 32 * 2;
+    const int R = op->ip[0], H = op->ip[1], half = op->ip[2];
+    const uint32_t nx = (uint32_t)R * H * half * 2 * 2, nc = (uint32_t)R * half * 2;
     if (nx * 2 + nc * 2 + 1024 > g_vtcm_size) return AEE_ENOMEMORY;
     uint8_t *V = g_vtcm;
     uint16_t *x = (uint16_t *)V, *y = (uint16_t *)(V + al(nx, 128)), *cs = (uint16_t *)(V + 2 * al(nx, 128)),
@@ -1050,6 +1050,27 @@ static int rope_op(const mbh_op *op, uint8_t *base)
     mbh_dma_1d(x, base + op->in0, nx);
     mbh_dma_1d(cs, base + op->in1, nc);
     mbh_dma_wait(mbh_dma_1d(sn, base + op->in2, nc));
+    if (half == 64) {
+        for (int r = 0; r < R; r++) {
+            HVX_Vector c0, c1, s0, s1;
+            ld64((const uint8_t *)(cs + (size_t)r * 64), 1, &c0, &c1);       /* rows of 64 halves: 128-byte aligned */
+            ld64((const uint8_t *)(sn + (size_t)r * 64), 1, &s0, &s1);
+            for (int h = 0; h < H; h++) {
+                const size_t o = ((size_t)r * H + h) * 128;
+                HVX_Vector a0, a1, b0, b1;                                    /* x[0..63] = a0 a1, x[64..127] = b0 b1 */
+                ld64((const uint8_t *)(x + o), 1, &a0, &a1);
+                ld64((const uint8_t *)(x + o + 64), 1, &b0, &b1);
+                HVX_Vector y0 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a0, c0), Q6_Vsf_vmpy_VsfVsf(b0, s0));
+                HVX_Vector y1 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a1, c1), Q6_Vsf_vmpy_VsfVsf(b1, s1));
+                HVX_Vector z0 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(b0, c0), Q6_Vsf_vmpy_VsfVsf(a0, s0));
+                HVX_Vector z1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(b1, c1), Q6_Vsf_vmpy_VsfVsf(a1, s1));
+                st64((uint8_t *)(y + o), 1, y0, y1);
+                st64((uint8_t *)(y + o + 64), 1, z0, z1);
+            }
+        }
+        mbh_dma_wait(mbh_dma_1d(base + op->out0, y, nx));
+        return 0;
+    }
     for (int r = 0; r < R; r++) {
         HVX_Vector c0, c1, s0, s1;
         /* rows of 32 halves are 64-byte aligned only: unaligned loads (only lanes 0..31, c0 / s0, are used) */

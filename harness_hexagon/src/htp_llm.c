@@ -53,6 +53,7 @@ typedef struct {
     htp_graph *G[16], *H;
     int ng, T, S, N, d, kvd, half, V;
     float *x, *cos, *sin, *bias;    /* host staging [T,d], [T,half] x2, [T,S+T] */
+    float *logits;                  /* [V] when the head has several outputs */
     const uint16_t *emb;
     double t_grp[16], t_head;
     int ncalls;
@@ -64,6 +65,9 @@ static float *tout(htp_graph *G, int i) { return (float *)G->g.t[G->g.outputs[i]
 
 static void run_all(htp_graph *G)
 {
+    static int dbg = -1;
+    if (dbg < 0) dbg = getenv("HTP_LLM_DBG") ? atoi(getenv("HTP_LLM_DBG")) : 0;
+    if (dbg > 0) { fprintf(stderr, "LLM_RUN %s\n", G->tag); dbg--; }
     htp_enqueue_ops(G, 0, G->g.n_ops);
     htp_finish();
 }
@@ -97,6 +101,7 @@ static const float *llm_step(llm_t *L, const int *ids, int n, int pos)
         memcpy(tin(G, 2), L->cos, (size_t)T * half * 4);
         memcpy(tin(G, 3), L->sin, (size_t)T * half * 4);
         memcpy(tin(G, 4), L->bias, (size_t)T * (S + T) * 4);
+        htp_attn_masks_refresh(G);                     /* the fused attentions' mask tiles from the new bias */
         run_all(G);
         /* the n real rows' K / V into the cache input at pos */
         float *kv = tin(G, 1);
@@ -108,9 +113,28 @@ static const float *llm_step(llm_t *L, const int *ids, int n, int pos)
     double t0 = htp_now_ms();
     memcpy(tin(L->H, 0), tout(L->G[L->ng - 1], 0) + (size_t)(n - 1) * d, (size_t)d * 4);
     run_all(L->H);
+    {   /* HTP_LLM_DUMP=FILE: the first call's g0 input x, every group's x' and the logits (fp32), for host comparison */
+        static int dumped = 0;
+        const char *dp = getenv("HTP_LLM_DUMP");
+        if (dp && !dumped) {
+            dumped = 1;
+            FILE *f = fopen(dp, "wb");
+            fwrite(tin(L->G[0], 0), 4, (size_t)T * d, f);
+            for (int g = 0; g < L->ng; g++) fwrite(tout(L->G[g], 0), 4, (size_t)T * d, f);
+            for (int i = 0; i < L->H->g.n_out; i++) fwrite(tout(L->H, i), 1, htp_tbytes(L->H, L->H->g.outputs[i]), f);
+            fclose(f);
+        }
+    }
     L->t_head += htp_now_ms() - t0;
     L->ncalls++;
-    return tout(L->H, 0);
+    if (L->H->g.n_out == 1) return tout(L->H, 0);
+    size_t o = 0;                                       /* head as column blocks: logits = the outputs in order */
+    for (int i = 0; i < L->H->g.n_out; i++) {
+        const size_t nb = htp_tbytes(L->H, L->H->g.outputs[i]);
+        memcpy((uint8_t *)L->logits + o, tout(L->H, i), nb);
+        o += nb;
+    }
+    return L->logits;
 }
 
 static int argmax(const float *v, int n)
@@ -129,20 +153,30 @@ int htp_cmd_llm(int argc, char **argv)
     L.ng = atoi(av(argc, argv, "--groups", "4"));
     char a[512], b[512], c[512], t[32];
     double tl0 = htp_now_ms();
+    const int headfirst = getenv("HTP_LLM_HEADFIRST") && atoi(getenv("HTP_LLM_HEADFIRST"));
+    if (headfirst) {
+        snprintf(a, sizeof a, "%s/head.plan", dir); snprintf(b, sizeof b, "%s/head.wblob", dir); snprintf(c, sizeof c, "%s/head.cblob", dir);
+        L.H = htp_load(a, b, c, "head");
+        htp_prepare(L.H);
+    }
     for (int g = 0; g < L.ng; g++) {
         snprintf(a, sizeof a, "%s/g%d.plan", dir, g); snprintf(b, sizeof b, "%s/g%d.wblob", dir, g);
         snprintf(c, sizeof c, "%s/g%d.cblob", dir, g); snprintf(t, sizeof t, "g%d", g);
         L.G[g] = htp_load(a, b, c, t);
         htp_prepare(L.G[g]);
     }
-    snprintf(a, sizeof a, "%s/head.plan", dir); snprintf(b, sizeof b, "%s/head.wblob", dir); snprintf(c, sizeof c, "%s/head.cblob", dir);
-    L.H = htp_load(a, b, c, "head");
-    htp_prepare(L.H);
+    if (!headfirst) {
+        snprintf(a, sizeof a, "%s/head.plan", dir); snprintf(b, sizeof b, "%s/head.wblob", dir); snprintf(c, sizeof c, "%s/head.cblob", dir);
+        L.H = htp_load(a, b, c, "head");
+        htp_prepare(L.H);
+    }
     printf("LLM_LOAD ms=%.0f\n", htp_now_ms() - tl0);
     htp_graph *G0 = L.G[0];
     L.d = (int)(htp_tbytes(G0, G0->g.inputs[0]) / 4);
     L.half = (int)(htp_tbytes(G0, G0->g.inputs[2]) / 4);
-    L.V = (int)(htp_tbytes(L.H, L.H->g.outputs[0]) / 4);
+    L.V = 0;
+    for (int i = 0; i < L.H->g.n_out; i++) L.V += (int)(htp_tbytes(L.H, L.H->g.outputs[i]) / 4);
+    L.logits = malloc((size_t)L.V * 4);
     L.kvd = (int)(htp_tbytes(G0, G0->g.outputs[1]) / 4);         /* 2N * T * kvd */
     {   /* T from x' = T*d and cos = T*half: T = |cos| / half, half = D/2 with D = 128 for Qwen */
         int D = atoi(av(argc, argv, "--head-dim", "128"));

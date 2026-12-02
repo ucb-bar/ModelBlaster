@@ -90,6 +90,7 @@ static void set_inputs(htp_graph *G, const uint8_t *src)
         htp_set_input(G, i, src);
         src += htp_tbytes(G, G->g.inputs[i]);
     }
+    htp_attn_masks_refresh(G);                          /* vq-lang: runtime attention masks (no-op without them) */
 }
 static void get_outputs(htp_graph *G, uint8_t *dst)
 {

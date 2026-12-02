@@ -134,14 +134,35 @@ class Block(nn.Module):
         return x, torch.stack(new, dim=0)                           # [1, T, d], [2N, T, 256]
 
 
+HEAD_CHUNKS = int(os.environ.get("MB_QWEN_HEAD_CHUNKS", 4))
+
+
 class Head(nn.Module):
+    """final norm + lm_head; the 151936-row head as HEAD_CHUNKS column blocks (the htp int8 linear keeps per-column
+    bias banks and scales of the whole N in VTCM: 6 MB at N = 151936, too close to the 8 MB)"""
+
     def __init__(self, c: Cfg):
         super().__init__()
         self.norm = RMSNorm(c.hidden, c.eps)
         self.lm_head = nn.Linear(c.hidden, c.vocab, bias=False)
+        self.chunks = nn.ModuleList(nn.Linear(c.hidden, c.vocab // HEAD_CHUNKS, bias=False) for _ in range(HEAD_CHUNKS))
+
+    def split(self):
+        n = self.lm_head.weight.shape[0] // HEAD_CHUNKS
+        with torch.no_grad():
+            for i, ch in enumerate(self.chunks):
+                ch.weight.copy_(self.lm_head.weight[i * n:(i + 1) * n])
 
     def forward(self, x):
-        return self.lm_head(self.norm(x)).reshape(1, -1)
+        if HEAD_CHUNKS == 1:
+            return self.lm_head(self.norm(x)).reshape(1, -1)
+        # one norm per block: each block linear reads its own tensor (the htp fused-quantize linears gave NaN lanes
+        # when several linears shared one quantized input: vq-lang board check, 2026-12-02)
+        if os.environ.get("MB_QWEN_HEAD_CAT", "0") == "1":
+            return torch.cat([ch(self.norm(x)) for ch in self.chunks], dim=-1).reshape(1, -1)
+        # separate outputs (the host argmax runs over the blocks in order): the htp linears that wrote into the
+        # concat buffer gave NaN lanes in every block but the last
+        return tuple(ch(self.norm(x)).reshape(1, -1) for ch in self.chunks)
 
 
 # ---------------------------------------------------------------- host loop (fp32 reference of the deployed driver)
@@ -192,7 +213,8 @@ class QwenRunner:
         last = x[:, n - 1:n]
         if self.record is not None and self.want in (None, "head"):
             self.record.append(("head", [last.clone()]))
-        return (run_head or self.head)(last)
+        lg = (run_head or self.head)(last)
+        return torch.cat(lg, dim=-1) if isinstance(lg, tuple) else lg
 
     @torch.no_grad()
     def prefill(self, ids, **kw):
@@ -246,6 +268,7 @@ def build(c: Cfg, real: bool, seed: int = 0):
         head.norm.weight.data.copy_(sd["model.norm.weight"])
         embed = sd["model.embed_tokens.weight"]
         head.lm_head.weight.data.copy_(sd.get("lm_head.weight", embed))
+        head.split()
     else:
         with torch.no_grad():
             for m in [m for b in blocks for m in b.modules()] + list(head.modules()):
@@ -351,4 +374,7 @@ def get_int8_mixed_policy():
     env = os.environ.get("MB_QWEN_INT8")
     if env:
         return env
-    return {"base": "linear", "alpha": ALPHA, "keep_fp32": []}
+    pol = {"base": "linear", "alpha": ALPHA, "keep_fp32": []}
+    if _part() == "head":
+        pol["merge_max_rows"] = 0          # keep the head's column blocks separate linears
+    return pol

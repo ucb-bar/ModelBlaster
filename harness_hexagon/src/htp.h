@@ -29,6 +29,7 @@ typedef struct {
     double macs, bytes;
 } htp_opinfo;
 
+#define HTP_MAX_RTMASK 64
 typedef struct htp_graph {
     k3_graph g;
     htp_opinfo *oi;
@@ -49,6 +50,8 @@ typedef struct htp_graph {
     uint32_t tab2_off;                  /* vq-dlm-resident (src/htp_hoist.c, HTP_HOIST=1): DDPM steps >= 1 op table (0: none) */
     uint32_t tab_run;                   /* op table sent in range messages: tab_off (default) or tab2_off */
     struct htp_hoist *hz;               /* hoist plan + temb-part cache (NULL: off) */
+    int nrm;                            /* vq-lang: fused attentions with a runtime (input) mask */
+    struct { uint32_t moff; int src, Sq, Sk, mrows; } rm[HTP_MAX_RTMASK];
 } htp_graph;
 
 extern int htp_prof, htp_verbose;
@@ -79,6 +82,7 @@ int htp_probe(int which, const void *src, int n, void *dst, int m, int64_t *st, 
 size_t htp_kern_size(htp_graph *G, int idx);                    /* arena bytes of the op's packed data (0: no NPU) */
 int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t dst_off);    /* fills G->tab[idx]; 1 = taken */
 uint32_t htp_off(htp_graph *G, int tid);
+void htp_attn_masks_refresh(htp_graph *G);       /* vq-lang: rebuild runtime-mask P tiles from the fp32 input */
 int htp_fuse16(htp_graph *G);
 int htp_fuse_tf(htp_graph *G);
 int htp_fuse_dav4(htp_graph *G);                                                                        /* src/htp_dav4.c */
