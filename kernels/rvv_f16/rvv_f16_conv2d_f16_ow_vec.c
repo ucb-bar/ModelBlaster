@@ -497,11 +497,23 @@ MB_CF16_OCV_ATTR static void mb_cf16_ocvec1x1(const _Float16 *in, const _Float16
                                               int IC, int OC, size_t P);
 #endif
 
+#ifdef MB_CF16_OCVEC
+/* The OCVEC dispatch lives in the kernel_conv2d_f16 wrapper below, and the unchanged body is compiled as its own noinline
+ * function: with the dispatch inside the body, GCC spilled the inlined flat1x1 hot loops' pointer registers (3-4 extra ld
+ * per iteration), and the large-plane flat 1x1 layers ran ~40 % slower whether or not OCVEC was taken (idle-opt K1 runs
+ * ocA, 2026-12-02). */
+__attribute__((noinline)) static void mb_cf16_body(const _Float16 *input, const _Float16 *weight,
+                       const _Float16 *bias, _Float16 *output,
+                       int N, int IC, int IH, int IW, int OC,
+                       int KH, int KW, int SH, int SW, int PH, int PW,
+                       int DH, int DW)
+#else
 void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                        const _Float16 *bias, _Float16 *output,
                        int N, int IC, int IH, int IW, int OC,
                        int KH, int KW, int SH, int SW, int PH, int PW,
                        int DH, int DW)
+#endif
 {
     const int OH = (IH + 2 * PH - DH * (KH - 1) - 1) / SH + 1;
     const int OW = (IW + 2 * PW - DW * (KW - 1) - 1) / SW + 1;
@@ -559,17 +571,6 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
          * the chunk's IC input vectors are read from DRAM once per group and then hit cache
          * for the group's other tiles (mb_cf16_flat1x1). Per output the accumulation is
          * still ic = 0..IC-1 in order: bit-exact. */
-#ifdef MB_CF16_OCVEC                          /* opt-in, see the helper's header */
-        if (IC >= 512 && out_plane <= 1024) {     /* deep small-plane 1x1 (idle-opt K1 bench c2.log) */
-            const _Float16 *wp = mb_cf16_ocvec_weights(weight, IC, OC);
-            if (wp) {
-                for (int n = 0; n < N; n++)
-                    mb_cf16_ocvec1x1(input + (size_t)n * IC * in_plane, wp, bias,
-                                     output + (size_t)n * OC * out_plane, IC, OC, out_plane);
-                return;
-            }
-        }
-#endif
         for (int n = 0; n < N; n++)
             mb_cf16_flat1x1(input + (size_t)n * IC * in_plane, weight, bias,
                             output + (size_t)n * OC * out_plane, IC, OC, (int)out_plane);
@@ -696,6 +697,30 @@ static _Float16 mb_cf16_ocv_pool[MB_CF16_OCV_POOL] __attribute__((aligned(64)));
 static size_t mb_cf16_ocv_used;
 static const _Float16 *mb_cf16_ocv_key[MB_CF16_OCV_SLOTS];
 static _Float16 *mb_cf16_ocv_val[MB_CF16_OCV_SLOTS];
+#define MB_CF16_OCV_NONE ((_Float16 *)(uintptr_t)1)
+#ifdef MB_CF16_OCVEC
+#ifndef MB_CF16_OCV_MINIC
+#define MB_CF16_OCV_MINIC 512
+#endif
+void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
+                       const _Float16 *bias, _Float16 *output,
+                       int N, int IC, int IH, int IW, int OC,
+                       int KH, int KW, int SH, int SW, int PH, int PW,
+                       int DH, int DW)
+{
+    const size_t out_plane = (size_t)((IH + 2 * PH - DH * (KH - 1) - 1) / SH + 1) * (size_t)((IW + 2 * PW - DW * (KW - 1) - 1) / SW + 1);
+    if (KH == 1 && KW == 1 && SH == 1 && SW == 1 && PH == 0 && PW == 0 && IC >= MB_CF16_OCV_MINIC && out_plane <= 1024 &&
+        IH > 0 && IW > 0) {                     /* deep small-plane 1x1 (idle-opt K1 bench c2.log) */
+        const _Float16 *wp = mb_cf16_ocvec_weights(weight, IC, OC);
+        if (wp) {
+            for (int n = 0; n < N; n++)
+                mb_cf16_ocvec1x1(input + (size_t)n * IC * IH * IW, wp, bias, output + (size_t)n * OC * out_plane, IC, OC, out_plane);
+            return;
+        }
+    }
+    mb_cf16_body(input, weight, bias, output, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW, DH, DW);
+}
+#endif
 MB_CF16_OCV_ATTR static const _Float16 *mb_cf16_ocvec_weights(const _Float16 *w, int IC, int OC)
 {
     for (int i = 0; i < MB_CF16_OCV_SLOTS; i++) {
@@ -703,7 +728,7 @@ MB_CF16_OCV_ATTR static const _Float16 *mb_cf16_ocvec_weights(const _Float16 *w,
         if (k == w) {
             _Float16 *v;
             while (!(v = __atomic_load_n(&mb_cf16_ocv_val[i], __ATOMIC_ACQUIRE))) { }
-            return v;
+            return v == MB_CF16_OCV_NONE ? NULL : v;
         }
         if (k) continue;
         const _Float16 *exp = NULL;
@@ -718,7 +743,11 @@ MB_CF16_OCV_ATTR static const _Float16 *mb_cf16_ocvec_weights(const _Float16 *w,
             const size_t at = __atomic_fetch_add(&mb_cf16_ocv_used, need, __ATOMIC_ACQ_REL);
             if (at + need <= (size_t)MB_CF16_OCV_POOL) wp = mb_cf16_ocv_pool + at;
         }
-        if (!wp) return NULL;                   /* the slot stays claimed and unusable: callers fall back */
+        if (!wp) {                              /* pool full: mark the slot "no repack" so later calls fall back instead of
+                                                 * spinning on a value that never comes (hung FastDepth with a 1 M-half pool) */
+            __atomic_store_n(&mb_cf16_ocv_val[i], MB_CF16_OCV_NONE, __ATOMIC_RELEASE);
+            return NULL;
+        }
         for (int ob = 0; ob < nob; ob++)
             for (int ic = 0; ic < IC; ic++)
                 for (int j = 0; j < 32; j++) {

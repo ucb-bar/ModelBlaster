@@ -253,6 +253,8 @@ b = backends.get(sys.argv[1])
 print(" ".join(b.resolved_kernel_cflags(sys.argv[2])))
 PYEOF
 )" || KERNEL_CFLAGS=""
+# MB_EXTRA_KERNEL_CFLAGS (idle-opt): extra kernel defines for opt-in kernel variants (e.g. -DMB_CF16_OCVEC); empty by default.
+KERNEL_CFLAGS="${KERNEL_CFLAGS}${MB_EXTRA_KERNEL_CFLAGS:+ ${MB_EXTRA_KERNEL_CFLAGS}}"
 # Registry-declared A100 harts that must self-register with the kernel; the
 # runtime does the registering, the build only has to know which CPUs. Passed
 # only when non-empty so K1 build lines are unchanged.
