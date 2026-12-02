@@ -234,9 +234,12 @@ RVV_K3 = Backend(
                 "on the board.",
     # The X60's -march without zicbop (added for the K1 X60 only): the K3 keeps the
     # -march it was built and verified with.
+    # MB_CORE_X100 (idle-opt, 2026-12-02): the X100 compiles with the X60's flags, so kernels that need a per-core shape
+    # rule (rvv_f16 IC-blocked 1x1 on large planes: K1 / A100 gain, X100 loses) tell the two apart by this define. No
+    # kernel reads it except those rules; every other kernel compiles to the same code. ime_k3_x100 inherits it.
     kernel_cflags=tuple(
         "-march=rv64gcv_zvl256b_zfh_zvfh" if f.startswith("-march=") else f
-        for f in RVV_X60.kernel_cflags),
+        for f in RVV_X60.kernel_cflags) + ("-DMB_CORE_X100",),
     kernel_includes=RVV_X60.kernel_includes,
     prj_conf_overlay=RVV_X60.prj_conf_overlay,
     spike_args=RVV_X60.spike_args,

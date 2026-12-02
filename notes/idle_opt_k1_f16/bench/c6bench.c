@@ -44,12 +44,12 @@ int main(int argc, char **argv)
         for (int ki = 0; ki < 4; ki++) for (int pfw = 0; pfw < 2; pfw++) {
             if (KBs[ki] > IC && ki < 3 && KBs[ki] != 128) continue;
             best = 1e9;
-            for (int it = 0; it < iters; it++) { memset(y1, 0x55, OC * P * 2); double t = now(); mb_cf16_kb1x1(x, w, b, y1, 1, IC, OC, P, KBs[ki], pfw); t = now() - t; if (t < best) best = t; }
+            for (int it = 0; it < iters; it++) { memset(y1, 0x55, OC * P * 2); double t = now(); mb_cf16_kb1x1(x, w, b, y1, 1, IC, OC, P, KBs[ki], pfw, 1); t = now() - t; if (t < best) best = t; }
             printf("   kb %5d pfw %d: %8.3f ms (%.2f GMAC/s) %+6.1f %% %s\n", KBs[ki] > IC ? IC : KBs[ki], pfw, best * 1e3, mac / best * 1e-9, (best / tdep - 1) * 100,
                    memcmp(y0, y1, OC * P * 2) ? "DIFF" : "SAME");
         }
         /* no-bias case once (bias NULL) at KB 256 */
-        mb_cf16_body(x, w, NULL, y0, 1, IC, H, H, OC, 1, 1, 1, 1, 0, 0, 1, 1); memset(y1, 0x55, OC * P * 2); mb_cf16_kb1x1(x, w, NULL, y1, 1, IC, OC, P, 256, 1);
+        mb_cf16_body(x, w, NULL, y0, 1, IC, H, H, OC, 1, 1, 1, 1, 0, 0, 1, 1); memset(y1, 0x55, OC * P * 2); mb_cf16_kb1x1(x, w, NULL, y1, 1, IC, OC, P, 256, 1, 1);
         printf("   nobias kb 256: %s\n", memcmp(y0, y1, OC * P * 2) ? "DIFF" : "SAME");
         free(x); free(w); free(b); free(y0); free(y1);
     }
