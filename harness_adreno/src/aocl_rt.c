@@ -47,7 +47,8 @@ int aocl_init(void)
         clGetPlatformInfo(ps[i], CL_PLATFORM_NAME, sizeof nm, nm, NULL);
         if ((want && strstr(nm, want)) || (!want && strstr(nm, "QUALCOMM"))) { g_plat = ps[i]; break; }
     }
-    CK(clGetDeviceIDs(g_plat, CL_DEVICE_TYPE_GPU, 1, &aocl_dev, NULL), "clGetDeviceIDs");
+    /* AOCL_ANYDEV=1: any device type (functional checks on a CPU OpenCL such as PoCL) */
+    CK(clGetDeviceIDs(g_plat, getenv("AOCL_ANYDEV") ? CL_DEVICE_TYPE_ALL : CL_DEVICE_TYPE_GPU, 1, &aocl_dev, NULL), "clGetDeviceIDs");
     cl_int e;
     aocl_ctx = clCreateContext(NULL, 1, &aocl_dev, NULL, NULL, &e);
     CK(e, "clCreateContext");

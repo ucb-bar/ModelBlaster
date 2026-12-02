@@ -1137,3 +1137,12 @@ __kernel void convts(__global const T0 *x, __global const WT *w, __global const 
     if (oc0 + 2 < OC) y[(oc0 + 2) * P + pix] = CVU0(a2);
     if (oc0 + 3 < OC) y[(oc0 + 3) * P + pix] = CVU0(a3);
 }
+//@@ ups
+// upsample_nearest (kern_ref.c K_UPSAMPLE_NEAREST, torch 'nearest'): [NC, IH, IW] -> [NC, OH, OW], src = floor(dst * I / O);
+// moves elements as they are (ET = the element's bit type). One work-item = one output element.
+__kernel void ups(__global const ET *x, __global ET *y, int IH, int IW, int OH, int OW)
+{
+    int ow = (int)get_global_id(0), oh = (int)get_global_id(1), c = (int)get_global_id(2);
+    if (ow >= OW || oh >= OH) return;
+    y[((long)c * OH + oh) * OW + ow] = x[((long)c * IH + oh * IH / OH) * IW + ow * IW / OW];
+}
