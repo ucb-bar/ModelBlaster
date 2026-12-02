@@ -1137,6 +1137,37 @@ __kernel void convts(__global const T0 *x, __global const WT *w, __global const 
     if (oc0 + 2 < OC) y[(oc0 + 2) * P + pix] = CVU0(a2);
     if (oc0 + 3 < OC) y[(oc0 + 3) * P + pix] = CVU0(a3);
 }
+//@@ convts4
+// vq-offload: conv_transpose2d with stride == kernel == 4 (no padding / dilation, groups 1): one work-item = one INPUT
+// pixel x one output channel, computing its 4 x 4 output block (16 taps in four float4 accumulators, bias first, then
+// the IC products in order; fp32 math, one rounding per store). x loads are coalesced across work-items (adjacent
+// pixels), the 16 weights of (ic, oc) are uniform over the work-group (oc is dimension 1). CLIPSeg decoder: convts runs
+// its 4 x 4 / 4 convs at 2.5-10.6 GFLOP/s (3.0 / 3.1 ms per prompt).
+__kernel void convts4(__global const T0 *x, __global const WT *w, __global const float *b, __global U0 *y,
+                      int IC, int IH, int IW, int OC)
+{
+    const int p = (int)get_global_id(0), oc = (int)get_global_id(1);
+    const int HW = IH * IW;
+    if (p >= HW || oc >= OC) return;
+    const int ih = p / IW, iw = p - ih * IW, OW = IW * 4;
+    const float bv = b[oc];
+    float4 r0 = (float4)(bv), r1 = r0, r2 = r0, r3 = r0;
+    __global const T0 *xp = x + p;
+    __global const WT *wp = w + (long)oc * 16;
+    for (int ic = 0; ic < IC; ic++) {
+        const float xv = LDF(xp, (long)ic * HW);
+        __global const WT *wi = wp + (long)ic * OC * 16;
+        r0 = mad((float4)(xv), (float4)(LDF(wi, 0), LDF(wi, 1), LDF(wi, 2), LDF(wi, 3)), r0);
+        r1 = mad((float4)(xv), (float4)(LDF(wi, 4), LDF(wi, 5), LDF(wi, 6), LDF(wi, 7)), r1);
+        r2 = mad((float4)(xv), (float4)(LDF(wi, 8), LDF(wi, 9), LDF(wi, 10), LDF(wi, 11)), r2);
+        r3 = mad((float4)(xv), (float4)(LDF(wi, 12), LDF(wi, 13), LDF(wi, 14), LDF(wi, 15)), r3);
+    }
+    __global U0 *yo = y + ((long)oc * IH * 4 + ih * 4) * OW + iw * 4;
+#define ST4(R, k) yo[(long)(k) * OW + 0] = CVU0(R.s0); yo[(long)(k) * OW + 1] = CVU0(R.s1); \
+                  yo[(long)(k) * OW + 2] = CVU0(R.s2); yo[(long)(k) * OW + 3] = CVU0(R.s3);
+    ST4(r0, 0) ST4(r1, 1) ST4(r2, 2) ST4(r3, 3)
+#undef ST4
+}
 //@@ ups
 // upsample_nearest (kern_ref.c K_UPSAMPLE_NEAREST, torch 'nearest'): [NC, IH, IW] -> [NC, OH, OW], src = floor(dst * I / O);
 // moves elements as they are (ET = the element's bit type). One work-item = one output element.
