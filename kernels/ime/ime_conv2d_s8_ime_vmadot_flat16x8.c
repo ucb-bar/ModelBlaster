@@ -272,13 +272,32 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
     const int ICG = (IC + 7) / 8, S = mode ? (IC * KH * KW + 7) / 8 : ICG * KH * KW, S2 = wp ? wp->S2 : 0;
     const int Wq = mode ? OW : OW + (KW - 1) / SW, R = OH + (KH - 1) / SH;
     const size_t Mq = (size_t)OH * Wq, Mt = (Mq + 15) & ~(size_t)15;
-    const size_t PP = mode ? Mt + 40 : (size_t)R * Wq + 40;  /* pixels per plane, + read-ahead margin */
+    /* Pixels per plane. Planes sit back to back (idle-opt, 2026-12-02): a valid output (ow < OW) reads only flat
+     * pixels q + reach <= R*Wq - 1 of its own plane, so a plane needs no read-ahead margin of its own; reads past a
+     * plane's end come only from discarded outputs (padded columns ow >= OW, tile rounding q >= Mq) and land in the
+     * next plane or in the readable tail after the last one. Halves the plane footprint of the small-plane deep layers
+     * (yolov8 128->256 s2 at 10x10: 39 -> 18 KB, within L1). -DMB_IFP_PLANE_MARGIN restores the +40-pixel margin. */
+#ifdef MB_IFP_PLANE_MARGIN
+    size_t PP = mode ? Mt + 40 : (size_t)R * Wq + 40;
+    const size_t tailm = 0;
+#else
+    size_t PP = mode ? Mt + 40 : (size_t)R * Wq;
+    const size_t tailm = (Mt - Mq + (mode ? 0 : (size_t)((KH - 1) / SH) * Wq + (KW - 1) / SW) + 48) * 8;
+#endif
+    const size_t PP0 = PP;   /* pixels written (and zeroed) per plane */
+#ifdef MB_IFP_4K
+    /* Opt-in: plane stride within 384 B of a multiple of 4 KB puts the per-plane operand windows of a tile on the same L1
+     * sets (isolated tile loop 1.68 ns / vmadot at a 4800 B stride, 2.44 at 4192 B, 3.97 at 8192 B; idle-opt tb2); pad
+     * the stride to 1024 B past the multiple (pad pixels are never read by a valid output). With the planes back to
+     * back the whole-network effect was mixed (yolov8_nano +1 %, _sc +6 % vs no pad; idle-opt ab1), so it is off. */
+    { const size_t d = (PP * 8) % 4096; if (d < 384 || d > 4096 - 384) PP += ((1024 + 4096 - d) % 4096) / 8; }
+#endif
     const int nplanes = mode ? S : SH * SW * ICG;
     /* im2col mode builds its slab planes from zero-padded int8 column-phase copies of the input: [cp][ic][Hp][Wc] */
     const int Hp = IH + 2 * PH, Wc = (IW + 2 * PW + SW - 1) / SW + 2;
     const size_t phsz = mode ? (size_t)SW * IC * Hp * Wc : 0;
-    int8_t *planes = wp ? (int8_t *)mb_ifp_scratch(0, (size_t)nplanes * PP * 8 + phsz + 64) : 0;
-    int8_t *phase = planes ? planes + (size_t)nplanes * PP * 8 : 0;
+    int8_t *planes = wp ? (int8_t *)mb_ifp_scratch(0, (size_t)nplanes * PP * 8 + tailm + phsz + 64) : 0;
+    int8_t *phase = planes ? planes + (size_t)nplanes * PP * 8 + tailm : 0;
     /* no padded columns and whole 16-pixel tiles: the tiles write the NCHW output directly (no staging copy) */
     const size_t M = (size_t)OH * OW;
     const int direct = (Wq == OW && (M & 15) == 0 && ((uintptr_t)output & 7) == 0);
@@ -354,7 +373,7 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
                     }
                 }
             /* tail tile read-ahead: pixels [Mq, Mt + 40) of every plane are read by the last tile: keep them defined */
-            for (int s2 = 0; s2 < S; s2++) memset(planes + ((size_t)s2 * PP + Mq) * 8, 0, (PP - Mq) * 8);
+            for (int s2 = 0; s2 < S; s2++) memset(planes + ((size_t)s2 * PP + Mq) * 8, 0, (PP0 - Mq) * 8);
         } else if (PH == 0 && PW == 0 && SH == 1 && SW == 1) {
             /* no padding: plane rows are contiguous (Wq == IW), so each channel group is one flat run of IH*IW
              * pixels; only the read-ahead margin past them needs zeros */
@@ -373,10 +392,11 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
                     vint8m1_t c6 = src[6] ? __riscv_vle8_v_i8m1(src[6] + x, vl) : z, c7 = src[7] ? __riscv_vle8_v_i8m1(src[7] + x, vl) : z;
                     mb_ifp_put8(dst + (size_t)x * 8, c0, c1, c2, c3, c4, c5, c6, c7, vl);
                 }
-                memset(dst + (size_t)np * 8, 0, (PP - (size_t)np) * 8);
+                memset(dst + (size_t)np * 8, 0, (PP0 - (size_t)np) * 8);
             }
         } else {
-        memset(planes, 0, (size_t)nplanes * PP * 8);
+        if (PP == PP0) memset(planes, 0, (size_t)nplanes * PP * 8);
+        else for (int pl = 0; pl < nplanes; pl++) memset(planes + (size_t)pl * PP * 8, 0, PP0 * 8);
         for (int pr = 0; pr < IH + 2 * PH; pr++) {
             const int ih = pr - PH, rp = pr % SH, r = pr / SH;
             if (ih < 0 || ih >= IH || r >= R) continue;
@@ -452,6 +472,13 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
                     const vuint32m8_t vls = __riscv_vle32_v_u32m8(wp->lsh64 + (size_t)g * 64, vl);
                     const vuint16m4_t vrs = __riscv_vle16_v_u16m4(wp->rsh64 + (size_t)g * 64, vl);
                     const int neg = wp->gneg[g];
+#ifndef MB_IFP_NO_SATN
+                    /* full int8 range: one saturating narrow (shift 0, exact) = max / min + truncating narrow (2 fewer ops
+                     * in the dependent chain; yolov8 epilogue -0.8 %). -DMB_IFP_NO_SATN: always max / min / vnsra */
+                    const int fullrange = activation_min <= -128 && activation_max >= 127;
+#else
+                    const int fullrange = 0;
+#endif
                     const int nrow = OC - g * 4 < 4 ? OC - g * 4 : 4;   /* rows past OC not stored (output may be the stage) */
                     /* narrowed byte 16b + 4i + j = (pixel 4b + j, channel 4g + i); as 16 words w[4b + i]: gather
                      * [w0 w4 w1 w5 w2 w6 w3 w7 | w8 w12 w9 w13 w10 w14 w11 w15] = per channel i its 16 pixels as two
@@ -464,9 +491,14 @@ static int mb_ifp_conv(const int8_t *input, const int8_t *weight, const int32_t 
                         if (neg) v = __riscv_vsll_vv_i32m8(v, vls, vl);           /* lsh lanes are 0 otherwise */
                         vint16m4_t o16 = __riscv_vnclip_wv_i16m4(v, vrs, __RISCV_VXRM_RNU, vl);
                         if (output_offset) o16 = __riscv_vsadd_vx_i16m4(o16, (int16_t)output_offset, vl);
-                        o16 = __riscv_vmax_vx_i16m4(o16, (int16_t)activation_min, vl);
-                        o16 = __riscv_vmin_vx_i16m4(o16, (int16_t)activation_max, vl);
-                        vint32m2_t w32 = __riscv_vreinterpret_v_i8m2_i32m2(__riscv_vnsra_wx_i8m2(o16, 0, vl));
+                        vint8m2_t o8;
+                        if (fullrange) o8 = __riscv_vnclip_wx_i8m2(o16, 0, __RISCV_VXRM_RNU, vl);
+                        else {
+                            o16 = __riscv_vmax_vx_i16m4(o16, (int16_t)activation_min, vl);
+                            o16 = __riscv_vmin_vx_i16m4(o16, (int16_t)activation_max, vl);
+                            o8 = __riscv_vnsra_wx_i8m2(o16, 0, vl);
+                        }
+                        vint32m2_t w32 = __riscv_vreinterpret_v_i8m2_i32m2(o8);
                         vint64m2_t g64 = __riscv_vreinterpret_v_i32m2_i64m2(__riscv_vrgatherei16_vv_i32m2(w32, vix, 16));
                         int8_t *st = stage + (size_t)(g * 4) * Mt + q0 + 16 * (size_t)t;
                         __riscv_vssseg2e64_v_i64m1x2((int64_t *)st, (ptrdiff_t)Mt,
