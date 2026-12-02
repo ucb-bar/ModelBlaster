@@ -53,6 +53,8 @@ static void wa_task(void *vc, int wk, int nw)
         const int t = atomic_fetch_add(&c->next, 1);
         if (t >= c->nwb * H) break;
         const int wl = t / H, h = t - wl * H, wg = c->w0 + wl, cl = c->cls[wg];
+        if (h == 0 && wl + 1 < c->nwb)                           /* the next window's k / v rows into L2 (async) */
+            Q6_l2fetch_AR((void *)(c->xd + (size_t)(wg + 1) * 49 * 3 * C), (128u << 16) | (128u << 8) | (uint32_t)((49 * rowb + 127) / 128 > 255 ? 255 : (49 * rowb + 127) / 128));
         const uint8_t *xb = c->xv + (size_t)wl * 49 * rowb;
         for (int i = 0; i < 49; i++) QT[i] = *(const HVX_UVector *)(xb + (size_t)i * rowb + h * 64);
         for (int i = 49; i < 64; i++) QT[i] = zero;
@@ -60,27 +62,20 @@ static void wa_task(void *vc, int wk, int nw)
         const uint16_t *kd = c->xd + (size_t)wg * 49 * 3 * C + C + h * 32, *vd = kd + C;
         const uint8_t *bt = c->bt + ((size_t)cl * H + h) * 49 * 128;
         HVX_Vector mlo = ninf, mhi = ninf;
-        for (int j0 = 0; j0 < 49; j0 += 4) {                         /* four keys: independent accumulator chains */
-            const int nj = 49 - j0 < 4 ? 49 - j0 : 4;
-            HVX_VectorPair acc[4];
-#pragma clang loop unroll(full)
-            for (int u = 0; u < 4; u++) acc[u] = Q6_W_vcombine_VV(zero, zero);
-#pragma clang loop unroll(full)
-            for (int d = 0; d < 32; d++) {
-                const HVX_Vector qd = QT[d];
-#pragma clang loop unroll(full)
-                for (int u = 0; u < 4; u++) {
-                    const uint32_t hv = kd[(size_t)(j0 + (u < nj ? u : 0)) * 3 * C + d];
-                    acc[u] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[u], Q6_V_vsplat_R((int32_t)(hv | hv << 16)), qd);
-                }
+        for (int j = 0; j < 49; j++) {
+            const uint16_t *kr = kd + (size_t)j * 3 * C;
+            HVX_VectorPair acc = Q6_W_vcombine_VV(zero, zero), acc2 = acc;
+#pragma clang loop unroll_count(4)
+            for (int d = 0; d < 32; d += 2) {
+                const uint32_t hv = kr[d], hw = kr[d + 1];
+                acc = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, Q6_V_vsplat_R((int32_t)(hv | hv << 16)), QT[d]);
+                acc2 = Q6_Wsf_vmpyacc_WsfVhfVhf(acc2, Q6_V_vsplat_R((int32_t)(hw | hw << 16)), QT[d + 1]);
             }
-            for (int u = 0; u < nj; u++) {
-                const int j = j0 + u;
-                const HVX_VectorPair b = Q6_Wsf_vcvt_Vhf(vld(bt + (size_t)j * 128));
-                const HVX_Vector lo = Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(acc[u]), Q6_V_lo_W(b)), hi = Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(acc[u]), Q6_V_hi_W(b));
-                ST[2 * j] = lo; ST[2 * j + 1] = hi;
-                mlo = Q6_Vsf_vmax_VsfVsf(mlo, lo); mhi = Q6_Vsf_vmax_VsfVsf(mhi, hi);
-            }
+            acc = Q6_W_vcombine_VV(Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(acc), Q6_V_hi_W(acc2)), Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(acc), Q6_V_lo_W(acc2)));
+            const HVX_VectorPair b = Q6_Wsf_vcvt_Vhf(vld(bt + (size_t)j * 128));
+            const HVX_Vector lo = Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(acc), Q6_V_lo_W(b)), hi = Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(acc), Q6_V_hi_W(b));
+            ST[2 * j] = lo; ST[2 * j + 1] = hi;
+            mlo = Q6_Vsf_vmax_VsfVsf(mlo, lo); mhi = Q6_Vsf_vmax_VsfVsf(mhi, hi);
         }
         HVX_Vector slo = zero, shi = zero;
         for (int j = 0; j < 49; j++) {
@@ -89,22 +84,22 @@ static void wa_task(void *vc, int wk, int nw)
             ET[j] = Q6_Vhf_vcvt_VsfVsf(elo, ehi);                    /* lanes = queries in order */
         }
         const HVX_Vector ilo = vrecip(slo), ihi = vrecip(shi);
-        for (int db = 0; db < 32; db += 8) {
-            HVX_VectorPair acc[8];
-#pragma clang loop unroll(full)
-            for (int u = 0; u < 8; u++) acc[u] = Q6_W_vcombine_VV(zero, zero);
+        for (int db = 0; db < 32; db += 4) {                         /* four d at a time, accumulators in registers */
+            HVX_VectorPair c0 = Q6_W_vcombine_VV(zero, zero), c1 = c0, c2 = c0, c3 = c0;
+#pragma clang loop unroll_count(2)
             for (int j = 0; j < 49; j++) {
                 const HVX_Vector e = ET[j];
                 const uint16_t *vr = vd + (size_t)j * 3 * C + db;
-#pragma clang loop unroll(full)
-                for (int u = 0; u < 8; u++) {
-                    const uint32_t hv = vr[u];
-                    acc[u] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[u], e, Q6_V_vsplat_R((int32_t)(hv | hv << 16)));
-                }
+                const uint32_t h0 = vr[0], h1 = vr[1], h2 = vr[2], h3 = vr[3];
+                c0 = Q6_Wsf_vmpyacc_WsfVhfVhf(c0, e, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)));
+                c1 = Q6_Wsf_vmpyacc_WsfVhfVhf(c1, e, Q6_V_vsplat_R((int32_t)(h1 | h1 << 16)));
+                c2 = Q6_Wsf_vmpyacc_WsfVhfVhf(c2, e, Q6_V_vsplat_R((int32_t)(h2 | h2 << 16)));
+                c3 = Q6_Wsf_vmpyacc_WsfVhfVhf(c3, e, Q6_V_vsplat_R((int32_t)(h3 | h3 << 16)));
             }
-#pragma clang loop unroll(full)
-            for (int u = 0; u < 8; u++)
-                OT[db + u] = Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(acc[u]), ilo), Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(acc[u]), ihi));
+            OT[db] = Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(c0), ilo), Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(c0), ihi));
+            OT[db + 1] = Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(c1), ilo), Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(c1), ihi));
+            OT[db + 2] = Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(c2), ilo), Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(c2), ihi));
+            OT[db + 3] = Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(c3), ilo), Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(c3), ihi));
         }
         for (int d = 32; d < 64; d++) OT[d] = zero;
         wa_trans64(OT, TMP);                                         /* OT[i]: lanes 0 .. 31 = y[i][0 .. 31] */

@@ -6,7 +6,8 @@ text tokens) as plain modules:
   text   emb [1, T, 768] (BERT word + position + token-type embeddings, gathered and summed on the host), the
          additive text self-attention mask [1, T, T] (0 / -30000, from generate_masks_with_special_tokens_and_
          transfer_map) -> text features [1, T, 256] (12 BERT layers + text_projection). Runs once per command.
-  image  pixels [1, 3, 752, 1336] (normalised, zero padded right / bottom), text features [1, T, 256], text position
+  image  pixels as 4 x 4 patches [1, 188 * 334, 48] (normalised, zero padded right / bottom to 752 x 1336, (c, kh, kw)
+         per patch: the Swin patch embedding becomes a linear), text features [1, T, 256], text position
          embedding [1, T, 256] (sine of the phrase position ids, host), text self mask [1, T, T] (additive), text key
          mask [1, T] (additive 0 / -30000 for padded tokens) -> [1, 900, T + 4]: contrastive logits (padded token
          columns are garbage; the host masks them) and boxes (cx, cy, w, h). Runs per frame.
@@ -290,8 +291,10 @@ class Swin(nn.Module):
     def __init__(self, bb):
         super().__init__()
         sw = bb.conv_encoder.model
-        self.patch = nn.Conv2d(3, 96, 4, 4)
-        self.patch.load_state_dict(sw.embeddings.patch_embeddings.projection.state_dict())
+        pc = sw.embeddings.patch_embeddings.projection
+        self.patch = nn.Linear(48, 96)                     # on host-made 4 x 4 patches (c, kh, kw order)
+        self.patch.weight.data = pc.weight.detach().reshape(96, 48).clone()
+        self.patch.bias.data = pc.bias.detach().clone()
         self.emb_ln = _ln(sw.embeddings.norm)
         H, W = PAD_H // 4, PAD_W // 4
         self.H0, self.W0 = H, W
@@ -314,9 +317,8 @@ class Swin(nn.Module):
                 m.red = _lin(st.downsample.reduction)
                 self.merges.append(m)
 
-    def forward(self, pix):
-        x = self.patch(pix)                                                     # [1, 96, 188, 334]
-        x = self.emb_ln(x.reshape(96, self.H0 * self.W0).t())
+    def forward(self, patches):
+        x = self.emb_ln(self.patch(patches.reshape(self.H0 * self.W0, 48)))
         feats = []
         for s in range(4):
             for b in self.stages[s]:
@@ -498,6 +500,7 @@ class GNTok(nn.Module):
         gi = torch.arange(self.C) // (self.C // self.G)
         self.register_buffer("gavg", (gi[:, None] == torch.arange(self.G)[None]).float() / (self.C // self.G), persistent=False)
         self.register_buffer("gexp", (torch.arange(self.G)[:, None] == gi[None]).float(), persistent=False)
+        self.register_buffer("epsv", torch.full((1, self.G), float(self.eps)), persistent=False)
 
     def cmean(self, x):
         if not self.mm:
@@ -515,7 +518,7 @@ class GNTok(nn.Module):
             mc = torch.matmul(torch.matmul(self.cmean(x).reshape(1, C), self.gavg), self.gexp).reshape(C)
             d = x - mc
             var = torch.matmul(self.cmean(d * d).reshape(1, C), self.gavg)            # [1, G]
-            a = torch.matmul(torch.rsqrt(var + self.eps), self.gexp).reshape(C) * self.w
+            a = torch.matmul(torch.rsqrt(var + self.epsv), self.gexp).reshape(C) * self.w
             return d * a + self.b
         m = self.cmean(x).reshape(self.G, g).mean(1)                           # [G]
         mc = m[:, None].expand(self.G, g).reshape(C)
@@ -590,17 +593,22 @@ class Image(nn.Module):
         self.ref_head = _mlp(m.decoder.reference_points_head)
         self.bbox = _mlp(hf.bbox_embed[0])
         mul, ph = sine_freqs(128)
-        self.register_buffer("smul", mul, persistent=False)
-        self.register_buffer("sph", ph, persistent=False)
+        fr = torch.zeros(4, 512)
+        for c in range(4):
+            fr[c, 128 * c:128 * (c + 1)] = mul
+        self.register_buffer("sfreq", fr, persistent=False)
+        self.register_buffer("sph512", ph.repeat(4).reshape(1, 512), persistent=False)
+        w0 = self.ref_head[0].weight.data                  # features (x, y, w, h) instead of HF's (y, x, w, h)
+        self.ref_head[0].weight.data = torch.cat([w0[:, 128:256], w0[:, 0:128], w0[:, 256:]], 1).clone()
         self.nq = m.config.num_queries
         lim = math.log((1 - 1e-5) / 1e-5)
         self.register_buffer("lpos", torch.full((1, 4), lim), persistent=False)
         self.register_buffer("lneg", torch.full((1, 4), -lim), persistent=False)
 
     def qpos(self, ref):
-        """reference_points_head(get_sine_pos_embed(ref [nq, 4], 128)): features (y, x, w, h)"""
-        r = torch.cat([ref[:, 1:2], ref[:, 0:1], ref[:, 2:4]], 1)              # exchange x, y
-        e = torch.sin(r[:, :, None] * self.smul + self.sph).reshape(self.nq, 512)
+        """reference_points_head(get_sine_pos_embed(ref [nq, 4], 128)): ref [nq, 4] @ block-diagonal frequencies [4, 512]
+        + phase, sin; HF's (y, x, w, h) feature order is folded into the first head layer's columns"""
+        e = torch.sin(torch.matmul(ref, self.sfreq) + self.sph512)
         return _run_mlp(self.ref_head, e)
 
     def forward(self, pix, tfeat, tpos, tself, tkey):
@@ -728,6 +736,7 @@ def prepare(img, phrase):
     pv = x["pixel_values"]
     assert tuple(pv.shape[-2:]) == (IMG_H, IMG_W), pv.shape
     pix = F.pad(pv, (0, PAD_W - IMG_W, 0, PAD_H - IMG_H))
+    pix = pix.reshape(3, PAD_H // 4, 4, PAD_W // 4, 4).permute(1, 3, 0, 2, 4).reshape(1, (PAD_H // 4) * (PAD_W // 4), 48)
     emb, tself, tkey, tpos = text_inputs(x["input_ids"], x["token_type_ids"], x["attention_mask"])
     return x, n, (emb, tself), (pix, tpos, tself, tkey)
 

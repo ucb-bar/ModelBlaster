@@ -1015,6 +1015,8 @@ int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         if (op->nin > 3) t->w = htp_off(G, op->in[3]);
         t->out0 = htp_off(G, op->out[0]);
         for (int i = 0; i < 16; i++) t->ip[i] = (int32_t)op->ip[i];
+        t->ip[16] = getenv("HTP_MSDA_VX") && atoi(getenv("HTP_MSDA_VX")) ? 0 : 1;   /* 1: table path (faster: 14.7 vs 20.9 ms) */
+        t->ip[17] = getenv("HTP_MSDA_DBG") ? atoi(getenv("HTP_MSDA_DBG")) : 0;     /* timing experiments only */
         oi->impl = "hvx_msda";
         oi->macs = (double)op->ip[1] * op->ip[2] * 16 * 4 * op->ip[3];
         oi->bytes = (double)op->ip[0] * op->ip[2] * op->ip[3] * 2 * 2 + (double)op->ip[1] * op->ip[2] * (64 + 32 + 64);

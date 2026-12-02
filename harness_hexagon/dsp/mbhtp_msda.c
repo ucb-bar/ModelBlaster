@@ -39,13 +39,14 @@ typedef struct {
     const uint8_t *off, *aw;        /* VTCM blocks: [nq][H 64 B], [nq][H 32 B] */
     uint8_t *out;                   /* VTCM block: [nq][H 64 B] */
     const uint16_t *ref;            /* mode 1: DDR [Nq][4] binary16 (read through the cache) */
-    int q0, nq, H, h0, nh, mode, L, MR, smx;   /* smx: in2 holds logits (softmax over the 16 points here) */
+    int q0, nq, H, h0, nh, mode, L, MR, smx, tabmode, dbg;   /* dbg (HTP_MSDA_DBG, timing only): 1 no phase B, 2 one map row */   /* smx: in2 holds logits (softmax over the 16 points here) */
     int hl[4], wl[4], st[5];
     HVX_Vector WL, HL, RB0[2], RB1[2];   /* per-lane W_l, H_l; map row base per head pair slot (0: heads hl, hl+1) */
     atomic_int next;
 } ms_ctx;
 
 typedef struct { uint64_t e[32], w[32]; } ms_tab;   /* per point: (et | eb << 32), (wt | wb << 32) */
+typedef struct { HVX_Vector et, eb, wt, wb; } ms_vec;     /* the same in registers (vextract path, default) */
 static ms_tab *g_mstab;             /* per worker x MS_QC x NH/2 tables (DSP heap, cached) */
 
 /* reductions within aligned groups of 16 sf lanes (butterfly; lane i takes lane i ^ s) */
@@ -82,7 +83,7 @@ static inline HVX_Vector vfloor(HVX_Vector x, HVX_Vector eight, HVX_Vector one)
 }
 
 /* phase A for query q (block-local qi), head pair slot s (heads h0 + 2s, + 1) -> table T */
-static void ms_phase_a(const ms_ctx *c, int qi, int s, ms_tab *T, float rx, float ry, float cw, float ch)
+static __attribute__((noinline)) void ms_phase_a(const ms_ctx *c, int qi, int s, ms_tab *T, ms_vec *R, float rx, float ry, float cw, float ch)
 {
     const HVX_Vector one = fsplat(1.0f), half = fsplat(0.5f), eight = fsplat(8.0f), zero = Q6_V_vzero();
     const HVX_Vector onehf = Q6_Vh_vsplat_R(0x3C00);
@@ -127,6 +128,7 @@ static void ms_phase_a(const ms_ctx *c, int qi, int s, ms_tab *T, float rx, floa
     const HVX_Vector rb = Q6_Vsf_vadd_VsfVsf(rt, c->WL);
     const HVX_Vector et = Q6_Vw_vasl_VwR(Q6_Vw_equals_Vsf(Q6_V_vmux_QVV(vt, rt, zero)), 6);
     const HVX_Vector eb = Q6_Vw_vasl_VwR(Q6_Vw_equals_Vsf(Q6_V_vmux_QVV(vb, rb, zero)), 6);
+    if (R) { R->et = et; R->eb = eb; R->wt = Q6_Vhf_vcvt_VsfVsf(wt0, wt1); R->wb = Q6_Vhf_vcvt_VsfVsf(wb0, wb1); return; }
     const HVX_VectorPair ep = Q6_W_vshuff_VVR(eb, et, -4);                 /* (et, eb) word pairs per point */
     const HVX_VectorPair wp = Q6_W_vshuff_VVR(Q6_Vhf_vcvt_VsfVsf(wb0, wb1), Q6_Vhf_vcvt_VsfVsf(wt0, wt1), -4);   /* w(x0) | w(x0 + 1) << 16 */
     vst(T->e, Q6_V_lo_W(ep)); vst(T->e + 16, Q6_V_hi_W(ep));
@@ -143,23 +145,21 @@ static inline HVX_Vector ms_fold(HVX_VectorPair a, HVX_VectorPair b, HVX_VectorP
     const HVX_Vector ev = Q6_Vsf_vadd_VsfVsf(lo, Q6_V_vror_VR(lo, 64)), od = Q6_Vsf_vadd_VsfVsf(hi, Q6_V_vror_VR(hi, 64));
     return Q6_Vhf_vcvt_VsfVsf(ev, od);
 }
-static inline HVX_Vector ms_phase_b2(const uint8_t *maps, const ms_tab *T)
+static inline __attribute__((always_inline)) HVX_Vector ms_phase_b2(const uint8_t *maps, const ms_tab *T)
 {
+    /* four accumulator pairs in registers (head x row); arrays of pairs were spilled to the (DDR) stack */
     const HVX_Vector zero = Q6_V_vzero();
-    HVX_VectorPair at[4], ab[4];
-#pragma clang loop unroll(full)
-    for (int g = 0; g < 4; g++) { at[g] = Q6_W_vcombine_VV(zero, zero); ab[g] = at[g]; }
-#pragma clang loop unroll(full)
-    for (int k = 0; k < 8; k++) {
-#pragma clang loop unroll(full)
-        for (int g = 0; g < 4; g++) {
-            const uint64_t e = T->e[8 * g + k], w = T->w[8 * g + k];
-            const HVX_Vector d0 = *(const HVX_UVector *)(maps + (uint32_t)e), d1 = *(const HVX_UVector *)(maps + (uint32_t)(e >> 32));
-            at[g] = Q6_Wsf_vmpyacc_WsfVhfVhf(at[g], d0, Q6_Vh_vdeal_Vh(Q6_V_vsplat_R((int32_t)(uint32_t)w)));
-            ab[g] = Q6_Wsf_vmpyacc_WsfVhfVhf(ab[g], d1, Q6_Vh_vdeal_Vh(Q6_V_vsplat_R((int32_t)(uint32_t)(w >> 32))));
-        }
+    HVX_VectorPair a0t = Q6_W_vcombine_VV(zero, zero), a0b = a0t, a1t = a0t, a1b = a0t;
+#pragma clang loop unroll_count(4)
+    for (int k = 0; k < 16; k++) {
+        const uint64_t e0 = T->e[k], w0 = T->w[k], e1 = T->e[16 + k], w1 = T->w[16 + k];
+        a0t = Q6_Wsf_vmpyacc_WsfVhfVhf(a0t, *(const HVX_UVector *)(maps + (uint32_t)e0), Q6_Vh_vdeal_Vh(Q6_V_vsplat_R((int32_t)(uint32_t)w0)));
+        a0b = Q6_Wsf_vmpyacc_WsfVhfVhf(a0b, *(const HVX_UVector *)(maps + (uint32_t)(e0 >> 32)), Q6_Vh_vdeal_Vh(Q6_V_vsplat_R((int32_t)(uint32_t)(w0 >> 32))));
+        a1t = Q6_Wsf_vmpyacc_WsfVhfVhf(a1t, *(const HVX_UVector *)(maps + (uint32_t)e1), Q6_Vh_vdeal_Vh(Q6_V_vsplat_R((int32_t)(uint32_t)w1)));
+        a1b = Q6_Wsf_vmpyacc_WsfVhfVhf(a1b, *(const HVX_UVector *)(maps + (uint32_t)(e1 >> 32)), Q6_Vh_vdeal_Vh(Q6_V_vsplat_R((int32_t)(uint32_t)(w1 >> 32))));
     }
-    const HVX_Vector r0 = ms_fold(at[0], ab[0], at[1], ab[1]), r1 = ms_fold(at[2], ab[2], at[3], ab[3]);
+    const HVX_VectorPair z2 = Q6_W_vcombine_VV(zero, zero);
+    const HVX_Vector r0 = ms_fold(a0t, a0b, z2, z2), r1 = ms_fold(a1t, a1b, z2, z2);
     return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), r0, Q6_V_vror_VR(r1, 64));
 }
 
@@ -187,13 +187,18 @@ static void ms_task(void *vc, int w, int nw)
                 rx = mbh_h2f(r[0]); ry = mbh_h2f(r[1]);
                 cw = mbh_h2f(r[2]) * (0.5f / 4.0f); ch = mbh_h2f(r[3]) * (0.5f / 4.0f);   /* w / (2 P), P = 4 (L P = 16, L = 4) */
             }
-            for (int s = 0; s < npair; s++) ms_phase_a(c, qa + i, s, tab + i * (MS_NH / 2) + s, rx, ry, cw, ch);
+            for (int s = 0; s < npair; s++) ms_phase_a(c, qa + i, s, tab + i * (MS_NH / 2) + s, NULL, rx, ry, cw, ch);
         }
-        for (int i = 0; i < qn; i++)
-            for (int s = 0; s < npair; s++) {
-                const ms_tab *T = tab + i * (MS_NH / 2) + s;
-                vst(c->out + (size_t)(qa + i) * c->H * 64 + (size_t)(c->h0 + 2 * s) * 64, ms_phase_b2(c->maps, T));
-            }
+        if (c->tabmode && (c->dbg & 1))
+            for (int i = 0; i < qn; i++)
+                for (int s = 0; s < npair; s++) vst(c->out + (size_t)(qa + i) * c->H * 64 + (size_t)(c->h0 + 2 * s) * 64, Q6_V_vzero());
+        else
+            for (int i = 0; i < qn; i++)
+                for (int s = 0; s < npair; s++) {
+                    ms_tab *T = tab + i * (MS_NH / 2) + s;
+                    if (c->dbg & 2) for (int k = 0; k < 32; k++) T->e[k] = 0;
+                    vst(c->out + (size_t)(qa + i) * c->H * 64 + (size_t)(c->h0 + 2 * s) * 64, ms_phase_b2(c->maps, T));
+                }
     }
 }
 
@@ -249,7 +254,7 @@ int mbh_msda(const mbh_op *op, uint8_t *base)
     uint8_t *y = base + op->out0;
     ms_ctx c;
     memset(&c, 0, sizeof c);
-    c.maps = maps; c.H = H; c.smx = op->ip[15] != 0;
+    c.maps = maps; c.H = H; c.smx = op->ip[15] != 0; c.tabmode = op->ip[16] != 0; c.dbg = op->ip[17];   /* ip[16]: table path (HTP_MSDA_TAB) */
     bf_init(); c.mode = mode; c.L = L; 
     c.ref = mode ? (const uint16_t *)(base + op->w) : NULL;
     if (mode) mbh_inval(c.ref, (uint32_t)Nq * 8);
