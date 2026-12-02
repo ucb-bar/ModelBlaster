@@ -487,6 +487,25 @@ static void kc_task(void *vc, int w, int nw)
     }
 }
 
+/* vq-ports C684: binary16 1/sqrt(D) when the op carries no scale (ip[11] = 0). The old default was 0.125 for D = 64 and
+ * 0.25 for every other D, right only for D = 16 / 64: plain sdpa ops with D = 32 got a 1.41x too large score scale. */
+static uint16_t attn_hscale(int D)
+{
+    switch (D) {
+    case 16: return 0x3400;
+    case 32: return 0x31A8;
+    case 64: return 0x3000;
+    case 128: return 0x2DA8;
+    }
+    const float f = 1.0f / sqrtf((float)D);               /* RN binary16 of a normal value in (2^-14, 1) */
+    uint32_t u; memcpy(&u, &f, 4);
+    const int e = (int)((u >> 23) & 0xff) - 127 + 15;
+    uint32_t m = u & 0x7fffff, h = (uint32_t)e << 10 | (m >> 13);
+    const uint32_t r = m & 0x1fff;
+    if (r > 0x1000 || (r == 0x1000 && (h & 1))) h++;
+    return (uint16_t)h;
+}
+
 int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
 {
     const int BH = op->ip[0], S = op->ip[1], D = op->ip[2];
@@ -531,7 +550,7 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
     /* bias banks: pass 1 {scale, 0}, pass 3 {1, 0}; pass 2 per column tile */
     /* layout (fused bmm-softmax-bmm attention, htp_rt.c): ip[3..10] = row / head strides of q, k, v, y in elements
      * (0: dense [BH][S][D]), ip[11] = binary16 scale bits (0: 1/sqrt(D)) */
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;          /* 0.125 / 0.25 */
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);          /* 0.125 / 0.25 */
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)S * D, khs = op->ip[5] ? op->ip[6] : (size_t)S * D,
@@ -784,7 +803,7 @@ int mbh_attn16(const mbh_op *op, uint8_t *base)
     for (uint32_t i = 0; i < 2 * matk; i += 128) vst((uint8_t *)Kc + i, Q6_V_vzero());
     int last = -1;
     if (Mt) last = mbh_dma_1d(Mt, base + op->cs, (uint32_t)nqt * nkt * T16);
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
@@ -1175,7 +1194,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
     uint16_t *y = (uint16_t *)(base + op->out0);
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
@@ -1320,7 +1339,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
     uint16_t *y = (uint16_t *)(base + op->out0);
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
@@ -1774,7 +1793,7 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
     uint16_t *y = (uint16_t *)(base + op->out0);
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
