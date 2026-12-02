@@ -1477,7 +1477,10 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
     uint16_t *Ad2[2] = {NULL, NULL};
     if (add2) for (int b = 0; b < 2; b++) { Ad2[b] = (uint16_t *)(V + off); off = al(off + Ptm * oct * T16, 2048); }
     HVX_Vector *msk = (HVX_Vector *)(V + off);                    /* arena unpack pixel masks */
-    const int nmsk = OWq >= 64 ? OWq / 64 : 1;
+    /* vq-fd-kernels: the unpack walks 64-pixel vectors over rows of OWq pixels, so the mask pattern repeats every
+     * lcm(64, OWq) pixels: OWq / gcd(OWq, 64) masks (was OWq / 64: wrong whenever OWq is not a multiple of 64, e.g.
+     * OWq = 96 / 160 / 288 in DA-V2 252x448, where valid pixels were zeroed and margins kept garbage) */
+    const int nmsk = OWq / (OWq & 63 ? (OWq & 31 ? 1 : 32) : 64);
     off = al(off + (uint32_t)nmsk * 128, 2048);
     if (off + arA > g_vtcm_size) return AEE_ENOMEMORY;
     const int arun = aout || aadd;                                /* unpack through cj16_unpack_ar */
