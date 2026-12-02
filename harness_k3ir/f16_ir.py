@@ -51,7 +51,7 @@ NOKERNEL = ("view",)
 CASTS = ("cast_f32_to_f16", "cast_f16_to_f32")
 WKEYS = ("weight", "bias", "gamma_key", "beta_key")
 # inputs that are not float activations of the op (left alone): gather indices
-NONFLOAT_INPUTS = {"index_select": (1,), "gather": (1,)}
+NONFLOAT_INPUTS = {"index_select": (1,), "gather": (1,), "row_gather": (1,), "wattn": (2,)}
 LIMIT = 65504.0 / 2
 
 
@@ -249,6 +249,14 @@ def f16ify(g: dict, w: dict, rng: dict | None = None, limit: float = LIMIT, keep
             a = a[np.isfinite(a)]
             if a.size and a.max() > limit:
                 const_big.add(t)
+    ints = set()                      # vq-lang-gd: topk indices (and views of them) are int32 tensors
+    for op in g["ops"]:
+        if base_kind(op["op"]) == "topk" and len(op["outputs"]) > 1:
+            ints.add(op["outputs"][1])
+        elif op["op"] == "view" and op["inputs"][0] in ints:
+            ints.add(op["outputs"][0])
+    for t in ints:
+        T[t]["dtype"] = "i32"
     dt = {t: m.get("dtype", "f32") for t, m in T.items()}
     cur: dict[str, str] = {}          # tensor -> the name that holds its value now
     view_src: dict[str, tuple[str, int]] = {}   # view output -> (const base, element offset)

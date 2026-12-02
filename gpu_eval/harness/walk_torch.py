@@ -521,6 +521,64 @@ OPS.update({cuda_dtypes.cast_kind(a, b): _cast_rule(b) for a, b in cuda_dtypes.C
 OPS["cast_f16_to_f32"] = lambda ir, op, ins, dev: [ins[0].reshape(-1).clone()]
 OPS["cast_f32_to_f16"] = lambda ir, op, ins, dev: [ins[0].reshape(-1).clone()]
 
+def _row_gather(ir, op, ins, dev):
+    sh = op["shape"]
+    x = ins[0].reshape(sh["A"], sh["inner"])
+    idx = ins[1].reshape(-1).long()
+    z = torch.cat([x, x.new_zeros(1, sh["inner"])], 0)
+    return [z.index_select(0, torch.where(idx < 0, torch.full_like(idx, sh["A"]), idx))]
+
+
+def _msda(ir, op, ins, dev):
+    """vq-lang-gd: HF MultiScaleDeformableAttention (grid_sample bilinear, zeros, align_corners False)"""
+    sh = op["shape"]
+    H, D, L, P, Nq = sh["H"], sh["D"], sh["L"], sh["P"], sh["Nq"]
+    shapes = [(sh[f"h{l}"], sh[f"w{l}"]) for l in range(L)]
+    value = ins[0].reshape(sh["Nv"], H * D).float()
+    off = ins[1].reshape(Nq, H, L, P, 2).float()
+    aw = ins[2].reshape(Nq, H, L * P).float()
+    if sh.get("smx"):
+        aw = torch.softmax(aw, dim=-1)
+    if sh["mode"] == 0:
+        refs = []
+        for h, w in shapes:
+            ry, rx = torch.meshgrid(torch.linspace(0.5, h - 0.5, h), torch.linspace(0.5, w - 0.5, w), indexing="ij")
+            refs.append(torch.stack([rx.reshape(-1) / w, ry.reshape(-1) / h], -1))
+        ref = torch.cat(refs, 0).to(off.device)
+        norm = torch.tensor([[w, h] for h, w in shapes], dtype=off.dtype, device=off.device)
+        loc = ref[:, None, None, None, :] + off / norm[None, None, :, None, :]
+    else:
+        ref = ins[3].reshape(Nq, 4).float()
+        loc = ref[:, None, None, None, :2] + off / P * ref[:, None, None, None, 2:] * 0.5
+    grids = 2 * loc - 1
+    vals = value.split([h * w for h, w in shapes], 0)
+    out = []
+    for l, (h, w) in enumerate(shapes):
+        v = vals[l].reshape(h * w, H, D).permute(1, 2, 0).reshape(H, D, h, w)
+        out.append(F.grid_sample(v, grids[:, :, l].transpose(0, 1), mode="bilinear", padding_mode="zeros",
+                                 align_corners=False))
+    s = torch.stack(out, -2).flatten(-2)
+    o = (s * aw.permute(1, 0, 2)[:, None]).sum(-1)
+    return [o.permute(2, 0, 1).reshape(Nq, H * D)]
+
+
+def _wattn(ir, op, ins, dev):
+    """vq-lang-gd: Swin window attention (q pre-scaled), per-window class bias"""
+    sh = op["shape"]
+    nW, H, D, S = sh["nW"], sh["H"], sh["D"], sh["S"]
+    x = ins[0].reshape(nW, S, 3, H, D).float()
+    bias = ins[1].reshape(sh["ncls"], H, S, S).float()
+    cls = ins[2].reshape(-1).long()
+    q, k, v = x[:, :, 0].permute(0, 2, 1, 3), x[:, :, 1].permute(0, 2, 3, 1), x[:, :, 2].permute(0, 2, 1, 3)
+    p = torch.softmax(torch.matmul(q, k) + bias[cls], dim=-1)
+    return [torch.matmul(p, v).permute(0, 2, 1, 3).reshape(nW * S, H * D)]
+
+
+OPS["row_gather"] = _row_gather
+OPS["wattn"] = _wattn
+OPS["msda"] = _msda
+
+
 def _rule(kind: str):
     """An `_f16` / `_bf16` kind runs its fp32 rule (walk rounds the outputs)."""
     if kind in OPS:

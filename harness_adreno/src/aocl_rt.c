@@ -24,7 +24,8 @@ __attribute__((weak)) const char *k3_kind_names[K_NKINDS] = {
     "quantize_rows_s8", "linear_dq_s8", "linear3_dq_s8", "linear_dq_add_s8", "gelu", "ewise_scalar",
     "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
-    "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce"};
+    "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce",
+    "topk", "row_gather", "msda", "wattn"};
 
 #define CK(e, what) do { cl_int _e = (e); if (_e != CL_SUCCESS) { fprintf(stderr, "aocl: %s failed: %d\n", what, _e); exit(4); } } while (0)
 

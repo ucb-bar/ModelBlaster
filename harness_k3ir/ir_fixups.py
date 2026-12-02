@@ -4,6 +4,7 @@
     (W' = W s[oc], b' = b s + t, float64, stored fp32), as f16_ir.lower_cnn does for conv2d;
   * avgpool2d (the reference divides by KH KW: count_include_pad) -> conv2d_dw with weights 1 / (KH KW), no bias
     (sum(x / 9) instead of sum(x) / 9: rounding differences only);
+  * log -> ewise1 opcode 2 (vq-lang-gd);
   * elu -> ewise1 opcode 20 (alpha in p0), relu6 -> ewise1 clamp 15 [0, 6], the generic lowering's forms;
   * conv2d with a stride above 2 and kernel != stride (SegFormer's 7x7 / 4 patch embedding; the HTP conv16 takes strides 1 / 2 only) ->
     im2col + linear + transpose back to NCHW (int8_mixed.conv_as_linear's form, value-preserving up to summation order);
@@ -126,6 +127,10 @@ def fix(src: str, dst: str) -> dict:
             op = {"name": op["name"], "op": "ewise1", "opc": 20, "p0": float(op.get("alpha", 1.0)), "p1": 0.0,
                   "inputs": op["inputs"], "outputs": op["outputs"], "shape": {"n": op["shape"]["n"]}}
             n["elu_as_ewise1"] += 1
+        elif k == "log":                          # vq-lang-gd: extract_graph's own log op -> ewise1 opcode 2
+            op = {"name": op["name"], "op": "ewise1", "opc": 2, "p0": 0.0, "p1": 0.0,
+                  "inputs": op["inputs"], "outputs": op["outputs"], "shape": {"n": op["shape"]["n"]}}
+            n["log_as_ewise1"] += 1
         ops.append(op)
     g["ops"] = ops
     used = {o.get(r) for o in ops for r in ("weight", "bias", "gamma_key", "beta_key")} | \

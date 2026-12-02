@@ -102,7 +102,7 @@ static inline HVX_Vector verf(HVX_Vector x)            /* Abramowitz-Stegun 7.1.
 
 enum { EW_ADD = 0, EW_SUB, EW_MUL, EW_MAX, EW_MIN, EW_MULS, EW_RELU, EW_SIGMOID, EW_GELU, EW_GELU_TANH, EW_SILU, EW_SILU_MUL,
        EW_TANH, EW_CAST, EW_ADD_ALPHA, EW_SUB_ALPHA, EW_SOFTPLUS,
-       EW_ELU, EW_RELU6 };                              /* vq-ports: elu (alpha = c), x > 0 ? x : alpha (e^x - 1); relu6 */
+       EW_ELU, EW_RELU6, EW_SIN, EW_RSQRT };                              /* vq-ports: elu (alpha = c), x > 0 ? x : alpha (e^x - 1); relu6 */
 /* softplus = max(x, 0) + log1p(e^-|x|) (= x for x > 20 as in the reference); log1p(u) = 2 atanh(u / (2 + u)) */
 static inline HVX_Vector vsoftplus(HVX_Vector x)
 {
@@ -119,6 +119,26 @@ static inline HVX_Vector vsoftplus(HVX_Vector x)
     const HVX_Vector l = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(fsplat(2.0f), s), p);
     const HVX_Vector r = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x, Q6_V_vzero()), x, Q6_V_vzero());
     return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x, fsplat(20.0f)), x, Q6_Vsf_vadd_VsfVsf(r, l));
+}
+
+/* vq-lang-gd: sin(x): k = round(x / 2 pi) (magic-number rounding, |x| < 2^21), r = x - 2 pi k (two-constant
+ * Cody-Waite), folded into [-pi/2, pi/2], odd Taylor polynomial to x^9 (|err| < 4e-6) */
+static inline HVX_Vector vsin(HVX_Vector x)
+{
+    const HVX_Vector magic = fsplat(12582912.0f);
+    const HVX_Vector k = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, fsplat(0.15915494309189535f)), magic), magic);
+    HVX_Vector r = Q6_Vsf_vsub_VsfVsf(x, Q6_Vsf_vmpy_VsfVsf(k, fsplat(6.28125f)));
+    r = Q6_Vsf_vsub_VsfVsf(r, Q6_Vsf_vmpy_VsfVsf(k, fsplat(0.0019353071795864769f)));
+    const HVX_Vector hp = fsplat(1.5707963267948966f), pi = fsplat(3.141592653589793f);
+    r = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(r, hp), Q6_Vsf_vsub_VsfVsf(pi, r), r);
+    r = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(Q6_Vsf_vsub_VsfVsf(Q6_V_vzero(), hp), r), Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vsub_VsfVsf(Q6_V_vzero(), pi), r), r);
+    const HVX_Vector r2 = Q6_Vsf_vmpy_VsfVsf(r, r);
+    HVX_Vector p = fsplat(2.7557319e-6f);
+    p = Q6_Vsf_vadd_VsfVsf(fsplat(-1.9841270e-4f), Q6_Vsf_vmpy_VsfVsf(r2, p));
+    p = Q6_Vsf_vadd_VsfVsf(fsplat(8.3333333e-3f), Q6_Vsf_vmpy_VsfVsf(r2, p));
+    p = Q6_Vsf_vadd_VsfVsf(fsplat(-0.16666667f), Q6_Vsf_vmpy_VsfVsf(r2, p));
+    p = Q6_Vsf_vadd_VsfVsf(fsplat(1.0f), Q6_Vsf_vmpy_VsfVsf(r2, p));
+    return Q6_Vsf_vmpy_VsfVsf(r, p);
 }
 
 static inline HVX_Vector ew(int opc, HVX_Vector a, HVX_Vector b, HVX_Vector c)
@@ -147,6 +167,13 @@ static inline HVX_Vector ew(int opc, HVX_Vector a, HVX_Vector b, HVX_Vector c)
     case EW_SUB_ALPHA: return Q6_Vsf_vsub_VsfVsf(a, Q6_Vsf_vmpy_VsfVsf(c, b));
     case EW_SOFTPLUS: return vsoftplus(a);
     case EW_RELU6: return Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(a, Q6_V_vzero()), fsplat(6.0f));
+    case EW_SIN: return vsin(a);
+    case EW_RSQRT: {                                  /* vq-lang-gd: 1/sqrt(a), a > 0 normal: bit-trick seed, 3 Newton steps */
+        HVX_Vector y = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0x5f3759df), Q6_Vw_vasr_VwR(a, 1));
+        const HVX_Vector h = Q6_Vsf_vmpy_VsfVsf(a, fsplat(0.5f)), t15 = fsplat(1.5f);
+        for (int i = 0; i < 3; i++) y = Q6_Vsf_vmpy_VsfVsf(y, Q6_Vsf_vsub_VsfVsf(t15, Q6_Vsf_vmpy_VsfVsf(h, Q6_Vsf_vmpy_VsfVsf(y, y))));
+        return y;
+    }
     case EW_ELU: return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(a, Q6_V_vzero()), a,
                                       Q6_Vsf_vmpy_VsfVsf(c, Q6_Vsf_vsub_VsfVsf(vexp(Q6_Vsf_vmin_VsfVsf(a, Q6_V_vzero())), fsplat(1.0f))));
     }

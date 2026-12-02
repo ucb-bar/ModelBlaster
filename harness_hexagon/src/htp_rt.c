@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <time.h>
+#include <sys/mman.h>
 
 #include "htp.h"
 #include "htp_q8.h"
@@ -32,7 +33,8 @@ const char *k3_kind_names[K_NKINDS] = {
     "quantize_rows_s8", "linear_dq_s8", "linear3_dq_s8", "linear_dq_add_s8", "gelu", "ewise_scalar",
     "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
-    "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce"};
+    "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce",
+    "topk", "row_gather", "msda", "wattn"};
 
 /* kind names including the opt-in kinds outside the K3 enum (htp_q8.h) */
 const char *htp_kind_name(int kind)
@@ -379,7 +381,7 @@ void htp_prepare(htp_graph *G)
     const size_t pb = htp_reuse_plan(G, K, place);
     void *snap = htp_reuse_snap(G);
     const size_t dist = G->asize;
-    rpcmem_free(G->arena);
+    munmap(G->arena, G->asize);                           /* vq-lang-gd: the dry arena is an anonymous mapping */
     g->cblob = malloc((size_t)g->cbytes + 64);
     memcpy(g->cblob, cb, (size_t)g->cbytes);
     memset(G->oi, 0, sizeof(htp_opinfo) * (size_t)g->n_ops);
@@ -438,10 +440,19 @@ static void prepare_impl(htp_graph *G)
     off = htp_tf_reserve(G, off);                         /* src/htp_tf.c: merged linear weights (fp16 HMX variant) */
     off = htp_hoist_reserve(G, off);                      /* vq-dlm-resident: tab2 (HTP_HOIST=1 only; nothing otherwise) */
     G->asize = (off + 65535) & ~(size_t)65535;
+    if (g_dry) {                       /* vq-lang-gd: the dry pass of a large graph (Grounding DINO: 4.9 GB of distinct
+                                        * activation slots) only needs host memory for what prepare writes: lazily
+                                        * committed zero pages, never mapped to the DSP */
+        G->arena = mmap(NULL, G->asize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (G->arena == MAP_FAILED) DIE("dry mmap(%zu) failed", G->asize);
+        G->afd = -1;
+    } else {
+    if (G->asize >= (3u << 30)) DIE("arena %zu MB exceeds what the DSP can map: set HTP_REUSE=K (liveness reuse)", G->asize >> 20);
     G->arena = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)G->asize);
     if (!G->arena) DIE("rpcmem_alloc(%zu) failed", G->asize);
     G->afd = rpcmem_to_fd(G->arena);
     memset(G->arena, 0, G->asize);
+    }
     for (int i = 0; i < g->n_tensors; i++) {
         k3_tensor *t = &g->t[i];
         if (t->kind == TK_BUF) t->data = G->arena + toff[i];
@@ -835,7 +846,9 @@ static void prepare_impl(htp_graph *G)
     /* fp16 HMX linear outputs read by several NPU ops, the last more than 8 ops later (the student's condition memory
      * read by every cross-attention k / v): MBH_F_PIN keeps the forwarded VTCM copy (dsp/mbhtp_pf.c) */
     int npin = 0;
-    for (int i = 0; i < g->n_ops; i++) {
+    /* vq-lang-gd: off under HTP_REUSE (the reader scan matches arena offsets, which tensors share on the reused layout:
+     * the two prepare passes would decide differently) */
+    for (int i = 0; i < g->n_ops && !(getenv("HTP_REUSE") && atoi(getenv("HTP_REUSE")) > 0); i++) {
         mbh_op *t = &G->tab[i];
         if (G->oi[i].npu != 1 || t->kind != MBH_LIN16 || t->M > 64 || (uint32_t)t->N * 2 * ((t->M + 31) & ~31) > (32u << 10)) continue;
         int nr = 0, last = i;
