@@ -57,6 +57,98 @@ double htp_now_ms(void)
 
 #define DIE(...) do { fprintf(stderr, "htp: " __VA_ARGS__); fprintf(stderr, "\n"); exit(4); } while (0)
 
+/* vq-unittrace: opt-in HMX / HVX unit trace (dsp/mbhtp_ut.h). HTP_UNITTRACE=1 and a skel built with
+ * MBHTP_DSP_CFLAGS=-DMBH_UNITTRACE: HTP_UNITTRACE_MB (256) MB of rpcmem mapped in DSP slot 14 receive per-thread events
+ * (pcycle stamps) and range records; at exit (atexit, or htp_shutdown) the DSP flushes and the buffer is written to
+ * HTP_UNITTRACE_OUT.bin (default "unittrace": 4096-byte header | ranges | executor events | worker 1..3 events) with a
+ * JSON sidecar (.json: host clock pair, core clock, graphs with their slot and per-op kinds). Without HTP_UNITTRACE
+ * nothing here runs. tools/unittrace.py turns the dump into QNN-optrace-style traces (Kris's hmx_hvx.py format). */
+#define UT_SLOT 14
+typedef struct {
+    uint32_t magic, version, nthr, ev_size, rng_size, cap_rng, n_rng, drop_rng;
+    uint32_t cap_ev[4], n_ev[4], drop_ev[4];
+    uint64_t ev_off[4], rng_off;
+    uint64_t qt_on, pc_on, qt_off, pc_off;
+} ut_hdr;
+static uint8_t *g_ut_buf;
+static size_t g_ut_size;
+static int g_ut_done;
+static htp_graph *g_ut_g[64];
+static int g_ut_ng;
+static long long g_ut_clk;
+static void htp_ut_dump(void)
+{
+    if (!g_ut_buf || g_ut_done || !H) return;
+    g_ut_done = 1;
+    htp_finish();
+    int64 st[6] = {0};
+    int z = 0;
+    const int r = mbhtp_test(H, 51, (const unsigned char *)&z, 4, (unsigned char *)&z, 4, st, 6);
+    uint64_t c0, c1;
+    struct timespec ts;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c0));
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c1));
+    const char *o = getenv("HTP_UNITTRACE_OUT") ? getenv("HTP_UNITTRACE_OUT") : "unittrace";
+    char path[512];
+    const ut_hdr *h = (const ut_hdr *)g_ut_buf;
+    snprintf(path, sizeof path, "%s.bin", o);
+    FILE *f = fopen(path, "wb");
+    if (!f || r || h->magic != 0x54554248u) { fprintf(stderr, "htp: HTP_UNITTRACE: flush / write failed (%d)\n", r); if (f) fclose(f); return; }
+    fwrite(g_ut_buf, 1, 4096, f);
+    fwrite(g_ut_buf + h->rng_off, h->rng_size, h->n_rng, f);
+    for (int w = 0; w < 4; w++) fwrite(g_ut_buf + h->ev_off[w], h->ev_size, h->n_ev[w], f);
+    fclose(f);
+    snprintf(path, sizeof path, "%s.json", o);
+    f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "{\"version\": 1, \"host_cntvct\": %llu, \"host_mono_ns\": %lld, \"core_clk_hz\": %lld, \"power_mode\": %d,\n",
+            (unsigned long long)((c0 + c1) / 2), (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec, g_ut_clk, htp_power_mode);
+    fprintf(f, " \"n_ev\": [%u, %u, %u, %u], \"drop_ev\": [%u, %u, %u, %u], \"n_rng\": %u, \"drop_rng\": %u,\n \"graphs\": [",
+            h->n_ev[0], h->n_ev[1], h->n_ev[2], h->n_ev[3], h->drop_ev[0], h->drop_ev[1], h->drop_ev[2], h->drop_ev[3], h->n_rng, h->drop_rng);
+    for (int k = 0; k < g_ut_ng; k++) {
+        const htp_graph *G = g_ut_g[k];
+        fprintf(f, "%s\n  {\"tag\": \"%s\", \"slot\": %d, \"n_ops\": %d, \"ops\": [", k ? "," : "", G->tag, G->slot, G->g.n_ops);
+        for (int i = 0; i < G->g.n_ops; i++)
+            fprintf(f, "%s[\"%s\", \"%s\", %d, %u]", i ? ", " : "", htp_kind_name(G->g.ops[i].kind), G->oi[i].impl ? G->oi[i].impl : "",
+                    G->oi[i].npu, G->tab ? G->tab[i].kind : 0u);
+        fprintf(f, "]}");
+    }
+    fprintf(f, "\n]}\n");
+    fclose(f);
+    printf("HTP_UNITTRACE dumped %s.bin: events %lld %lld %lld %lld ranges %lld drops %lld\n", o, (long long)st[0], (long long)st[1],
+           (long long)st[2], (long long)st[3], (long long)st[4], (long long)st[5]);
+    fflush(stdout);
+}
+static void htp_ut_init(long long clk)
+{
+    const char *e = getenv("HTP_UNITTRACE");
+    if (!e || !atoi(e)) return;
+    const size_t mb = getenv("HTP_UNITTRACE_MB") ? (size_t)atoi(getenv("HTP_UNITTRACE_MB")) : 256;
+    g_ut_size = mb << 20;
+    g_ut_buf = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)g_ut_size);
+    if (!g_ut_buf) { fprintf(stderr, "htp: HTP_UNITTRACE: rpcmem_alloc(%zu MB) failed\n", mb); return; }
+    memset(g_ut_buf, 0, 4096);
+    const int fd = rpcmem_to_fd(g_ut_buf);
+    int64 va = 0;
+    if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, g_ut_buf, 0, g_ut_size, FASTRPC_MAP_FD) || mbhtp_map(H, UT_SLOT, fd, (unsigned)g_ut_size, &va, 1)) {
+        fprintf(stderr, "htp: HTP_UNITTRACE: mapping failed\n");
+        g_ut_buf = NULL;
+        return;
+    }
+    int pct = getenv("HTP_UNITTRACE_EXEC") ? atoi(getenv("HTP_UNITTRACE_EXEC")) : 40;
+    int64_t s1[1];
+    const int r = mbhtp_test(H, 50, (const unsigned char *)&pct, 4, (unsigned char *)&pct, 4, (int64 *)s1, 1);
+    if (r) {
+        fprintf(stderr, "htp: HTP_UNITTRACE: this DSP skel has no unit trace (MBHTP_DSP_CFLAGS=-DMBH_UNITTRACE), 0x%x\n", r);
+        g_ut_buf = NULL;
+        return;
+    }
+    g_ut_clk = clk;
+    atexit(htp_ut_dump);
+    printf("HTP_UNITTRACE on: %zu MB in DSP slot %d\n", mb, UT_SLOT);
+}
+
 /* r5-stu: mailbox-only dispatch (r4-stu HTP_MBONLY) is the default; HTP_MBONLY=0 = doorbell with every message */
 static int htp_mbonly(void)
 {
@@ -131,6 +223,7 @@ int htp_init(int power_mode)
         }
         if (!g_mbx) fprintf(stderr, "htp: mailbox setup failed, dspqueue only\n");
     }
+    htp_ut_init((long long)info[0]);                    /* vq-unittrace (opt-in) */
     printf("HTP_DEVICE v75 power_mode=%d core_clk_MHz=%.1f dcvs=%lld vote_fail=0x%llx vtcm=%lld hvx_threads=%lld open_ms=%.1f\n",
            power_mode, info[0] / 1e6, (long long)info[1], (long long)info[2], (long long)info[3], (long long)info[4],
            htp_now_ms() - t0);
@@ -139,6 +232,7 @@ int htp_init(int power_mode)
 
 void htp_shutdown(void)
 {
+    htp_ut_dump();                                      /* vq-unittrace (opt-in; nothing without HTP_UNITTRACE) */
     htp_finish();
     if (Q) { mbhtp_dq_stop(H); dspqueue_close(Q); Q = NULL; }
     if (H) { mbhtp_close(H); H = 0; }
@@ -748,6 +842,10 @@ static void prepare_impl(htp_graph *G)
     if (g_dry) return;                                   /* HTP_REUSE dry pass: decisions and offsets only */
     if (g_snap && !htp_reuse_same(G, g_snap)) { g_mismatch = 1; return; }
     G->slot = g_nslot++;
+    if (g_ut_buf) {                                     /* vq-unittrace: graphs named in the dump; slot 14 is the buffer */
+        if (G->slot >= UT_SLOT) DIE("HTP_UNITTRACE: graph slot %d collides with the trace buffer slot %d", G->slot, UT_SLOT);
+        if (g_ut_ng < 64) g_ut_g[g_ut_ng++] = G;
+    }
     int e = fastrpc_mmap(CDSP_DOMAIN_ID, G->afd, G->arena, 0, G->asize, FASTRPC_MAP_FD);
     if (e) DIE("fastrpc_mmap failed 0x%x (size %zu)", e, G->asize);
     int64 va = 0;

@@ -385,14 +385,14 @@ static void pf_own_pump(uint32_t i)
         g_pfstat[1]++;
         return;
     }
-    while (atomic_load_explicit(&o_scan, memory_order_acquire) <= i) __asm__ volatile("pause(#4)");
+    while (atomic_load_explicit(&o_scan, memory_order_acquire) <= i) MBH_DPAUSE(4);
     const unsigned eh = atomic_load_explicit(&o_eh, memory_order_acquire);
     if (eh != o_xet && pf_e[o_xet % PF_NENT].op == i) pf_cur = (int)(o_xet % PF_NENT);
 }
 static void pf_own_wait(void)
 {
     uint64_t t0 = mbh_qt();
-    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - o_xet) <= 0) __asm__ volatile("pause(#4)");
+    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - o_xet) <= 0) MBH_DPAUSE(4);
     g_pfstat[0] += mbh_qt() - t0;
 }
 static void pf_own_end_op(void)
@@ -408,10 +408,10 @@ static void pf_own_end_op(void)
 static void pf_own_end(void)
 {
     /* every pushed entry was used by its linear (which waited for it); wait for the thread to see the end */
-    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - atomic_load_explicit(&o_eh, memory_order_acquire)) < 0) __asm__ volatile("pause(#4)");
+    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - atomic_load_explicit(&o_eh, memory_order_acquire)) < 0) MBH_DPAUSE(4);
     const unsigned gen = atomic_load_explicit(&o_gen, memory_order_relaxed);
     atomic_store_explicit(&pf_active, 0, memory_order_release);
-    while (atomic_load_explicit(&o_ack, memory_order_acquire) != gen) __asm__ volatile("pause(#4)");
+    while (atomic_load_explicit(&o_ack, memory_order_acquire) != gen) MBH_DPAUSE(4);
     pf_om = 0;
     if (res_on) res_valid = 1;                             /* the resident region holds this key's weights now */
 }
@@ -511,7 +511,7 @@ void mbh_pf_wait_cur(void)
     if (pf_om) { pf_own_wait(); return; }
     const unsigned req = pf_e[pf_cur].req;
     uint64_t t0 = mbh_qt();
-    while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - req) < 0) __asm__ volatile("pause(#4)");
+    while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - req) < 0) MBH_DPAUSE(4);
     g_pfstat[0] += mbh_qt() - t0;
 }
 void mbh_pf_end_op(uint32_t i)
@@ -530,7 +530,7 @@ void mbh_pf_end(void)
     if (pf_om) { pf_own_end(); mbh_dma_drain(); }          /* r4-stu own mode */
     else {
     const unsigned q = atomic_load(&pf_qhead);
-    while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - q) < 0) __asm__ volatile("pause(#4)");
+    while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - q) < 0) MBH_DPAUSE(4);
     mbh_dma_drain();                                       /* outputs left in flight by handoff kernels */
     atomic_store(&pf_active, 0);
     }

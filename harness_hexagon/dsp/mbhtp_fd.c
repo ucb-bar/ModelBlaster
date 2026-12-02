@@ -727,7 +727,7 @@ static int fdh_op(const mbh_op *op, uint8_t *base)
 static inline void fd_hmx_bias(const void *b) { __asm__ volatile("bias = mxmem2(%0)\n" ::"r"((uint32_t)(uintptr_t)b) : "memory"); }
 static inline void fd_hmx_tile(const uint8_t *A, const uint8_t *W, int n, uint8_t *O)
 {
-    __asm__ volatile("mxclracc.hf\n" ::: "memory");
+    MBH_HMX_CLRHF();
     for (int k = 0; k < n; k += 32) {
         const int m = n - k < 32 ? n - k : 32;
         const uint32_t rng = 2048u * (uint32_t)m - 1;
@@ -1077,7 +1077,7 @@ static void fdhd_post(const fdhd_ctx *h, int u)
 }
 static inline void fd_hmx_dw9(const uint8_t *const *A, const uint8_t *const *W, uint8_t *O)
 {
-    __asm__ volatile("mxclracc.hf\n" ::: "memory");
+    MBH_HMX_CLRHF();
     for (int t = 0; t < 9; t++)
         __asm__ volatile("{\n activation.hf = mxmem(%1, %0):deep\n weight.hf = mxmem(%2, %0)\n}\n" ::"r"(2047u), "r"(A[t]), "r"(W[t]) : "memory");
     __asm__ volatile("mxmem(%0, %1):after.hf = acc\n" ::"r"(O), "r"(0) : "memory");
@@ -1225,7 +1225,7 @@ static void fdf_task(void *vc, int w, int nw)
         const int u = atomic_fetch_add(&x->next, 1);
         if (u >= x->total) break;
         while (k + 1 < x->nseg && x->sst[k + 1] <= u) k++;
-        while (!fdf_ready(x, k)) __asm__ volatile("pause(#32)");
+        while (!fdf_ready(x, k)) MBH_PAUSE(32);
         fdf_run(x, k, u - x->sst[k], w);
     }
 }
@@ -1710,7 +1710,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
         mbh_launch(fdf_task, x, nw);
         fdtl_ev(9, 0, tl0, mbh_qt());                              /* 9: launch */
         int kc = 0;
-        #define FDF_WAIT(cond) do { while (!(cond)) { if (!fdf_steal(x, &kc)) __asm__ volatile("pause(#16)"); } } while (0)
+        #define FDF_WAIT(cond) do { while (!(cond)) { if (!fdf_steal(x, &kc)) MBH_PAUSE(16); } } while (0)
         for (int s = s0; s <= nb; s++) {
             { const uint64_t tp0 = mbh_qt(); if (pfn) PFISSUE((npq * (s - s0 + 2) + (nb - s0)) / (nb - s0 + 1)); fdtl_ev(10, 0, tp0, mbh_qt()); }
             if (!ex && s + 1 >= 0) {                                 /* rows of band s + 1 resident; band s + 2 issued once dw s is done */
@@ -1740,7 +1740,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
                             fd_hmx_tile(tin ? xe + (size_t)(CH0P(e) / 32 + rt) * kae * T16 : te[e & 1] + (size_t)rt * kte * T16, We + (size_t)ct * kte * T16, ktec,
                                         ce[e & 1] + ((size_t)rt * nte + ct) * T16);
                     }
-                    __asm__ volatile("syncht\n" ::: "memory");
+                    MBH_SYNCHT();
                     fdtl_ev(5, 0, th0, mbh_qt());
                 }
                 FDF_SET(x->xhd[e]);
@@ -1762,7 +1762,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
                             for (int rt = 0; rt < nrt; rt++)
                                 fd_hmx_tile(stl[j] + (size_t)rt * kas * T16, Wsv + (size_t)ct * kts * T16, ktsc, Csb[j] + ((size_t)rt * nt + ct) * T16);
                         }
-                    __asm__ volatile("syncht\n" ::: "memory");
+                    MBH_SYNCHT();
                 }
                 fdtl_ev(6, 0, th0, mbh_qt());
                 FDF_SET(x->phd[s]);
@@ -1862,7 +1862,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
                     fd_hmx_tile(tin ? xe + (size_t)(CH0P(e) / 32 + rt) * kae * T16 : te[e & 1] + (size_t)rt * kte * T16, We + (size_t)ct * kte * T16, ktec,
                                 ce[e & 1] + ((size_t)rt * nte + ct) * T16);
             }
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         const uint64_t tx = mbh_qt();
         if (tsk && s >= 0 && s < nb) mbh_dma_wait(skl[s & 1]);          /* the band's skip A tiles (DMA, no pack) */
@@ -1879,7 +1879,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
                     for (int rt = 0; rt < nrt; rt++)
                         fd_hmx_tile(stl[j] + (size_t)rt * kas * T16, Wsv + (size_t)ct * kts * T16, ktsc, Csb[j] + ((size_t)rt * nt + ct) * T16);
                 }
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         if (hk2 && s + 2 >= 0 && s + 2 < nb) {                       /* HMX depthwise rows of band s + 2 */
             const int X = s + 2, hx = HKX(X), r0 = BROWS(X) - hx;
@@ -1899,7 +1899,7 @@ static int fdwp_op(const mbh_op *op, uint8_t *base)
                         }
                 }
             }
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         const uint64_t t1 = mbh_qt();
         if (nj) mbh_join(fdcombo_task, &cb);
@@ -2154,7 +2154,7 @@ static int fdstem_op(const mbh_op *op, uint8_t *base)
     mbh_parallel(fdst_build, &c, nw);
     fd_hmx_bias(bk);
     for (int t = 0; t < OH * nseg * 2; t++) fd_hmx_tile(tiles + (size_t)t * T16, W, 1, Cb + (size_t)t * T16);
-    __asm__ volatile("syncht\n" ::: "memory");
+    MBH_SYNCHT();
     atomic_store(&c.next, 0);
     mbh_parallel(fdst_unpack, &c, nw);
     mbh_dma_1d(base + op->out0, ost, ob);
@@ -2248,7 +2248,7 @@ static int fdstem_pipe(const mbh_op *op, uint8_t *base, int RB)
         if (s >= 0 && s < nb) {
             uint8_t *t = tiles[s & 1], *Cc = Cb[s & 1];
             for (int i = 0; i < SROWS(s) * ntr; i++) fd_hmx_tile(t + (size_t)i * T16, W, 1, Cc + (size_t)i * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         const uint64_t th1 = mbh_qt();
         if (cb.nbd + cb.nun) mbh_join(fdst_combo_task, &cb);
@@ -2323,7 +2323,7 @@ static void fdsd_task(void *vc, int w, int nw)
         if (u >= x->nu) break;
         int r;
         const int t = fdsd_unit(x, u, &r);
-        while (!fdsd_ready(x, t, r)) __asm__ volatile("pause(#16)");
+        while (!fdsd_ready(x, t, r)) MBH_PAUSE(16);
         fdsd_run(x, t, r);
     }
 }
@@ -2386,7 +2386,7 @@ static int fdstem_df(const mbh_op *op, uint8_t *base)
     mbh_launch(fdsd_task, x, nw);
     int inf = 0, od = 0, olast = -1;                              /* input chunks flagged, rows DMA'd out */
     uint64_t thm = 0, twt = 0;
-    #define FDS_WAIT(cond) do { const uint64_t _w = mbh_qt(); while (!(cond)) { if (!fdsd_steal(x)) __asm__ volatile("pause(#16)"); } twt += mbh_qt() - _w; } while (0)
+    #define FDS_WAIT(cond) do { const uint64_t _w = mbh_qt(); while (!(cond)) { if (!fdsd_steal(x)) MBH_PAUSE(16); } twt += mbh_qt() - _w; } while (0)
     #define FDS_FLAG(upto) do { while (inf < nch && inf <= (upto)) { mbh_dma_wait(inl[inf]); inf++; atomic_store_explicit(&x->inok, inf, memory_order_release); } } while (0)
     #define FDS_OUT(force) do { int _e = od; while (_e < OH && atomic_load_explicit(&x->unp[_e], memory_order_acquire)) _e++; \
         if (_e > od && ((force) || _e - od >= RC || _e == OH)) { olast = mbh_dma_1d(Y + (size_t)od * orow, ost + (size_t)od * orow, (uint32_t)(_e - od) * orow); od = _e; } } while (0)
@@ -2397,7 +2397,7 @@ static int fdstem_df(const mbh_op *op, uint8_t *base)
         for (int r = g0; r < g1; r++) FDS_WAIT(atomic_load_explicit(&x->built[r], memory_order_acquire));
         const uint64_t th0 = mbh_qt();
         for (int i = g0 * ntr; i < g1 * ntr; i++) fd_hmx_tile(tiles + (size_t)i * T16, W, 1, Cb + (size_t)i * T16);
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         thm += mbh_qt() - th0;
         atomic_store_explicit(&x->hmxd, g1, memory_order_release);
         FDS_OUT(0);

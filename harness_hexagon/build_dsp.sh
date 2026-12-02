@@ -9,6 +9,8 @@ $QAIC -mdll -o build/gen -I$HEXAGON_SDK_ROOT/incs -I$HEXAGON_SDK_ROOT/incs/stdde
 CF="-mv75 -mhvx -mhvx-length=128B -mhmx -mhvx-ieee-fp -O2 -fpic -G0 -Wall -Wno-unused-function $HEX_INC -Ibuild/gen ${MBHTP_DSP_CFLAGS:-}"
 OBJ=""
 for f in build/gen/mbhtp_skel.c dsp/*.c; do
+  # the opt-in unit trace recorder (dsp/mbhtp_ut.c) links only into -DMBH_UNITTRACE builds (default skel unchanged)
+  case "$f:${MBHTP_DSP_CFLAGS:-}" in dsp/mbhtp_ut.c:*MBH_UNITTRACE*) ;; dsp/mbhtp_ut.c:*) continue ;; esac
   o=build/dsp/$(basename ${f%.c}).o; $HEXCC $CF -c $f -o $o; OBJ="$OBJ $o"
 done
 $HEXCC $HEX_SOFLAGS -o build/libmbhtp_skel.so -Wl,-soname=libmbhtp_skel.so $OBJ -lc

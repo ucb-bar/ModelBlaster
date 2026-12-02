@@ -125,7 +125,7 @@ static unsigned g_push, g_waited;          /* descriptors pushed / known complet
 static inline void dma_poll_slot(unsigned i)
 {
     volatile mbh_dma2d *x = &g_ring[i % NDMA];
-    while (!x->done) {
+    UT_DMA_POLL(x); while (!x->done) {
         unsigned r;
         __asm__ volatile(" %0 = dmpoll" : "=r"(r) : : "memory");
     }
@@ -241,7 +241,7 @@ static void worker_main(void *arg)
             atomic_store(&g_sleeping[w->idx], 0);
         }
         if (g_quit) break;
-        if (w->idx < g_fnnw) g_fn(g_fnctx, w->idx, g_fnnw);
+        if (w->idx < g_fnnw) { UT_T(ut0); g_fn(g_fnctx, w->idx, g_fnnw); UT_REC(w->idx, MBH_UT_TASK, ut0); }
         atomic_fetch_add(&g_done, 1);
         if (g_wake) mydl = mbh_qt() + g_wake_ticks;
     }
@@ -259,14 +259,14 @@ int mbh_nworkers(void) { return g_nw; }
 void mbh_parallel(mbh_task_fn fn, void *ctx, int nw)
 {
     if (nw > g_nw) nw = g_nw;
-    if (nw <= 1) { fn(ctx, 0, 1); return; }
+    if (nw <= 1) { UT_T(ut0); fn(ctx, 0, 1); UT_REC(0, MBH_UT_TASK, ut0); return; }
     g_fn = fn;
     g_fnctx = ctx;
     g_fnnw = nw;
     atomic_store(&g_done, 0);
     wake_all();
-    fn(ctx, 0, nw);
-    while (atomic_load(&g_done) < g_nw - 1) { }
+    { UT_T(ut0); fn(ctx, 0, nw); UT_REC(0, MBH_UT_TASK, ut0); }
+    while (atomic_load(&g_done) < g_nw - 1) { MBH_SPIN(); }
 }
 /* asynchronous variant: workers 1..nw-1 start fn now; mbh_join runs fn on the executor too (fn must split its work
  * through a shared atomic counter) and waits for the workers */
@@ -285,8 +285,8 @@ void mbh_launch(mbh_task_fn fn, void *ctx, int nw)
 void mbh_join(mbh_task_fn fn, void *ctx)
 {
     const int nw = g_lnw > 1 ? g_lnw : 1;
-    fn(ctx, 0, nw);
-    if (nw > 1) while (atomic_load(&g_done) < g_nw - 1) { }
+    { UT_T(ut0); fn(ctx, 0, nw); UT_REC(0, MBH_UT_TASK, ut0); }
+    if (nw > 1) while (atomic_load(&g_done) < g_nw - 1) { MBH_SPIN(); }
     g_lnw = 0;
 }
 static void pool_start(int n)
@@ -306,7 +306,7 @@ static void pool_start(int n)
         char nm[16] = "mbhw0";
         nm[4] = '0' + i;
         qurt_thread_attr_set_name(&a, nm);
-        if (qurt_thread_create(&w->tid, &a, worker_main, w)) break;
+        UT_REG(i, w->stack, 262144); if (qurt_thread_create(&w->tid, &a, worker_main, w)) break;
         g_nw = i + 1;
     }
 }
@@ -373,7 +373,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     uint64_t *ts = m->ts_off ? (uint64_t *)(base + m->ts_off) : NULL;
     int rc = 0;
     *hard = 0;
-    *t0 = mbh_qt();
+    *t0 = mbh_qt(); UT_T(ut_pc0);
     if (!g_nospin) mbh_spin(1);
     if (g_wake) mbh_wake_window(*t0 + g_wake_ticks);
     /* r5-stu: pad bit 29 = a partial range of its graph (range splits, per-op ranges): the student fast paths (HTP_STU
@@ -399,8 +399,8 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
               else { mbh_fwd_kill(base + op->out0); mbh_fwd_kill(base + op->out1); mbh_fwd_kill(base + op->out2); } }   /* forwarded copies of what this op overwrites */
         }
         if (g_tron && g_tr_n < MBH_TRN) { memset(g_tr[g_tr_n], 0, 64); g_tr_op[g_tr_n] = i | op->kind << 16; }
-        mbh_tr(0);
-        uint64_t a = mbh_qt();
+        mbh_tr(0); UT_OPSET(m->slot, i);
+        UT_T(ut_op0); uint64_t a = mbh_qt();
         uint32_t h = 0;
         if (ts) { ts[2 * i] = a; ts[2 * i + 1] = 0; if (g_tsclean) mbh_clean(&ts[2 * i], 16); }     /* hang diagnosis on the host */
         switch (op->kind) {
@@ -412,7 +412,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
         case MBH_Q8: rc = mbh_q8(op, base); break;                    /* opt-in static W8A8 kinds */
         default: rc = mbh_glue(op, base); break;
         }
-        *hard += h;
+        UT_REC(0, MBH_UT_OP, ut_op0); *hard += h;
         if (pf) mbh_pf_end_op(i);
         mbh_tr(7);
         if (g_tron && g_tr_n < MBH_TRN) g_tr_n++;
@@ -425,7 +425,7 @@ static int run_range(const mbh_msg *m, uint32_t *hard, uint64_t *t0, uint64_t *t
     g_stu_flags = stu_saved;
     if (!g_execspin) mbh_spin(0);              /* exec spin: the executor stops the workers when its window ends */
     if (ts) mbh_clean(ts + 2 * m->i0, 16 * (m->i1 - m->i0));
-    *t1 = mbh_qt();
+    *t1 = mbh_qt(); UT_RANGE(m, *t0, ut_pc0, *t1);
     g_rr_stage = 0;
     return rc;
 }
@@ -670,7 +670,7 @@ static void exec_start(void)
     qurt_mutex_init(&g_jmx);
     qurt_thread_attr_t a;
     qurt_thread_attr_init(&a);
-    g_exec_stack = memalign(128, 262144);
+    g_exec_stack = memalign(128, 262144); UT_REG(0, g_exec_stack, 262144);
     qurt_thread_attr_set_stack_addr(&a, g_exec_stack);
     qurt_thread_attr_set_stack_size(&a, 262144);
     int prio = qurt_thread_get_priority(qurt_thread_get_id());

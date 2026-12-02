@@ -324,7 +324,7 @@ static void hmx_panel(const uint8_t *A, const uint8_t *W, const uint8_t *banks, 
         for (int r = 0; r < nrt; r++) {
             const uint8_t *a0 = A + (size_t)r * kt * TILE;
             uint8_t *o = C + ((size_t)(r * pc + c) * 4) * TILE;
-            __asm__ volatile("mxclracc\n" ::: "memory");
+            MBH_HMX_CLR();
             for (int k = 0; k < kt; k += 32) {
                 int n = kt - k < 32 ? kt - k : 32;
                 uint32_t ar = 2048u * n - 1, wr = mbh_wt_range(n * WT8);
@@ -338,7 +338,7 @@ static void hmx_panel(const uint8_t *A, const uint8_t *W, const uint8_t *banks, 
             }
         }
     }
-    __asm__ volatile("syncht\n" ::: "memory");
+    MBH_SYNCHT();
 }
 
 /* async epilogue: workers 1..nw-1 start now, the executor joins after its next HMX panel */
