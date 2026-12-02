@@ -837,6 +837,38 @@ static void outp_task(void *vc, int w, int nw)
         const int cbase = e[2], lane0 = e[3], n = e[4];
         const float *sc = (const float *)(d + e[5]);
         const uint8_t *lo = VT(e[0]) + ((size_t)y * Wp + x0) * 32, *hi = VT(e[1]) + ((size_t)y * Wp + x0) * 32;
+        if (lane0 == 0 && (n & 3) == 0) {          /* fast path (as cnn_out): whole lane groups, transposes in registers */
+            HVX_Vector l0 = CU(lo), l1 = CU(lo + 128), l2 = CU(lo + 256), l3 = CU(lo + 384);
+            HVX_Vector l4 = CU(lo + 512), l5 = CU(lo + 640), l6 = CU(lo + 768), l7 = CU(lo + 896);
+            HVX_Vector h0 = CU(hi), h1 = CU(hi + 128), h2 = CU(hi + 256), h3 = CU(hi + 384);
+            HVX_Vector h4 = CU(hi + 512), h5 = CU(hi + 640), h6 = CU(hi + 768), h7 = CU(hi + 896);
+            CNN_TR32B_R(l0, l1, l2, l3, l4, l5, l6, l7);
+            CNN_TR32B_R(h0, h1, h2, h3, h4, h5, h6, h7);
+            const int32_t *si = (const int32_t *)sc;
+            float *d0 = stage + (size_t)cbase * HW + (size_t)y * OW + x0;
+            const int nb = npx * 4;
+#define OUTP_Q4(Lq, Hq, q) do { \
+                HVX_VectorPair P_ = Q6_W_vshuff_VVR(Hq, Lq, -1); \
+                HVX_VectorPair a0_ = Q6_Ww_vunpack_Vh(Q6_V_lo_W(P_)), a1_ = Q6_Ww_vunpack_Vh(Q6_V_hi_W(P_)); \
+                float *dp_ = d0 + (size_t)(4 * (q)) * HW; \
+                HVX_Vector f0_ = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(a0_)), Q6_V_vsplat_R(si[4 * (q)])); \
+                HVX_Vector f1_ = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(a0_)), Q6_V_vsplat_R(si[4 * (q) + 1])); \
+                HVX_Vector f2_ = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(a1_)), Q6_V_vsplat_R(si[4 * (q) + 2])); \
+                HVX_Vector f3_ = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(a1_)), Q6_V_vsplat_R(si[4 * (q) + 3])); \
+                if (npx == 32) { CU(dp_) = f0_; CU(dp_ + HW) = f1_; CU(dp_ + 2 * HW) = f2_; CU(dp_ + 3 * HW) = f3_; } \
+                else { cnn_vstn((uint8_t *)dp_, f0_, nb); cnn_vstn((uint8_t *)(dp_ + HW), f1_, nb); \
+                       cnn_vstn((uint8_t *)(dp_ + 2 * HW), f2_, nb); cnn_vstn((uint8_t *)(dp_ + 3 * HW), f3_, nb); } } while (0)
+            OUTP_Q4(l0, h0, 0);
+            if (n > 4) OUTP_Q4(l1, h1, 1);
+            if (n > 8) OUTP_Q4(l2, h2, 2);
+            if (n > 12) OUTP_Q4(l3, h3, 3);
+            if (n > 16) OUTP_Q4(l4, h4, 4);
+            if (n > 20) OUTP_Q4(l5, h5, 5);
+            if (n > 24) OUTP_Q4(l6, h6, 6);
+            if (n > 28) OUTP_Q4(l7, h7, 7);
+#undef OUTP_Q4
+            continue;
+        }
         HVX_Vector L[8], Hh[8];
         for (int g = 0; g < 8; g++) {
             if (4 * g < npx) { L[g] = CU(lo + 128 * g); Hh[g] = CU(hi + 128 * g); }
