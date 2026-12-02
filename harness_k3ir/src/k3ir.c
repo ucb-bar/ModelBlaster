@@ -814,7 +814,7 @@ static void setup_flags(int argc, char **argv)
       k3_dc_ops = argval(argc, argv, "--dc-ops", NULL); }
     { extern int k3_hime, k3_hime_check; k3_hime = g_check ? 0 : atoi(argval(argc, argv, "--hime", "0"));   /* idle-opt: opt-in, off under --check */
       k3_hime_check = atoi(argval(argc, argv, "--hime-check", "0"));
-      { extern int k3_hime_sc, k3_hime_tm; k3_hime_sc = atoi(argval(argc, argv, "--hime-sc", "3")); k3_hime_tm = atoi(argval(argc, argv, "--hime-tm", "0")); { extern int k3_hime_pko, k3_hime_own; k3_hime_pko = atoi(argval(argc, argv, "--hime-pko", "0")); k3_hime_own = atoi(argval(argc, argv, "--hime-own", "1")); } { extern int k3_hime_dbg; const char *e = getenv("K3_HIME_DBG"); k3_hime_dbg = e ? atoi(e) : 0; } } if (k3_hime_check) atexit(hime_report); }
+      { extern int k3_hime_sc, k3_hime_tm; k3_hime_sc = atoi(argval(argc, argv, "--hime-sc", "3")); k3_hime_tm = atoi(argval(argc, argv, "--hime-tm", "0")); { extern int k3_hime_tcm, k3_hime_own; k3_hime_tcm = atoi(argval(argc, argv, "--hime-tcm", "0")); k3_hime_own = atoi(argval(argc, argv, "--hime-own", "1")); { extern int k3_hime_bt, k3_hime_pkv; k3_hime_bt = atoi(argval(argc, argv, "--hime-bt", "0")); k3_hime_pkv = atoi(argval(argc, argv, "--hime-pkv", "0")); } } { extern int k3_hime_dbg; const char *e = getenv("K3_HIME_DBG"); k3_hime_dbg = e ? atoi(e) : 0; } } if (k3_hime_check) atexit(hime_report); }
     { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
     { extern int k3_mr3; k3_mr3 = atoi(argval(argc, argv, "--mr3", "0")); }
