@@ -7,6 +7,7 @@
   * elu -> ewise1 opcode 20 (alpha in p0), relu6 -> ewise1 clamp 15 [0, 6], the generic lowering's forms;
   * conv2d with a stride above 2 and kernel != stride (SegFormer's 7x7 / 4 patch embedding; the HTP conv16 takes strides 1 / 2 only) ->
     im2col + linear + transpose back to NCHW (int8_mixed.conv_as_linear's form, value-preserving up to summation order);
+  * conv2d whose HMX weight tiles exceed the HTP conv16 budget (3 MiB; MiDaS' 512 -> 512 3x3 convs) -> the same im2col form;
   * linear with one row and K > 16384 (the HTP fp16 linear's limit; the parkour encoder's 62400 -> 128 FC) -> split-K:
     linears over contiguous input views of <= 16384 columns (bias on the first) summed by adds (bounded: each partial
     sum is a stored tensor).
@@ -66,6 +67,8 @@ def fix(src: str, dst: str) -> dict:
             n["avgpool_as_dw"] += 1
         elif k == "conv2d" and max(op["shape"].get("SH", 1), op["shape"].get("SW", 1)) > 2 and op["shape"].get("N", 1) == 1 \
                 and (op["shape"]["KH"], op["shape"]["KW"]) != (op["shape"]["SH"], op["shape"]["SW"]) \
+                or k == "conv2d" and op["shape"].get("N", 1) == 1 and op["shape"].get("G", 1) == 1 and op["shape"]["SH"] <= 2 \
+                and (op["shape"]["IC"] * op["shape"]["KH"] * op["shape"]["KW"] + 1) * op["shape"]["OC"] * 2 > (3 << 20) \
                 and op["shape"].get("G", 1) == 1:
             sh = op["shape"]
             IC, OC, KH, KW = sh["IC"], sh["OC"], sh["KH"], sh["KW"]

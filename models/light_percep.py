@@ -141,7 +141,17 @@ class _PadConv(nn.Module):
             self.conv.bias.data = conv.bias.data
 
     def forward(self, x):
-        return self.conv(F.pad(x, self.pad) if self.pad is not None else x)
+        if self.pad is None:
+            return self.conv(x)
+        l, r, t, b = self.pad
+        if l == 0 and t == 0 and r <= 1 and b <= 1:        # SAME with stride 2: zeros after the last column / row, as
+            n, c, h, w = x.shape                           # concatenations (catn, data movement; F.pad became a gather)
+            if r:
+                x = torch.cat([x, torch.zeros(n, c, h, r, dtype=x.dtype)], dim=3)
+            if b:
+                x = torch.cat([x, torch.zeros(n, c, b, x.shape[3], dtype=x.dtype)], dim=2)
+            return self.conv(x)
+        return self.conv(F.pad(x, self.pad))
 
 
 def _midas_static_pads(m):
