@@ -860,6 +860,19 @@ def _fuse_rms_norm(ops: list, tensors: dict, weights: dict, outputs: set) -> lis
     return out
 
 
+class _TabRef:
+    """A RoPE table that is a graph input (not a constant): matched by name; .size = its element count."""
+
+    def __init__(self, name: str, size: int):
+        self.name, self.size = name, size
+
+
+def _tab_eq(a, b) -> bool:
+    if isinstance(a, _TabRef) or isinstance(b, _TabRef):
+        return isinstance(a, _TabRef) and isinstance(b, _TabRef) and a.name == b.name
+    return np.array_equal(a, b)
+
+
 def _fuse_rope(ops: list, tensors: dict, weights: dict, outputs: set) -> list:
     """The generic lowering's RoPE (two strided slices of x [R*H, 2d], x1*cos, x2*sin, sub, x2*cos,
     x1*sin, add, cat) -> one rope_half: 9 launches -> 1. Same fp32 products and sums."""
@@ -871,7 +884,11 @@ def _fuse_rope(ops: list, tensors: dict, weights: dict, outputs: set) -> list:
 
     def const(t):
         m = tensors.get(t, {})
-        return np.asarray(weights[m["const"]], np.float32) if m.get("const") else None
+        if m.get("const"):
+            return np.asarray(weights[m["const"]], np.float32)
+        if t not in prod and t in tensors:      # a graph-input table (vq-lang: per-call RoPE positions): by name
+            return _TabRef(t, int(np.prod(m["shape"])))
+        return None
 
     def mul_of(t):                       # t = ewise2 mul(slice, const) -> (slice, const array, broadcast dims)
         i = prod.get(t)
@@ -898,7 +915,7 @@ def _fuse_rope(ops: list, tensors: dict, weights: dict, outputs: set) -> list:
         if None in (P, Q, Rm, Sm):
             continue
         x1, x2 = P[1], Q[1]
-        if Rm[1] != x2 or Sm[1] != x1 or not (np.array_equal(P[2], Rm[2]) and np.array_equal(Q[2], Sm[2])):
+        if Rm[1] != x2 or Sm[1] != x1 or not (_tab_eq(P[2], Rm[2]) and _tab_eq(Q[2], Sm[2])):
             continue
         i1, i2 = prod.get(x1), prod.get(x2)
         if i1 is None or i2 is None or ops[i1]["op"] != "strided_copy" or ops[i2]["op"] != "strided_copy":
@@ -915,9 +932,14 @@ def _fuse_rope(ops: list, tensors: dict, weights: dict, outputs: set) -> list:
         if R * H != rows or m["d5"] != d or m["sb4"] != 0 or P[2].size != R * d or Q[2].size != R * d:
             continue
         cn, sn = f"{cat['outputs'][0]}__cos", f"{cat['outputs'][0]}__sin"
-        for nm, arr in ((cn, P[2]), (sn, Q[2])):
-            weights[f"const.{nm}"] = np.ascontiguousarray(arr.reshape(R, d))
-            tensors[nm] = {"shape": [R, d], "dtype": "f32", "quant": None, "const": f"const.{nm}"}
+        if isinstance(P[2], _TabRef) or isinstance(Q[2], _TabRef):
+            if not (isinstance(P[2], _TabRef) and isinstance(Q[2], _TabRef)):
+                continue
+            cn, sn = P[2].name, Q[2].name      # input tables [R, 1, d] = [R, d] contiguous: read in place
+        else:
+            for nm, arr in ((cn, P[2]), (sn, Q[2])):
+                weights[f"const.{nm}"] = np.ascontiguousarray(arr.reshape(R, d))
+                tensors[nm] = {"shape": [R, d], "dtype": "f32", "quant": None, "const": f"const.{nm}"}
         new_at[ic] = {"name": f"{cat['outputs'][0]}__rope", "op": "rope_half", "inputs": [src, cn, sn],
                       "outputs": cat["outputs"], "shape": {"R": R, "H": H, "half": d}}
         drop |= {i1, i2, P[0], Q[0], Rm[0], Sm[0], ia, ib}

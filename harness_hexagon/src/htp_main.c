@@ -1169,6 +1169,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
     if (!strcmp(argv[1], "chunk")) return cmd_chunk(argc, argv);
+    if (!strcmp(argv[1], "llm")) { extern int htp_cmd_llm(int, char **); return htp_cmd_llm(argc, argv); }   /* vq-lang: src/htp_llm.c */
     fprintf(stderr, "htp: unknown command %s\n", argv[1]);
     return 2;
 }
