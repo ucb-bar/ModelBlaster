@@ -90,6 +90,7 @@ static void set_inputs(htp_graph *G, const uint8_t *src)
         htp_set_input(G, i, src);
         src += htp_tbytes(G, G->g.inputs[i]);
     }
+    htp_attn_masks_refresh(G);                          /* vq-lang: runtime attention masks (no-op without them) */
 }
 static void get_outputs(htp_graph *G, uint8_t *dst)
 {
@@ -1169,6 +1170,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
     if (!strcmp(argv[1], "chunk")) return cmd_chunk(argc, argv);
+    if (!strcmp(argv[1], "llm")) { extern int htp_cmd_llm(int, char **); return htp_cmd_llm(argc, argv); }   /* vq-lang: src/htp_llm.c */
     fprintf(stderr, "htp: unknown command %s\n", argv[1]);
     return 2;
 }
