@@ -500,7 +500,12 @@ class Builder:
         for pl in self.planes:
             pl.pat_off = V.put(np.tile(pl.pv.astype(np.uint8), 4), 128)
         self.tscr = V.alloc(4 * 32768, 2048)
+        for r in self.recs:                                  # add coefficient vectors: constants too (before the pool)
+            if r["kind"] == "add":
+                for i in range(len(r["pa"])):
+                    self.add_coef_off(r, i)
         base = al(len(V.buf), 2048)
+        self.load_bytes = base                               # LOAD copies the constants only; the pool needs no image
         st = self.steps()
         last = st[-1]
         prod, used = {}, {}
@@ -804,7 +809,10 @@ class Builder:
         P.op = P_op
         assert len(V.buf) <= VTCM_BYTES - (64 << 10), f"VTCM image {len(V.buf)} B too large"
         plan_id = int(np.random.default_rng(len(V.buf)).integers(1, 2 ** 31 - 1))
-        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, len(V.buf), self.tscr, len(ops), CNN_FMT], bytes(V.buf))   # ip[5] = descriptor format (mbhtp_cnn.c CNN_FMT)
+        nload = getattr(self, "load_bytes", len(V.buf))
+        if self.live:
+            assert len(V.buf) == al(self.pool[1], 2048) + 65536, "--live: a constant was placed after the pool"
+        P.op("load", SUB_LOAD, [], [], [0, plan_id & 0x7FFFFFFF, nload, self.tscr, len(ops), CNN_FMT], bytes(V.buf[:nload]))   # ip[5] = descriptor format (mbhtp_cnn.c CNN_FMT)
         for a, k in ops:
             P.op(*a, **k)
         if self.dump:
