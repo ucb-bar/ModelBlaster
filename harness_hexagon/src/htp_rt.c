@@ -402,6 +402,7 @@ static void prepare_impl(htp_graph *G)
         off = (off + n + 4095) & ~(size_t)4095;
     }
     off = htp_tf_reserve(G, off);                         /* src/htp_tf.c: merged linear weights (fp16 HMX variant) */
+    off = htp_hoist_reserve(G, off);                      /* vq-dlm-resident: tab2 (HTP_HOIST=1 only; nothing otherwise) */
     G->asize = (off + 65535) & ~(size_t)65535;
     G->arena = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)G->asize);
     if (!G->arena) DIE("rpcmem_alloc(%zu) failed", G->asize);
@@ -854,6 +855,7 @@ static void prepare_impl(htp_graph *G)
     G->nfallback = ncpu;
     printf("HTP_PREPARE %s ops=%d npu=%d cpu=%d%s%s fused_quant=%d fused_i2c=%d fused_epi=%d fused_attn=%d arena_MB=%.1f prep_ms=%.0f\n", G->tag, g->n_ops, nnpu, ncpu,
            ncpu ? " cpu_kinds=" : "", miss, nfused, ni2c, nep, natt, G->asize / 1048576.0, htp_now_ms() - t0);
+    htp_hoist_plan(G);                                   /* vq-dlm-resident: HTP_HOIST=1 only */
 }
 
 void htp_set_input(htp_graph *G, int i, const void *src)
@@ -1010,7 +1012,7 @@ static void send_range(htp_graph *G, int i0, int i1)
     const int whole = i0 == 0 && i1 == G->g.n_ops;
     const int mb = g_mbx && (whole || htp_mbpart());
     if (g_last != G || (g_inflight && (mb || g_infl_mb))) htp_finish();      /* the mailbox holds one message */
-    mbh_msg m = {mb ? 2u : 1u, (uint32_t)G->slot, G->tab_off, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb | (whole ? 0u : 0x20000000u)};
+    mbh_msg m = {mb ? 2u : 1u, (uint32_t)G->slot, G->tab_run, G->ts_off, (uint32_t)i0, (uint32_t)i1, ++g_seq, G->wpf_kb | (whole ? 0u : 0x20000000u)};
     g_last = G;
     g_infl_mb = mb;
     g_mb_sent = m;

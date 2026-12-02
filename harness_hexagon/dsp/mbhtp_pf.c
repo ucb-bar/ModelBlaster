@@ -271,7 +271,9 @@ unsigned g_res_gen;                        /* bumped when a slot is mapped (mbht
 void mbh_pf_res_drop(void) { res_valid = 0; }
 static void pf_res_plan(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base)
 {
-    const void *key[4] = {tab, (const void *)(uintptr_t)(i0 | i1 << 16), base, (const void *)(uintptr_t)g_res_gen};
+    /* vq-dlm-resident: keyed by the slot base, not the op table (the arena's table sits at the base, tab_off = 0; a
+     * DDPM tab2 of the same graph (HTP_HOIST) shares the residency); the HOIST ops (off in tab2) are not kept */
+    const void *key[4] = {base, (const void *)(uintptr_t)(i0 | i1 << 16), base, (const void *)(uintptr_t)g_res_gen};
     res_warm = res_valid && !memcmp(key, res_key, sizeof key);
     if (res_warm) return;
     res_valid = 0;
@@ -279,7 +281,7 @@ static void pf_res_plan(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *ba
     res_n = 0; res_bytes = 0;
     for (uint32_t i = i0 > pf_skip ? i0 : pf_skip; i < i1 && res_n < PF_RESN; i++) {
         const mbh_op *op = &tab[i];
-        if (op->kind != MBH_LIN16 || !(op->flags & MBH_F_WPF)) continue;
+        if (op->kind != MBH_LIN16 || !(op->flags & MBH_F_WPF) || (op->flags & MBH_F_HOIST)) continue;
         const uint32_t sz = pf_size(op);
         if (sz > pf_rs / 2) continue;
         if (res_bytes + sz > PF_RES) break;                 /* a prefix of the stream: the earliest weights */
