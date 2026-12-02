@@ -117,11 +117,12 @@ def pack(ir_dir: str, out: str) -> dict:
         elif k.endswith("_f16"):                   # fp16 storage: the tensors' and weights' dtypes say so
             k = k[:-4]
         sh = op.get("shape", {})
-        if k == "cat2_c1":                         # the CNN extractor's 2-input channel concat (NCHW): a catn
+        if k in ("cat2_c1", "cat3_c1", "cat4_c1"):   # the CNN extractor's 2..4-input channel concat (NCHW): a catn
             k = "catn"
             nhwc = sh.get("layout") == "nhwc"      # nhwc_ir.py: [H*W, C] rows, the channels interleave per pixel
-            sh = {"n_in": 2, "outer": sh["N"] * (sh["H"] * sh["W"] if nhwc else 1),
-                  "inner": 1 if nhwc else sh["H"] * sh["W"], "c0": sh["C_inputs"][0], "c1": sh["C_inputs"][1]}
+            ci = list(sh["C_inputs"])
+            sh = dict({"n_in": len(ci), "outer": sh["N"] * (sh["H"] * sh["W"] if nhwc else 1),
+                       "inner": 1 if nhwc else sh["H"] * sh["W"]}, **{f"c{i}": c for i, c in enumerate(ci)})
         ins = [tid[t] for t in op["inputs"]]
         outs = [tid[t] for t in op["outputs"]]
         w = [-1] * NW
