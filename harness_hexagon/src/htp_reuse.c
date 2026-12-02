@@ -8,7 +8,7 @@
  * fused norms), widened by K ops on both sides for kernel-private offsets this scan does not see. Graph inputs and
  * outputs are live for the whole graph. Placement: first-fit in order of interval start, sizes as htp_prepare rounds them.
  * htp_prepare then prepares again on the shared layout and compares the decisions of both passes (per op: npu, impl,
- * table kind, flags, ip[16..23]); any difference falls back to the distinct layout (HTP_REUSE fallback line).
+ * table kind, flags; ip[] carries arena offsets that move with the layout); any difference falls back to the distinct layout (HTP_REUSE fallback line).
  * Every tensor still has one producer writing its base address, so the DSP's VTCM forwarding (keyed by DDR address, killed
  * when an op writes that address) stays exact. --check / feed modes write tensors out of op order: run them without it. */
 #include <stdio.h>
@@ -108,7 +108,7 @@ int htp_reuse_same(htp_graph *G, const void *snap)
         const int npu = G->oi[i].npu;
         const char *im = G->oi[i].impl;
         if (d[i].npu != npu || (d[i].impl != im && (!d[i].impl || !im || strcmp(d[i].impl, im)))) { printf("HTP_REUSE %s op %d decision differs\n", G->tag, i); return 0; }
-        if (npu && (d[i].kind != G->tab[i].kind || d[i].flags != G->tab[i].flags || memcmp(d[i].ip, &G->tab[i].ip[16], sizeof d[i].ip))) {
+        if (npu && (d[i].kind != G->tab[i].kind || d[i].flags != G->tab[i].flags)) {   /* ip[] holds arena offsets: not compared */
             printf("HTP_REUSE %s op %d table entry differs\n", G->tag, i);
             return 0;
         }
