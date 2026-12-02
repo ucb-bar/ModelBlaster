@@ -112,7 +112,7 @@ static void in_quant_task(void *vc, int w, int nw)
     const int nv = (SW + 2 + 127) / 128;
     for (int rr = w; rr < 3 * S; rr += nw) {
         const int c = rr / S, r = rr - c * S;
-        while (atomic_load_explicit(&tm->ready, memory_order_acquire) <= c) __asm__ volatile("pause(#4)");
+        while (atomic_load_explicit(&tm->ready, memory_order_acquire) <= c) MBH_PAUSE(4);
         const float *row = (const float *)VT(d[5]) + ((size_t)c * S + r) * SW;
         uint8_t *qr = VT(d[6]) + ((size_t)c * (S + 2) + r + 1) * qp;
         HVX_Vector prev = zero;
@@ -238,8 +238,8 @@ static int cv_try_pack(cv_t *c)
 {
     const int u = atomic_fetch_add(&c->pnext, 1);
     if (u >= c->nunits) return 0;
-    uint64_t a = mbh_qt();
-    cv_pack_unit(c, u);
+    uint64_t a = mbh_qt(); UT_XT(utp);
+    cv_pack_unit(c, u); UT_XREC(utp);       /* unit trace: the executor's own packing inside its HMX span is HVX */
     STA(1, a);
     return 1;
 }
@@ -374,7 +374,7 @@ static void cv_lut_units(cv_t *c)
     for (;;) {
         const int t = atomic_fetch_add(&c->lnext, 1);
         if (t >= nu) return;
-        while (atomic_load_explicit(&c->hdone, memory_order_acquire) <= t) __asm__ volatile("pause(#4)");
+        while (atomic_load_explicit(&c->hdone, memory_order_acquire) <= t) MBH_PAUSE(4);
         cv_lut_one(c, t);
     }
 }
@@ -387,7 +387,7 @@ static void cv_fix_units(cv_t *c)
     for (;;) {
         const int u = atomic_fetch_add(&c->fnext, 1);
         if (u >= nu) return;
-        while (atomic_load_explicit(&c->ldone, memory_order_acquire) < c->MT * c->nct) __asm__ volatile("pause(#4)");
+        while (atomic_load_explicit(&c->ldone, memory_order_acquire) < c->MT * c->nct) MBH_PAUSE(4);
         const int j = u / nb, b = u - j * nb;
         const int nq = c->mode == 3 ? 2 : 1;
         for (int q = 0; q < nq + 1; q++) {         /* mode 3: lo and hi byte planes; q = nq: folded add output */
@@ -419,7 +419,7 @@ static void cv_hmx(cv_t *c)
                 if (j == 0) {
                     uint64_t a = mbh_qt();
                     while (atomic_load_explicit(&g_cvflag[u], memory_order_acquire) != c->gen)
-                        if (!cv_try_pack(c)) __asm__ volatile("pause(#4)");
+                        if (!cv_try_pack(c)) MBH_PAUSE(4);
                     STA(0, a);
                 }
                 const int i0 = q * c->ch, n = imin(c->ch, kt - i0);
@@ -461,7 +461,7 @@ static void cv_hmx16(cv_t *c)
             const int u = r * c->npu + q;
             uint64_t a = mbh_qt();
             while (atomic_load_explicit(&g_cvflag[u], memory_order_acquire) != c->gen)
-                if (!cv_try_pack(c)) __asm__ volatile("pause(#4)");
+                if (!cv_try_pack(c)) MBH_PAUSE(4);
             STA(0, a);
         }
         for (int j = 0; j < c->nct; j++) {
@@ -499,7 +499,7 @@ static void cv_task(void *vc, int w, int nw)
 {
     cv_t *c = vc;
     (void)nw;
-    if (w == 0) { uint64_t a = mbh_qt(); if (c->mode == 3) cv_hmx16(c); else cv_hmx(c); STA(2, a); c->tb = mbh_qt(); }
+    if (w == 0) { uint64_t a = mbh_qt(); UT_HOPEN(); if (c->mode == 3) cv_hmx16(c); else cv_hmx(c); UT_HCLOSE(); STA(2, a); c->tb = mbh_qt(); }
     else while (cv_try_pack(c)) { }
     cv_lut_units(c);
     cv_fix_units(c);

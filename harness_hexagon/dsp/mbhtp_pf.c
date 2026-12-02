@@ -271,7 +271,9 @@ unsigned g_res_gen;                        /* bumped when a slot is mapped (mbht
 void mbh_pf_res_drop(void) { res_valid = 0; }
 static void pf_res_plan(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *base)
 {
-    const void *key[4] = {tab, (const void *)(uintptr_t)(i0 | i1 << 16), base, (const void *)(uintptr_t)g_res_gen};
+    /* vq-dlm-resident: keyed by the slot base, not the op table (the arena's table sits at the base, tab_off = 0; a
+     * DDPM tab2 of the same graph (HTP_HOIST) shares the residency); the HOIST ops (off in tab2) are not kept */
+    const void *key[4] = {base, (const void *)(uintptr_t)(i0 | i1 << 16), base, (const void *)(uintptr_t)g_res_gen};
     res_warm = res_valid && !memcmp(key, res_key, sizeof key);
     if (res_warm) return;
     res_valid = 0;
@@ -279,7 +281,7 @@ static void pf_res_plan(const mbh_op *tab, uint32_t i0, uint32_t i1, uint8_t *ba
     res_n = 0; res_bytes = 0;
     for (uint32_t i = i0 > pf_skip ? i0 : pf_skip; i < i1 && res_n < PF_RESN; i++) {
         const mbh_op *op = &tab[i];
-        if (op->kind != MBH_LIN16 || !(op->flags & MBH_F_WPF)) continue;
+        if (op->kind != MBH_LIN16 || !(op->flags & MBH_F_WPF) || (op->flags & MBH_F_HOIST)) continue;
         const uint32_t sz = pf_size(op);
         if (sz > pf_rs / 2) continue;
         if (res_bytes + sz > PF_RES) break;                 /* a prefix of the stream: the earliest weights */
@@ -385,14 +387,14 @@ static void pf_own_pump(uint32_t i)
         g_pfstat[1]++;
         return;
     }
-    while (atomic_load_explicit(&o_scan, memory_order_acquire) <= i) __asm__ volatile("pause(#4)");
+    while (atomic_load_explicit(&o_scan, memory_order_acquire) <= i) MBH_DPAUSE(4);
     const unsigned eh = atomic_load_explicit(&o_eh, memory_order_acquire);
     if (eh != o_xet && pf_e[o_xet % PF_NENT].op == i) pf_cur = (int)(o_xet % PF_NENT);
 }
 static void pf_own_wait(void)
 {
     uint64_t t0 = mbh_qt();
-    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - o_xet) <= 0) __asm__ volatile("pause(#4)");
+    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - o_xet) <= 0) MBH_DPAUSE(4);
     g_pfstat[0] += mbh_qt() - t0;
 }
 static void pf_own_end_op(void)
@@ -408,10 +410,10 @@ static void pf_own_end_op(void)
 static void pf_own_end(void)
 {
     /* every pushed entry was used by its linear (which waited for it); wait for the thread to see the end */
-    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - atomic_load_explicit(&o_eh, memory_order_acquire)) < 0) __asm__ volatile("pause(#4)");
+    while ((int)(atomic_load_explicit(&o_ed, memory_order_acquire) - atomic_load_explicit(&o_eh, memory_order_acquire)) < 0) MBH_DPAUSE(4);
     const unsigned gen = atomic_load_explicit(&o_gen, memory_order_relaxed);
     atomic_store_explicit(&pf_active, 0, memory_order_release);
-    while (atomic_load_explicit(&o_ack, memory_order_acquire) != gen) __asm__ volatile("pause(#4)");
+    while (atomic_load_explicit(&o_ack, memory_order_acquire) != gen) MBH_DPAUSE(4);
     pf_om = 0;
     if (res_on) res_valid = 1;                             /* the resident region holds this key's weights now */
 }
@@ -511,7 +513,7 @@ void mbh_pf_wait_cur(void)
     if (pf_om) { pf_own_wait(); return; }
     const unsigned req = pf_e[pf_cur].req;
     uint64_t t0 = mbh_qt();
-    while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - req) < 0) __asm__ volatile("pause(#4)");
+    while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - req) < 0) MBH_DPAUSE(4);
     g_pfstat[0] += mbh_qt() - t0;
 }
 void mbh_pf_end_op(uint32_t i)
@@ -530,7 +532,7 @@ void mbh_pf_end(void)
     if (pf_om) { pf_own_end(); mbh_dma_drain(); }          /* r4-stu own mode */
     else {
     const unsigned q = atomic_load(&pf_qhead);
-    while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - q) < 0) __asm__ volatile("pause(#4)");
+    while ((int)(atomic_load_explicit(&pf_done, memory_order_acquire) - q) < 0) MBH_DPAUSE(4);
     mbh_dma_drain();                                       /* outputs left in flight by handoff kernels */
     atomic_store(&pf_active, 0);
     }
