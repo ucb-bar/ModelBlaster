@@ -1155,6 +1155,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "dprobe")) return cmd_dprobe();
     if (!strcmp(argv[1], "hprobe2")) return cmd_hprobe2();
     if (!strcmp(argv[1], "lintest")) return cmd_lintest(argc, argv);
+    if (!strcmp(argv[1], "multi")) { extern int htp_cmd_multi(int, char **); return htp_cmd_multi(argc, argv); }   /* vq-fd-kernels: src/htp_multi.c */
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
     if (!strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
