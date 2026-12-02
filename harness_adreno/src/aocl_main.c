@@ -8,6 +8,8 @@
  * AOCL_VERBOSE=1, AOCL_CACHE=dir (program binaries), AOCL_CL_OPTS (extra build options). */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,7 +96,30 @@ static void get_outputs(aocl_graph *G, uint8_t *dst)
 static void run_graph(aocl_graph *G)
 {
     aocl_enqueue_ops(G, 0, G->g.n_ops);
-    aocl_finish();
+    aocl_finish_graph();
+}
+
+/* released-run emulation (idle-opt pass A): AOCL_PERIOD_MS = release period (0: back to back); AOCL_KEEPWARM_MS = a
+ * thread runs the warm kernel (AOCL_WARM_US, default 200 us) every K ms; AOCL_PREWARM_MS = the warm kernel is flushed
+ * W ms before each release (not waited for) */
+#include <pthread.h>
+static volatile int g_kw_stop;
+static double g_kw_ms, g_warm_us;
+static void sleep_until(double t)
+{
+    for (;;) {
+        double d = t - aocl_now_ms();
+        if (d <= 0) return;
+        struct timespec ts = {(time_t)(d / 1e3), (long)(fmod(d, 1e3) * 1e6)};
+        nanosleep(&ts, NULL);
+    }
+}
+static void *keepwarm(void *a)
+{
+    (void)a;
+    double t = aocl_now_ms();
+    while (!g_kw_stop) { aocl_warm(g_warm_us, 1); t += g_kw_ms; sleep_until(t); }
+    return NULL;
 }
 
 /* per-op profile: op, kind, impl, GPU ms per run, GFLOP/s, GB/s (from the op's roofline numbers) */
@@ -146,13 +171,34 @@ static int cmd_run(int argc, char **argv)
     const int pon = aocl_prof;
     aocl_prof = 0;
     for (int i = 0; i < warm; i++) { set_inputs(G, in); run_graph(G); }
-    double *wall = calloc(iters, sizeof(double));
+    double *wall = calloc(iters, sizeof(double)), *rel = calloc(iters, sizeof(double));
+    const char *pe = getenv("AOCL_PERIOD_MS"), *ke = getenv("AOCL_KEEPWARM_MS"), *we = getenv("AOCL_PREWARM_MS");
+    const double per = pe ? atof(pe) : 0, pw = we ? atof(we) : 0;
+    g_warm_us = getenv("AOCL_WARM_US") ? atof(getenv("AOCL_WARM_US")) : 200;
+    pthread_t kwt;
+    g_kw_ms = ke ? atof(ke) : 0;
+    if (pw > 0 || g_kw_ms > 0) aocl_warm(1, 1);     /* calibrate before the timed runs */
+    if (g_kw_ms > 0) pthread_create(&kwt, NULL, keepwarm, NULL);
+    double tr = aocl_now_ms() + per;
     for (int i = 0; i < iters; i++) {
+        if (per > 0) {
+            if (pw > 0) { sleep_until(tr - pw); aocl_warm(g_warm_us, 0); }
+            sleep_until(tr);
+        }
+        double r0 = aocl_now_ms();
         set_inputs(G, in);
         double t0 = aocl_now_ms();
         run_graph(G);
         wall[i] = aocl_now_ms() - t0;
+        rel[i] = aocl_now_ms() - r0;
+        tr += per;
+        if (per > 0) while (tr < aocl_now_ms()) tr += per;
     }
+    if (g_kw_ms > 0) { g_kw_stop = 1; pthread_join(kwt, NULL); }
+    if (per > 0 || g_kw_ms > 0 || getenv("AOCL_WAIT"))
+        printf("RESULT_REL period_ms=%.1f keepwarm_ms=%.1f prewarm_ms=%.1f warm_us=%.0f wait=%d rel_ms_median=%.3f rel_p99=%.3f "
+               "wall_ms_median=%.3f flag_fallbacks=%ld\n", per, g_kw_ms, pw, g_warm_us, aocl_wait_mode(), median(rel, iters),
+               pct(rel, iters, 0.99), median(wall, iters), aocl_flag_fallbacks);
     if (pon) {
         aocl_prof = 1;
         int pi = iters < 5 ? iters : 5;

@@ -9,7 +9,7 @@ build/kernels_cl.h: src/kernels.cl
 	mkdir -p build && { echo 'static const char aocl_cl_src[] ='; \
 	  awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); print "\"" $$0 "\\n\"" }' $<; echo ';'; } > $@
 build/aocl: $(SRCS) src/aocl.h src/xk_aocl.h $(K3)/k3ir.h build/kernels_cl.h
-	$(CC) $(CFLAGS) -I src -I build -I $(K3) -o $@ $(SRCS) -lOpenCL -lm
+	$(CC) $(CFLAGS) -I src -I build -I $(K3) -o $@ $(SRCS) -lOpenCL -lm -lpthread
 # the backend as a static library for the XPU-RT walker (which links its own kern_ref.c / k3_kind_names; -lOpenCL)
 build/libaocl.a: $(LIBSRCS) src/aocl.h src/xk_aocl.h build/kernels_cl.h
 	mkdir -p build/o && for f in $(LIBSRCS); do $(CC) $(CFLAGS) -I src -I build -I $(K3) -c $$f -o build/o/$$(basename $$f .c).o || exit 1; done
