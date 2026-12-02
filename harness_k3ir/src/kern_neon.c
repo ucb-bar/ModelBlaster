@@ -2235,7 +2235,8 @@ static void attn_small_range(void *vc, int64_t u0, int64_t u1, int wid)
  * opt-in numerics (NEON_ATTN16=1 at prepare, or --attn-h16k 1): S = Q K^T accumulated in binary16 over D (<= 64 terms),
  * then fp32 scale / max / exp / sum; P stored as binary16 (row max 1); O = P V with binary16 FMLA over blocks of 32
  * keys, each block's sums added in fp32; O / sum rounded once to binary16. Units = (head, 8-row block range); K^T and V
- * of the unit's head packed once per unit (keys padded to 16). CLIPSeg's decoder (4 heads x 485 x 485, D = 16): the
+ * of the unit's head packed once per unit (keys padded to 16). NEON_ATTN16=2 / 3 / 4: timing probes without the exp /
+ * PV / QK phase (outputs wrong). CLIPSeg's decoder (4 heads x 485 x 485, D = 16): the
  * fp32 tile path (attn_unit_range) spends 1.39 ms per layer on 4 A78. */
 int k3_attn_h16k = -1;
 #define AHR 8
@@ -2270,7 +2271,7 @@ static void attn_h16_range(void *vc, int64_t u0, int64_t u1, int wid)
             const hf_t *qr[AHR];
             for (int r = 0; r < AHR; r++) qr[r] = Q + aq_off(a, b, i0 + (r < mr ? r : 0));
             /* S = Q K^T (binary16 accumulation over D) */
-            for (int64_t n0 = 0; n0 < Np; n0 += 16) {
+            for (int64_t n0 = 0; n0 < (k3_attn_h16k == 4 ? 0 : Np); n0 += 16) {   /* probe 4: no QK (outputs wrong) */
                 float16x8_t c0[AHR], c1[AHR];
                 for (int r = 0; r < AHR; r++) { c0[r] = vdupq_n_f16(0); c1[r] = vdupq_n_f16(0); }
                 for (int64_t d = 0; d < D; d++) {
@@ -2303,7 +2304,8 @@ static void attn_h16_range(void *vc, int64_t u0, int64_t u1, int wid)
                 float32x4_t vs = vdupq_n_f32(0.0f);
                 hf_t *pr = P + r * Np;
                 for (n = 0; n + 4 <= N; n += 4) {
-                    const float32x4_t e = vexpq(vsubq_f32(vmulq_f32(vld1q_f32(sr + n), sca), vm));
+                    const float32x4_t x = vsubq_f32(vmulq_f32(vld1q_f32(sr + n), sca), vm);
+                    const float32x4_t e = k3_attn_h16k == 2 ? x : vexpq(x);          /* probe 2: no exp */
                     vs = vaddq_f32(vs, e);
                     vst1_f16(pr + n, vcvt_f16_f32(e));
                 }
@@ -2315,7 +2317,7 @@ static void attn_h16_range(void *vc, int64_t u0, int64_t u1, int wid)
             /* O = P V: binary16 FMLA over 32-key blocks, block sums added in fp32 */
             float32x4_t o32[AHR][4];
             for (int r = 0; r < AHR; r++) for (int j = 0; j < 4; j++) o32[r][j] = vdupq_n_f32(0.0f);
-            for (int64_t k0 = 0; k0 < Np; k0 += 32) {
+            for (int64_t k0 = 0; k0 < (k3_attn_h16k == 3 ? 0 : Np); k0 += 32) {    /* probe 3: no PV */
                 const int64_t k1 = k0 + 32 < Np ? k0 + 32 : Np;
                 float16x8_t a0[AHR], a1[AHR];
                 for (int r = 0; r < AHR; r++) { a0[r] = vdupq_n_f16(0); a1[r] = vdupq_n_f16(0); }
@@ -2599,6 +2601,7 @@ typedef struct {
     int nsib, sib[3];         /* k3_neon_fuse: later linears on the same input computed in this op's dispatch */
     int post;                 /* k3_neon_fuse: index of a fused consumer (gelu-type LUT op or residual add), -1 none */
     const uint16_t *lut;      /* fused LUT op: y = lut[f16(acc + bias)] */
+    int relu;                 /* vq-offload: fused relu, y = maxnm(f16(acc + bias), 0) (= the reference's x > 0 ? x : 0) */
 } hlin_t;
 typedef struct { const __fp16 *a; __fp16 *y; const hlin_t *L; int64_t M, mg, nmg; const __fp16 *res; } hlin_run_t;
 
@@ -2880,6 +2883,7 @@ static inline void hstore(const hlin_run_t *c, const float *s, int64_t m0, int R
         if (nn == HN && !T) {
             for (int j = 0; j < HN; j += 4) {
                 float16x4_t h = vcvt_f16_f32(vaddq_f32(vld1q_f32(t + j), vld1q_f32(bias + j)));
+                if (c->L->relu) h = vmaxnm_f16(h, vdup_n_f16(0));
                 if (res) h = vcvt_f16_f32(vaddq_f32(vcvt_f32_f16(h), vcvt_f32_f16(vld1_f16(res + j))));
                 vst1_f16(y + j, h);
             }
@@ -2896,6 +2900,7 @@ static inline void hstore(const hlin_run_t *c, const float *s, int64_t m0, int R
         for (int64_t j = 0; j < nn; j++) {
             __fp16 h = (__fp16)(t[j] + bias[j]);
             if (T) { uint16_t u; memcpy(&u, &h, 2); u = T[u]; memcpy(&h, &u, 2); }
+            if (c->L->relu) h = (float)h > 0 ? h : (__fp16)0.0f;
             if (res) h = (__fp16)((float)h + (float)res[j]);
             y[j] = h;
         }
@@ -3055,7 +3060,7 @@ static int hlin_fuse(k3_graph *g)
             if (q->kind == K_EWISE1) continue;            /* ip[0] is the opcode: rowinv does not shorten it */
             L->lut = q->prep.wpack;
         } else if (q->kind == K_RELU && q->in[0] == t && q->ip[0] == MN && !getenv("NEON_NORELUFUSE")) {
-            L->lut = lut_get(K_RELU, 0, 0.0f, 0.0f);      /* vq-offload: relu as an exact binary16 table */
+            L->relu = 1;                                  /* vq-offload: relu in the store (exact) */
         } else if (q->kind == K_ADD && q->ip[0] == MN && (q->in[0] == t) != (q->in[1] == t)) {
             const int r = q->in[0] == t ? q->in[1] : q->in[0];
             if (g->t[r].nelem != MN || g->t[r].dtype != DT_F16 || producer(g, r) >= i || overlap(g, q->out[0], r)) continue;

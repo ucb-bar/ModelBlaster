@@ -909,10 +909,25 @@ static int cmd_run(int argc, char **argv)
          * with --iters (k3-fp16): latency on the first record, then the outputs of all */
         uint8_t *o = malloc(out_bytes(&g) * nrec);
         uint64_t *tr = calloc(nrec, 8);
+        /* vq-offload: --inject FILE --from OP [--inject-n T]: per record, T tensors [int64 id, int64 nbytes, bytes] (the
+         * walker's XW_XLSAVE records of the live-in tensors at a cross-kind cut) are written into the graph and only ops
+         * [OP, n) run: the composition "NPU up to the cut + this backend after it" over many frames */
+        const char *injp = argval(argc, argv, "--inject", NULL);
+        const int from = atoi(argval(argc, argv, "--from", "0")), injn = atoi(argval(argc, argv, "--inject-n", "1"));
+        int64_t injsz = 0;
+        uint8_t *inj = injp ? read_file(injp, &injsz) : NULL, *ip = inj;
         for (int r = 0; r < nrec; r++) {
             set_inputs(&g, in + (size_t)r * in_bytes(&g));
+            for (int k = 0; inj && k < injn; k++) {
+                int64_t id, nb;
+                if (ip + 16 > inj + injsz) { fprintf(stderr, "k3ir: --inject has fewer than %d records\n", nrec); return 2; }
+                memcpy(&id, ip, 8); memcpy(&nb, ip + 8, 8); ip += 16;
+                if (nb != (int64_t)tbytes(&g, (int)id)) { fprintf(stderr, "k3ir: inject tensor %lld: %lld bytes\n", (long long)id, (long long)nb); return 2; }
+                memcpy(g.t[id].data, ip, (size_t)nb); ip += nb;
+            }
             uint64_t t0 = k3_now_ns();
-            run_graph(&g);
+            if (inj) for (int i = from; i < g.n_ops; i++) run_op(&g, &g.ops[i], i);
+            else run_graph(&g);
             tr[r] = k3_now_ns() - t0;
             get_outputs(&g, o + (size_t)r * out_bytes(&g));
         }
