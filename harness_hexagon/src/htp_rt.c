@@ -848,6 +848,22 @@ static void prepare_impl(htp_graph *G)
         if (nwpf) G->wpf_kb = kb | (getenv("HTP_HANDOFF") && !atoi(getenv("HTP_HANDOFF")) ? 0x80000000u : 0) |
                               (getenv("HTP_FWD") && !atoi(getenv("HTP_FWD")) ? 0x40000000u : 0);
     }
+    /* idle-opt guard (2026-12-02): output handoff + fused HMX attention + a WPF-range fp16 HMX linear on the general
+     * kernel (M > 32: mbh_lin16, not the student's mbh_lin16s) gave nondeterministic outputs (SmolVLA step: rel-L2 1-5 %,
+     * byte-identical with HTP_HANDOFF=0 or HTP_NOATT=1); such graphs run without handoff. Graphs without that
+     * combination (every deployed student: M <= 32) are unchanged. HTP_HANDOFF_FORCE=1 skips the guard (repro only). */
+    if (nwpf && !(G->wpf_kb & 0x80000000u) && !(getenv("HTP_HANDOFF_FORCE") && atoi(getenv("HTP_HANDOFF_FORCE")))) {
+        int att = 0, big = 0;
+        for (int i = 0; i < g->n_ops; i++) {
+            if (G->oi[i].npu != 1) continue;
+            if (G->oi[i].impl && !strncmp(G->oi[i].impl, "hmx16_attn", 10)) att = 1;
+            if (G->tab[i].kind == MBH_LIN16 && G->tab[i].M > 32) big = 1;
+        }
+        if (att && big) {
+            G->wpf_kb |= 0x80000000u;
+            if (getenv("HTP_VERBOSE")) printf("HTP_WPF_GUARD %s handoff off (fused HMX attention + M > 32 linears)\n", G->tag);
+        }
+    }
     if (nwpf) G->wpf_kb |= htp_tf_wpf_bits(G);                  /* src/htp_tf.c: prefetch start offset (bits 16-23) */
     if (nwpf && getenv("HTP_VERBOSE")) printf("HTP_WPF %s linears=%d ring_kb=%u\n", G->tag, nwpf, G->wpf_kb);
     int nci1 = 0, nqf = 0;
