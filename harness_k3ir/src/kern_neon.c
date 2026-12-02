@@ -1606,7 +1606,7 @@ static void convt_run(k3_graph *g, k3_op *op)
         sgemm_par(&s);
         c.n = n;
         if (P(7) == P(9) && P(8) == P(10) && !P(11) && !P(12) && P(13) == 1 && P(14) == 1 && P(5) == IH * KH &&
-            P(6) == IW * KW && !getenv("NEON_NOCONVTNOV"))
+            P(6) == IW * KW && OC < 4 && !getenv("NEON_NOCONVTNOV"))    /* (OC >= 4: col2im_range over channels is faster) */
             par(OC * P(5), OC * P(5) * P(6) * 4, col2im_nov_range, &c, 8);
         else
             par(OC, OC * P(5) * P(6) * 4, col2im_range, &c, 1);
@@ -2235,7 +2235,8 @@ static void attn_small_range(void *vc, int64_t u0, int64_t u1, int wid)
  * opt-in numerics (NEON_ATTN16=1 at prepare, or --attn-h16k 1): S = Q K^T accumulated in binary16 over D (<= 64 terms),
  * then fp32 scale / max / exp / sum; P stored as binary16 (row max 1); O = P V with binary16 FMLA over blocks of 32
  * keys, each block's sums added in fp32; O / sum rounded once to binary16. Units = (head, 8-row block range); K^T and V
- * of the unit's head packed once per unit (keys padded to 16). NEON_ATTN16=2 / 3 / 4: timing probes without the exp /
+ * of the unit's head packed once per unit (keys padded to 16). NEON_ATTN16=5: exp in binary16 arithmetic (opt-in
+ * variant, see the softmax block). NEON_ATTN16=2 / 3 / 4: timing probes without the exp /
  * PV / QK phase (outputs wrong). CLIPSeg's decoder (4 heads x 485 x 485, D = 16): the
  * fp32 tile path (attn_unit_range) spends 1.39 ms per layer on 4 A78. */
 int k3_attn_h16k = -1;
@@ -2290,12 +2291,48 @@ static void attn_h16_range(void *vc, int64_t u0, int64_t u1, int wid)
                     vst1q_f32(sr + 12, vcvt_high_f32_f16(c1[r]));
                 }
             }
-            /* softmax numerators (fp32), P in binary16 */
             float sums[AHR];
+            if (k3_attn_h16k == 5) {
+                /* variant 5: scores rounded to binary16, exp in binary16 arithmetic (2^t = 2^n p(r), degree-3, t < -14
+                 * flushed to 0), sums in fp32 */
+                const float16x8_t sl = vdupq_n_f16((hf_t)(a->scale * 1.44269504f)), c1 = vdupq_n_f16((hf_t)0.6931472f),
+                                  c2 = vdupq_n_f16((hf_t)0.2402265f), c3 = vdupq_n_f16((hf_t)0.0555041f),
+                                  one = vdupq_n_f16((hf_t)1.0f), lo = vdupq_n_f16((hf_t)-14.0f);
+                for (int r = 0; r < AHR; r++) {
+                    float *sr = S + r * Np;
+                    hf_t *pr = P + r * Np;
+                    float32x4_t mx4 = vdupq_n_f32(-INFINITY);
+                    int64_t n = 0;
+                    for (; n + 4 <= N; n += 4) mx4 = vmaxq_f32(mx4, vld1q_f32(sr + n));
+                    float m1 = vmaxvq_f32(mx4);
+                    for (; n < N; n++) m1 = sr[n] > m1 ? sr[n] : m1;
+                    for (n = N; n < Np; n++) sr[n] = -INFINITY;
+                    const float32x4_t vm = vdupq_n_f32(m1);
+                    float32x4_t vs = vdupq_n_f32(0.0f);
+                    for (n = 0; n < Np; n += 8) {
+                        const float16x8_t d = vcombine_f16(vcvt_f16_f32(vsubq_f32(vld1q_f32(sr + n), vm)),
+                                                           vcvt_f16_f32(vsubq_f32(vld1q_f32(sr + n + 4), vm)));
+                        float16x8_t t = vmulq_f16(d, sl);
+                        const uint16x8_t z = vcltq_f16(t, lo);
+                        t = vmaxq_f16(t, lo);
+                        const float16x8_t nn = vrndnq_f16(t), rr = vsubq_f16(t, nn);
+                        float16x8_t pp = vfmaq_f16(c2, c3, rr);
+                        pp = vfmaq_f16(c1, pp, rr);
+                        pp = vfmaq_f16(one, pp, rr);
+                        const int16x8_t e = vshlq_n_s16(vcvtq_s16_f16(nn), 10);
+                        float16x8_t ev = vreinterpretq_f16_s16(vaddq_s16(vreinterpretq_s16_f16(pp), e));
+                        ev = vreinterpretq_f16_u16(vbicq_u16(vreinterpretq_u16_f16(ev), z));
+                        vst1q_f16(pr + n, ev);
+                        vs = vaddq_f32(vs, vaddq_f32(vcvt_f32_f16(vget_low_f16(ev)), vcvt_high_f32_f16(ev)));
+                    }
+                    sums[r] = vaddvq_f32(vs);
+                }
+            } else {
+            /* softmax numerators (fp32), P in binary16 */
             const float32x4_t sca = vdupq_n_f32(a->scale);
             for (int r = 0; r < AHR; r++) {
                 float *sr = S + r * Np;
-                float32x4_t mx = vdupq_n_f32(-INFINITY);
+                float32x4_t mx = vdupq_n_f32(-INFINITY);   /* (default: fp32 exp) */
                 int64_t n = 0;
                 for (; n + 4 <= N; n += 4) mx = vmaxq_f32(mx, vld1q_f32(sr + n));
                 float m1 = vmaxvq_f32(mx);
@@ -2313,6 +2350,7 @@ static void attn_h16_range(void *vc, int64_t u0, int64_t u1, int wid)
                 for (; n < N; n++) { const float e = expf(sr[n] * a->scale - m1 * a->scale); ts += e; pr[n] = (hf_t)e; }
                 for (; n < Np; n++) pr[n] = (hf_t)0;
                 sums[r] = ts;
+            }
             }
             /* O = P V: binary16 FMLA over 32-key blocks, block sums added in fp32 */
             float32x4_t o32[AHR][4];

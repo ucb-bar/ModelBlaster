@@ -1,6 +1,9 @@
 /* xk_aocl.c: xk_aocl.h on top of aocl.h */
 #include "aocl.h"
 #include "xk_aocl.h"
+#include <stdio.h>
+#include <stdlib.h>
+#define XK_CK(e, what) do { cl_int _e = (e); if (_e != CL_SUCCESS) { fprintf(stderr, "aocl: %s failed: %d\n", what, _e); exit(4); } } while (0)
 
 int xk_aocl_open(void) { return aocl_init(); }
 xk_aocl_graph *xk_aocl_load(const char *plan, const char *wb, const char *cb, const char *tag)
@@ -22,3 +25,10 @@ int xk_aocl_cpu_ops(const xk_aocl_graph *g) { return g->nfallback; }
 void *xk_aocl_k3graph(xk_aocl_graph *g) { return &g->g; }
 void *xk_aocl_map(xk_aocl_graph *g, int tid, int write) { return aocl_map(g, tid, write); }
 void xk_aocl_unmap(xk_aocl_graph *g, int tid) { aocl_unmap(g, tid); aocl_finish(); }
+void xk_aocl_tcopy(xk_aocl_graph *g, int tid, void *host, int to_dev)
+{
+    const size_t n = (size_t)g->g.t[tid].nelem * k3_esz(g->g.t[tid].dtype);
+    XK_CK(to_dev ? clEnqueueSVMMemcpy(aocl_q, CL_FALSE, g->g.t[tid].data, host, n, 0, NULL, NULL)
+              : clEnqueueSVMMemcpy(aocl_q, CL_FALSE, host, g->g.t[tid].data, n, 0, NULL, NULL), "SVMMemcpy tcopy");
+}
+void xk_aocl_sync(void) { aocl_finish(); }

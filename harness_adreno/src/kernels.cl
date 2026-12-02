@@ -324,6 +324,23 @@ __kernel void softmax(__global const T0 *x, __global U0 *y, int K
     for (int k = l; k < K; k += LWS) o[k] = CVU0((exp(SV(k) - mx) / sum));
 }
 
+//@@ softmax2
+// vq-offload: softmax rows with one sub-group per row (LWS = 64 <= the sub-group size): sub_group_reduce_max / add
+// instead of the local-memory tree and its barriers (CLIPSeg's decoder: 1940 rows x 485 per layer, 0.97 ms with softmax)
+__kernel __attribute__((reqd_work_group_size(64, 1, 1))) void softmax2(__global const T0 *x, __global U0 *y, int K)
+{
+    const int m = (int)get_group_id(0), l = (int)get_local_id(0);
+    __global const T0 *r = x + (long)m * K;
+    __global U0 *o = y + (long)m * K;
+    float mx = -INFINITY;
+    for (int k = l; k < K; k += 64) mx = fmax(mx, LDF(r, k));
+    mx = sub_group_reduce_max(mx);
+    float sum = 0.0f;
+    for (int k = l; k < K; k += 64) sum += exp(LDF(r, k) - mx);
+    sum = sub_group_reduce_add(sum);
+    const float inv = 1.0f / sum;
+    for (int k = l; k < K; k += 64) o[k] = CVU0(exp(LDF(r, k) - mx) * inv);
+}
 //@@ lnorm
 // layer_norm (HAS_G / HAS_B: affine weights, WT / BT types) and rms_norm (RMS); one work-group per row
 __kernel void lnorm(__global const T0 *x, __global const WT *ga, __global const BT *be, __global U0 *y, int K, float eps)

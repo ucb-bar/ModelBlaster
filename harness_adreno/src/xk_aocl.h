@@ -31,4 +31,7 @@ int xk_aocl_cpu_ops(const xk_aocl_graph *g);                      /* ops left to
 void *xk_aocl_k3graph(xk_aocl_graph *g);
 void *xk_aocl_map(xk_aocl_graph *g, int tid, int write);
 void xk_aocl_unmap(xk_aocl_graph *g, int tid);
+/* non-blocking SVM copy of one tensor from (to_dev = 1) / to (0) a host buffer; xk_aocl_sync waits for all of them */
+void xk_aocl_tcopy(xk_aocl_graph *g, int tid, void *host, int to_dev);
+void xk_aocl_sync(void);
 #endif

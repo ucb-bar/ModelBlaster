@@ -358,6 +358,17 @@ static int prep_softmax(aocl_graph *G, k3_op *op, aocl_op *o)
     char d[256];
     iodefs(G, op, d, sizeof d);
     int lw = row_lws(K);
+    if (getenv("AOCL_SM2") && atoi(getenv("AOCL_SM2"))) {      /* vq-offload: sub-group rows (opt-in: exp * 1/sum) */
+        cl_kernel k = aocl_kernel("softmax2", "softmax2", d);
+        aocl_arg_ptr(k, 0, G->g.t[op->in[0]].data);
+        aocl_arg_ptr(k, 1, G->g.t[op->out[0]].data);
+        aocl_arg_i(k, 2, (int)K);
+        size_t g = (size_t)M * 64, l = 64;
+        aocl_add(o, k, 1, &g, &l);
+        o->impl = "softmax2";
+        o->bytes = (double)(tb(G, op->in[0]) + tb(G, op->out[0]));
+        return 1;
+    }
     snprintf(d + strlen(d), sizeof d - strlen(d), "-DLWS=%d", lw);
     cl_kernel k = aocl_kernel("softmax", "softmax", d);
     aocl_arg_ptr(k, 0, G->g.t[op->in[0]].data);
