@@ -248,6 +248,7 @@ def pack(ir_dir: str, out: str) -> dict:
             ip[:7] = [sh[x] for x in ("Nv", "Nq", "H", "D", "L", "P", "mode")]
             for l in range(sh["L"]):
                 ip[7 + 2 * l], ip[8 + 2 * l] = sh[f"h{l}"], sh[f"w{l}"]
+            ip[15] = sh.get("smx", 0)             # aw = logits (softmax over the L P points inside)
         elif k == "wattn":                        # vq-lang-gd: Swin window attention (in: qkv, bias, class)
             ip[:5] = [sh["nW"], sh["H"], sh["D"], sh["S"], sh["ncls"]]
         elif k == "cast":

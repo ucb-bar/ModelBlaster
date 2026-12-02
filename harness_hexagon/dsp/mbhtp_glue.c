@@ -81,6 +81,7 @@ static void ew_task(void *vc, int w, int nw)
     case EW_ELU: ew_rows(x, EW_ELU, 0); break;
     case EW_RELU6: ew_rows(x, EW_RELU6, 0); break;
     case EW_SIN: ew_rows(x, EW_SIN, 0); break;              /* vq-lang-gd */
+    case EW_RSQRT: ew_rows(x, EW_RSQRT, 0); break;          /* vq-lang-gd */
     }
 }
 
@@ -317,6 +318,73 @@ static void softmax_task(void *vc, int w, int nw)
     }
 }
 
+
+/* vq-lang-gd: softmax over dense rows of 16 binary16 values (fusion / decoder text attention: up to 84 k rows of 16),
+ * four rows per vector: the row max / sum as butterflies within aligned groups of 8 sf lanes (even / odd elements
+ * split by the binary16 -> sf conversion), vexp_fast, vrecip; 1D UDMA in / out of 8192-row chunks, double-buffered.
+ * (The generic row path pads every row to 64 lanes: ~420 cycles per row.) Bounded error like the generic kind. */
+typedef struct { const uint8_t *x; uint8_t *y; int nv; atomic_int next; } sm16_ctx;
+static void sm16_task(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    sm16_ctx *c = vc;
+    int32_t idx[32];
+    for (int i = 0; i < 32; i++) idx[i] = i;
+    HVX_Vector iv;
+    memcpy(&iv, idx, 128);
+    HVX_VectorPred q[3];
+    for (int k = 0; k < 3; k++) q[k] = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(iv, Q6_V_vsplat_R(4 >> k)), Q6_V_vzero());
+    for (;;) {
+        const int v0 = atomic_fetch_add(&c->next, 8);
+        if (v0 >= c->nv) break;
+        const int v1 = v0 + 8 < c->nv ? v0 + 8 : c->nv;
+        for (int v = v0; v < v1; v++) {
+            const HVX_VectorPair w2 = Q6_Wsf_vcvt_Vhf(vld(c->x + (size_t)v * 128));
+            const HVX_Vector lo = Q6_V_lo_W(w2), hi = Q6_V_hi_W(w2);
+            HVX_Vector m = Q6_Vsf_vmax_VsfVsf(lo, hi);
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 3; k++) {
+                const int s = 4 >> k;
+                m = Q6_Vsf_vmax_VsfVsf(m, Q6_V_vmux_QVV(q[k], Q6_V_vror_VR(m, 4 * s), Q6_V_vror_VR(m, 128 - 4 * s)));
+            }
+            const HVX_Vector el = vexp_fast(Q6_Vsf_vsub_VsfVsf(lo, m)), eh = vexp_fast(Q6_Vsf_vsub_VsfVsf(hi, m));
+            HVX_Vector sm = Q6_Vsf_vadd_VsfVsf(el, eh);
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 3; k++) {
+                const int s = 4 >> k;
+                sm = Q6_Vsf_vadd_VsfVsf(sm, Q6_V_vmux_QVV(q[k], Q6_V_vror_VR(sm, 4 * s), Q6_V_vror_VR(sm, 128 - 4 * s)));
+            }
+            const HVX_Vector r = vrecip(sm);
+            vst(c->y + (size_t)v * 128, Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(el, r), Q6_Vsf_vmpy_VsfVsf(eh, r)));
+        }
+    }
+}
+static int softmax16_op(const mbh_op *op, uint8_t *base)
+{
+    const int R = op->ip[1];
+    const uint8_t *X = base + op->in0;
+    uint8_t *Y = base + op->out0;
+    const int CR = 8192;                                   /* rows per chunk (256 KB) */
+    uint8_t *xb[2] = {g_vtcm, g_vtcm + CR * 32}, *yb[2] = {g_vtcm + 2 * CR * 32, g_vtcm + 3 * CR * 32};
+    const int nc = (R + CR - 1) / CR;
+    int lin[2] = {-1, -1};
+    for (int b = 0; b <= nc; b++) {
+        if (b < nc) {
+            const int r0 = b * CR, rows = R - r0 < CR ? R - r0 : CR;
+            lin[b & 1] = mbh_dma_1d(xb[b & 1], X + (size_t)r0 * 32, (uint32_t)rows * 32);
+        }
+        if (b == 0) continue;
+        const int bi = b - 1, r0 = bi * CR, rows = R - r0 < CR ? R - r0 : CR, j = bi & 1;
+        mbh_dma_wait(lin[j]);
+        sm16_ctx c = {xb[j], yb[j], (rows + 3) / 4};
+        atomic_store(&c.next, 0);
+        mbh_parallel(sm16_task, &c, mbh_nworkers());
+        mbh_dma_1d(Y + (size_t)r0 * 32, yb[j], (uint32_t)rows * 32);
+    }
+    mbh_dma_drain();
+    return 0;
+}
+
 /* row ops: ip[1] rows R, ip[2] cols C, ip[3] a row stride, ip[4] b row stride (0 = broadcast row), ip[6] out row
  * stride (elements); in0 a, in1 b, out0; cs = gamma | beta (fp32, padded) for norms */
 static int row_op(const mbh_op *op, uint8_t *base, mbh_task_fn fn)
@@ -420,7 +488,11 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
     switch (op->kind) {
     case MBH_EW: return row_op(op, base, ew_task);
     case MBH_LNORM: return row_op(op, base, op->ip[10] == 4 && !op->ip[9] ? norm4_task : norm_task);
-    case MBH_SOFTMAX: return row_op(op, base, softmax_task);
+    case MBH_SOFTMAX:
+        if (op->ip[2] == 16 && op->ip[3] == 16 && op->ip[6] == 16 && (op->flags & MBH_F_IN16) && (op->flags & MBH_F_OUT16) &&
+            !(op->ip[1] & 3) && op->ip[9] == 0)
+            return softmax16_op(op, base);              /* vq-lang-gd: dense rows of 16 */
+        return row_op(op, base, softmax_task);
     case MBH_COPY2D: return dma_list(op, base);
     case MBH_BMM: return bmm_op(op, base);
     case MBH_SDPA: return sdpa_op(op, base);

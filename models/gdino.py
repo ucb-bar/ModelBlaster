@@ -70,7 +70,7 @@ class RowGather(nn.Module):
         return _rowgather_ref(x, self.idx)
 
 
-def msda_ref(value, off, aw, ref, shapes, heads, points, mode):
+def msda_ref(value, off, aw, ref, shapes, heads, points, mode, smx=False):
     """HF MultiScaleDeformableAttention (grid_sample, bilinear, zeros, align_corners False) on 2-D tensors:
     value [Nv, heads*D], off [Nq, heads*L*P*2] (raw linear output), aw [Nq, heads*L*P] (softmaxed), ref [Nq, 2] (enc,
     normalised x, y) or [Nq, 4] (dec, cx cy w h) -> [Nq, heads*D]."""
@@ -79,6 +79,8 @@ def msda_ref(value, off, aw, ref, shapes, heads, points, mode):
     D = value.shape[1] // heads
     off = off.reshape(Nq, heads, L, points, 2)
     aw = aw.reshape(Nq, heads, L * points)
+    if smx:
+        aw = F.softmax(aw, dim=-1)
     if mode == 0:
         norm = torch.tensor([[w, h] for h, w in shapes], dtype=off.dtype)
         loc = ref[:, None, None, None, :] + off / norm[None, None, :, None, :]
@@ -127,9 +129,10 @@ class MSDA(nn.Module):
     [Nq, 4] as a 4th input)."""
     mb_fx_leaf = True
 
-    def __init__(self, shapes, heads=8, points=4, mode=0):
+    def __init__(self, shapes, heads=8, points=4, mode=0, smx=False):
         super().__init__()
         self.shapes, self.heads, self.points, self.mode = [tuple(s) for s in shapes], heads, points, mode
+        self.smx = smx                      # aw input = logits; the softmax over each (query, head)'s points inside
         if mode == 0:
             refs = []
             for h, w in self.shapes:
@@ -139,7 +142,7 @@ class MSDA(nn.Module):
 
     def forward(self, value, off, aw, ref=None):
         r = self.ref if self.mode == 0 else ref
-        return msda_ref(value, off, aw, r, self.shapes, self.heads, self.points, self.mode)
+        return msda_ref(value, off, aw, r, self.shapes, self.heads, self.points, self.mode, self.smx)
 
 
 # ------------------------------------------------------------------------------------------------ helpers
@@ -419,12 +422,15 @@ class DeformAttn(nn.Module):
         self.off, self.aw = _lin(hf.sampling_offsets), _lin(hf.attention_weights)
         self.value, self.out = _lin(hf.value_proj), _lin(hf.output_proj)
         self.H, self.LP = hf.n_heads, hf.n_levels * hf.n_points
-        self.core = MSDA(shapes, hf.n_heads, hf.n_points, mode)
+        self.smx = os.environ.get("MB_GD_MSDASMX", "1") == "1"
+        self.core = MSDA(shapes, hf.n_heads, hf.n_points, mode, self.smx)
         self.core.nq = sum(h * w for h, w in shapes) if mode == 0 else 900
 
     def forward(self, q, mem, ref=None):
         nq = self.core.nq
-        aw = F.softmax(self.aw(q).reshape(nq, self.H, self.LP), dim=-1).reshape(nq, self.H * self.LP)
+        aw = self.aw(q)
+        if not self.smx:
+            aw = F.softmax(aw.reshape(nq, self.H, self.LP), dim=-1).reshape(nq, self.H * self.LP)
         if ref is None:
             o = self.core(self.value(mem), self.off(q), aw)
         else:
@@ -489,6 +495,9 @@ class GNTok(nn.Module):
         self.mm = os.environ.get("MB_GD_GNMM", "1") == "1"
         self.chunks = [(k, min(n, k + 4096)) for k in range(0, n, 4096)]
         self.register_buffer("ones", torch.full((1, 4096), 1.0 / n), persistent=False)
+        gi = torch.arange(self.C) // (self.C // self.G)
+        self.register_buffer("gavg", (gi[:, None] == torch.arange(self.G)[None]).float() / (self.C // self.G), persistent=False)
+        self.register_buffer("gexp", (torch.arange(self.G)[:, None] == gi[None]).float(), persistent=False)
 
     def cmean(self, x):
         if not self.mm:
@@ -502,6 +511,12 @@ class GNTok(nn.Module):
     def forward(self, x):
         C = self.C
         g = C // self.G
+        if self.mm:                         # group mean and its broadcast back as [1, C] x [C, G] x [G, C] matmuls
+            mc = torch.matmul(torch.matmul(self.cmean(x).reshape(1, C), self.gavg), self.gexp).reshape(C)
+            d = x - mc
+            var = torch.matmul(self.cmean(d * d).reshape(1, C), self.gavg)            # [1, G]
+            a = torch.matmul(torch.rsqrt(var + self.eps), self.gexp).reshape(C) * self.w
+            return d * a + self.b
         m = self.cmean(x).reshape(self.G, g).mean(1)                           # [G]
         mc = m[:, None].expand(self.G, g).reshape(C)
         d = x - mc

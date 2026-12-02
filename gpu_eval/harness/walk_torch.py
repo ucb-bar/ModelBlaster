@@ -537,6 +537,8 @@ def _msda(ir, op, ins, dev):
     value = ins[0].reshape(sh["Nv"], H * D).float()
     off = ins[1].reshape(Nq, H, L, P, 2).float()
     aw = ins[2].reshape(Nq, H, L * P).float()
+    if sh.get("smx"):
+        aw = torch.softmax(aw, dim=-1)
     if sh["mode"] == 0:
         refs = []
         for h, w in shapes:

@@ -1603,7 +1603,7 @@ def _m_msda(g: GenericLowering, node, mod):
     Nv, HD = g._shape(ins[0])[-2:]
     Nq = g._shape(ins[1])[-2]
     sh = {"Nv": Nv, "Nq": Nq, "H": mod.heads, "D": HD // mod.heads, "L": len(mod.shapes), "P": mod.points,
-          "mode": mod.mode}
+          "mode": mod.mode, "smx": int(bool(getattr(mod, "smx", False)))}
     for l, (h, w) in enumerate(mod.shapes):
         sh[f"h{l}"], sh[f"w{l}"] = int(h), int(w)
     g._emit(node.name, "msda", ins, [g._out(node)], sh)

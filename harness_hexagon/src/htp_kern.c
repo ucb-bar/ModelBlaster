@@ -306,6 +306,7 @@ static int ew_code(k3_graph *g, k3_op *op, int *nin)
         switch (op->ip[0]) {
         case 6: return 12; case 7: return 7; case 8: return 6; case 12: return 8; case 13: return 9; case 14: return 10;
         case 30: return 13;
+        case 4: return getenv("HTP_NOSIN") ? -1 : 20;   /* vq-lang-gd: rsqrt on HVX (3 Newton steps) */
         case 9: return getenv("HTP_NOSIN") ? -1 : 19;    /* vq-lang-gd: sin on HVX (bounded, |err| < 4e-6) */
         case 20: return getenv("HTP_ELU") && atoi(getenv("HTP_ELU")) ? 17 : -1;   /* vq-ports opt-in: elu on HVX (bounded, vexp) */
         case 15: return getenv("HTP_ELU") && atoi(getenv("HTP_ELU")) && op->fp[0] == 0.0 && op->fp[1] == 6.0 ? 18 : -1;  /* relu6 (exact) */
@@ -1013,7 +1014,7 @@ int htp_kern_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
         t->in0 = htp_off(G, op->in[0]); t->in1 = htp_off(G, op->in[1]); t->in2 = htp_off(G, op->in[2]);
         if (op->nin > 3) t->w = htp_off(G, op->in[3]);
         t->out0 = htp_off(G, op->out[0]);
-        for (int i = 0; i < 15; i++) t->ip[i] = (int32_t)op->ip[i];
+        for (int i = 0; i < 16; i++) t->ip[i] = (int32_t)op->ip[i];
         oi->impl = "hvx_msda";
         oi->macs = (double)op->ip[1] * op->ip[2] * 16 * 4 * op->ip[3];
         oi->bytes = (double)op->ip[0] * op->ip[2] * op->ip[3] * 2 * 2 + (double)op->ip[1] * op->ip[2] * (64 + 32 + 64);

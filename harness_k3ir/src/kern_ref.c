@@ -758,10 +758,18 @@ static void ref_run32(k3_graph *g, k3_op *op)
             }
             for (int64_t h = 0; h < H; h++) {
                 for (int64_t d = 0; d < D; d++) acc[d] = 0.0f;
+                float smw[64];                /* P(15): aw holds logits; softmax over the L NP points (L NP <= 64) */
+                if (P(15)) {
+                    const float *lg = aw + (q * H + h) * L * NP;
+                    float mx = -INFINITY, sum = 0.0f;
+                    for (int64_t k = 0; k < L * NP; k++) mx = lg[k] > mx ? lg[k] : mx;
+                    for (int64_t k = 0; k < L * NP; k++) { smw[k] = expf(lg[k] - mx); sum += smw[k]; }
+                    for (int64_t k = 0; k < L * NP; k++) smw[k] /= sum;
+                }
                 for (int64_t l = 0; l < L; l++)
                     for (int64_t p = 0; p < NP; p++) {
                         const float *o2 = off + (((q * H + h) * L + l) * NP + p) * 2;
-                        const float a = aw[(q * H + h) * L * NP + l * NP + p];
+                        const float a = P(15) ? smw[l * NP + p] : aw[(q * H + h) * L * NP + l * NP + p];
                         float lx, ly;
                         if (!mode) { lx = rx + o2[0] / (float)wl[l]; ly = ry + o2[1] / (float)hl[l]; }
                         else { lx = rx + o2[0] / (float)NP * rw * 0.5f; ly = ry + o2[1] / (float)NP * rh * 0.5f; }

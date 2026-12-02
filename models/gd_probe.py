@@ -20,7 +20,7 @@ WA = [(1296, 3, 4), (84, 12, 4)] if BIG else [(6, 3, 2), (3, 2, 1)]     # (windo
 class Probe(nn.Module):
     def __init__(self):
         super().__init__()
-        self.enc = MSDA(SHAPES, H, 4, 0)
+        self.enc = MSDA(SHAPES, H, 4, 0, smx=True)
         self.dec = MSDA(SHAPES, H, 4, 1)
         g = torch.Generator().manual_seed(3)
         idx = torch.randint(0, NV, (2 * NV,), generator=g)
@@ -34,8 +34,7 @@ class Probe(nn.Module):
             self.wa.append(WAttn(b, torch.randint(0, nc, (nw,), generator=g), hh, 32))
 
     def forward(self, value, off, awl, offd, awld, refl, qkv0, qkv1):
-        aw = F.softmax(awl.reshape(NV, H, 16), -1).reshape(NV, H * 16)
-        y = self.enc(value, off, aw)
+        y = self.enc(value, off, awl)                       # logits: softmax inside the msda op
         awd = F.softmax(awld.reshape(NQD, H, 16), -1).reshape(NQD, H * 16)
         yd = self.dec(value, offd, awd, torch.sigmoid(refl))
         r = self.rg(value)

@@ -60,18 +60,27 @@ static void wa_task(void *vc, int wk, int nw)
         const uint16_t *kd = c->xd + (size_t)wg * 49 * 3 * C + C + h * 32, *vd = kd + C;
         const uint8_t *bt = c->bt + ((size_t)cl * H + h) * 49 * 128;
         HVX_Vector mlo = ninf, mhi = ninf;
-        for (int j = 0; j < 49; j++) {
-            const uint16_t *kr = kd + (size_t)j * 3 * C;
-            HVX_VectorPair acc = Q6_W_vcombine_VV(zero, zero);
+        for (int j0 = 0; j0 < 49; j0 += 4) {                         /* four keys: independent accumulator chains */
+            const int nj = 49 - j0 < 4 ? 49 - j0 : 4;
+            HVX_VectorPair acc[4];
+#pragma clang loop unroll(full)
+            for (int u = 0; u < 4; u++) acc[u] = Q6_W_vcombine_VV(zero, zero);
 #pragma clang loop unroll(full)
             for (int d = 0; d < 32; d++) {
-                const uint32_t hv = kr[d];
-                acc = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, Q6_V_vsplat_R((int32_t)(hv | hv << 16)), QT[d]);
+                const HVX_Vector qd = QT[d];
+#pragma clang loop unroll(full)
+                for (int u = 0; u < 4; u++) {
+                    const uint32_t hv = kd[(size_t)(j0 + (u < nj ? u : 0)) * 3 * C + d];
+                    acc[u] = Q6_Wsf_vmpyacc_WsfVhfVhf(acc[u], Q6_V_vsplat_R((int32_t)(hv | hv << 16)), qd);
+                }
             }
-            const HVX_VectorPair b = Q6_Wsf_vcvt_Vhf(vld(bt + (size_t)j * 128));
-            const HVX_Vector lo = Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(acc), Q6_V_lo_W(b)), hi = Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(acc), Q6_V_hi_W(b));
-            ST[2 * j] = lo; ST[2 * j + 1] = hi;
-            mlo = Q6_Vsf_vmax_VsfVsf(mlo, lo); mhi = Q6_Vsf_vmax_VsfVsf(mhi, hi);
+            for (int u = 0; u < nj; u++) {
+                const int j = j0 + u;
+                const HVX_VectorPair b = Q6_Wsf_vcvt_Vhf(vld(bt + (size_t)j * 128));
+                const HVX_Vector lo = Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(acc[u]), Q6_V_lo_W(b)), hi = Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(acc[u]), Q6_V_hi_W(b));
+                ST[2 * j] = lo; ST[2 * j + 1] = hi;
+                mlo = Q6_Vsf_vmax_VsfVsf(mlo, lo); mhi = Q6_Vsf_vmax_VsfVsf(mhi, hi);
+            }
         }
         HVX_Vector slo = zero, shi = zero;
         for (int j = 0; j < 49; j++) {
