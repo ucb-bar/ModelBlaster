@@ -1,0 +1,49 @@
+/* aarch64 NEON build (kern_neon.c): the K3-only flags and entry points kern_neon.c does not define */
+#include "k3ir.h"
+int k3_rowop_w;
+int k3_skip_epilogue, k3_prefetch, k3_cbozero, k3_vperm;
+int k3_blis, k3_blis_dbg;
+double k3_blis_f[3];
+int k3_blis_grid[1];
+int k3_blis_pf;
+int k3_t2_parts, k3_t2_ovl, k3_t2_dma, k3_dconv, k3_dconv_wkb;
+int k3_dconv_plan(k3_graph *g) { (void)g; return 0; }
+void k3_t2_dma_summary(void) {}
+int k3_rowq_mode;
+int k3_rowq_fuse(k3_graph *g) { (void)g; return 0; }
+void k3_rowq_run(k3_graph *g, k3_op *op) { (void)g; (void)op; }
+int k3_vstore;
+int k3_bpf, k3_mtail;
+int k3_hg_cfg;
+int k3_f16_epi;
+void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
+{ (void)e; (void)yb; (void)ni; (void)mt0; (void)nt0; }
+int k3_i2cq_enable;
+int k3_i2cq_px = 1;
+int k3_i2gemm = 0;
+int k3_qgelu = 1;
+int k3_hlut = 0, k3_hlut_dbg;
+int k3_tcm = 0;
+int k3_vpstore = -1;
+int k3_tcm_minmb = 16;
+int k3_mr3 = 0;
+int k3_i2px_tcm = 1;
+int k3_tseg = -1;
+int k3_i2cs = 1;
+int k3_relufuse = 1;
+int k3_smvec = -1;
+int k3_smvec2 = -1;
+int k3_i2cs_zip = 1;
+int k3_gemm_order, k3_mc_kb;
+int k3_apf;
+int k3_fstore16;
+int k3_kc_kb;
+int k3_xg, k3_xg_kb, k3_ntl;
+int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin;
+
+int k3_vpack, k3_gload;
+int k3_layout_mode;
+int k3_layout_plan(k3_graph *g) { (void)g; return 0; }
+int8_t *k3_lay_row(const k3_op *q, int8_t *out, int64_t K, int64_t m) { (void)q; return out + (size_t)m * K; }
+void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M) { (void)q; (void)out; (void)K; (void)m; (void)M; }
+void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx) { (void)q; (void)work; fn(ctx, 0, M, 0); }
