@@ -1527,10 +1527,12 @@ static int mbh_conv16k(const mbh_op *op, uint8_t *base)
         l_; })
     int sdma[2] = {-1, -1}, odma[2] = {-1, -1}, adma[2] = {-1, -1};
     /* addend rows of block bi: per oc, rr rows of OW at row stride OWq (the output staging layout) */
-    #define ADDK(bi) (aadd ? -1 : ADDK_(bi))
+    /* vq-fd-kernels: with the first addend in the VTCM arena (aadd) the add2 addend still comes from DDR (pass_arena
+     * never places an in1-read tensor); before this fix aadd skipped its UDMA and the unpack read stale Ad2 rows */
+    #define ADDK(bi) (aadd && !add2 ? -1 : ADDK_(bi))
     #define ADDK_(bi) ({ const int o0_ = (bi) * R, r_ = OH - o0_ < R ? OH - o0_ : R; int l_ = -1;                       \
         const int pt_ = r_ * tpr;                                                                                      \
-        for (int oc_ = 0; oc_ < OC; oc_++)                                                                             \
+        if (!aadd) for (int oc_ = 0; oc_ < OC; oc_++)                                                                  \
             l_ = mbh_dma_2d(Ad[(bi) & 1] + (size_t)oc_ * pt_ * 32, Xa + (size_t)oc_ * OH * OW + (size_t)o0_ * OW,      \
                             (uint32_t)OW * 2, (uint32_t)r_, (uint32_t)OWq * 2, (uint32_t)OW * 2);                      \
         if (add2)                                                                                                      \
