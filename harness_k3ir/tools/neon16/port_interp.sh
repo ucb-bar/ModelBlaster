@@ -3,7 +3,7 @@
 # --neon-hkb flags) to a ModelBlaster tree in the plan-interpreter layout (interp/backends/neon, interp/core; e.g. the
 # interp-integration tree the XPU-RT walker builds against, MB=... of runtime/walker/Makefile). The diffs against BASE
 # (default ventuno-xpurt, the neon-a78 kernels both layouts share) are renamed to the interp API (mbpi_ names) and
-# patched in. Then: make -C XPU-RT/runtime/walker arm MB=INTERP_MB_TREE (or ventuno_a9 on the board).
+# patched in (fuzz 3: the header comment names the other layout). Then: make -C XPU-RT/runtime/walker arm MB=INTERP_MB_TREE (or ventuno_a9 on the board).
 set -euo pipefail
 T=$1; BASE=${2:-ventuno-xpurt}
 R=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
@@ -11,8 +11,8 @@ REN='s/\bk3_graph\b/mbpi_graph/g; s/\bk3_op\b/mbpi_op/g; s/\bk3_tensor\b/mbpi_te
      s/\bk3_esz\b/mbpi_esz/g; s/\bk3_parallel\b/mbpi_parallel/g; s/\bk3_pool_size\b/mbpi_pool_size/g;
      s/\bk3_range_fn\b/mbpi_range_fn/g; s/\bk3_ref_run\b/mbpi_ref_run/g; s/\bk3_cur_team\b/mbpi_cur_team/g;
      s/\bk3mm_team_size\b/mbpi_team_size/g; s#"k3ir.h"#"mb_interp.h"#'
-git -C "$R" diff "$BASE" -- harness_k3ir/src/kern_neon.c | sed "$REN" | sed 's#harness_k3ir/src/##g' | (cd "$T/interp/backends/neon" && patch -p1)
-git -C "$R" diff "$BASE" -- harness_k3ir/src/rowinv.c | sed "$REN" | sed 's#harness_k3ir/src/##g' | (cd "$T/interp/core" && patch -p1)
+git -C "$R" diff "$BASE" -- harness_k3ir/src/kern_neon.c | sed "$REN" | sed 's#harness_k3ir/src/##g' | (cd "$T/interp/backends/neon" && patch -p1 -F 3)
+git -C "$R" diff "$BASE" -- harness_k3ir/src/rowinv.c | sed "$REN" | sed 's#harness_k3ir/src/##g' | (cd "$T/interp/core" && patch -p1 -F 3)
 python3 - "$T/interp/core/mb_interp.c" <<'P'
 import sys
 p = sys.argv[1]; s = open(p).read()
