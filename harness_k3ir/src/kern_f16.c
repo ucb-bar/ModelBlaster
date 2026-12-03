@@ -32,6 +32,30 @@ typedef _Float16 h16;
 #define P(i) (op->ip[i])
 
 extern int k3_par_min;
+/* k1-envelope (track A): K1-only fp16 paths (SpacemiT X60: VLEN 256 like the K3 X100, but 32 KB L1, 512 KB L2 per 4-core
+ * cluster, no fp16 IME). --k1opt: -1 auto (on when /proc/cpuinfo names the X60), 0 off, 1 on. Every K1 path keeps each
+ * output's fp32 accumulation sequence of the default kernels, so the bytes are the same; the K3 never takes them. */
+int k3_k1opt = -1;
+/* --k1sel (K1 only, each bit a byte-identical variant, for board A/B): 1 GEMM 7-row block, 2 GEMM 4 x m4 for M <= 64,
+ * 4 sdpa P.V 6 rows (else 4), 8 sdpa vector K transpose, 16 direct stride-1 conv, 32 sdpa P.V multi-row at all */
+int k3_k1sel = 16 | 32;
+#define K1SEL(b) (k1_on() && (k3_k1sel & (b)))
+static int k1_det = -1;
+static int k1_on(void)
+{
+    if (k3_k1opt >= 0) return k3_k1opt;
+    if (k1_det < 0) {
+        k1_det = 0;
+        FILE *f = fopen("/proc/cpuinfo", "r");
+        if (f) {
+            char ln[256];
+            while (fgets(ln, sizeof ln, f))
+                if (strstr(ln, "X60") || strstr(ln, "spacemit,x60")) { k1_det = 1; break; }
+            fclose(f);
+        }
+    }
+    return k1_det;
+}
 int k3_hg_cfg = 0;     /* GEMM register blocking: 0 auto (= 2), 1 = 8 rows x e32m2, 2 = 4 rows x e32m4. Both run at
                         * the vector fp32 FMA rate on the board (bench: A100 ~10.6, X100 13-16 MAC/ns per core);
                         * 2 is 5-12 % faster on the X100 and not slower on the A100 */
@@ -81,9 +105,11 @@ static void par(int64_t n, int64_t work, k3_range_fn fn, void *ctx)
 /* register blocking for a GEMM with M rows: forced by --hg-cfg, else 4 rows x e32m4 except on the X100 (vlenb 32)
  * for M <= 64, where the 4-row panel [K][32] fp16 outgrows L1 for the few row groups that reuse it (SmolVLA
  * step, M = 50: 57 ms with 8 x m2 vs 71 ms with 4 x m4 on 8 X100) */
+static int k1_on(void);
 static int cfg_m(int64_t M)
 {
     if (k3_hg_cfg) return k3_hg_cfg;
+    if (K1SEL(2)) return 2;         /* k1-envelope: 4/7 rows x e32m4 beat 8 rows x e32m2 by 30 % on the X60 (bench b01/b02) */
     return (__riscv_vlenb() == 32 && M <= 64) ? 1 : 2;
 }
 
@@ -171,6 +197,34 @@ static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
         vfloat32m4_t init = bias_first ? bv : z;
         const int addb = bias && !bias_first;
         int m = m0;
+        if (K1SEL(1))   /* k1-envelope: 7 rows x e32m4 (30 of 32 vector registers): 1.0-1.6x the 4-row block on the X60 for
+                         * K >= 768 on 4 harts (bench b01: B panels re-read 7/4 times less from L2); same k order per output */
+            for (; m + 7 <= m1; m += 7) {
+                vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init;
+                const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda,
+                          *a5 = a4 + lda, *a6 = a5 + lda;
+                const h16 *b = B + n0;
+                for (int k = 0; k < K; k++, b += ldb) {
+                    vfloat16m2_t v = __riscv_vle16_v_f16m2(b, vl);
+                    c0 = __riscv_vfwmacc_vf_f32m4(c0, a0[k], v, vl);
+                    c1 = __riscv_vfwmacc_vf_f32m4(c1, a1[k], v, vl);
+                    c2 = __riscv_vfwmacc_vf_f32m4(c2, a2[k], v, vl);
+                    c3 = __riscv_vfwmacc_vf_f32m4(c3, a3[k], v, vl);
+                    c4 = __riscv_vfwmacc_vf_f32m4(c4, a4[k], v, vl);
+                    c5 = __riscv_vfwmacc_vf_f32m4(c5, a5[k], v, vl);
+                    c6 = __riscv_vfwmacc_vf_f32m4(c6, a6[k], v, vl);
+                }
+                if (addb) {
+                    c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl);
+                    c2 = __riscv_vfadd_vv_f32m4(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m4(c3, bv, vl);
+                    c4 = __riscv_vfadd_vv_f32m4(c4, bv, vl); c5 = __riscv_vfadd_vv_f32m4(c5, bv, vl);
+                    c6 = __riscv_vfadd_vv_f32m4(c6, bv, vl);
+                }
+                ST4(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+                ST4(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST4(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+                ST4(C, (size_t)(m + 4) * ldc + n0, c4, vl); ST4(C, (size_t)(m + 5) * ldc + n0, c5, vl);
+                ST4(C, (size_t)(m + 6) * ldc + n0, c6, vl);
+            }
         for (; m + 4 <= m1; m += 4) {
             vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init;
             const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
@@ -443,7 +497,7 @@ static void hgemm_m4g(const float *A, int64_t lda, const float *B, int64_t ldb, 
     }
 }
 
-static inline int hg_rows(int c) { return c == 2 ? 4 : 8; }
+static inline int hg_rows(int c) { return c == 2 ? (K1SEL(1) ? 7 : 4) : 8; }
 static inline int hg_nb(int c) { return c == 2 ? (int)__riscv_vsetvlmax_e32m4() : (int)__riscv_vsetvlmax_e32m2(); }
 
 static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
@@ -1439,9 +1493,11 @@ static void hbmm_run(k3_graph *g, k3_op *op)
 }
 
 /* ---- conv2d (N = 1): im2col chunk [CR][KK] (fp16, exact) -> GEMM with W^T [KK][OC] -> fp32 tile -> NCHW */
-typedef struct { h16 *wt; int KK; } hconv_w;
+typedef struct hcd_w_s { h16 *wq; } hcd_w;
+typedef struct { h16 *wt; int KK; void *direct; } hconv_w;
 #define CR 32
 
+static int hcd_ok(const k3_op *op);
 static int hconv_prepare(k3_op *op)
 {
     if (P(0) != 1 || !(P(K3_IP_WF16) & 1) || (op->wp[1] && !((P(K3_IP_WF16) >> 1) & 1))) return 0;
@@ -1452,6 +1508,17 @@ static int hconv_prepare(k3_op *op)
     const h16 *src = op->wp[0];
     for (int oc = 0; oc < OC; oc++)
         for (int k = 0; k < w->KK; k++) w->wt[(size_t)k * OC + oc] = src[(size_t)oc * w->KK + k];
+    if (hcd_ok(op)) {                       /* k1-envelope: direct stride-1 path, weights [OC/4][KK][4] */
+        hcd_w *d = calloc(1, sizeof(hcd_w));
+        d->wq = xalloc(sizeof(h16) * (size_t)w->KK * OC);
+        const int OC4 = OC / 4 * 4;
+        for (int oc = 0; oc < OC; oc++)
+            for (int k = 0; k < w->KK; k++) {
+                if (oc < OC4) d->wq[((size_t)(oc / 4) * w->KK + k) * 4 + oc % 4] = src[(size_t)oc * w->KK + k];
+                else d->wq[(size_t)OC4 * w->KK + (size_t)(oc - OC4) * w->KK + k] = src[(size_t)oc * w->KK + k];
+            }
+        w->direct = d;
+    }
     op->prep.wpack = w;
     return 1;
 }
@@ -1509,8 +1576,122 @@ static void hconv_range(void *vc, int64_t u0, int64_t u1, int wid)
     }
 }
 
+/* ---- (k1-envelope) direct fp16 conv for stride 1, dilation 1 (the DA-V2 DPT head: 3x3 / 1x1 at up to 252 x 448), K1 only.
+ * The im2col path copies KK scalars per pixel and runs a GEMM 32 pixels x OC (OC = 32 / 64: short vectors), then
+ * transposes the fp32 tile with scalar stores. Here the vectors run along the output row (OW contiguous in NCHW): for
+ * an output row and 4 output channels, acc[r][ow..] = sum over (ic, kh, kw) in the im2col k order of
+ * w[oc+r][ic][kh][kw] * xp[ic][oh+kh][ow+kw] (vfwmacc, one fp32 rounding each, from +0), then + fp32(bias), one fp16
+ * rounding: the GEMM's sequence per output, so the bytes are the same. xp = the input zero-padded by (PH, PW) (the
+ * im2col's zeros: a zero product leaves a nonzero acc unchanged and +0 + -0 = +0). Weights repacked [OC/4][KK][4]. */
+static int hcd_ok(const k3_op *op)
+{
+    return K1SEL(16) && P(9) == 1 && P(10) == 1 && P(13) == 1 && P(14) == 1 && P(6) >= 16;
+}
+typedef struct { k3_graph *g; k3_op *op; const h16 *wq, *xp; int IHP, IWP, nocb; } hcd_ctx;
+static void hcd_pad(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    /* row-interleaved padded copy xp[ihp][ic][iwp]: the KH input rows of all channels of one output row sit within
+     * KH x IC x IWP x 2 bytes (fewer pages per output row than the planar copy: board bench b03, 1.3-1.9x on 4 harts) */
+    (void)wid;
+    hcd_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int IC = (int)P(1), IH = (int)P(2), IW = (int)P(3), PH = (int)P(11), PW = (int)P(12);
+    const h16 *x = IN(0);
+    h16 *xp = (h16 *)c->xp;
+    for (int64_t r = r0; r < r1; r++) {           /* r = padded input row */
+        const int ih = (int)r - PH;
+        for (int ic = 0; ic < IC; ic++) {
+            h16 *d = xp + ((size_t)r * IC + ic) * c->IWP;
+            if (ih < 0 || ih >= IH) { memset(d, 0, sizeof(h16) * c->IWP); continue; }
+            for (int j = 0; j < PW; j++) d[j] = (h16)0;
+            memcpy(d + PW, x + ((size_t)ic * IH + ih) * IW, sizeof(h16) * IW);
+            for (int j = PW + IW; j < c->IWP; j++) d[j] = (h16)0;
+        }
+    }
+}
+static void hcd_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    hcd_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int IC = (int)P(1), OC = (int)P(4), OH = (int)P(5), OW = (int)P(6), KH = (int)P(7), KW = (int)P(8);
+    const int KK = IC * KH * KW, IWP = c->IWP, OC4 = OC / 4 * 4;
+    const size_t rs = (size_t)IC * IWP;                    /* one padded input row of all channels */
+    const h16 *bias = op->wp[1];
+    h16 *y = OUT(0);
+    for (int64_t u = u0; u < u1; u++) {
+        const int oh = (int)(u / c->nocb), ob = (int)(u % c->nocb);
+        const int oc0 = ob * 16, oc1 = oc0 + 16 < OC ? oc0 + 16 : OC;
+        const h16 *xo = c->xp + (size_t)oh * rs;
+        int oc = oc0;
+        for (; oc + 4 <= oc1 && oc < OC4; oc += 4) {
+            const h16 *wq = c->wq + (size_t)(oc / 4) * KK * 4;
+            for (int ow = 0; ow < OW;) {
+                const size_t vl = __riscv_vsetvl_e32m4(OW - ow);
+                vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), a1 = a0, a2 = a0, a3 = a0;
+                const h16 *w = wq;
+                for (int ic = 0; ic < IC; ic++)
+                    for (int kh = 0; kh < KH; kh++) {
+                        const h16 *xr = xo + kh * rs + (size_t)ic * IWP + ow;
+                        for (int kw = 0; kw < KW; kw++, w += 4) {
+                            vfloat16m2_t v = __riscv_vle16_v_f16m2(xr + kw, vl);
+                            a0 = __riscv_vfwmacc_vf_f32m4(a0, w[0], v, vl);
+                            a1 = __riscv_vfwmacc_vf_f32m4(a1, w[1], v, vl);
+                            a2 = __riscv_vfwmacc_vf_f32m4(a2, w[2], v, vl);
+                            a3 = __riscv_vfwmacc_vf_f32m4(a3, w[3], v, vl);
+                        }
+                    }
+                if (bias) {
+                    a0 = __riscv_vfadd_vf_f32m4(a0, (float)bias[oc + 0], vl); a1 = __riscv_vfadd_vf_f32m4(a1, (float)bias[oc + 1], vl);
+                    a2 = __riscv_vfadd_vf_f32m4(a2, (float)bias[oc + 2], vl); a3 = __riscv_vfadd_vf_f32m4(a3, (float)bias[oc + 3], vl);
+                }
+                h16 *yo = y + (size_t)oc * OH * OW + (size_t)oh * OW + ow;
+                __riscv_vse16_v_f16m2(yo, __riscv_vfncvt_f_f_w_f16m2(a0, vl), vl);
+                __riscv_vse16_v_f16m2(yo + (size_t)OH * OW, __riscv_vfncvt_f_f_w_f16m2(a1, vl), vl);
+                __riscv_vse16_v_f16m2(yo + (size_t)2 * OH * OW, __riscv_vfncvt_f_f_w_f16m2(a2, vl), vl);
+                __riscv_vse16_v_f16m2(yo + (size_t)3 * OH * OW, __riscv_vfncvt_f_f_w_f16m2(a3, vl), vl);
+                ow += (int)vl;
+            }
+        }
+        for (; oc < oc1; oc++) {                       /* OC % 4 tail (e.g. the DPT head's last 1x1 conv, OC = 1) */
+            const h16 *w0 = c->wq + (size_t)OC4 * KK + (size_t)(oc - OC4) * KK;
+            for (int ow = 0; ow < OW;) {
+                const size_t vl = __riscv_vsetvl_e32m4(OW - ow);
+                vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                const h16 *w = w0;
+                for (int ic = 0; ic < IC; ic++)
+                    for (int kh = 0; kh < KH; kh++) {
+                        const h16 *xr = xo + kh * rs + (size_t)ic * IWP + ow;
+                        for (int kw = 0; kw < KW; kw++, w++)
+                            a0 = __riscv_vfwmacc_vf_f32m4(a0, w[0], __riscv_vle16_v_f16m2(xr + kw, vl), vl);
+                    }
+                if (bias) a0 = __riscv_vfadd_vf_f32m4(a0, (float)bias[oc], vl);
+                __riscv_vse16_v_f16m2(y + (size_t)oc * OH * OW + (size_t)oh * OW + ow, __riscv_vfncvt_f_f_w_f16m2(a0, vl), vl);
+                ow += (int)vl;
+            }
+        }
+    }
+}
+static void hcd_run(k3_graph *g, k3_op *op, hcd_w *d)
+{
+    const int IC = (int)P(1), IH = (int)P(2), IW = (int)P(3), OC = (int)P(4), OH = (int)P(5);
+    hcd_ctx c = {g, op, d->wq, NULL, IH + 2 * (int)P(11), IW + 2 * (int)P(12), (OC + 15) / 16};
+    c.IHP = c.IHP > OH + (int)P(7) - 1 ? c.IHP : OH + (int)P(7) - 1;
+    c.xp = shared_scratch(3, sizeof(h16) * ((size_t)IC * c.IHP * c.IWP + 64));
+    par(c.IHP, (int64_t)IC * IH * IW, hcd_pad, &c);
+    const int64_t nu = (int64_t)OH * c.nocb;
+    if (k3_pool_size() == 1 || nu < 2) hcd_range(&c, 0, nu, 0);
+    else k3_parallel(nu, 1, hcd_range, &c);
+}
+
 static void hconv_run(k3_graph *g, k3_op *op)
 {
+    {
+        hconv_w *hw = op->prep.wpack;
+        if (hw->direct) { hcd_run(g, op, (hcd_w *)hw->direct); return; }
+    }
     const int OHW = (int)(P(5) * P(6)), OC = (int)P(4), nw = k3_pool_size();
     const int npc = (OHW + CR - 1) / CR;
     int noc = 1;
@@ -2144,6 +2325,17 @@ static void hsdpa_tr(void *vc, int64_t b0, int64_t b1, int wid)
     k3_op *op = c->op;
     const int S = (int)P(1), D = (int)P(2);
     const h16 *k = IN(1);
+    if (K1SEL(8)) {      /* k1-envelope: strided vector loads along j (a byte copy, as the scalar loop) */
+        for (int64_t b = b0; b < b1; b++)
+            for (int d = 0; d < D; d++)
+                for (int j = 0; j < S;) {
+                    size_t vl = __riscv_vsetvl_e16m4(S - j);
+                    __riscv_vse16_v_i16m4((int16_t *)c->kt + ((size_t)b * D + d) * S + j,
+                                          __riscv_vlse16_v_i16m4((const int16_t *)k + ((size_t)b * S + j) * D + d, 2 * D, vl), vl);
+                    j += (int)vl;
+                }
+        return;
+    }
     for (int64_t b = b0; b < b1; b++)
         for (int j = 0; j < S; j++)
             for (int d = 0; d < D; d++) c->kt[((size_t)b * D + d) * S + j] = k[((size_t)b * S + j) * D + d];
@@ -2165,7 +2357,47 @@ static void hsdpa_range(void *vc, int64_t u0, int64_t u1, int wid)
         hgemm(q + (size_t)b * S * D + (size_t)i0 * D, D, c->kt + (size_t)b * D * S, S, sc, S, 0, i1 - i0, D, S, NULL, 0, 0);
         for (int i = 0; i < i1 - i0; i++) soft_row32(sc + (size_t)i * S, sc + (size_t)i * S, S, scale);
         const h16 *vb = v + (size_t)b * S * D;
-        for (int i = 0; i < i1 - i0; i++) {
+        int ib = 0;
+        if (K1SEL(32) && (k3_k1sel & 4))   /* k1-envelope: 6 query rows share each widened V row (per output the same fp32 FMA chain in j order) */
+            for (; ib + 6 <= i1 - i0; ib += 6) {
+                const float *p0 = sc + (size_t)ib * S, *p1 = p0 + S, *p2 = p1 + S, *p3 = p2 + S, *p4 = p3 + S, *p5 = p4 + S;
+                h16 *yo = y + ((size_t)b * S + i0 + ib) * D;
+                for (int d0 = 0; d0 < D;) {
+                    size_t vl = __riscv_vsetvl_e32m4(D - d0);
+                    vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0;
+                    for (int j = 0; j < S; j++) {
+                        const vfloat32m4_t vv = ld16(vb + (size_t)j * D + d0, vl);
+                        a0 = __riscv_vfmacc_vf_f32m4(a0, p0[j], vv, vl);
+                        a1 = __riscv_vfmacc_vf_f32m4(a1, p1[j], vv, vl);
+                        a2 = __riscv_vfmacc_vf_f32m4(a2, p2[j], vv, vl);
+                        a3 = __riscv_vfmacc_vf_f32m4(a3, p3[j], vv, vl);
+                        a4 = __riscv_vfmacc_vf_f32m4(a4, p4[j], vv, vl);
+                        a5 = __riscv_vfmacc_vf_f32m4(a5, p5[j], vv, vl);
+                    }
+                    st16(yo + d0, a0, vl); st16(yo + D + d0, a1, vl); st16(yo + 2 * D + d0, a2, vl);
+                    st16(yo + 3 * D + d0, a3, vl); st16(yo + 4 * D + d0, a4, vl); st16(yo + 5 * D + d0, a5, vl);
+                    d0 += (int)vl;
+                }
+            }
+        if (K1SEL(32))      /* k1-envelope: 4 query rows share each widened V row (per output the same fp32 FMA chain in j order) */
+            for (; ib + 4 <= i1 - i0; ib += 4) {
+                const float *p0 = sc + (size_t)ib * S, *p1 = p0 + S, *p2 = p1 + S, *p3 = p2 + S;
+                h16 *yo = y + ((size_t)b * S + i0 + ib) * D;
+                for (int d0 = 0; d0 < D;) {
+                    size_t vl = __riscv_vsetvl_e32m4(D - d0);
+                    vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), a1 = a0, a2 = a0, a3 = a0;
+                    for (int j = 0; j < S; j++) {
+                        const vfloat32m4_t vv = ld16(vb + (size_t)j * D + d0, vl);
+                        a0 = __riscv_vfmacc_vf_f32m4(a0, p0[j], vv, vl);
+                        a1 = __riscv_vfmacc_vf_f32m4(a1, p1[j], vv, vl);
+                        a2 = __riscv_vfmacc_vf_f32m4(a2, p2[j], vv, vl);
+                        a3 = __riscv_vfmacc_vf_f32m4(a3, p3[j], vv, vl);
+                    }
+                    st16(yo + d0, a0, vl); st16(yo + D + d0, a1, vl); st16(yo + 2 * D + d0, a2, vl); st16(yo + 3 * D + d0, a3, vl);
+                    d0 += (int)vl;
+                }
+            }
+        for (int i = ib; i < i1 - i0; i++) {
             const float *pr = sc + (size_t)i * S;
             h16 *yo = y + ((size_t)b * S + i0 + i) * D;
             for (int d0 = 0; d0 < D;) {
