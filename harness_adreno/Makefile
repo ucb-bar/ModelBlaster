@@ -2,7 +2,7 @@
 # libOpenCL through the ICD loader):   make  -> build/aocl (CLI), build/libaocl.a (backend for the XPU-RT walker)
 K3      := ../harness_k3ir/src
 LIBSRCS := src/aocl_rt.c src/aocl_kern.c src/aocl_cnn.c src/xk_aocl.c
-SRCS    := $(LIBSRCS) $(K3)/kern_ref.c src/aocl_main.c
+SRCS    := $(LIBSRCS) $(K3)/kern_ref.c $(K3)/kern_s8_ref.c src/aocl_main.c
 CFLAGS  ?= -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wno-unused-function
 all: build/aocl build/libaocl.a
 build/kernels_cl.h: src/kernels.cl
