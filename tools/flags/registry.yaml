@@ -3065,9 +3065,9 @@ flags:
     backends:
     - tools
     default: /scratch/dima/ventuno/hexagon/sdk_env.sh
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 6948092f 2026-11-28
   MBH_UNITTRACE:
@@ -3803,9 +3803,9 @@ flags:
     backends:
     - tools
     default: ''
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_FD_A18_TESTS:
@@ -4536,9 +4536,9 @@ flags:
     backends:
     - tools
     default: f"{_GARDEN_RT}/riscv64-unknown-elf/bin/pk
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_PK_DIR:
@@ -4609,36 +4609,36 @@ flags:
     backends:
     - tools
     default: sys.executable
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 6d1e6327 2026-08-28
   MB_QEMU_A78_CPU:
     backends:
     - tools
     default: cortex-a76
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_QEMU_AARCH64:
     backends:
     - tools
     default: shutil.which("qemu-aarch64
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_QEMU_RISCV64:
     backends:
     - tools
     default: shutil.which("qemu-riscv64
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_QWEN_ALPHA:
@@ -4843,9 +4843,9 @@ flags:
     backends:
     - tools
     default: _GARDEN_CROSS
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_RVV_KERNEL_MARCH:
@@ -5052,7 +5052,7 @@ flags:
     default: /scratch/dima/spike_ime/build/libsmtime.so
     doc: K3 IME extension for Spike
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_SM_BUDGET_POLICY:
@@ -5141,18 +5141,18 @@ flags:
     backends:
     - tools
     default: f"{_GARDEN_RT}/bin/spike
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_SPIKE_ISA:
     backends:
     - tools
     default: rv64gcv_zicntr_zicbop_zicboz_zfh_zvfh_zba_zbb_zbs_zicond
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_SP_T:
@@ -5294,9 +5294,9 @@ flags:
     backends:
     - tools
     default: /tmp/mb_tooling_out
-    doc: null
+    doc: agent tooling (tools/README.md, Environment)
     kind: env
-    numerics: unknown
+    numerics: tooling
     owner: null
     since: 1d05c0f2 2026-12-02
   MB_TORCH_PYTHON:

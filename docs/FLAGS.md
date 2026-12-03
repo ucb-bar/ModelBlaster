@@ -4,7 +4,7 @@ Generated from `tools/flags/registry.yaml` by `tools/flags_registry.py md`; do n
 
 Numerics: **byte-identical** = outputs unchanged against the default; **changes** = opt-in numerics (bounded error, reviewed per model, needs a closed-loop check before a deployed model uses it); **instrumentation**, **debug** (A/B or bisection only), **build**, **compile** (IR generation), **tooling**, **external** (another tool's variable), **unknown** (not classified yet: check the code before relying on it).
 
-Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, external 16, instrumentation 61, tooling 62, unknown 175.
+Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, external 16, instrumentation 61, tooling 74, unknown 163.
 
 ## MB
 
@@ -86,7 +86,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_EXPORT_CONDITIONING` | env |  | compile | compile | 582463d1 |  |
 | `MB_EXPORT_LOCK` | env | /tmp/krisd/export_walk.lock | compile | compile | 582463d1 |  |
 | `MB_EXPORT_LOCK_GB` | env | 4 | compile | compile | 582463d1 |  |
-| `MB_EXTRA_PYTHONPATH` | env |  | unknown | tools | 1d05c0f2 |  |
+| `MB_EXTRA_PYTHONPATH` | env |  | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
 | `MB_FD_A18_TESTS` | env |  | compile | compile | 8dfce781 |  |
 | `MB_FD_BASELINE_IR` | env |  | compile | compile | 8dfce781 |  |
 | `MB_FIRESIM_LOADMEM` | env |  | compile | validation | 5d979780 |  |
@@ -166,7 +166,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_OPENCL_F16_MATH` | env | auto | compile | compile | 582463d1 |  |
 | `MB_OT` | define | 8 | unknown | compile | 582463d1 | ifndef MB_OT |
 | `MB_PATH_EXCLUDE` | env |  | compile | compile | 582463d1 |  |
-| `MB_PK` | env | f"{_GARDEN_RT}/riscv64-unknown-elf/bin/p | unknown | tools | 1d05c0f2 |  |
+| `MB_PK` | env | f"{_GARDEN_RT}/riscv64-unknown-elf/bin/p | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
 | `MB_PK_DIR` | env | /scratch2/dima/loco_hybrid/sim/parkour_t | compile | compile | 24436b94 |  |
 | `MB_PK_NET` | env | enc | compile | compile | 24436b94 |  |
 | `MB_PLATFORM_POSIX` | define |  | build | harness_xpurt, runtime | bf1f8211 | * modelblaster_pool and every TU build with -DMB_PLATFORM_POSIX, which |
@@ -174,10 +174,10 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_PRECISION_POLICY` | env | off | compile | compile | 582463d1 |  |
 | `MB_PRESEED_RECOVER` | env |  | compile | compile | dfe69b07 |  |
 | `MB_PRUNE_DEAD` | env |  | compile | compile | 582463d1 |  |
-| `MB_PY` | env | sys.executable | unknown | tools | 6d1e6327 |  |
-| `MB_QEMU_A78_CPU` | env | cortex-a76 | unknown | tools | 1d05c0f2 |  |
-| `MB_QEMU_AARCH64` | env | shutil.which("qemu-aarch64 | unknown | tools | 1d05c0f2 |  |
-| `MB_QEMU_RISCV64` | env | shutil.which("qemu-riscv64 | unknown | tools | 1d05c0f2 |  |
+| `MB_PY` | env | sys.executable | tooling | tools | 6d1e6327 | agent tooling (tools/README.md, Environment) |
+| `MB_QEMU_A78_CPU` | env | cortex-a76 | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
+| `MB_QEMU_AARCH64` | env | shutil.which("qemu-aarch64 | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
+| `MB_QEMU_RISCV64` | env | shutil.which("qemu-riscv64 | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
 | `MB_QWEN_ALPHA` | env | 0.65 | compile | compile | d7ba7b43 |  |
 | `MB_QWEN_DIR` | env | /scratch2/dima/vq_ports/ext_qwen/Qwen2.5 | compile | compile | d7ba7b43 |  |
 | `MB_QWEN_GOLDEN_K` | env | 1 | compile | compile | d7ba7b43 |  |
@@ -200,7 +200,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_REGION_SLOTS` | env |  | compile | compile | 582463d1 |  |
 | `MB_REGION_WINDOWS` | env |  | compile | compile | 582463d1 |  |
 | `MB_REQUIRE_NHWC` | env |  | compile | compile | e9a17bed |  |
-| `MB_RVV_CROSS` | env | _GARDEN_CROSS | unknown | tools | 1d05c0f2 |  |
+| `MB_RVV_CROSS` | env | _GARDEN_CROSS | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
 | `MB_RVV_KERNEL_MARCH` | env |  | compile | compile | 1d1a3c1a |  |
 | `MB_SATURN_L2_SHARE` | define | 0 | unknown | rvv | a0ef091e |  |
 | `MB_SENT_ON_SUCCESS` | env | 1 | compile | compile | 582463d1 |  |
@@ -223,7 +223,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_SMOLVLA_STEPS` | env | 5 | compile | compile | ea73957f |  |
 | `MB_SMOLVLA_TEST_REAL` | env |  | compile | compile | 644a298b |  |
 | `MB_SMOLVLA_VLAYERS` | env |  | compile | compile | 644a298b |  |
-| `MB_SMTIME_LIB` | env | /scratch/dima/spike_ime/build/libsmtime. | unknown | tools | 1d05c0f2 | K3 IME extension for Spike |
+| `MB_SMTIME_LIB` | env | /scratch/dima/spike_ime/build/libsmtime. | tooling | tools | 1d05c0f2 | K3 IME extension for Spike |
 | `MB_SM_BUDGET_POLICY` | env |  | compile | compile | 582463d1 |  |
 | `MB_SOFTMAX_MAX_K` | define | 1024 | unknown | rvv, rvv_f16 | f8db3e8d | ifndef MB_SOFTMAX_MAX_K |
 | `MB_SOL_BENCH` | env |  | compile | compile | 582463d1 |  |
@@ -233,8 +233,8 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_SOL_REF` | env |  | compile | compile | 582463d1 |  |
 | `MB_SOL_SLOT_FRAC` | env |  | compile | compile | 582463d1 |  |
 | `MB_SOL_TOLERANCE` | env |  | compile | compile | 582463d1 |  |
-| `MB_SPIKE` | env | f"{_GARDEN_RT}/bin/spike | unknown | tools | 1d05c0f2 |  |
-| `MB_SPIKE_ISA` | env | rv64gcv_zicntr_zicbop_zicboz_zfh_zvfh_zb | unknown | tools | 1d05c0f2 |  |
+| `MB_SPIKE` | env | f"{_GARDEN_RT}/bin/spike | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
+| `MB_SPIKE_ISA` | env | rv64gcv_zicntr_zicbop_zicboz_zfh_zvfh_zb | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
 | `MB_SP_T` | env | S | compile | compile | 6d82a8e3 |  |
 | `MB_STRICT_SHAPES` | env |  | instrumentation | compile | 582463d1 |  |
 | `MB_TACIT_HW` | define |  | unknown | harness | b9f7104b | if defined(MB_TACIT_HW) |
@@ -250,7 +250,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_TL_MAX_EV` | define | 256 | unknown | runtime | b9f7104b | ifndef MB_TL_MAX_EV |
 | `MB_TL_MAX_HARTS` | define | 2 | unknown | runtime | b9f7104b | ifndef MB_TL_MAX_HARTS |
 | `MB_TL_SYNC_ROUNDS` | define | 8 | unknown | runtime | b9f7104b | ifndef MB_TL_SYNC_ROUNDS |
-| `MB_TOOLING_OUT` | env | /tmp/mb_tooling_out | unknown | tools | 1d05c0f2 |  |
+| `MB_TOOLING_OUT` | env | /tmp/mb_tooling_out | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
 | `MB_TORCH_PYTHON` | env |  | compile | compile | 582463d1 |  |
 | `MB_TORCH_SRC` | env |  | compile | compile | 582463d1 |  |
 | `MB_UPS_F16_NODUP2` | define |  | unknown | rvv_f16 | cbd69a5e | ifndef MB_UPS_F16_NODUP2 |
@@ -953,7 +953,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 
 | flag | kind | default | numerics | backends | since | description |
 |---|---|---|---|---|---|---|
-| `MBHTP_SDK_ENV` | env | /scratch/dima/ventuno/hexagon/sdk_env.sh | unknown | tools | 6948092f |  |
+| `MBHTP_SDK_ENV` | env | /scratch/dima/ventuno/hexagon/sdk_env.sh | tooling | tools | 6948092f | agent tooling (tools/README.md, Environment) |
 
 ## MODEL
 
