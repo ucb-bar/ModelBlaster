@@ -25,6 +25,17 @@ build/k3ir_k3: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/kern_dc
 	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DMODELBLASTER_PLATFORM_LINUX \
 	  -DMODELBLASTER_AI_CPUS=\"8-15\" -o $@ src/k3ir.c src/k3mm.c src/rowinv.c src/kern_s8_ref.c src/kern_s8.c src/kern_opt.c $(RT)/mb_placement.c build/o_k3/*.o -lm -lpthread
 
+# k1-envelope (2026-12-02): SpacemiT K1 builds. `make k3` runs unchanged on the K1's X60 harts with --backend x100
+# (VLEN 256 RVV + the int8 IME); the K1 IME units answer only on cluster 0 (harts 0-3: an IME plan on harts 4-7 dies),
+# so `make k1noime` is the same runtime without the IME kernels (RVV / reference int8), threaded, for cluster 1.
+k1noime: build/k3ir_k1noime
+build/k3ir_k1noime: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
+	mkdir -p build/o_k1n && for f in kern_ref kern_f16 kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
+	  -DK3_NO_IME -c src/$$f.c -o build/o_k1n/$$f.o || exit 1; done
+	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DMODELBLASTER_PLATFORM_LINUX -DK3_NO_IME \
+	  -DMODELBLASTER_AI_CPUS=\"8-15\" -o $@ src/k3ir.c src/k3mm.c src/rowinv.c src/kern_s8_ref.c src/kern_opt.c $(RT)/mb_placement.c \
+	  build/o_k1n/*.o -lm -lpthread
+
 # VENTUNO Q (QCS8275, aarch64 Linux), built natively on the board: reference kernels on the A78 / A55 cores (the
 # NEON / OpenCL / HVX ModelBlaster backends plug in as further kinds) + QNN context graphs as a kernel kind
 # (xk_qnn.c, QAIRT dlopen'ed at run time; QNN_INC = the QAIRT include/QNN directory).
