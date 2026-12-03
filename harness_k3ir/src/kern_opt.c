@@ -274,6 +274,11 @@ void k3_pack_vpack_rows(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_
 {
     pack_vpack_rows_ld(r0, K, K, nrows, d0, dstr);
 }
+/* (k3_a100ime) the same network for kern_hime.c's binary16 tiles (an fp16 tile row is 16 bytes) */
+void k3_pack_vpack_rows_ld(const int8_t *r0, size_t ld, size_t K, int nrows, int8_t *d0, size_t dstr)
+{
+    pack_vpack_rows_ld(r0, ld, K, nrows, d0, dstr);
+}
 #endif
 
 static void build_pats(gemm_ctx *c, int mt);
@@ -509,6 +514,8 @@ static int8_t *tcm_get(void)
 #endif
 }
 int8_t *k3_tcm_get(void) { return tcm_get(); }
+/* (k3_a100ime) TCM for kernels that never ran an int8 GEMM on this thread (tcm_get checks the int8 tile geometry) */
+int8_t *k3_tcm_get_any(void) { init_tiles(); return tcm_get(); }
 static inline void vcopy8(int8_t *d, const int8_t *s, size_t n)
 {
     for (size_t i = 0; i < n;) {
