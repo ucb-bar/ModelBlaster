@@ -6315,6 +6315,14 @@ def extract(
             elif tname == "scaled_dot_product_attention" \
                     or target is torch.nn.functional.scaled_dot_product_attention:
                 # SDPA (KernelBench 97). Q/K/V are [B, H, S, D]; flatten B*H.
+                # The sdpa kind is the plain softmax(q k^T / sqrt(D)) v: a mask, causal flag, explicit scale or dropout
+                # would be dropped silently (wrong outputs, no error), so they are refused here as the int8 path does.
+                _kw = node.kwargs or {}
+                if (len(node.args) > 3 or _kw.get("attn_mask") is not None or _kw.get("is_causal")
+                        or _kw.get("scale") is not None or float(_kw.get("dropout_p", 0.0) or 0.0) != 0.0):
+                    raise NotImplementedError(
+                        f"sdpa at {node.name}: attn_mask / is_causal / scale / dropout are not supported by the sdpa "
+                        f"kind (only the plain form); write the attention out (q @ k^T, + mask, softmax, @ v)")
                 q_name = node.args[0].name
                 k_name = node.args[1].name
                 v_name = node.args[2].name
