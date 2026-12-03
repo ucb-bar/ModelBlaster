@@ -1,0 +1,133 @@
+"""Support-surface network: DINOv2 patch features + per-patch depth, lifted to a robot-centric forward grid, and a
+small decoder that predicts the support height (the ground the robot can stand on: under grass, under water, through
+thin branches), traversability and a confidence per cell. A ModelBlaster --model (phase-D architecture, pre-emptive
+port; weights of the lift are geometric, the decoder is a fixed-seed initialisation until trained in sim).
+
+Input:  x [1, 4, H, W]: RGB (ImageNet-normalised, channels 0-2) + metric depth in m (channel 3), H, W multiples of 14.
+Output: y [1, 3, GX, GY] on the forward grid (GX cells ahead 0.45 .. 0.45 + GX * RES m from the base, GY cells across
+        -GY/2 * RES .. +GY/2 * RES): channel 0 support height relative to the nominal ground (m), 1 traversability
+        (sigmoid), 2 confidence (sigmoid).
+Lift:   a fixed bilinear inverse-perspective map (camera pose nominal for the Go1 RGB-D mount: 0.27 m ahead of the base,
+        trunk 0.30 m + 0.03 m up, pitched 20 deg down, 87 deg HFOV) as a constant [cells x patches] matrix, applied as one
+        linear layer over the patch axis (NPU-friendly; no scatter). Depth enters as the per-patch mean depth and its
+        deviation from the flat-ground depth of that patch (a geometric height cue), concatenated to the features.
+Decoder: per-cell 1x1 conv (C + 2 -> 128) + 2 x [3x3 conv 128 -> 64 / 64 -> 64] + 1x1 -> 3.
+Env: MB_SUP_REPO (dinov2 small / base snapshot), MB_SUP_H / MB_SUP_W (default 224 x 308), MB_SUP_GRID (GX,GY, default
+26,21), MB_SUP_RES (0.10 m), MB_SUP_IMAGES (jpg/png frames; depth is synthesised as flat ground for samples)."""
+import glob
+import math
+import os
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+REPO = os.environ.get("MB_SUP_REPO", "facebook/dinov2-small")
+H, W = int(os.environ.get("MB_SUP_H", 224)), int(os.environ.get("MB_SUP_W", 308))
+GX, GY = (int(v) for v in os.environ.get("MB_SUP_GRID", "26,21").split(","))
+RES = float(os.environ.get("MB_SUP_RES", 0.10))
+IMAGES = os.environ.get("MB_SUP_IMAGES", "")
+CAM = dict(x=0.27, z=0.33, pitch=20.0, hfov=87.0)
+_M = {}
+
+
+def _cam_k(h, w, hfov):
+    f = (w / 2) / math.tan(math.radians(hfov) / 2)
+    return f, w / 2, h / 2
+
+
+def flat_depth(h, w, cam=CAM):
+    """distance_to_image_plane of flat ground for every pixel (inf above the horizon)."""
+    f, cx, cy = _cam_k(h, w, cam["hfov"])
+    v = np.arange(h) + 0.5
+    a = np.arctan((v - cy) / f) + math.radians(cam["pitch"])        # ray angle below horizontal
+    ray_len_z = np.where(a > 1e-3, cam["z"] / np.sin(np.maximum(a, 1e-3)), np.inf)
+    z_opt = ray_len_z * np.cos(np.arctan((v - cy) / f))               # projection on the optical axis
+    return np.repeat(z_opt[:, None], w, 1)
+
+
+def lift_matrix(h, w, gx=GX, gy=GY, res=RES, cam=CAM, patch=14):
+    """[gx*gy, (h/14)*(w/14)] bilinear weights sampling the patch grid at each ground cell's projection (flat ground)."""
+    f, cx, cy = _cam_k(h, w, cam["hfov"])
+    ph, pw = h // patch, w // patch
+    M = np.zeros((gx * gy, ph * pw), np.float32)
+    th = math.radians(cam["pitch"])
+    for i in range(gx):
+        X = 0.45 + (i + 0.5) * res - cam["x"]                           # ahead of the camera
+        for j in range(gy):
+            Y = (j + 0.5 - gy / 2) * res                                # left positive
+            # camera frame (ROS optical): x right, y down, z forward; ground point at (X, Y, -z)
+            zc = X * math.cos(th) + cam["z"] * math.sin(th)
+            yc = -X * math.sin(th) + cam["z"] * math.cos(th)
+            xc = -Y
+            if zc <= 0.05:
+                continue
+            u = f * xc / zc + cx; v = f * yc / zc + cy
+            pu, pv = u / patch - 0.5, v / patch - 0.5
+            if not (0 <= pu <= pw - 1 and 0 <= pv <= ph - 1):
+                continue
+            u0, v0 = int(math.floor(pu)), int(math.floor(pv)); du, dv = pu - u0, pv - v0
+            for (a, b, wgt) in ((v0, u0, (1 - du) * (1 - dv)), (v0, u0 + 1, du * (1 - dv)),
+                                (v0 + 1, u0, (1 - du) * dv), (v0 + 1, u0 + 1, du * dv)):
+                if 0 <= a < ph and 0 <= b < pw:
+                    M[i * gy + j, a * pw + b] += wgt
+    return M
+
+
+class SupportNet(nn.Module):
+    def __init__(self, backbone, h=H, w=W):
+        super().__init__()
+        self.b = backbone
+        C = backbone.config.hidden_size
+        self.ph, self.pw = h // 14, w // 14
+        M = torch.from_numpy(lift_matrix(h, w))
+        self.lift = nn.Linear(self.ph * self.pw, GX * GY, bias=False)
+        self.lift.weight.data.copy_(M)
+        fd = flat_depth(h, w)
+        fd = np.where(np.isfinite(fd), np.minimum(fd, 20.0), 20.0).astype(np.float32)
+        fdp = torch.from_numpy(fd).view(1, 1, h, w)
+        self.register_buffer("flat_patch", F.avg_pool2d(fdp, 14, 14))       # [1, 1, ph, pw]
+        torch.manual_seed(0)
+        self.dec = nn.Sequential(nn.Conv2d(C + 2, 128, 1), nn.ReLU(), nn.Conv2d(128, 64, 3, padding=1), nn.ReLU(),
+                                 nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(), nn.Conv2d(64, 3, 1))
+
+    def forward(self, x):
+        img, dep = x[:, :3], x[:, 3:4]
+        tok = self.b(pixel_values=img).last_hidden_state[:, 1:, :]               # [1, P, C]
+        dp = F.avg_pool2d(dep, 14, 14)                                            # [1, 1, ph, pw]
+        dd = dp - self.flat_patch
+        geo = torch.cat([dp, dd], 1).flatten(2).transpose(1, 2)                  # [1, P, 2]
+        f = torch.cat([tok, geo], 2).transpose(1, 2)                              # [1, C + 2, P]
+        g = self.lift(f).reshape(1, f.shape[1], GX, GY)                           # [1, C + 2, GX, GY]
+        y = self.dec(g)
+        return torch.cat([y[:, :1], torch.sigmoid(y[:, 1:])], 1)
+
+
+def get_model():
+    if "m" not in _M:
+        from transformers import Dinov2Model
+        _M["m"] = SupportNet(Dinov2Model.from_pretrained(REPO).eval()).eval()
+    return _M["m"]
+
+
+def frames(n, offset=0):
+    from PIL import Image
+    fs = sorted(glob.glob(f"{IMAGES}/*.jpg") + glob.glob(f"{IMAGES}/*.png"))
+    mean, std = np.array([0.485, 0.456, 0.406]), np.array([0.229, 0.224, 0.225])
+    fd = flat_depth(H, W); fd = np.where(np.isfinite(fd), np.minimum(fd, 20.0), 20.0).astype(np.float32)
+    out = []
+    for k, f in enumerate(fs[offset:offset + n]):
+        a = np.asarray(Image.open(f).convert("RGB").resize((W, H), Image.BICUBIC), np.float32) / 255.0
+        rgb = ((a - mean) / std).transpose(2, 0, 1).astype(np.float32)
+        d = fd * (1.0 + 0.05 * np.sin(np.arange(W) / 17.0 + k))[None, :]        # flat ground with a mild ripple
+        out.append(torch.from_numpy(np.concatenate([rgb, d[None].astype(np.float32)], 0)[None]))
+    return out
+
+
+def get_sample_input():
+    return frames(1)[0]
+
+
+def get_calibration_samples(n):
+    return frames(n)
