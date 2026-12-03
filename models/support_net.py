@@ -76,7 +76,7 @@ def lift_matrix(h, w, gx=GX, gy=GY, res=RES, cam=CAM, patch=14):
 
 
 class SupportNet(nn.Module):
-    def __init__(self, backbone, h=H, w=W):
+    def __init__(self, backbone, h=H, w=W, n_out=3):
         super().__init__()
         self.b = backbone
         C = backbone.config.hidden_size
@@ -97,7 +97,8 @@ class SupportNet(nn.Module):
         self.register_buffer("a_v", av.view(1, 1, h, 1).expand(1, 1, h, w).contiguous())
         torch.manual_seed(0)
         self.dec = nn.Sequential(nn.Conv2d(C + 4, 128, 1), nn.ReLU(), nn.Conv2d(128, 64, 3, padding=1), nn.ReLU(),
-                                 nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(), nn.Conv2d(64, 3, 1))
+                                 nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(), nn.Conv2d(64, n_out, 1))
+        # outputs: height, traversability, confidence [, cover = P(perceived surface is not the support: vegetation, water)]
 
     def forward(self, x):
         img, dep = x[:, :3], x[:, 3:4]
@@ -142,9 +143,14 @@ class Predictor:
         self.dev, self.lift = torch.device(device), lift
         self.net = SupportNet(Dinov2Model.from_pretrained(repo).eval()).eval()
         sd = torch.load(dec, map_location="cpu")
+        n_out = int(sd["dec.6.weight"].shape[0])
+        if n_out != 3:
+            self.net.dec[6] = nn.Conv2d(64, n_out, 1)
         missing, unexpected = self.net.load_state_dict(sd, strict=False)
         assert not unexpected and all(k.startswith("b.") for k in missing), (missing, unexpected)
         self.net.to(self.dev)
+        self.has_cover = n_out >= 4
+        self.cover = None          # [B, GX, GY] cover probability of the last call (decoders with the 4th output only)
         self.m = torch.tensor(self.MEAN, device=self.dev).view(1, 3, 1, 1); self.s = torch.tensor(self.STD, device=self.dev).view(1, 3, 1, 1)
 
     @torch.no_grad()
@@ -162,6 +168,7 @@ class Predictor:
         else:
             g = n.lift(f)
         y = n.dec(g.reshape(f.shape[0], f.shape[1], GX, GY))
+        self.cover = torch.sigmoid(y[:, 3]).cpu().numpy() if self.has_cover else None
         return y[:, 0].cpu().numpy(), torch.sigmoid(y[:, 1]).cpu().numpy(), torch.sigmoid(y[:, 2]).cpu().numpy()
 
 
@@ -171,6 +178,8 @@ def get_model():
         net = SupportNet(Dinov2Model.from_pretrained(REPO).eval()).eval()
         if os.environ.get("MB_SUP_DEC"):                     # trained decoder (code/train_heads.py support_dec_*.pt)
             sd = torch.load(os.environ["MB_SUP_DEC"], map_location="cpu")
+            if int(sd["dec.6.weight"].shape[0]) != 3:
+                net.dec[6] = nn.Conv2d(64, int(sd["dec.6.weight"].shape[0]), 1)
             missing, unexpected = net.load_state_dict(sd, strict=False)
             assert not unexpected and all(k.startswith("b.") for k in missing), (missing, unexpected)
         _M["m"] = net
