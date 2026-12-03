@@ -90,8 +90,13 @@ class SupportNet(nn.Module):
         self.register_buffer("flat_patch", F.avg_pool2d(fdp, 14, 14))       # [1, 1, ph, pw]
         self.pool = nn.Conv2d(1, 1, 14, stride=14, bias=False)                # per-patch mean depth as a plain conv
         self.pool.weight.data.fill_(1.0 / 196.0)                              # (avg_pool lowered to a CPU grouped conv)
+        # per-pixel height above the nominal feet level of the depth point (nominal mount, level trunk):
+        # h = cam_z - d * (sin(pitch) + cos(pitch) * (v - cy) / f); patch mean and patch minimum (ground seen through gaps)
+        f_, cx_, cy_ = _cam_k(h, w, CAM["hfov"]); th_ = math.radians(CAM["pitch"])
+        av = math.sin(th_) + math.cos(th_) * ((torch.arange(h).float() + 0.5) - cy_) / f_
+        self.register_buffer("a_v", av.view(1, 1, h, 1).expand(1, 1, h, w).contiguous())
         torch.manual_seed(0)
-        self.dec = nn.Sequential(nn.Conv2d(C + 2, 128, 1), nn.ReLU(), nn.Conv2d(128, 64, 3, padding=1), nn.ReLU(),
+        self.dec = nn.Sequential(nn.Conv2d(C + 4, 128, 1), nn.ReLU(), nn.Conv2d(128, 64, 3, padding=1), nn.ReLU(),
                                  nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(), nn.Conv2d(64, 3, 1))
 
     def forward(self, x):
@@ -99,11 +104,65 @@ class SupportNet(nn.Module):
         tok = self.b(pixel_values=img).last_hidden_state[:, 1:, :]               # [1, P, C]
         dp = self.pool(dep)                                                       # [1, 1, ph, pw]
         dd = dp - self.flat_patch
-        geo = torch.cat([dp, dd], 1).flatten(2).transpose(1, 2)                  # [1, P, 2]
+        hp = (CAM["z"] - dep * self.a_v).clamp(-1.0, 1.5)                         # point height per pixel
+        hmean = self.pool(hp); hmin = -F.max_pool2d(-hp, 14, 14)
+        geo = torch.cat([dp, dd, hmean, hmin], 1).flatten(2).transpose(1, 2)     # [1, P, 4]
         f = torch.cat([tok, geo], 2).transpose(1, 2)                              # [1, C + 2, P]
         g = self.lift(f).reshape(1, f.shape[1], GX, GY)                           # [1, C + 2, GX, GY]
         y = self.dec(g)
         return torch.cat([y[:, :1], torch.sigmoid(y[:, 1:])], 1)
+
+
+def splat_matrix(geo, ph, pw, dev, h=H, w=W):
+    """Depth-splat lift (variant b, TerrainNet-style): [B, cells, P] row-normalised assignment of each patch, its mean
+    depth (geo[..., 0]) back-projected with the nominal mount, to the grid cell it falls in."""
+    f_, cx_, cy_ = _cam_k(h, w, CAM["hfov"])
+    pu = (torch.arange(pw, device=dev).float() + 0.5) * 14; pv = (torch.arange(ph, device=dev).float() + 0.5) * 14
+    PV, PU = torch.meshgrid(pv, pu, indexing="ij")
+    xo = ((PU - cx_) / f_).reshape(-1); yo = ((PV - cy_) / f_).reshape(-1); th = math.radians(CAM["pitch"])
+    z = geo[..., 0].float()
+    xc, yc = xo[None] * z, yo[None] * z
+    X = CAM["x"] + z * math.cos(th) - yc * math.sin(th); Y = -xc
+    i = torch.floor((X - 0.45) / RES).long(); j = torch.floor(Y / RES + GY / 2).long()
+    ok = (i >= 0) & (i < GX) & (j >= 0) & (j < GY) & (z < 19.0)
+    cell = (i * GY + j).clamp(0, GX * GY - 1)
+    B, Pn = z.shape
+    M = torch.zeros(B, GX * GY, Pn, device=dev)
+    M.scatter_(1, cell[:, None, :], ok[:, None, :].float())
+    return M / M.sum(2, keepdim=True).clamp(min=1.0)
+
+
+class Predictor:
+    """Batched inference for the closed loop: RGB uint8 [B, h, w, 3] + depth [B, h, w] (torch, any device) ->
+    support height (m above the feet level), traversability, confidence [B, GX, GY] (numpy)."""
+    MEAN = (0.485, 0.456, 0.406); STD = (0.229, 0.224, 0.225)
+
+    def __init__(self, repo, dec, lift="ipm", device="cuda:0"):
+        from transformers import Dinov2Model
+        self.dev, self.lift = torch.device(device), lift
+        self.net = SupportNet(Dinov2Model.from_pretrained(repo).eval()).eval()
+        sd = torch.load(dec, map_location="cpu")
+        missing, unexpected = self.net.load_state_dict(sd, strict=False)
+        assert not unexpected and all(k.startswith("b.") for k in missing), (missing, unexpected)
+        self.net.to(self.dev)
+        self.m = torch.tensor(self.MEAN, device=self.dev).view(1, 3, 1, 1); self.s = torch.tensor(self.STD, device=self.dev).view(1, 3, 1, 1)
+
+    @torch.no_grad()
+    def __call__(self, rgb, depth):
+        n = self.net
+        img = (rgb.to(self.dev).permute(0, 3, 1, 2).float() / 255.0 - self.m) / self.s
+        dep = torch.nan_to_num(depth.to(self.dev).float(), nan=20.0, posinf=20.0).clamp(0, 20.0).unsqueeze(1)
+        tok = n.b(pixel_values=img).last_hidden_state[:, 1:, :]
+        dp = n.pool(dep); dd = dp - n.flat_patch
+        hp = (CAM["z"] - dep * n.a_v).clamp(-1.0, 1.5)
+        geo = torch.cat([dp, dd, n.pool(hp), -F.max_pool2d(hp.neg(), 14, 14)], 1).flatten(2).transpose(1, 2)
+        f = torch.cat([tok, geo], 2).transpose(1, 2)
+        if self.lift == "splat":
+            g = torch.bmm(f, splat_matrix(geo, n.ph, n.pw, self.dev).transpose(1, 2))
+        else:
+            g = n.lift(f)
+        y = n.dec(g.reshape(f.shape[0], f.shape[1], GX, GY))
+        return y[:, 0].cpu().numpy(), torch.sigmoid(y[:, 1]).cpu().numpy(), torch.sigmoid(y[:, 2]).cpu().numpy()
 
 
 def get_model():
