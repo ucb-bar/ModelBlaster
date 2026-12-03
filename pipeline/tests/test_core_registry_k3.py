@@ -62,8 +62,9 @@ def test_rvv_k3_backend_matches_x60():
     assert k3.kernel_cflags == tuple(f.replace("_zicbop", "") for f in x60.kernel_cflags) + ("-DMB_CORE_X100",)
     # Both cores have zvfh, so both inherit kernels/rvv then kernels/rvv_f16.
     assert k3.curated_aliases == x60.curated_aliases == ("rvv", "rvv_f16")
-    # The K1 IME backend keeps IME first, then the same two RVV sets.
-    assert BACKENDS["ime_x60"].curated_aliases == ("ime", "rvv", "rvv_f16")
+    # The K1 IME backend keeps IME first, then the K1 rvv_x60 set (d249d451: "ime_x60 lineage gains rvv_x60
+    # (after ime)"), then the same two RVV sets.
+    assert BACKENDS["ime_x60"].curated_aliases == ("ime", "rvv_x60", "rvv", "rvv_f16")
     assert k3.verify_method == x60.verify_method
 
 
