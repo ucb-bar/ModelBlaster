@@ -747,7 +747,7 @@ void mbpi_ref_run(mbpi_graph *g, mbpi_op *op)
             for (int q = 0; q < nid; q++) seen |= ids[q] == id;
             if (seen || t->dtype != DT_F16) continue;
             float *b = malloc((size_t)t->nelem * 4 + 64);
-            if (!pass) {
+            {   /* outputs too: an op run on a row prefix (rowinv.c, --ddpm-hoist) leaves the other rows as they are */
                 const _Float16 *h = t->data;
                 for (int64_t i = 0; i < t->nelem; i++) b[i] = (float)h[i];
             }
