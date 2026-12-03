@@ -922,7 +922,7 @@ static void hbmm_run(mbpi_graph *g, mbpi_op *op)
 }
 
 /* ---- conv2d (N = 1): im2col chunk [CR][KK] (fp16, exact) -> GEMM with W^T [KK][OC] -> fp32 tile -> NCHW */
-typedef struct { h16 *wt; int KK; k3_hime_w *hime; } hconv_w;
+typedef struct { h16 *wt; int KK; k3_hime_w *hime; struct k3_hime_conv_d *hc; } hconv_w;
 #define CR 32
 
 static int hconv_prepare(mbpi_op *op)
@@ -932,6 +932,13 @@ static int hconv_prepare(mbpi_op *op)
     hconv_w *w = calloc(1, sizeof(hconv_w));
     w->KK = IC * KH * KW;
 #ifndef K3_NO_IME
+    if (k3_hime && k3_hime_conv && __riscv_vlenb() == 128 && P(9) == 1 && P(10) == 1 && P(13) == 1 && P(14) == 1 && P(15) <= 1 &&
+        IC % 8 == 0 && OC >= 8) {   /* (k3_a100ime) stride-1 conv: direct IME GEMM from the padded input (kern_hime.c) */
+        w->hc = k3_hime_conv_prep(op->wp[0], op->wp[1], IC, OC, KH, KW);
+        op->prep.wpack = w;
+        op->hime = 1;
+        return 1;
+    }
     if (k3_hime && __riscv_vlenb() == 128 && w->KK >= 8) {   /* (k3_a100ime) W [OC][KK] in the IME tile layout */
         w->hime = k3_hime_pack(op->wp[0], w->KK, 1, OC, w->KK, op->wp[1]);
         op->prep.wpack = w;
@@ -1009,6 +1016,15 @@ static void hconv_range(void *vc, int64_t u0, int64_t u1, int wid)
 
 static void hconv_run(mbpi_graph *g, mbpi_op *op)
 {
+#ifndef K3_NO_IME
+    {
+        hconv_w *w = op->prep.wpack;
+        if (w->hc) {
+            k3_hime_conv_run(w->hc, IN(0), (int)P(2), (int)P(3), (int)P(11), (int)P(12), (int)P(5), (int)P(6), OUT(0));
+            return;
+        }
+    }
+#endif
     const int OHW = (int)(P(5) * P(6)), OC = (int)P(4), nw = mbpi_pool_size();
     const int npc = (OHW + CR - 1) / CR;
     int noc = 1;

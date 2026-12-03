@@ -834,6 +834,8 @@ static void setup_flags(int argc, char **argv)
       extern int k3_hime_bpf, k3_hime_fuse_epi; k3_hime_bpf = atoi(argval(argc, argv, "--hime-bpf", "0"));
       k3_hime_fuse_epi = atoi(argval(argc, argv, "--hime-fepi", "1"));
       extern int k3_hime_pack2; k3_hime_pack2 = atoi(argval(argc, argv, "--hime-pack2", "1"));
+      extern int k3_hime_cz, k3_hime_nost, k3_hime_conv; k3_hime_conv = atoi(argval(argc, argv, "--hime-conv", "1"));
+      extern int k3_hime_cz, k3_hime_nost; k3_hime_cz = atoi(argval(argc, argv, "--hime-cz", "0")); k3_hime_nost = argflag(argc, argv, "--hime-nost");
       extern int k3_attn9_rb, k3_attn9_s16; k3_attn9_rb = atoi(argval(argc, argv, "--attn9-rb", "128")); k3_attn9_s16 = atoi(argval(argc, argv, "--attn9-s16", "1")); }
     { extern int k3_hime_prof; extern void k3_hime_prof_print(void); k3_hime_prof = argflag(argc, argv, "--hime-prof"); if (k3_hime_prof) atexit(k3_hime_prof_print); }
     g_hime_check = atoi(argval(argc, argv, "--hime-check", "0"));   /* 1: lines for ops over 1e-3, 2: every op */
@@ -1476,6 +1478,46 @@ static int cmd_bench(int argc, char **argv)
         if (g_check) check_op(&g, &op, 0);
         printf("RESULT bench matmul_bil M=%d K=%d N=%d impl=%d sparse=%d ms=%.4f check_mismatches=%ld\n", M, K, N, op.impl,
                op.prep.wpack != NULL, median(t, iters) / 1e6, g_check_bad);
+        mbpi_pool_stop();
+        return 0;
+    }
+    if (!strcmp(kind, "conv_f16")) {     /* (k3_a100ime) fp16 conv2d N = 1: bench IC H W --oc OC --k K --pad P --stride S */
+        const int IC = M, IH = K, IW = N, OC = atoi(argval(argc, argv, "--oc", "64")), KS = atoi(argval(argc, argv, "--k", "3"));
+        const int PD = atoi(argval(argc, argv, "--pad", "1")), SD = atoi(argval(argc, argv, "--stride", "1"));
+        const int OH = (IH + 2 * PD - KS) / SD + 1, OW = (IW + 2 * PD - KS) / SD + 1;
+        mbpi_graph g = {0};
+        g.n_tensors = 2;
+        g.t = calloc(2, sizeof(mbpi_tensor));
+        const int64_t ne[2] = {(int64_t)IC * IH * IW, (int64_t)OC * OH * OW};
+        for (int i = 0; i < 2; i++) {
+            g.t[i].dtype = DT_F16; g.t[i].nelem = ne[i]; g.t[i].kind = TK_BUF;
+            g.t[i].data = aligned_alloc(64, ((size_t)ne[i] * 2 + 127) & ~63ull);
+        }
+        srand(3);
+        _Float16 *x = g.t[0].data, *wt = malloc(sizeof(_Float16) * (size_t)OC * IC * KS * KS + 64), *bi = malloc(sizeof(_Float16) * (size_t)OC + 64);
+        for (int64_t j = 0; j < ne[0]; j++) x[j] = (_Float16)((rand() % 2001 - 1000) / 500.0f);
+        if (atoi(argval(argc, argv, "--sub", "0"))) for (int64_t j = 0; j < ne[0]; j += 7) x[j] = (_Float16)((rand() % 1000 + 1) * 5.9604645e-08f);
+        for (int64_t j = 0; j < (int64_t)OC * IC * KS * KS; j++) wt[j] = (_Float16)((rand() % 2001 - 1000) / (500.0f * KS * 8));
+        for (int j = 0; j < OC; j++) bi[j] = (_Float16)((rand() % 201 - 100) / 100.0f);
+        mbpi_op op = {0};
+        op.kind = K_CONV2D; op.nin = 1; op.nout = 1; op.in[0] = 0; op.out[0] = 1; op.f16 = 1;
+        const int64_t ip[16] = {1, IC, IH, IW, OC, OH, OW, KS, KS, SD, SD, PD, PD, 1, 1, 1};
+        memcpy(op.ip, ip, sizeof ip);
+        op.ip[K3_IP_WF16] = 3; op.ip[K3_IP_WN] = (int64_t)OC * IC * KS * KS; op.ip[K3_IP_WN + 1] = OC;
+        op.wp[0] = wt; op.wp[1] = bi;
+        setup(argc, argv);
+        op.impl = mbpi_backend == BK_REF ? 0 : (k3_f16_prepare(&g, &op) ? 5 : 0);
+        uint64_t *t = calloc(iters, 8);
+        for (int i = -1; i < iters; i++) {
+            uint64_t t0 = mbpi_now_ns();
+            if (op.impl == 5) k3_f16_run(&g, &op); else mbpi_ref_run(&g, &op);
+            if (i >= 0) t[i] = mbpi_now_ns() - t0;
+        }
+        if (g_check) check_op(&g, &op, 0);
+        if (g_hime_check && op.hime) hime_check_op(&g, &op, 0);
+        const double ms = median(t, iters) / 1e6;
+        printf("RESULT bench conv_f16 IC=%d H=%d W=%d OC=%d K=%d pad=%d stride=%d hime=%d ms=%.4f mac_per_ns=%.1f check_mismatches=%ld\n", IC, IH, IW,
+               OC, KS, PD, SD, op.hime, ms, (double)OC * OH * OW * IC * KS * KS / (ms * 1e6), g_check_bad);
         mbpi_pool_stop();
         return 0;
     }

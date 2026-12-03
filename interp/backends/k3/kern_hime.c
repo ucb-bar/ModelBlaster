@@ -49,6 +49,11 @@ int k3_hime_btcm = 1;       /* --hime-btcm 0/1: weight n-block copied to a TCM s
 int k3_hime_bpf = 0;        /* --hime-bpf 0/1: prefetch.r the next weight n-block while the current one computes */
 int k3_hime_fuse_epi = 1;   /* --hime-fepi 0/1: register epilogue for full binary16 blocks (kern42e) */
 int k3_hime_pack2 = 1;      /* --hime-pack2 0/1: two-phase pack when several n-groups share an m-part (G > 1) */
+int k3_hime_cz = 0;          /* --hime-cz 0/1: cbo.zero the output lines of a full 32-row x 32-column block pair before its
+                               first store (no read-for-ownership of lines the two blocks overwrite completely); needs
+                               the Zicboz block size 64 (riscv_hwprobe) and 64-byte aligned output rows */
+int k3_hime_nost = 0;
+int k3_hime_conv = 1;        /* --hime-conv 0/1: stride-1 conv2d on the IME through the direct path (else im2col) */        /* --hime-nost (measurement only, wrong outputs): the register epilogue stores nothing */
 int k3_hime_pfw = 0;        /* --hime-pfw 0/1: prefetch.w the block's output rows before its K loop */
 int k3_hime_scale = 3;      /* --hime-scale bits: 1 power-of-two prescale of 8-row A tiles that hold binary16 subnormals,
                                2 of weight n-tiles (at load) and runtime B operands (bmm); the IME reads subnormals as 0 */
@@ -56,14 +61,14 @@ long k3_hime_wscaled_ops;
 long k3_hime_scaled_tiles, k3_hime_sub_tiles;
 int k3_hime_mtail = 1;      /* --hime-mtail 0/1: partial last m-blocks with 1-3 m-tile kernels */
 int k3_hime_prof = 0;       /* --hime-prof: ns in pack / K loop / epilogue summed over workers, printed at exit */
-uint64_t k3_hime_ns[4];     /* pack, kernel, epilogue, B pack (bmm) */
+uint64_t k3_hime_ns[5];     /* pack, kernel, epilogue, B pack (bmm), weight n-block copies to TCM (inside kernel) */
 long k3_hime_blocks, k3_hime_tcm_units, k3_hime_scr_units;
 
 void k3_hime_prof_print(void)
 {
     if (!k3_hime_prof) return;
-    printf("HIME_PROF pack_ms=%.3f kernel_ms=%.3f epi_ms=%.3f bpack_ms=%.3f blocks=%ld units_tcm=%ld units_scratch=%ld scaled_tiles=%ld wscaled_ops=%ld (summed over workers)\n",
-           k3_hime_ns[0] / 1e6, k3_hime_ns[1] / 1e6, k3_hime_ns[2] / 1e6, k3_hime_ns[3] / 1e6, k3_hime_blocks, k3_hime_tcm_units,
+    printf("HIME_PROF pack_ms=%.3f kernel_ms=%.3f epi_ms=%.3f bpack_ms=%.3f bcopy_ms=%.3f blocks=%ld units_tcm=%ld units_scratch=%ld scaled_tiles=%ld wscaled_ops=%ld (summed over workers)\n",
+           k3_hime_ns[0] / 1e6, k3_hime_ns[1] / 1e6, k3_hime_ns[2] / 1e6, k3_hime_ns[3] / 1e6, k3_hime_ns[4] / 1e6, k3_hime_blocks, k3_hime_tcm_units,
            k3_hime_scr_units, k3_hime_scaled_tiles, k3_hime_wscaled_ops);
 }
 #ifndef K3_NO_IME
@@ -359,8 +364,10 @@ static void kern42e(const h16 *a, const h16 *b, long ks, const float *bias, cons
         "4:\n li t0, 256\n vsetvli zero, t0, e32, m8, ta, ma\n vfadd.vv v0, v0, v16\n vfadd.vv v8, v8, v16\n"
         "andi t1, %[fl], 1\n beqz t1, 5f\n fmv.w.x ft0, zero\n vfmax.vf v0, v0, ft0\n vfmax.vf v8, v8, ft0\n"
         "5:\n vsetvli zero, t0, e16, m4, ta, ma\n vfncvt.f.f.w v0, v0\n vfncvt.f.f.w v8, v8\n"
+        "andi t1, %[fl], 8\n bnez t1, 6f\n"
         "li t0, 32\n vsetvli zero, t0, e64, m2, ta, ma\n vle64.v v16, (%[idx])\n"
         "vsuxei64.v v0, (%[y0]), v16\n vsuxei64.v v2, (%[y8]), v16\n vsuxei64.v v8, (%[y16]), v16\n vsuxei64.v v10, (%[y24]), v16\n"
+        "6:\n"
         : [a] "+r"(a), [b] "+r"(b), [k] "+r"(h)
         : [bias] "r"(bias), [cf] "r"(cf), [fr] "r"(fr), [fl] "r"(flags), [idx] "r"(idx), [y0] "r"(y), [y8] "r"(y8), [y16] "r"(y16), [y24] "r"(y24)
         : VCLOB, "ft0", "ft1", "ft2", "ft3");
@@ -559,6 +566,18 @@ static void pack_x(const hg_args *g, int mb0, int mb1, int8_t *dst, signed char 
 
 typedef struct { hg_args a; int H, G, mpp, npg, mblk; const int8_t *xp; const signed char *xts; } hg_ctx;   /* xp: X packed once (two-phase) */
 
+/* Zicboz block size from riscv_hwprobe (key 6), 0 when the kernel does not report Zicboz (key 4 bit 6) */
+#include <unistd.h>
+#include <sys/syscall.h>
+static int cz_block(void)
+{
+    static int bs = -1;
+    if (bs >= 0) return bs;
+    struct { int64_t key; uint64_t value; } pr[2] = {{4, 0}, {6, 0}};
+    bs = 0;
+    if (syscall(258, pr, 2, 0, NULL, 0) == 0 && pr[0].key == 4 && (pr[0].value >> 6 & 1) && pr[1].key == 6) bs = (int)pr[1].value;
+    return bs;
+}
 static void hg_unit(const hg_ctx *c, int h, int gi)
 {
     const k3_hime_w *w = c->a.w;
@@ -587,7 +606,8 @@ static void hg_unit(const hg_ctx *c, int h, int gi)
     if (g_tsn < (size_t)cap * MR) { free(g_ts); g_tsn = (size_t)cap * MR; g_ts = malloc(g_tsn); }
     build_idx(&c->a);
     const int pr = k3_hime_prof;
-    uint64_t tp = 0, tk = 0, te = 0, t0 = 0, t1;
+    uint64_t tp = 0, tk = 0, te = 0, tb = 0, t0 = 0, t1;
+    const int cz = k3_hime_cz && c->a.out16 && cz_block() == 64 && !((uintptr_t)c->a.y & 63) && !((c->a.ldy * 2) & 63);
     if (pr) __atomic_add_fetch(ab == hm_scr_p[0] ? &k3_hime_scr_units : &k3_hime_tcm_units, 1, __ATOMIC_RELAXED);
     for (int c0 = mb0; c0 < mb1; c0 += cap) {
         const int c1 = c0 + cap < mb1 ? c0 + cap : mb1;
@@ -606,11 +626,13 @@ static void hg_unit(const hg_ctx *c, int h, int gi)
         for (int nb = nb0; nb < nb1; nb++) {
             const h16 *bb = w->wp + (size_t)nb * (nbb / 2);
             if (bslot && c1 - c0 >= 2) {             /* copy to TCM (1 KB whole-register moves), prefetch the next n-block */
+                if (pr) t0 = mbpi_now_ns();
                 const int8_t *src = (const int8_t *)bb;
                 for (size_t o = 0; o < nbb; o += 1024)
                     __asm__ volatile("vl8re8.v v0, (%0)\n vs8r.v v0, (%1)" ::"r"(src + o), "r"(bslot + o) : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
                 bb = (const h16 *)bslot;
                 if (nb + 1 < nb1) pf_rows(w->wp + (size_t)(nb + 1) * (nbb / 2), 0, 1, nbb);
+                if (pr) { t1 = mbpi_now_ns(); tb += t1 - t0; t0 = t1; }
             } else if (k3_hime_bpf && nb + 1 < nb1)      /* streamed weights: the next n-block's lines in flight */
                 pf_rows(w->wp + (size_t)(nb + 1) * (nbb / 2), 0, 1, nbb);
             for (int mb = c0; mb < c1; mb++) {
@@ -625,6 +647,11 @@ static void hg_unit(const hg_ctx *c, int h, int gi)
                     float fr[4];
                     long fl = c->a.relu ? 1 : 0;
                     if (w->cf) fl |= 2;
+                    if (k3_hime_nost) fl |= 8;
+                    if (cz && !(nb & 1) && nb + 1 < nb1 && (nb + 2) * 16 <= w->N) {   /* the pair (nb, nb + 1) covers the lines */
+                        uint8_t *o = (uint8_t *)((h16 *)c->a.y + (size_t)mb * 32 * c->a.ldy + (size_t)nb * 16);
+                        for (int r = 0; r < 32; r++, o += c->a.ldy * 2) __asm__ volatile("cbo.zero (%0)" ::"r"(o) : "memory");
+                    }
                     for (int i = 0; i < 4; i++) {
                         const int sh = tsb[i] + w->bsh;
                         fr[i] = __builtin_ldexpf(1.0f, -sh);
@@ -647,6 +674,7 @@ static void hg_unit(const hg_ctx *c, int h, int gi)
         __atomic_add_fetch(&k3_hime_ns[0], tp, __ATOMIC_RELAXED);
         __atomic_add_fetch(&k3_hime_ns[1], tk, __ATOMIC_RELAXED);
         __atomic_add_fetch(&k3_hime_ns[2], te, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&k3_hime_ns[4], tb, __ATOMIC_RELAXED);
         __atomic_add_fetch(&k3_hime_blocks, (long)(mb1 - mb0) * (nb1 - nb0), __ATOMIC_RELAXED);
     }
 }
@@ -864,4 +892,281 @@ void k3_hime_view(k3_hime_w *v, const k3_hime_w *w, int n0, int nn)
     v->cf = w->cf ? w->cf + (size_t)(n0 / 16) * 64 : NULL;
 }
 size_t k3_hime_wsize(void) { return sizeof(k3_hime_w); }
+
+/* ------------------------------------------------------------------ conv2d, stride 1, dilation 1, N = 1 (--hime-conv 1)
+ * GEMM with M = output pixels (m-blocks of 32 inside one output row), N = OC, K = (kh, kw, ic), IC % 8 == 0:
+ * A(m, k) = Xp[ic][(oh + kh) IWp + ow + kw], Xp = the input zero-padded to IHp x IWp (exact prescale 2^s when it holds
+ * binary16 subnormals), packed per m-block straight from Xp by the 2-byte vpack transpose network (8 planes x 64
+ * pixels per round); B = W reordered to [OC][kh][kw][ic], packed at load (bias, n-tile prescale). The micro-kernel runs
+ * with the operands swapped (tile = B_j A_i^T = C^T: 8 channels x 8 pixels), so the epilogue zips the tiles into rows
+ * of 16 pixels per channel and stores them NCHW with 64-bit indexed stores (row ends / unaligned rows through a stage).
+ * Replaces the scalar im2col and the scalar transposed fp32 -> binary16 stores of kern_f16.c's hconv. */
+typedef struct k3_hime_conv_d {
+    k3_hime_w *w;
+    int IC, OC, KH, KW, KK;
+    float *rb, *rc;                   /* [nblk][4][64]: bias / column prescale per channel row of the transposed groups */
+    h16 *xp; size_t xpn;              /* padded input (per op, interior rewritten per call, pads stay 0) */
+    int xIH, xIW, xPH, xPW;           /* geometry xp was zeroed for */
+} k3_hime_conv_d;
+#define MDT(rd, b, a) MD(rd, b, a)
+/* kern42 with vs1 = B tile, vs2 = A tile: cb tiles [i][j] hold C^T (8 n x 8 m) */
+static void kern42t(const h16 *a, const h16 *b, float *cb, long ks)
+{
+    long h = ks / 2;
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m2, ta, ma\n"
+        "vmv.v.i v16, 0\n vmv.v.i v18, 0\n vmv.v.i v20, 0\n vmv.v.i v22, 0\n vmv.v.i v24, 0\n vmv.v.i v26, 0\n vmv.v.i v28, 0\n vmv.v.i v30, 0\n"
+        "vsetvli t0, zero, e16, m1, ta, ma\n"
+        "vl4re16.v v4, (%[a])\n vl2re16.v v0, (%[b])\n"
+        "1:\n addi t1, %[a], 512\n vl4re16.v v8, (t1)\n addi t1, %[b], 256\n vl2re16.v v2, (t1)\n"
+        MDT(16, 0, 4) MDT(18, 1, 4) MDT(20, 0, 5) MDT(22, 1, 5) MDT(24, 0, 6) MDT(26, 1, 6) MDT(28, 0, 7) MDT(30, 1, 7)
+        "addi %[a], %[a], 1024\n addi %[b], %[b], 512\n addi %[k], %[k], -1\n"
+        "beqz %[k], 2f\n vl4re16.v v4, (%[a])\n vl2re16.v v0, (%[b])\n 2:\n"
+        MDT(16, 2, 8) MDT(18, 3, 8) MDT(20, 2, 9) MDT(22, 3, 9) MDT(24, 2, 10) MDT(26, 3, 10) MDT(28, 2, 11) MDT(30, 3, 11)
+        "bnez %[k], 1b\n"
+        "vs8r.v v16, (%[c])\n addi t1, %[c], 1024\n vs8r.v v24, (t1)\n"
+        : [a] "+r"(a), [b] "+r"(b), [k] "+r"(h) : [c] "r"(cb) : VCLOB);
+}
+
+k3_hime_conv_d *k3_hime_conv_prep(const void *W, const void *bias, int IC, int OC, int KH, int KW)
+{
+    k3_hime_conv_d *c = calloc(1, sizeof *c);
+    c->IC = IC; c->OC = OC; c->KH = KH; c->KW = KW; c->KK = IC * KH * KW;
+    const h16 *w0 = W;
+    h16 *wr = malloc(sizeof(h16) * (size_t)OC * c->KK);          /* [oc][ic][kh][kw] -> [oc][kh][kw][ic] */
+    for (int oc = 0; oc < OC; oc++)
+        for (int ic = 0; ic < IC; ic++)
+            for (int q = 0; q < KH * KW; q++) wr[(size_t)oc * c->KK + (size_t)q * IC + ic] = w0[((size_t)oc * IC + ic) * KH * KW + q];
+    c->w = k3_hime_pack(wr, c->KK, 1, OC, c->KK, bias);
+    free(wr);
+    const int nblk = c->w->nblk;
+    c->rb = hm_xalloc(sizeof(float) * (size_t)nblk * 256);
+    c->rc = hm_xalloc(sizeof(float) * (size_t)nblk * 256);
+    for (int nb = 0; nb < nblk; nb++)
+        for (int g = 0; g < 4; g++)                          /* group g: n-tile g / 2, channel rows (g % 2) * 4 .. + 3 */
+            for (int q = 0; q < 64; q++) {
+                const int col = (g / 2) * 8 + (g % 2) * 4 + q / 16;   /* column inside the 16-wide n-block */
+                c->rb[((size_t)nb * 4 + g) * 64 + q] = c->w->bp ? c->w->bp[(size_t)nb * 64 + col] : 0.0f;
+                c->rc[((size_t)nb * 4 + g) * 64 + q] = c->w->cf ? c->w->cf[(size_t)nb * 64 + col] : 1.0f;
+            }
+    return c;
+}
+
+typedef struct {
+    const k3_hime_conv_d *c;
+    const h16 *x; h16 *y;
+    int IH, IW, OH, OW, PH, PW, IHp, IWp, nmr, mb_total, cap, sh;
+    size_t plane;
+    uint16_t amax[16], amin[16];
+} hcv_ctx;
+
+/* pad copy of input rows [r0, r1) (r = ic * IH + ih) into the interior of xp; per-worker |x| max / min-nonzero */
+static void hcv_pad(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    hcv_ctx *c = vc;
+    const size_t vm = __riscv_vsetvlmax_e16m4();
+    vuint16m4_t amax = __riscv_vmv_v_x_u16m4(0, vm), amin = __riscv_vmv_v_x_u16m4(0xffff, vm);
+    for (int64_t r = r0; r < r1; r++) {
+        const int ic = (int)(r / c->IH), ih = (int)(r % c->IH);
+        const uint16_t *s = (const uint16_t *)(c->x + (size_t)r * c->IW);
+        uint16_t *d = (uint16_t *)(c->c->xp + (size_t)ic * c->plane + (size_t)(ih + c->PH) * c->IWp + c->PW);
+        for (int i = 0; i < c->IW;) {
+            const size_t vl = __riscv_vsetvl_e16m4(c->IW - i);
+            const vuint16m4_t v = __riscv_vle16_v_u16m4(s + i, vl);
+            __riscv_vse16_v_u16m4(d + i, v, vl);
+            const vuint16m4_t u = __riscv_vand_vx_u16m4(v, 0x7fff, vl);
+            amax = __riscv_vmaxu_vv_u16m4_tu(amax, amax, u, vl);
+            amin = __riscv_vminu_vv_u16m4_tu(amin, amin, __riscv_vmerge_vxm_u16m4(u, 0xffff, __riscv_vmseq_vx_u16m4_b4(u, 0, vl), vl), vl);
+            i += (int)vl;
+        }
+    }
+    const uint16_t mx = (uint16_t)__riscv_vmv_x_s_u16m1_u16(__riscv_vredmaxu_vs_u16m4_u16m1(amax, __riscv_vmv_v_x_u16m1(0, 1), vm));
+    const uint16_t mn = (uint16_t)__riscv_vmv_x_s_u16m1_u16(__riscv_vredminu_vs_u16m4_u16m1(amin, __riscv_vmv_v_x_u16m1(0xffff, 1), vm));
+    const int w = wid & 15;
+    if (mx > c->amax[w]) c->amax[w] = mx;
+    if (mn < c->amin[w]) c->amin[w] = mn;
+}
+static void hcv_scale(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    (void)wid;
+    hcv_ctx *c = vc;
+    const _Float16 f = (_Float16)__builtin_ldexpf(1.0f, c->sh);
+    for (int64_t r = r0; r < r1; r++) {
+        const int ic = (int)(r / c->IH), ih = (int)(r % c->IH);
+        h16 *d = c->c->xp + (size_t)ic * c->plane + (size_t)(ih + c->PH) * c->IWp + c->PW;
+        for (int i = 0; i < c->IW;) {
+            const size_t vl = __riscv_vsetvl_e16m4(c->IW - i);
+            __riscv_vse16_v_f16m4(d + i, __riscv_vfmul_vf_f16m4(__riscv_vle16_v_f16m4(d + i, vl), f, vl), vl);
+            i += (int)vl;
+        }
+    }
+}
+
+/* A tiles of m-blocks (oh, ow0) and, when nmb == 2, (oh, ow0 + 32), into d0 / d1 ([ks][4][64]) */
+static void hcv_pack(const hcv_ctx *c, int oh, int ow0, int nmb, int8_t *d0, int8_t *d1)
+{
+    const k3_hime_conv_d *cv = c->c;
+    const int IC = cv->IC, KW = cv->KW, KK = cv->KK, ks = cv->w->ks;
+    const vuint16m1_t z = __riscv_vmv_v_x_u16m1(0, __riscv_vsetvl_e16m1(64));
+    const size_t vl = __riscv_vsetvl_e16m1((size_t)nmb * 32);
+    for (int s = 0; s < ks; s++) {
+        const int k0 = s * 8;
+        vuint16m1_t a0 = z, a1 = z, a2 = z, a3 = z, a4 = z, a5 = z, a6 = z, a7 = z;
+        if (k0 < KK) {
+            const int q = k0 / IC, ic0 = k0 % IC, kh = q / KW, kw = q % KW;
+            const uint16_t *src = (const uint16_t *)(cv->xp + (size_t)ic0 * c->plane + (size_t)(oh + kh) * c->IWp + ow0 + kw);
+            const size_t pl = c->plane;
+            a0 = __riscv_vle16_v_u16m1_tu(z, src, vl); a1 = __riscv_vle16_v_u16m1_tu(z, src + pl, vl);
+            a2 = __riscv_vle16_v_u16m1_tu(z, src + 2 * pl, vl); a3 = __riscv_vle16_v_u16m1_tu(z, src + 3 * pl, vl);
+            a4 = __riscv_vle16_v_u16m1_tu(z, src + 4 * pl, vl); a5 = __riscv_vle16_v_u16m1_tu(z, src + 5 * pl, vl);
+            a6 = __riscv_vle16_v_u16m1_tu(z, src + 6 * pl, vl); a7 = __riscv_vle16_v_u16m1_tu(z, src + 7 * pl, vl);
+        }
+        __asm__ volatile("vsetvli zero, %0, e16, m1, ta, ma" ::"r"(64L));
+        vuint16m2_t p0, p1, p2, p3, q0, q1, q2, q3, o0, o1, o2, o3;
+        HZIPE(p0, a0, a4); HZIPE(p1, a1, a5); HZIPE(p2, a2, a6); HZIPE(p3, a3, a7);
+        HZIPE(q0, __riscv_vget_v_u16m2_u16m1(p0, 0), __riscv_vget_v_u16m2_u16m1(p2, 0));
+        HZIPE(q1, __riscv_vget_v_u16m2_u16m1(p0, 1), __riscv_vget_v_u16m2_u16m1(p2, 1));
+        HZIPE(q2, __riscv_vget_v_u16m2_u16m1(p1, 0), __riscv_vget_v_u16m2_u16m1(p3, 0));
+        HZIPE(q3, __riscv_vget_v_u16m2_u16m1(p1, 1), __riscv_vget_v_u16m2_u16m1(p3, 1));
+        HZIPE(o0, __riscv_vget_v_u16m2_u16m1(q0, 0), __riscv_vget_v_u16m2_u16m1(q2, 0));
+        HZIPE(o1, __riscv_vget_v_u16m2_u16m1(q0, 1), __riscv_vget_v_u16m2_u16m1(q2, 1));
+        HZIPE(o2, __riscv_vget_v_u16m2_u16m1(q1, 0), __riscv_vget_v_u16m2_u16m1(q3, 0));
+        HZIPE(o3, __riscv_vget_v_u16m2_u16m1(q1, 1), __riscv_vget_v_u16m2_u16m1(q3, 1));
+        const size_t v64 = __riscv_vsetvl_e16m1(64);
+        uint16_t *t0 = (uint16_t *)(d0 + (size_t)s * MR * TB);
+        __riscv_vse16_v_u16m1(t0, __riscv_vget_v_u16m2_u16m1(o0, 0), v64); __riscv_vse16_v_u16m1(t0 + 64, __riscv_vget_v_u16m2_u16m1(o0, 1), v64);
+        __riscv_vse16_v_u16m1(t0 + 128, __riscv_vget_v_u16m2_u16m1(o1, 0), v64); __riscv_vse16_v_u16m1(t0 + 192, __riscv_vget_v_u16m2_u16m1(o1, 1), v64);
+        if (nmb == 2) {
+            uint16_t *t1 = (uint16_t *)(d1 + (size_t)s * MR * TB);
+            __riscv_vse16_v_u16m1(t1, __riscv_vget_v_u16m2_u16m1(o2, 0), v64); __riscv_vse16_v_u16m1(t1 + 64, __riscv_vget_v_u16m2_u16m1(o2, 1), v64);
+            __riscv_vse16_v_u16m1(t1 + 128, __riscv_vget_v_u16m2_u16m1(o3, 0), v64); __riscv_vse16_v_u16m1(t1 + 192, __riscv_vget_v_u16m2_u16m1(o3, 1), v64);
+        }
+    }
+}
+
+/* epilogue of block (m-block at (oh, ow0), n-block nb): cb = tiles [i][j] of C^T (8 channels x 8 pixels, fp32) */
+static __thread uint64_t g_cidx[16] __attribute__((aligned(64)));
+static __thread uint64_t g_cidx_p;
+static void hcv_epi(const hcv_ctx *c, const float *cb, int oh, int ow0, int nb)
+{
+    const k3_hime_conv_d *cv = c->c;
+    const int OC = cv->OC, OW = c->OW, OHW = c->OH * c->OW;
+    const size_t P = (size_t)OHW * 2;
+    if (g_cidx_p != P) { for (int i = 0; i < 16; i++) g_cidx[i] = (uint64_t)(i >> 2) * P + (uint64_t)(i & 3) * 8; g_cidx_p = P; }
+    const int pw = OW - ow0 < 32 ? OW - ow0 : 32;
+    const int fast = pw == 32 && !(P & 7) && !((size_t)OW * 2 & 7) && !((uintptr_t)c->y & 7);
+    const float fr = __builtin_ldexpf(1.0f, -c->sh);
+    const size_t vl = __riscv_vsetvl_e32m2(64);
+    for (int g = 0; g < 4; g++) {                          /* n-tile j = g / 2, channel rows hh = g % 2 */
+        const int j = g / 2, hh = g % 2, oc0 = nb * 16 + j * 8 + hh * 4;
+        if (oc0 >= OC) continue;
+        const vfloat32m2_t bv = __riscv_vle32_v_f32m2(cv->rb + ((size_t)nb * 4 + g) * 64, vl);
+        const vfloat32m2_t cfv = __riscv_vle32_v_f32m2(cv->rc + ((size_t)nb * 4 + g) * 64, vl);
+        for (int half = 0; half < 2; half++) {             /* pixels 0-15 (m-tiles 0, 1), 16-31 (2, 3) */
+            const int8_t *ta = (const int8_t *)(cb + (size_t)((2 * half) * 2 + j) * 64) + hh * 128;
+            const int8_t *tb = (const int8_t *)(cb + (size_t)((2 * half + 1) * 2 + j) * 64) + hh * 128;
+            __asm__ volatile("vsetvli zero, %0, e8, m1, ta, ma" ::"r"(128L));
+            const vint8m1_t va = __riscv_vle8_v_i8m1(ta, 128), vb = __riscv_vle8_v_i8m1(tb, 128);
+            vint8m2_t zz;
+            HZIP32(zz, va, vb);
+            vfloat32m2_t a = __riscv_vreinterpret_v_i32m2_f32m2(__riscv_vreinterpret_v_i8m2_i32m2(zz));
+            a = __riscv_vfmul_vv_f32m2(a, cfv, vl);
+            const vfloat32m2_t yv = c->sh ? __riscv_vfmadd_vf_f32m2(a, fr, bv, vl) : __riscv_vfadd_vv_f32m2(a, bv, vl);
+            const vfloat16m1_t hv = __riscv_vfncvt_f_f_w_f16m1(yv, vl);
+            const int p0 = ow0 + half * 16;
+            h16 *d = c->y + (size_t)oc0 * OHW + (size_t)oh * OW + p0;
+            if (fast && oc0 + 4 <= OC) {
+                const size_t v16 = __riscv_vsetvl_e64m1(16);
+                __riscv_vsuxei64_v_u64m1((uint64_t *)d, __riscv_vle64_v_u64m1(g_cidx, v16),
+                                         __riscv_vreinterpret_v_u16m1_u64m1(__riscv_vreinterpret_v_f16m1_u16m1(hv)), v16);
+            } else {
+                h16 st[64] __attribute__((aligned(64)));
+                __riscv_vse16_v_f16m1(st, hv, vl);
+                const int np = pw - half * 16 > 16 ? 16 : pw - half * 16;
+                if (np > 0)
+                    for (int r = 0; r < 4 && oc0 + r < OC; r++) memcpy(d + (size_t)r * OHW, st + r * 16, (size_t)np * 2);
+            }
+        }
+    }
+}
+
+static void hcv_unit(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    const hcv_ctx *c = vc;
+    const k3_hime_w *w = c->c->w;
+    const size_t mbb = (size_t)w->ks * MR * TB, nbb = (size_t)w->ks * NR * TB;
+    int8_t *ab = k3_tcm_get_any();
+    if (!ab || (size_t)c->cap * mbb > TCM_BYTES) ab = hm_scratch(0, (size_t)c->cap * mbb);
+    float *cb = hm_scratch(1, 8 * 64 * sizeof(float));
+    const int pr = k3_hime_prof;
+    uint64_t t0 = pr ? mbpi_now_ns() : 0, t1, tp = 0, tk = 0, te = 0;
+    for (int64_t u = u0; u < u1; u++) {
+        const int m0 = (int)u * c->cap, m1 = m0 + c->cap < c->mb_total ? m0 + c->cap : c->mb_total;
+        for (int m = m0; m < m1;) {                      /* pack: pairs of m-blocks of one row per round */
+            const int oh = m / c->nmr, ow0 = (m % c->nmr) * 32;
+            const int two = m + 1 < m1 && (m + 1) / c->nmr == oh;
+            hcv_pack(c, oh, ow0, two ? 2 : 1, ab + (size_t)(m - m0) * mbb, two ? ab + (size_t)(m + 1 - m0) * mbb : NULL);
+            m += two ? 2 : 1;
+        }
+        if (pr) { t1 = mbpi_now_ns(); tp += t1 - t0; t0 = t1; }
+        for (int nb = 0; nb < w->nblk; nb++) {
+            const h16 *bb = w->wp + (size_t)nb * (nbb / 2);
+            for (int m = m0; m < m1; m++) {
+                kern42t((const h16 *)(ab + (size_t)(m - m0) * mbb), bb, cb, w->ks);
+                if (pr) { t1 = mbpi_now_ns(); tk += t1 - t0; t0 = t1; }
+                hcv_epi(c, cb, m / c->nmr, (m % c->nmr) * 32, nb);
+                if (pr) { t1 = mbpi_now_ns(); te += t1 - t0; t0 = t1; }
+            }
+        }
+    }
+    if (pr) {
+        __atomic_add_fetch(&k3_hime_ns[0], tp, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&k3_hime_ns[1], tk, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&k3_hime_ns[2], te, __ATOMIC_RELAXED);
+    }
+}
+
+/* y [OC][OH][OW] = conv(x [IC][IH][IW]) (+ bias), stride 1, dilation 1, padding PH / PW */
+void k3_hime_conv_run(k3_hime_conv_d *cv, const void *x, int IH, int IW, int PH, int PW, int OH, int OW, void *y)
+{
+    hcv_ctx c;
+    memset(&c, 0, sizeof c);
+    c.c = cv; c.x = x; c.y = y; c.IH = IH; c.IW = IW; c.OH = OH; c.OW = OW; c.PH = PH; c.PW = PW;
+    c.IHp = IH + 2 * PH + 1; c.IWp = IW + 2 * PW;                /* + 1 row: reads of discarded pixels past the end */
+    c.plane = (size_t)c.IHp * c.IWp;
+    const size_t need = (size_t)cv->IC * c.plane + 128;
+    if (cv->xpn < need || cv->xIH != IH || cv->xIW != IW || cv->xPH != PH || cv->xPW != PW) {
+        free(cv->xp);
+        cv->xp = hm_xalloc(need * sizeof(h16));                  /* zeroed: the pads stay 0 */
+        cv->xpn = need; cv->xIH = IH; cv->xIW = IW; cv->xPH = PH; cv->xPW = PW;
+    }
+    for (int i = 0; i < 16; i++) { c.amax[i] = 0; c.amin[i] = 0xffff; }
+    const int nw = mbpi_pool_size();
+    const uint64_t tq = k3_hime_prof ? mbpi_now_ns() : 0;
+    const int64_t rows = (int64_t)cv->IC * IH;
+    if (nw > 1 && rows >= 16) mbpi_parallel(rows, 1, hcv_pad, &c); else hcv_pad(&c, 0, rows, 0);
+    uint16_t mx = 0, mn = 0xffff;
+    for (int i = 0; i < 16; i++) { if (c.amax[i] > mx) mx = c.amax[i]; if (c.amin[i] < mn) mn = c.amin[i]; }
+    c.sh = 0;
+    if ((k3_hime_scale & 1) && mx < 0x7c00 && mn <= 0x3ff) {
+        _Float16 hv; memcpy(&hv, &mx, 2);
+        const float m = (float)hv;
+        while (c.sh < 15 && m * __builtin_ldexpf(1.0f, c.sh + 1) <= 65504.0f) c.sh++;
+        if (c.sh) { if (nw > 1 && rows >= 16) mbpi_parallel(rows, 1, hcv_scale, &c); else hcv_scale(&c, 0, rows, 0); }
+        if (k3_hime_prof && c.sh) __atomic_add_fetch(&k3_hime_scaled_tiles, 1, __ATOMIC_RELAXED);
+    }
+    if (k3_hime_prof) __atomic_add_fetch(&k3_hime_ns[3], mbpi_now_ns() - tq, __ATOMIC_RELAXED);
+    c.nmr = (OW + 31) / 32;
+    c.mb_total = OH * c.nmr;
+    const size_t mbb = (size_t)cv->w->ks * MR * TB;
+    int cap = (int)(TCM_BYTES / mbb);
+    if (cap < 1) cap = 1;
+    const int bal = (c.mb_total + 4 * nw - 1) / (4 * nw);         /* >= 4 units per worker when possible */
+    if (cap > bal) cap = bal > 0 ? bal : 1;
+    if (cap > 2 && (cap & 1)) cap--;                               /* pairs pack together */
+    c.cap = cap;
+    const int64_t nu = (c.mb_total + cap - 1) / cap;
+    if (nw > 1 && nu > 1) mbpi_parallel(nu, 1, hcv_unit, &c); else hcv_unit(&c, 0, nu, 0);
+}
 #endif

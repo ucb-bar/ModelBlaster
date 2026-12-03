@@ -160,6 +160,10 @@ size_t k3_hime_wbytes(int N, int K);
 void k3_hime_pack_into(k3_hime_w *w, void *buf, const void *W, int64_t sn, int64_t sk, int N, int K);
 void k3_hime_pack_bn_into(k3_hime_w *w, void *buf, const void *B, int64_t sk, int N, int K);
 int k3_hime_bmm_ok(const mbpi_op *op);
+/* (k3_a100ime) stride-1 conv2d on the IME (kern_hime.c, --hime-conv) */
+extern int k3_hime_conv;
+struct k3_hime_conv_d *k3_hime_conv_prep(const void *W, const void *bias, int IC, int OC, int KH, int KW);
+void k3_hime_conv_run(struct k3_hime_conv_d *cv, const void *x, int IH, int IW, int PH, int PW, int OH, int OW, void *y);
 void k3_hime_bmm(mbpi_graph *g, mbpi_op *op);
 
 /* fused attention (kern_attn.c): QK^T [-> * c] [-> + mask] -> softmax -> PV chains and sdpa ops.
