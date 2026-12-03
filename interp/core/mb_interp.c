@@ -1745,6 +1745,211 @@ static void print_mem(void)
     printf("MEM vmhwm_kb=%ld vmrss_kb=%ld\n", hwm, rss);
 }
 
+/* ---- llm: decoder-only LLM driver (k3-lang; host side of the language-event intent parser, models/qwen_parser.py:
+ * G group plans of N layers with an external KV cache + a head plan; the plan-interpreter form of the VENTUNO
+ * harness_hexagon/src/htp_llm.c, same files and the same host loop):
+ *   mb-interp llm DIR --groups G --prompts PROMPTS.bin --emb EMB16.bin --stop STOP.bin [--maxnew 20 --iters 1 --warm 0
+ *                 --nutt K --out GEN.bin --head-dim 128 --kv-heads 2] [--cpus ... --backend ... --check --prof]
+ * DIR/g<i>.{plan,wblob,cblob}: x [1,T,d], kv [2N,S,kvd], cos, sin [T,1,D/2], bias [T,S+T] -> x' [1,T,d],
+ * kv_new [2N,T,kvd]; DIR/head.{plan,wblob,cblob}: x [1,1,d] -> logits [1,V] (or column blocks, concatenated in order).
+ * PROMPTS.bin int32: P, P prefix ids, then per utterance n, n ids. EMB16.bin binary16 [V,d]. STOP.bin uint8 [V].
+ * The prefix is prefilled once; its cache rows stay in the groups' kv inputs and every utterance restarts at P (rows
+ * >= P are masked by the bias until rewritten). Greedy decode (first maximum), one T-row call per token (1 real row).
+ * GEN.bin int32 per utterance: count, then maxnew ids (padded with -1). RESULT llm: medians of prefill / decode step /
+ * parse (utterance tokens in -> stop token). */
+typedef struct {
+    mbpi_graph G[16], H;
+    int ng, T, S, N, d, kvd, half, V;
+    float *cos, *sin, *bias, *logits;
+    const uint16_t *emb;
+    uint64_t t_grp[16], t_head, t_host;
+    int ncalls;
+} llm_t;
+static float llm_h2f(uint16_t h) { _Float16 v; memcpy(&v, &h, 2); return (float)v; }
+static float *llm_in(mbpi_graph *g, int i) { return (float *)g->t[g->inputs[i]].data; }
+static float *llm_out(mbpi_graph *g, int i) { return (float *)g->t[g->outputs[i]].data; }
+static const float *llm_step(llm_t *L, const int *ids, int n, int pos)
+{
+    const int T = L->T, S = L->S, d = L->d, half = L->half;
+    uint64_t h0 = mbpi_now_ns();
+    float *x = llm_in(&L->G[0], 0);
+    for (int r = 0; r < T; r++) {
+        const uint16_t *e = L->emb + (size_t)ids[r < n ? r : n - 1] * d;
+        for (int c = 0; c < d; c++) x[(size_t)r * d + c] = llm_h2f(e[c]);
+    }
+    for (int r = 0; r < T; r++)
+        for (int i = 0; i < half; i++) {
+            float inv = 1.0f / powf(1.0e6f, (float)(2 * i) / (float)(2 * half));
+            float a = (float)(pos + r) * inv;
+            L->cos[r * half + i] = cosf(a);
+            L->sin[r * half + i] = sinf(a);
+        }
+    for (int r = 0; r < T; r++) {
+        float *b = L->bias + (size_t)r * (S + T);
+        for (int j = 0; j < S; j++) b[j] = j < pos ? 0.0f : -INFINITY;
+        for (int j = 0; j < T; j++) b[S + j] = j <= r ? 0.0f : -INFINITY;
+    }
+    L->t_host += mbpi_now_ns() - h0;
+    for (int g = 0; g < L->ng; g++) {
+        mbpi_graph *G = &L->G[g];
+        uint64_t t0 = mbpi_now_ns();
+        if (g) memcpy(llm_in(G, 0), llm_out(&L->G[g - 1], 0), (size_t)T * d * 4);
+        memcpy(llm_in(G, 2), L->cos, (size_t)T * half * 4);
+        memcpy(llm_in(G, 3), L->sin, (size_t)T * half * 4);
+        memcpy(llm_in(G, 4), L->bias, (size_t)T * (S + T) * 4);
+        run_graph(G);
+        float *kv = llm_in(G, 1);                      /* the n real rows' K / V into the cache input at pos */
+        const float *kn = llm_out(G, 1);
+        for (int l = 0; l < 2 * L->N; l++)
+            memcpy(kv + ((size_t)l * S + pos) * L->kvd, kn + (size_t)l * T * L->kvd, (size_t)n * L->kvd * 4);
+        L->t_grp[g] += mbpi_now_ns() - t0;
+    }
+    uint64_t t0 = mbpi_now_ns();
+    memcpy(llm_in(&L->H, 0), llm_out(&L->G[L->ng - 1], 0) + (size_t)(n - 1) * d, (size_t)d * 4);
+    run_graph(&L->H);
+    L->t_head += mbpi_now_ns() - t0;
+    L->ncalls++;
+    if (L->H.n_out == 1) return llm_out(&L->H, 0);
+    size_t o = 0;
+    for (int i = 0; i < L->H.n_out; i++) {
+        const size_t nb = tbytes(&L->H, L->H.outputs[i]);
+        memcpy((uint8_t *)L->logits + o, llm_out(&L->H, i), nb);
+        o += nb;
+    }
+    return L->logits;
+}
+static int llm_argmax(const float *v, int n)
+{
+    int b = 0;
+    for (int i = 1; i < n; i++)
+        if (v[i] > v[b]) b = i;
+    return b;
+}
+static double llm_q(uint64_t *v, int n, double q)
+{
+    if (n <= 0) return 0;
+    qsort(v, n, sizeof(uint64_t), cmp_u64);
+    return v[(int)(q * (n - 1) + 0.5)] / 1e6;
+}
+static int cmd_llm(int argc, char **argv)
+{
+    static llm_t L;
+    const char *dir = argv[2];
+    L.ng = atoi(argval(argc, argv, "--groups", "4"));
+    if (L.ng < 1 || L.ng > 16) { fprintf(stderr, "mb-interp llm: --groups 1..16\n"); return 2; }
+    char a[1024], b[1024], c[1024];
+    for (int g = 0; g < L.ng; g++) {
+        snprintf(a, sizeof a, "%s/g%d.plan", dir, g); snprintf(b, sizeof b, "%s/g%d.wblob", dir, g);
+        snprintf(c, sizeof c, "%s/g%d.cblob", dir, g);
+        load_graph(&L.G[g], a, b, c);
+    }
+    snprintf(a, sizeof a, "%s/head.plan", dir); snprintf(b, sizeof b, "%s/head.wblob", dir); snprintf(c, sizeof c, "%s/head.cblob", dir);
+    load_graph(&L.H, a, b, c);
+    setup(argc, argv);
+    uint64_t tl0 = mbpi_now_ns();
+    for (int g = 0; g < L.ng; g++) { char t[16]; snprintf(t, sizeof t, "g%d", g); prepare_tag(&L.G[g], t); }
+    prepare_tag(&L.H, "head");
+    printf("LLM_PREPARE ms=%.0f\n", (mbpi_now_ns() - tl0) / 1e6);
+    mbpi_graph *G0 = &L.G[0];
+    const int D = atoi(argval(argc, argv, "--head-dim", "128")), kvh = atoi(argval(argc, argv, "--kv-heads", "2"));
+    L.half = D / 2;
+    L.T = (int)(tbytes(G0, G0->inputs[2]) / 4 / L.half);
+    L.d = (int)(tbytes(G0, G0->inputs[0]) / 4 / L.T);
+    L.kvd = kvh * D;
+    L.N = (int)(tbytes(G0, G0->outputs[1]) / 4 / ((size_t)L.T * L.kvd) / 2);
+    L.S = (int)(tbytes(G0, G0->inputs[4]) / 4 / L.T) - L.T;
+    for (int g = 0; g < L.ng; g++) {
+        mbpi_graph *G = &L.G[g];
+        if (G->n_in != 5 || G->n_out != 2 || tbytes(G, G->inputs[1]) != (size_t)2 * L.N * L.S * L.kvd * 4 ||
+            G->t[G->inputs[0]].dtype != DT_F32 || G->t[G->inputs[1]].dtype != DT_F32 || G->t[G->outputs[0]].dtype != DT_F32) {
+            fprintf(stderr, "mb-interp llm: group %d interface does not match (fp32 x, kv, cos, sin, bias -> x', kv_new)\n", g);
+            return 2;
+        }
+    }
+    L.V = 0;
+    for (int i = 0; i < L.H.n_out; i++) L.V += (int)(tbytes(&L.H, L.H.outputs[i]) / 4);
+    printf("LLM_SHAPE groups=%d T=%d S=%d N=%d d=%d kvd=%d V=%d head_outputs=%d\n", L.ng, L.T, L.S, L.N, L.d, L.kvd, L.V, L.H.n_out);
+    int64_t nb, ne, ns;
+    int *pr = read_file(argval(argc, argv, "--prompts", NULL), &nb);
+    L.emb = read_file(argval(argc, argv, "--emb", NULL), &ne);
+    uint8_t *stop = read_file(argval(argc, argv, "--stop", NULL), &ns);
+    if (ne != (int64_t)L.V * L.d * 2 || ns != L.V) { fprintf(stderr, "mb-interp llm: emb %lld / stop %lld bytes do not match V=%d d=%d\n", (long long)ne, (long long)ns, L.V, L.d); return 2; }
+    const int maxnew = atoi(argval(argc, argv, "--maxnew", "20")), iters = atoi(argval(argc, argv, "--iters", "1")),
+              warm = atoi(argval(argc, argv, "--warm", "0")), nutt_max = atoi(argval(argc, argv, "--nutt", "1000000"));
+    L.logits = malloc((size_t)L.V * 4);
+    L.cos = malloc((size_t)L.T * L.half * 4); L.sin = malloc((size_t)L.T * L.half * 4);
+    L.bias = malloc((size_t)L.T * (L.S + L.T) * 4);
+    const int P = pr[0];
+    const int *pids = pr + 1, *u = pids + P, *uend = (const int *)((const char *)pr + nb);
+    static const int *ustart[8192];
+    int nutt = 0;
+    while (u < uend && nutt < 8192 && nutt < nutt_max) { ustart[nutt++] = u; u += 1 + u[0]; }
+    for (int g = 0; g < L.ng; g++) memset(llm_in(&L.G[g], 1), 0, tbytes(&L.G[g], L.G[g].inputs[1]));
+    double tp[2];
+    const int pon = g_prof_on;
+    g_prof_on = 0;
+    const int preps = atoi(argval(argc, argv, "--prefix-reps", "2"));   /* 2: cold + warm timing; 1 on slow hosts */
+    tp[1] = 0;
+    for (int rep = 0; rep < preps && rep < 2; rep++) {
+        uint64_t t0 = mbpi_now_ns();
+        for (int i = 0; i < P; i += L.T) llm_step(&L, pids + i, P - i < L.T ? P - i : L.T, i);
+        tp[rep] = (mbpi_now_ns() - t0) / 1e6;
+    }
+    printf("LLM_PREFIX P=%d calls=%d cold_ms=%.1f warm_ms=%.1f\n", P, (P + L.T - 1) / L.T, tp[0], tp[1]);
+    int *gen = malloc(sizeof(int) * (size_t)nutt * (maxnew + 1));
+    const int nrec = nutt * (iters + warm) + 1;
+    uint64_t *tpre = calloc(nrec, 8), *tdec = calloc((size_t)nrec * maxnew, 8), *tparse = calloc(nrec, 8);
+    int npre = 0, ndec = 0, np = 0;
+    long ntok = 0;
+    memset(L.t_grp, 0, sizeof L.t_grp);
+    L.t_head = L.t_host = 0;
+    L.ncalls = 0;
+    for (int it = -warm; it < iters; it++) {
+        g_prof_on = pon && it >= 0;
+        for (int k = 0; k < nutt; k++) {
+            const int n = ustart[k][0];
+            const int *ids = ustart[k] + 1;
+            int *o = gen + (size_t)k * (maxnew + 1);
+            for (int j = 0; j <= maxnew; j++) o[j] = -1;
+            uint64_t t0 = mbpi_now_ns();
+            int pos = P;
+            const float *lg = NULL;
+            for (int i = 0; i < n; i += L.T) { int m = n - i < L.T ? n - i : L.T; lg = llm_step(&L, ids + i, m, pos); pos += m; }
+            uint64_t t1 = mbpi_now_ns();
+            if (it >= 0) tpre[npre++] = t1 - t0;
+            int cnt = 0;
+            for (;;) {
+                int tok = llm_argmax(lg, L.V);
+                o[1 + cnt++] = tok;
+                if (stop[tok] || cnt == maxnew) break;
+                uint64_t s0 = mbpi_now_ns();
+                lg = llm_step(&L, &tok, 1, pos++);
+                if (it >= 0) tdec[ndec++] = mbpi_now_ns() - s0;
+            }
+            o[0] = cnt;
+            if (it >= 0) { tparse[np++] = mbpi_now_ns() - t0; ntok += cnt; }
+        }
+    }
+    g_prof_on = pon;
+    printf("LLM_CALLS calls=%d", L.ncalls);
+    for (int g = 0; g < L.ng; g++) printf(" g%d_ms=%.3f", g, L.t_grp[g] / 1e6 / (L.ncalls ? L.ncalls : 1));
+    printf(" head_ms=%.3f host_ms=%.3f\n", L.t_head / 1e6 / (L.ncalls ? L.ncalls : 1), L.t_host / 1e6 / (L.ncalls ? L.ncalls : 1));
+    if (pon) {
+        const int nc = L.ncalls ? L.ncalls : 1;
+        for (int g = 0; g < L.ng; g++) { char t[16]; snprintf(t, sizeof t, "g%d", g); print_prof(&L.G[g], t, nc); }
+        print_prof(&L.H, "head", nc);
+    }
+    const double pmax = llm_q(tparse, np, 1.0);
+    printf("RESULT llm utts=%d iters=%d prefill_ms=%.2f prefill_p90=%.2f decode_step_ms=%.2f decode_p90=%.2f parse_ms=%.1f "
+           "parse_p90=%.1f parse_max=%.1f mean_out_tokens=%.2f check_mismatches=%ld\n",
+           nutt, iters, llm_q(tpre, npre, 0.5), llm_q(tpre, npre, 0.9), llm_q(tdec, ndec, 0.5), llm_q(tdec, ndec, 0.9),
+           llm_q(tparse, np, 0.5), llm_q(tparse, np, 0.9), pmax, (double)ntok / (np ? np : 1), g_check_bad);
+    const char *op = argval(argc, argv, "--out", NULL);
+    if (op) write_file(op, gen, sizeof(int) * (size_t)nutt * (maxnew + 1));
+    mbpi_pool_stop();
+    return g_check_bad ? 1 : 0;
+}
+
 /* ---- exports for the multi-model walker (mb_interp_mm.c) ------------------------------------------------- */
 void mbpi_load_graph(mbpi_graph *g, const char *plan, const char *wb, const char *cb) { load_graph(g, plan, wb, cb); }
 void mbpi_prepare(mbpi_graph *g, const char *tag) { prepare_tag(g, tag); }
@@ -1771,6 +1976,7 @@ static int dispatch(int argc, char **argv)
     if (!strcmp(argv[1], "chunk")) return cmd_chunk(argc, argv);
     if (!strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
     if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
+    if (!strcmp(argv[1], "llm")) return cmd_llm(argc, argv);
     if (!strcmp(argv[1], "mm")) return mbpi_mm_main(argc, argv);
     fprintf(stderr, "mb-interp: unknown command %s\n", argv[1]);
     return 2;
@@ -1795,8 +2001,8 @@ static void *main_thread(void *arg)
 
 int main(int argc, char **argv)
 {
-    if (argc < 3 || (argc < 5 && strcmp(argv[1], "mm"))) {
-        fprintf(stderr, "usage: mb-interp run|feed|chunk|ddpm|bench|mm ...\n");
+    if (argc < 3 || (argc < 5 && strcmp(argv[1], "mm") && strcmp(argv[1], "llm"))) {
+        fprintf(stderr, "usage: mb-interp run|feed|chunk|ddpm|llm|bench|mm ...\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
