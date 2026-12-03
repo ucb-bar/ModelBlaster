@@ -17,7 +17,8 @@ Steps (each recorded in the report, the first failure stops it):
   4. report    per-op placement and fallbacks, numerics flags, accuracy (rel-L2, cosine, max abs), per-op roofline
                estimates from the repo's measured peaks, memory (plan blobs, HTP arena, host peak RSS), manifest
 Board measurement: --board-job writes an arbiter job file next to the report (and prints the submit command); it is
-never submitted by this tool. Generated files go to --out (default $MB_TOOLING_OUT/port/...), never the repo."""
+never submitted by this tool. After the job ran: mb_port.py --ingest REPORT_DIR adds the board latency, the board
+--check result, the board output vs fp32 / the reference and per-op board times to report.json. Generated files go to --out (default $MB_TOOLING_OUT/port/...), never the repo."""
 from __future__ import annotations
 
 import argparse
@@ -55,7 +56,49 @@ def host_reference(prefix: str, inp: str, outp: str) -> dict:
     return res
 
 
+def ingest(d: str) -> int:
+    """read a finished board job's results (out/board/result) back into report.json"""
+    import numpy as np  # noqa: PLC0415
+    d = Path(d)
+    rep = json.loads((d / "report.json").read_text())
+    res = d / "board" / "result"
+    P = planmod.load(rep["compile"]["plan"])
+    golden = irgen.golden_of(d)
+    b = {"result_dir": str(res)}
+    for f, key in (("run_check.log", "check"), ("run_time.log", "time"), ("run_prof.log", "prof")):
+        p = res / f
+        b[key + "_log"] = p.read_text(errors="replace")[-4000:] if p.exists() else None
+    t = b.get("time_log") or ""
+    m = re.search(r"RESULT wall_ms_median=([\d.]+)(?: p99=([\d.]+))?", t)
+    if m:
+        rep["latency"]["measured"] = {"wall_ms_median": float(m.group(1)),
+                                      "p99_ms": float(m.group(2)) if m.group(2) else None, "source": "board (arbiter job)"}
+    m = re.search(r"check_mismatches=(\d+)", b.get("check_log") or "")
+    rep["accuracy"]["board_check_mismatches"] = int(m.group(1)) if m else None
+    if (res / "out.bin").exists():
+        y = np.concatenate([x.ravel() for x in P.read_outputs(str(res / "out.bin"))])
+        rep["accuracy"]["board_vs_fp32"] = metrics.compare(y, golden)
+        if (d / "ref_out.bin").exists():
+            yr = np.concatenate([x.ravel() for x in P.read_outputs(str(d / "ref_out.bin"))])
+            rep["accuracy"]["board_vs_reference"] = metrics.compare(y, yr)
+    prof = {}
+    for m in re.finditer(r"^PROFOP \S+ (\d+) \S+ \S+ ([\d.]+)", b.get("prof_log") or "", re.M):
+        prof[int(m.group(1))] = float(m.group(2)) * 1e3
+    for m in re.finditer(r"^PROF_OP \S+ (\d+) \S+ impl=\d+ f16=\d+ us=([\d.]+)", b.get("prof_log") or "", re.M):
+        prof[int(m.group(1))] = float(m.group(2))
+    for o in rep.get("ops", []):
+        if o["i"] in prof:
+            o["board_us"] = prof[o["i"]]
+    rep["board"] = {k: v for k, v in b.items() if not k.endswith("_log")}
+    (d / "report.json").write_text(json.dumps(rep, indent=1))
+    print(f"ingested {res}: latency {rep['latency'].get('measured')}, check {rep['accuracy'].get('board_check_mismatches')}, "
+          f"vs fp32 {rep['accuracy'].get('board_vs_fp32', {}).get('rel_l2')}")
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--ingest":
+        return ingest(sys.argv[2])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
     ap.add_argument("--backend", required=True, choices=list(B.BACKENDS))
