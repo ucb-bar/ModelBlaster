@@ -44,7 +44,6 @@ void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int
 { (void)e; (void)yb; (void)ni; (void)mt0; (void)nt0; }
 int k3_i2cq_enable;
 int k3_i2cq_px = 1;
-int k3_i2px_one = -1;     /* k1-envelope (kern_f16.c) */
 int k3_i2px_b = -1;
 int k3_i2px_g = 1;
 int k3_i2px_nc = 1;
@@ -90,3 +89,4 @@ int k3_hgemm32;
 /* idle-opt --hime (kern_f16.c, K3 only): flags k3ir.c sets from its arguments (ventuno-scenarios merge: host build links) */
 int k3_hime, k3_hime_check, k3_hime_sc, k3_hime_tm, k3_hime_tcm, k3_hime_own, k3_hime_bt, k3_hime_pkv, k3_hime_dbg;
 long k3_hime_bad, k3_hime_nchk;
+int k3_is_k1(void) { return 0; }    /* k1-envelope (kern_opt.c on riscv) */

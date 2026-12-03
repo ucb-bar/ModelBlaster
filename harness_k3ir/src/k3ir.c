@@ -840,7 +840,6 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_qgelu; k3_qgelu = atoi(argval(argc, argv, "--qgelu", "1")); }
     { extern int k3_hlut, k3_hlut_dbg; k3_hlut = atoi(argval(argc, argv, "--hlut", "-1")); k3_hlut_dbg = argflag(argc, argv, "--hlut-dbg"); }
     { extern int k3_i2cq_px; k3_i2cq_px = atoi(argval(argc, argv, "--i2cq-px", "1")); }
-    { extern int k3_i2px_one; k3_i2px_one = atoi(argval(argc, argv, "--i2px-one", "-1")); }   /* k1-envelope: unit-factor im2col (auto: K1) */
     { extern int k3_i2px_g; k3_i2px_g = atoi(argval(argc, argv, "--i2px-g", "1")); }
     { extern int k3_i2px_nc; k3_i2px_nc = atoi(argval(argc, argv, "--i2px-nc", "1")); }
     { extern int k3_i2px_il; k3_i2px_il = atoi(argval(argc, argv, "--i2px-il", "1")); }
@@ -849,7 +848,10 @@ static void setup_flags(int argc, char **argv)
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
     k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
     { extern int k3_gemm_order, k3_mc_kb; k3_gemm_order = atoi(argval(argc, argv, "--gemm-order", "-1"));
-      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
+      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1"));
+      /* k1-envelope: on the K1 the auto packed-activation chunk is 48 KB (board: ViPlanner 4 harts 437 -> 425 ms, Qwen
+       * group 188 -> 187, DA-V2 154 int8 unchanged; byte-identical: the chunking changes no operand or order) */
+      { extern int k3_is_k1(void); if (k3_mc_kb < 0 && k3_backend == BK_X100 && k3_is_k1()) k3_mc_kb = 48; } }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
     { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "-1"));
