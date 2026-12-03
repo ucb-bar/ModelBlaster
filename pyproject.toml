@@ -85,4 +85,7 @@ target-version = "py311"
 # importlib mode gives each test file its own module identity derived from its
 # path, so neither the missing __init__.py nor a foreign cache can collide.
 addopts = "--import-mode=importlib"
+markers = [
+    "host_timing: depends on wall-clock margins of a host run (ms); flaky on a loaded machine. `make check` deselects it; CI runs it.",
+]
 testpaths = ["tests", "pipeline/tests"]
