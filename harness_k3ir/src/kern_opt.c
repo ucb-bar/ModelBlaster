@@ -3026,6 +3026,18 @@ static void pack_rows_x100(const int8_t *r0, size_t K, int nrows, int8_t *d0, si
             continue;
         }
         const int8_t *row = r0 + (size_t)r * K;
+        if ((uintptr_t)row & 7) {
+            /* k1-envelope: a row that is not 8-byte aligned (K % 8 != 0, e.g. ViPlanner's 7x7 conv on the 1-channel depth,
+             * K = 49) is loaded as bytes. The K3 cores take misaligned 64-bit vector loads; the K1's X60 raises SIGBUS
+             * (BUS_ADRALN). Same bytes stored, so the packed tile is byte-identical. */
+            for (int s = 0; s < nfull;) {
+                const size_t v = __riscv_vsetvl_e64m4(nfull - s);
+                const vuint8m4_t b = __riscv_vle8_v_u8m4((const uint8_t *)(row + (size_t)s * 8), v * 8);
+                __riscv_vsse64_v_u64m4((uint64_t *)(d + (size_t)s * dstr), (ptrdiff_t)dstr,
+                                       __riscv_vreinterpret_v_u8m4_u64m4(b), v);
+                s += (int)v;
+            }
+        } else
         for (int s = 0; s < nfull;) {
             const size_t v = __riscv_vsetvl_e64m4(nfull - s);
             __riscv_vsse64_v_u64m4((uint64_t *)(d + (size_t)s * dstr), (ptrdiff_t)dstr,
