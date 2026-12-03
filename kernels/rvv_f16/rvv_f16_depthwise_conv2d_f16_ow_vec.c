@@ -247,7 +247,7 @@ static inline vbool8_t mb_dw5_mask(int c0, int kw, int P, int W, size_t vl)
     if (kh_ >= 0 && kh_ < 5 && o_ < H) { const _Float16 wt_ = wc[kh_ * 5 + kw]; \
         AI = full ? __riscv_vfwmacc_vf_f32m4(AI, wt_, xv, vl) : __riscv_vfwmacc_vf_f32m4_mu(mk, AI, wt_, xv, vl); } } while (0)
 #define MB_DW5_ST(I, AI) do { if (o0 + (I) < H) __riscv_vse16_v_f16m2(y + (size_t)(o0 + (I)) * W + c0, __riscv_vfncvt_f_f_w_f16m2(AI, vl), vl); } while (0)
-__attribute__((noinline)) static void mb_dw5_slide(const _Float16 *in, const _Float16 *w, const _Float16 *bias, _Float16 *out, int C, int H, int W)
+__attribute__((noinline, unused)) static void mb_dw5_slide(const _Float16 *in, const _Float16 *w, const _Float16 *bias, _Float16 *out, int C, int H, int W)
 {
     for (int c = 0; c < C; c++) {
         const _Float16 *x = in + (size_t)c * H * W, *wc = w + (size_t)c * 25;
@@ -450,9 +450,9 @@ NAME(const int MODE, const _Float16 *x, const int Hh, const int W, const _Float1
     if (r < Hh) { \
         MB_DW3R_STEP(L, H, P, Q, N, r); r++; \
         if (r < Hh) { MB_DW3R_STEP(L, H, Q, N, P, r); r++; \
-                      if (bot) MB_DW3R_ROW1(L, H, N, x + (ptrdiff_t)Hh * W, 2); MB_DW3R_ST(H, N); } \
-        else { if (bot) MB_DW3R_ROW1(L, H, Q, x + (ptrdiff_t)Hh * W, 2); MB_DW3R_ST(H, Q); } \
-    } else { if (bot) MB_DW3R_ROW1(L, H, P, x + (ptrdiff_t)Hh * W, 2); MB_DW3R_ST(H, P); } \
+                      if (bot) { MB_DW3R_ROW1(L, H, N, x + (ptrdiff_t)Hh * W, 2); } MB_DW3R_ST(H, N); } \
+        else { if (bot) { MB_DW3R_ROW1(L, H, Q, x + (ptrdiff_t)Hh * W, 2); } MB_DW3R_ST(H, Q); } \
+    } else { if (bot) { MB_DW3R_ROW1(L, H, P, x + (ptrdiff_t)Hh * W, 2); } MB_DW3R_ST(H, P); } \
 }
 #define MB_DW3R_DRV(NAME, COL, L, BN) \
 __attribute__((noinline)) MB_DW5U_ATTR static void NAME(const _Float16 *in, const _Float16 *w, const _Float16 *bias, \
