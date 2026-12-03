@@ -92,6 +92,16 @@ class _SConv(nn.Module):
         return self.c(self.pad(x))
 
 
+NPU_POOL = os.environ.get("OMNI_POOL", "") == "lin"     # opt-in: spatial means and the SE gate broadcast as linears (NPU kinds)
+
+
+def _smean(x, ones_hw):
+    """[1, C, H, W] -> [1, C]: mean over H x W (NPU_POOL: a linear with constant weight 1 / HW, else a reduce)."""
+    if NPU_POOL:
+        return F.linear(x.flatten(2), ones_hw)[:, :, 0]
+    return x.flatten(2).mean(dim=2)
+
+
 class _MB(nn.Module):
     """MBConvBlock (eval): expand 1x1 + BN + swish, depthwise + BN + swish, squeeze-excite, project 1x1 + BN, skip."""
 
@@ -115,14 +125,21 @@ class _MB(nn.Module):
         if isinstance(a.stride, (list, tuple)):
             self.skip = a.id_skip and all(s == 1 for s in a.stride) and a.input_filters == a.output_filters
         self.cexp = cexp
+        oh, ow = self.out_hw
+        self.register_buffer("avg", torch.full((1, oh * ow), 1.0 / (oh * ow)))
+        self.register_buffer("bc", torch.ones(oh * ow, 1))
+        self.hw = (oh, ow)
 
     def forward(self, x):
         h = F.silu(self.e(x)) if self.expand else x
         h = F.silu(self.dw(h))
         if self.se:
-            s = h.flatten(2).mean(dim=2)
+            s = _smean(h, self.avg)
             s = torch.sigmoid(self.se_x(F.silu(self.se_r(s))))
-            h = h * s.reshape(1, self.cexp, 1, 1)
+            if NPU_POOL:       # gate broadcast over H x W as an outer product (K = 1 linear), then a same-shape multiply
+                h = h * F.linear(s.reshape(self.cexp, 1), self.bc).reshape(1, self.cexp, *self.hw)
+            else:
+                h = h * s.reshape(1, self.cexp, 1, 1)
         h = self.p(h)
         return h + x if self.skip else h
 
@@ -139,6 +156,7 @@ class Enc(nn.Module):
             blocks.append(_MB(b, h, w)); h, w = blocks[-1].out_hw
         self.blocks = nn.ModuleList(blocks)
         self.head = _fold(en._conv_head, en._bn1)
+        self.register_buffer("avg", torch.full((1, h * w), 1.0 / (h * w)))
         self.comp = nn.Linear(1280, E)
         self.comp.weight.data.copy_(m.compress_obs_enc.weight); self.comp.bias.data.copy_(m.compress_obs_enc.bias)
 
@@ -147,7 +165,7 @@ class Enc(nn.Module):
         for b in self.blocks:
             x = b(x)
         x = F.silu(self.head(x))
-        return self.comp(x.flatten(2).mean(dim=2))
+        return self.comp(_smean(x, self.avg))
 
 
 # ------------------------------------------------------------------------------------------ transformer head
