@@ -62,3 +62,18 @@ long k3_attn_xpb_test(int nk, unsigned seed) { (void)nk; (void)seed; return -1; 
 int k3_bil;
 int k3_bil_plan(k3_graph *g) { (void)g; return 0; }
 long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed) { (void)H; (void)W; (void)C; (void)H2; (void)W2; (void)seed; return -1; }
+/* K3 flags and entry points added on the K3 line after the NEON stubs were last updated (Q427 / Q428, k3_dconv, k3_m5,
+ * idle-opt --hime): same stubs as kern_stub.c, so the arm / ventuno / ventuno_a9 builds link (ventuno-scenarios merge) */
+int k3_copyfast, k3_dc_1x1, k3_silu_fast, k3_dc_nchw, k3_dc_nbmaj, k3_dc_cat, k3_dc_pw, k3_dc_vst;
+int g_silu_fast_cache[2] = {-1, -1};
+int k3_silufuse, k3_hew_w, k3_silu_blk, k3_dc, k3_dc_check, k3_dc_sl;
+const char *k3_dc_ops;
+long k3_dc_bad;
+int k3_dc_plan(k3_graph *g) { (void)g; return 0; }
+int k3_dc_span(const k3_graph *g, int i, int *lo, int *hi) { (void)g; (void)i; (void)lo; (void)hi; return 0; }
+void k3_dc_report(k3_graph *g, const char *t) { (void)g; (void)t; }
+void k3_dc_prof_dump(k3_graph *g) { (void)g; }
+int k3_dw_s2, k3_i2c1;
+int k3_hgemm32;
+int k3_hime, k3_hime_check, k3_hime_sc, k3_hime_tm, k3_hime_tcm, k3_hime_own, k3_hime_bt, k3_hime_pkv, k3_hime_dbg;
+long k3_hime_bad, k3_hime_nchk;

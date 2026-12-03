@@ -86,3 +86,6 @@ int k3_bil_plan(k3_graph *g) { (void)g; return 0; }
 long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed) { (void)H; (void)W; (void)C; (void)H2; (void)W2; (void)seed; return -1; }
 int k3_dw_s2, k3_i2c1;
 int k3_hgemm32;
+/* idle-opt --hime (kern_f16.c, K3 only): flags k3ir.c sets from its arguments (ventuno-scenarios merge: host build links) */
+int k3_hime, k3_hime_check, k3_hime_sc, k3_hime_tm, k3_hime_tcm, k3_hime_own, k3_hime_bt, k3_hime_pkv, k3_hime_dbg;
+long k3_hime_bad, k3_hime_nchk;
