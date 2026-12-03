@@ -181,22 +181,6 @@ static void hgemm_m2(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
     }
 }
 
-/* k1-envelope (k1-opt-stu): k-chunked 4-row loop for small M. Without it every 4-row block streams the whole [K][32]
- * fp16 column strip; at K = 1024 that is 64 KB, twice the X60's 32 KB L1D, so the 4 blocks of a 16-row GEMM each
- * re-read it from L2 (bench_hg, 1 hart: M16 K1024 N256 3.30 GMAC/s hot vs 7.7 at K 256). Chunked, a KC x 32 slab
- * (16 KB at KC 256) serves all row blocks from L1; the fp32 accumulators of the unfinished rows wait in a per-thread
- * buffer between chunks. Each output still gets acc = init, then acc = fma(a_k, b_k, acc) for k = 0 .. K-1 in order,
- * and an fp32 store / reload is exact, so the result is byte-identical. --hg-kc N forces the chunk (0 = off); default
- * -1: 256 on the X60 for K > 256 and 8 .. 64 rows, off elsewhere. */
-int k3_hg_kc = -1;
-static __thread float hg_kbuf[64 * 32];
-static inline int hg_kc(int K, int rows, size_t vl)
-{
-    if (rows < 8 || rows > 64 || vl > 32) return 0;
-    if (k3_hg_kc >= 0) return k3_hg_kc > 0 && k3_hg_kc < K ? k3_hg_kc : 0;
-    return (K > 256 && k3_cpu_x60()) ? 256 : 0;
-}
-
 static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
                      int K, int N, const h16 *bias, int bias_first, int out16)
 {
@@ -207,42 +191,6 @@ static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
         vfloat32m4_t init = bias_first ? bv : z;
         const int addb = bias && !bias_first;
         int m = m0;
-        const int kc = hg_kc(K, m1 - m0, vl);
-        if (kc) {
-            const int mb = m0 + (m1 - m0) / 4 * 4;
-            for (int k0 = 0; k0 < K; k0 += kc) {
-                const int k1 = k0 + kc < K ? k0 + kc : K;
-                for (m = m0; m < mb; m += 4) {
-                    float *pb = hg_kbuf + (size_t)(m - m0) * 32;
-                    vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init;
-                    if (k0) {
-                        c0 = __riscv_vle32_v_f32m4(pb, vl); c1 = __riscv_vle32_v_f32m4(pb + 32, vl);
-                        c2 = __riscv_vle32_v_f32m4(pb + 64, vl); c3 = __riscv_vle32_v_f32m4(pb + 96, vl);
-                    }
-                    const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
-                    const h16 *b = B + n0 + (size_t)k0 * ldb;
-                    for (int k = k0; k < k1; k++, b += ldb) {
-                        vfloat16m2_t v = __riscv_vle16_v_f16m2(b, vl);
-                        c0 = __riscv_vfwmacc_vf_f32m4(c0, a0[k], v, vl);
-                        c1 = __riscv_vfwmacc_vf_f32m4(c1, a1[k], v, vl);
-                        c2 = __riscv_vfwmacc_vf_f32m4(c2, a2[k], v, vl);
-                        c3 = __riscv_vfwmacc_vf_f32m4(c3, a3[k], v, vl);
-                    }
-                    if (k1 < K) {
-                        __riscv_vse32_v_f32m4(pb, c0, vl); __riscv_vse32_v_f32m4(pb + 32, c1, vl);
-                        __riscv_vse32_v_f32m4(pb + 64, c2, vl); __riscv_vse32_v_f32m4(pb + 96, c3, vl);
-                        continue;
-                    }
-                    if (addb) {
-                        c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl);
-                        c2 = __riscv_vfadd_vv_f32m4(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m4(c3, bv, vl);
-                    }
-                    ST4(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
-                    ST4(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST4(C, (size_t)(m + 3) * ldc + n0, c3, vl);
-                }
-            }
-            m = mb;
-        }
         for (; m + 4 <= m1; m += 4) {
             vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init;
             const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;

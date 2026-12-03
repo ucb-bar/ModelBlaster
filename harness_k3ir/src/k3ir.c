@@ -846,9 +846,10 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_i2px_b; k3_i2px_b = atoi(argval(argc, argv, "--i2px-b", "-1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
-    /* k1-envelope: on the K1's X60 harts (k3_cpu_x60, kern_f16.c) small row ops go parallel from 2048 elements and pool 0
-     * splits statically (--pool 1): DiffuseLoco student (M = 16) 19.9 -> 14.3 ms per action on 4 harts, 14.2 -> 9.5 on 8,
-     * outputs byte-identical (only the partition of rows / units over the team changes). Elsewhere unchanged. */
+    /* k1-envelope: on the K1's X60 harts (k3_cpu_x60, kern_f16.c) small row ops go parallel from 2048 elements (the
+     * DiffuseLoco student's softmax / layer norm / bmm / gelu ran serial at the K3 threshold); byte-identical (only the
+     * partition of rows over the team changes). Elsewhere unchanged. --pool 1 (static split) saves another ~7 % on the
+     * student at 4 harts but costs ViPlanner W8A8 +8 % (437 -> 467 ms), so it is not a default. */
     extern int k3_cpu_x60(void) __attribute__((weak));
     const int x60 = k3_cpu_x60 && k3_cpu_x60();
     k3_par_min = atoi(argval(argc, argv, "--par-min", x60 ? "2048" : "32768"));
@@ -883,10 +884,9 @@ static void setup_flags(int argc, char **argv)
     k3_cbozero = !argflag(argc, argv, "--no-cbozero");
     extern int k3_vperm, k3_hg_cfg;
     k3_hg_cfg = atoi(argval(argc, argv, "--hg-cfg", "0"));
-    { extern int k3_hg_kc; k3_hg_kc = atoi(argval(argc, argv, "--hg-kc", "-1")); }   /* k1-envelope: small-M k-chunk */
     k3_vperm = argflag(argc, argv, "--no-vperm") ? 0 : argflag(argc, argv, "--vperm") ? 1 : -1;
     k3_attn_mode = atoi(argval(argc, argv, "--attn", "0"));
-    k3_pool_mode = atoi(argval(argc, argv, "--pool", x60 ? "1" : "0"));
+    k3_pool_mode = atoi(argval(argc, argv, "--pool", "0"));
     k3_pool2_mode = atoi(argval(argc, argv, "--pool2", "0"));
     g_spin_max = 1ull << atoi(argval(argc, argv, "--spin-log2", "22"));
     k3_pool_block = atoi(argval(argc, argv, "--pool-block", "0"));

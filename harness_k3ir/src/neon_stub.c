@@ -15,7 +15,6 @@ void k3_rowq_run(k3_graph *g, k3_op *op) { (void)g; (void)op; }
 int k3_vstore;
 int k3_bpf, k3_mtail;
 int k3_hg_cfg;
-int k3_hg_kc = -1;   /* k1-envelope --hg-kc (kern_f16.c) */
 int k3_f16_epi;
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
 { (void)e; (void)yb; (void)ni; (void)mt0; (void)nt0; }
