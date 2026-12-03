@@ -613,8 +613,15 @@ static volatile void *last_dispatch_pool_b   = NULL;
 #define MB_DISPATCH_GUARD_EXIT()  do { } while (0)
 #endif
 
+#ifdef MICROROS_WARM
+/* Q608 warm pre-pass (MICROROS_WARM=1): set while the hart threads run their untimed frame; nothing is traced then. */
+static volatile int mb_warm_phase = 1;
+#endif
 static inline void trace_record(const char *net, int inst, int did, int hart,
                                 const char *kind, uint64_t s, uint64_t e) {
+#ifdef MICROROS_WARM
+    if (mb_warm_phase) return;
+#endif
     int idx = atomic_inc(&ros_trace_count);
     if (idx < ROS_TRACE_MAX) {
         ros_trace[idx].magic         = ROS_TRACE_MAGIC;
@@ -1135,6 +1142,28 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 		__asm__ volatile("csrr %0, misa" : "=r"(misa_));
 		if (misa_ & (1UL << ('V' - 'A'))) {
 			__asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 0, e8, m1, ta, ma\n.option pop" ::: "memory");
+		}
+	}
+#endif
+
+#ifdef MICROROS_WARM
+	/* Q608 (Dima 2026-12-03): an untimed warm pre-pass of every network before t = 0 in both arms. Each hart thread
+	 * runs one frame (instance 0, the same run_graph body and interrupt discipline as the timed runs) of every
+	 * network of its group, untraced, then waits until every group has finished, before the session bring-up chain
+	 * and before any timed dispatch. Nothing is printed between the end of the warm pass and the timed window (C821:
+	 * the generated walker's warm path printed over HTIF after setting t0 and shifted every dispatch by 22-25 ms). */
+	{
+		static atomic_t mb_warm_groups_done = ATOMIC_INIT(0);
+		for (int i = 0; i < g->n_nets; i++) {
+			struct net_ctx *c = &mb_ctx[g->net[i]];
+			c->inst = 0;
+			c->run_graph();
+		}
+		if (atomic_inc(&mb_warm_groups_done) + 1 == mb_n_groups) {
+			mb_warm_phase = 0;
+		}
+		while (mb_warm_phase) {
+			k_yield();
 		}
 	}
 #endif
