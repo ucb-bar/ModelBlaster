@@ -101,13 +101,21 @@ FAMILIES = {
     def forward(self, q, k, v):
         if "{mask}" == "none":
             return F.scaled_dot_product_attention(q, k, v)
-        s = (q @ k.transpose(-1, -2)) * (1.0 / math.sqrt({D}))
+        if "{mask}" == "chain":       # explicit 4-D q k^T -> softmax -> p v on the graph inputs
+            return torch.softmax((q @ k.transpose(-1, -2)) * (1.0 / math.sqrt({D})), dim=-1) @ v
+        # additive mask (the right half of the keys masked out), attention written out per head as 3-D bmm: the
+        # form the plan runtimes compile (a masked F.scaled_dot_product_attention is refused by the extractor)
         m = torch.zeros({S}, {T})
-        m[:, {T} // 2:] = -60000.0 if "{mask}" == "big" else float("-inf")
-        return torch.softmax(s + m, dim=-1) @ v
+        if "{mask}" == "rows":        # whole query rows masked (invalid proposals): softmax over equal -60000 scores
+            m[{S} // 2:, :] = -60000.0
+        else:
+            m[:, {T} // 2:] = -60000.0 if "{mask}" == "big" else float("-inf")
+        q3, k3, v3 = q.reshape({H}, {S}, {D}), k.reshape({H}, {T}, {D}), v.reshape({H}, {T}, {D})
+        s = torch.bmm(q3, k3.transpose(1, 2)) * (1.0 / math.sqrt({D})) + m
+        return torch.bmm(torch.softmax(s, dim=-1), v3).reshape(1, {H}, {S}, {D})
 ''', "[torch.randn(1, {H}, {S}, {D}, generator=_g(0)), torch.randn(1, {H}, {T}, {D}, generator=_g(1)), "
      "torch.randn(1, {H}, {T}, {D}, generator=_g(2))]"),
-    "attn_block": ({"S": 48, "Dm": 128, "H": 4},
+    "attn_block": ({"S": 48, "Dm": 128, "H": 4, "chain": 0},
                    '''class Model(nn.Module):
     """pre-norm self-attention block (q / k / v / o linears, sdpa, residual): a decode-like graph"""
     def __init__(self):
@@ -119,7 +127,11 @@ FAMILIES = {
     def forward(self, x):
         h = self.n(x)
         q, k, v = (l(h).reshape(1, {S}, {H}, {Dm} // {H}).transpose(1, 2) for l in self.qkv)
-        a = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(1, {S}, {Dm})
+        if {chain}:      # explicit q k^T -> softmax -> p v chain (the runtimes' attention-fusion input)
+            a = torch.softmax((q @ k.transpose(-1, -2)) * ({H} / {Dm}) ** 0.5, dim=-1) @ v
+        else:
+            a = F.scaled_dot_product_attention(q, k, v)
+        a = a.transpose(1, 2).reshape(1, {S}, {Dm})
         return x + self.o(a)
 ''', "[torch.randn(1, {S}, {Dm}, generator=_g())]"),
     "cat": ({"n": 3, "C": 1, "H": 8, "W": 8, "dim": 1},

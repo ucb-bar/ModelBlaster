@@ -46,6 +46,7 @@ PROBES = [
     ("cat", {"n": 3, "C": 1, "H": 8, "W": 8}, ("fp16",), False),
     ("cat", {"n": 3, "C": 384, "H": 1, "W": 1500}, ("fp16",), True),
     ("sdpa", {"H": 6, "S": 1500, "T": 1500, "D": 64}, ("fp16",), True),
+    ("sdpa", {"H": 8, "S": 64, "T": 64, "D": 32, "mask": "chain"}, ("fp16",), False),
     # head dims and lengths
     ("sdpa", {"H": 4, "S": 64, "T": 64, "D": 16}, ("fp16",), False),
     ("sdpa", {"H": 4, "S": 64, "T": 64, "D": 48}, ("fp16",), False),
@@ -184,6 +185,9 @@ def expectations(res) -> list[dict]:
         fk = _fallback_kinds(r, "htp:f16hmx")
         add(f"Whisper conv1d k3 width {T} stride {s} (C677)", "htp falls back to the CPU (hmx16_conv width limit)",
             fk is not None and bool(fk & {"conv2d", "im2col", "linear"}), sorted(fk) if fk is not None else None)
+    r = _find(res, "sdpa", mask="chain", variant="fp16")
+    add("4-D q k^T / p v matmul chain on graph inputs", "informational: refused before any backend (no runtime kind for bmm)?",
+        bool(r and r.get("compile")), (r or {}).get("compile", {}).get("error", "compiled")[-120:] if r else None, info=True)
     for C in (1, 384):
         r = _find(res, "cat", n=3, C=C, variant="fp16")
         fk = _fallback_kinds(r, "htp:f16hmx")
