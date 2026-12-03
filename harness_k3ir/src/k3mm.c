@@ -54,7 +54,7 @@
 
 #define MM_MAXH 16
 #define MM_MAXW 32     /* walker slots: 0-15 the hart's shared walker, 16-31 its S8 priority-lane walker (hart = slot - 16) */
-#define MM_MAXM 8
+#define MM_MAXM 32     /* hw-suite: 8 -> 32 (P3 runs one prepared copy per camera node) */
 #define MM_MAXPRED 6
 
 /* ---- time and futex ------------------------------------------------------------------------------- */
