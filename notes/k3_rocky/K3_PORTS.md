@@ -22,8 +22,8 @@ Goal: run the new scenario workloads on the K3 as a second SoC next to the VENTU
 ### P1: locomotion policies (cheap; needed by both locomotion tracks)
 | model | source | expected status on K3 | VENTUNO reference |
 |---|---|---|---|
-| **PPO teacher** (stairs/rubble; the best learned controller) | weights `/scratch2/dima/loco_stairs_teacher/weights/tea_free_1250.pt`; obs layout in `.../code/go1stairs.py`, `policies.py` | small MLP (linear + ELU): export + golden check | not ported yet; a fraction of a ms expected |
-| **Perceptive stairs student** dg5 ft3 (DiffuseLoco architecture, 232-dim obs = 45 proprio + 187 height scan) | ONNX `/scratch2/dima/loco_stairs_teacher/export/dlm_stairs_dg5_ft3_ddpm2.onnx` (+ `_sched.bin`, `.json`); MB `models/dlm_student.py` | same architecture as the blind student already supported on K3: re-export, golden check | not yet measured on VENTUNO (port running); the blind 2-pass student with the same architecture is 0.67 ms on the NPU |
+| **PPO teacher** (stairs/rubble; the best learned controller) | weights `/scratch2/dima/loco_stairs_teacher/weights/tea_free_1250.pt`; obs layout in `.../code/go1stairs.py`, `policies.py` | small MLP (linear + ELU): export + golden check | ported: 0.03 ms NPU (`HTP_ELU=1`), 0.02 ms on one A78C (fp16), 0.37 ms fp32 NEON; ELU needs `ir_fixups` before packing |
+| **Perceptive stairs student** dg5 ft3 (DiffuseLoco architecture, 232-dim obs = 45 proprio + 187 height scan) | ONNX `/scratch2/dima/loco_stairs_teacher/export/dlm_stairs_dg5_ft3_ddpm2.onnx` (+ `_sched.bin`, `.json`); MB `models/dlm_student.py` | same architecture as the blind student already supported on K3: re-export, golden check | 0.68 ms per action on the NPU (2-pass, hoisted; measured: vq-ports job 1de5ea, and again on real windows by vq-stairs-port); NEON 4 A78C 3.3 ms |
 
 ### P2: VENTUNO MPC engine (gmpc) on RVV: the big scenario-1 item
 - **Source:** XPU-RT `runtime/gpu_mpc` (CPU backend `src/gmpc_cpu.c`, generated full-order Go1 model in `gmpc_gen.h`, host shim `tools/gmpc_py_shim.c`).
