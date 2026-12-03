@@ -38,8 +38,9 @@ extern int k3_par_min;
 int k3_k1opt = -1;
 /* --k1sel (K1 only, each bit a byte-identical variant, for board A/B): 1 7-row blocks in the K-blocked GEMM (else 4),
  * 2 GEMM 4 x m4 for M <= 64, 4 sdpa P.V 6 rows (else 4), 8 sdpa vector K transpose, 16 direct stride-1 conv, 32 sdpa P.V
- * multi-row, 64 K-blocked GEMM (--hkc k steps per chunk, fp16 outputs, K > hkc), 128 7-row blocks in the plain GEMM */
-int k3_k1sel = 1 | 2 | 16 | 32 | 64;   /* board A/B (f16 ab / ab6 / ab7, 2026-12-03): 6-row P.V (4), vector transpose (8) and plain 7-row blocks (128) measured slower or equal */
+ * multi-row, 64 K-blocked GEMM (--hkc k steps per chunk, fp16 outputs, K > hkc), 128 7-row blocks in the plain GEMM,
+ * 256 direct conv with the output-column chunk outer and the channel groups inner */
+int k3_k1sel = 1 | 2 | 16 | 32 | 64 | 256;   /* board A/B (f16 ab / ab6 / ab7 / ab9, 2026-12-03): 6-row P.V (4), vector transpose (8) and plain 7-row blocks (128) measured slower or equal */
 #define K1SEL(b) (k1_on() && (k3_k1sel & (b)))
 static int k1_det = -1;
 static int k1_on(void)
@@ -1713,6 +1714,39 @@ static void hcd_range(void *vc, int64_t u0, int64_t u1, int wid)
         const int oc0 = ob * 16, oc1 = oc0 + 16 < OC ? oc0 + 16 : OC;
         const h16 *xo = c->xp + (size_t)oh * rs;
         int oc = oc0;
+        if (K1SEL(256)) {   /* --k1sel 256: output-column chunk outer, the 4-channel groups inner (the chunk's input rows reused
+                             * from L1 by every group; per output the same FMA sequence) */
+            const int ocx = oc1 < OC4 ? oc1 : OC4;
+            for (int ow = 0; ow < OW;) {
+                const size_t vl = __riscv_vsetvl_e32m4(OW - ow);
+                for (int og = oc; og + 4 <= ocx; og += 4) {
+                    const h16 *w = c->wq + (size_t)(og / 4) * KK * 4;
+                    vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, vl), a1 = a0, a2 = a0, a3 = a0;
+                    for (int ic = 0; ic < IC; ic++)
+                        for (int kh = 0; kh < KH; kh++) {
+                            const h16 *xr = xo + kh * rs + (size_t)ic * IWP + ow;
+                            for (int kw = 0; kw < KW; kw++, w += 4) {
+                                vfloat16m2_t v = __riscv_vle16_v_f16m2(xr + kw, vl);
+                                a0 = __riscv_vfwmacc_vf_f32m4(a0, w[0], v, vl);
+                                a1 = __riscv_vfwmacc_vf_f32m4(a1, w[1], v, vl);
+                                a2 = __riscv_vfwmacc_vf_f32m4(a2, w[2], v, vl);
+                                a3 = __riscv_vfwmacc_vf_f32m4(a3, w[3], v, vl);
+                            }
+                        }
+                    if (bias) {
+                        a0 = __riscv_vfadd_vf_f32m4(a0, (float)bias[og + 0], vl); a1 = __riscv_vfadd_vf_f32m4(a1, (float)bias[og + 1], vl);
+                        a2 = __riscv_vfadd_vf_f32m4(a2, (float)bias[og + 2], vl); a3 = __riscv_vfadd_vf_f32m4(a3, (float)bias[og + 3], vl);
+                    }
+                    h16 *yo = y + (size_t)og * OH * OW + (size_t)oh * OW + ow;
+                    __riscv_vse16_v_f16m2(yo, __riscv_vfncvt_f_f_w_f16m2(a0, vl), vl);
+                    __riscv_vse16_v_f16m2(yo + (size_t)OH * OW, __riscv_vfncvt_f_f_w_f16m2(a1, vl), vl);
+                    __riscv_vse16_v_f16m2(yo + (size_t)2 * OH * OW, __riscv_vfncvt_f_f_w_f16m2(a2, vl), vl);
+                    __riscv_vse16_v_f16m2(yo + (size_t)3 * OH * OW, __riscv_vfncvt_f_f_w_f16m2(a3, vl), vl);
+                }
+                ow += (int)vl;
+            }
+            while (oc + 4 <= ocx) oc += 4;
+        }
         for (; oc + 4 <= oc1 && oc < OC4; oc += 4) {
             const h16 *wq = c->wq + (size_t)(oc / 4) * KK * 4;
             for (int ow = 0; ow < OW;) {
