@@ -1,0 +1,6841 @@
+# ModelBlaster flag registry: one entry per runtime environment variable / -D build switch the code reads.
+# Edit by hand (default, numerics, backends, owner, doc); `tools/flags_registry.py bootstrap` adds new flags
+# with scanned fields, `check` (CI) fails when the code reads a flag that is missing here, and
+# `md` regenerates docs/FLAGS.md. numerics: byte-identical, changes, instrumentation, debug, build, compile, tooling, external, unknown.
+flags:
+  --attn:
+    backends:
+    - k3ir
+    default: '0'
+    doc: 'k3ir: 1 fused fp32 attention (byte-identical to the unfused chain); 3 / 6 int8 IME attention with 16-bit P (6:
+      16-bit Q too: numerics change); 5 / 7 auto by key count (--attn-i8-min, 128)'
+    kind: cli
+    numerics: changes
+    owner: null
+    since: null
+  --check:
+    backends:
+    - k3ir
+    default: 'off'
+    doc: 'k3ir / htp: every exact kind recomputed with the reference C, compared byte for byte'
+    kind: cli
+    numerics: instrumentation
+    owner: null
+    since: null
+  --dconv:
+    backends:
+    - k3ir
+    default: 'off'
+    doc: 'k3ir: int8 GEMMs of convs as direct convs (opt-in numerics)'
+    kind: cli
+    numerics: changes
+    owner: null
+    since: null
+  --epi-f32:
+    backends:
+    - k3ir
+    default: '0'
+    doc: 'k3ir NEON: fp32 epilogue (not --check exact)'
+    kind: cli
+    numerics: changes
+    owner: null
+    since: null
+  --f16-epi:
+    backends:
+    - k3ir
+    default: '1'
+    doc: 'k3ir: fp16 outputs stored from the int8 GEMM epilogue (0: fp32 view + conversion pass)'
+    kind: cli
+    numerics: byte-identical
+    owner: null
+    since: null
+  --f16-math:
+    backends:
+    - k3ir
+    default: '0'
+    doc: 'k3ir NEON: fp16 FMLA attention / bmm'
+    kind: cli
+    numerics: changes
+    owner: null
+    since: null
+  --fuse-rowq:
+    backends:
+    - k3ir
+    default: 'off'
+    doc: 'k3ir: row op + quantize fusion'
+    kind: cli
+    numerics: byte-identical
+    owner: null
+    since: null
+  --hime:
+    backends:
+    - k3ir
+    default: 'off'
+    doc: 'k3ir (K3): fp16 GEMMs on IME (opt-in numerics)'
+    kind: cli
+    numerics: changes
+    owner: null
+    since: null
+  --neon-gemm:
+    backends:
+    - k3ir
+    default: '0'
+    doc: 'k3ir NEON: timing probes (outputs wrong)'
+    kind: cli
+    numerics: debug
+    owner: null
+    since: null
+  --neon-lut:
+    backends:
+    - k3ir
+    default: '1'
+    doc: 'k3ir NEON: 0 = vector math instead of binary16 tables (exactness off)'
+    kind: cli
+    numerics: changes
+    owner: null
+    since: null
+  --pool:
+    backends:
+    - k3ir
+    default: 0 (dynamic)
+    doc: 'k3ir: static-split dispatch'
+    kind: cli
+    numerics: byte-identical
+    owner: null
+    since: null
+  --prof:
+    backends:
+    - k3ir
+    default: 'off'
+    doc: 'k3ir / htp / aocl: per-op profile'
+    kind: cli
+    numerics: instrumentation
+    owner: null
+    since: null
+  --spin-log2:
+    backends:
+    - k3ir
+    default: '22'
+    doc: 'k3ir: idle-worker spin budget'
+    kind: cli
+    numerics: byte-identical
+    owner: null
+    since: null
+  AOCL_ANYDEV:
+    backends:
+    - adreno
+    default: CL_DEVICE_TYPE_GPU, 1, &aocl_dev, NULL
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: bce84500 2026-12-01
+  AOCL_CACHE:
+    backends:
+    - adreno
+    default: 'home ? home : "/tmp'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_CL_OPTS:
+    backends:
+    - adreno
+    default: ''
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_CNN:
+    backends:
+    - adreno
+    default: '0'
+    doc: fused CNN path for the whole graph (aocl_cnn.c)
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CNN_BUF:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CNN_HCH:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CNN_HM:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CNN_LWS:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CNN_MERGE:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_CNN_MERGE_MAXP:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_CNN_NOFUSE:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CNN_OB2:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_CNN_OCFAST:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CNN_ROLL:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_CNN_STEM:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_CNN_TP:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CNN_TUNE:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_CNN_TUNED:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_CNN_VERBOSE:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_CONV:
+    backends:
+    - adreno
+    default: im2col8 + convg
+    doc: 'conv variant: h = convh (implicit GEMM), i = im2col image + gemm8 (different summation order)'
+    kind: env
+    numerics: changes
+    owner: null
+    since: e4c1ff18 2026-11-28
+  AOCL_CPU_KINDS:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_CPU_UPS:
+    backends:
+    - adreno
+    default: prep_ups(G, op, o
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: bce84500 2026-12-01
+  AOCL_FLUSH_FIRST:
+    backends:
+    - adreno
+    default: '0'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_I2C_MB:
+    backends:
+    - adreno
+    default: '96'
+    doc: im2col scratch (MB)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: a619ae6c 2026-11-28
+  AOCL_KEEPWARM_MS:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_KINFO:
+    backends:
+    - adreno
+    default: null
+    doc: 'per-fibre footprint: the A623 reports registers as private memory'
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 8b8cf914 2026-12-01
+  AOCL_NOBMM2:
+    backends:
+    - adreno
+    default: '0'
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_NOBMMI:
+    backends:
+    - adreno
+    default: '0'
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 1342e6d2 2026-11-28
+  AOCL_NOCACHE:
+    backends:
+    - adreno
+    default: fopen(path, "rb
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_NOCOAL:
+    backends:
+    - adreno
+    default: '0'
+    doc: drop -qcom-enable-aggressive-coalescing (same numerics)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 3568ae8a 2026-11-28
+  AOCL_NOCONVH:
+    backends:
+    - adreno
+    default: '0'
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_NOCONVTS4:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 684d6fba 2026-12-02
+  AOCL_NOGEMM8:
+    backends:
+    - adreno
+    default: '0'
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_NOTRANS:
+    backends:
+    - adreno
+    default: '0'
+    doc: vq-ports tiled transpose off (byte-identical either way)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 57cb6659 2026-12-01
+  AOCL_PERF_HINT:
+    backends:
+    - adreno
+    default: unset
+    doc: cl_qcom_perf_hint context property (high / normal / low)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: cb4097c9 2026-12-01
+  AOCL_PERIOD_MS:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_PLATFORM:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_PREWARM_MS:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_PROF:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_REC:
+    backends:
+    - adreno
+    default: '0'
+    doc: whole-graph replay through cl_qcom_recordable_queues
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_S8_INLINE_EPI:
+    backends:
+    - adreno
+    default: '0'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 07ba714c 2026-11-28
+  AOCL_SDPA_NAIVE:
+    backends:
+    - adreno
+    default: '0'
+    doc: one-kernel sdpa (A/B)
+    kind: env
+    numerics: debug
+    owner: null
+    since: e4c1ff18 2026-11-28
+  AOCL_SHAPES:
+    backends:
+    - adreno
+    default: null
+    doc: op parameters + launch geometry of every kernel
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 6b732585 2026-11-28
+  AOCL_SM2:
+    backends:
+    - adreno
+    default: '0'
+    doc: vq-offload sub-group softmax rows (exp * 1/sum)
+    kind: env
+    numerics: changes
+    owner: null
+    since: 8e8c08e0 2026-12-02
+  AOCL_SPLITK:
+    backends:
+    - adreno
+    default: '0'
+    doc: split-K GEMM (different summation order)
+    kind: env
+    numerics: changes
+    owner: null
+    since: 1342e6d2 2026-11-28
+  AOCL_VERBOSE:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 76cf8db5 2026-11-28
+  AOCL_WAIT:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AOCL_WARM_US:
+    backends:
+    - adreno
+    default: '200'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0becc01d 2026-12-02
+  AWS_BEARER_TOKEN_BEDROCK:
+    backends:
+    - benchmarks
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 71795327 2026-04-28
+  AWS_REGION:
+    backends:
+    - compile
+    default: DEFAULT_REGION
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 71795327 2026-04-28
+  BENCH_TARGET_GFLOPS:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: b4f71492 2026-08-01
+  CB_TP:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: a619ae6c 2026-11-28
+  CC:
+    backends:
+    - compile
+    default: cc
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: f5698ad6 2026-08-27
+  CHIPYARD:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b9f7104b 2026-11-21
+  CROSS:
+    backends:
+    - compile
+    - scripts
+    default: ''
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: f5698ad6 2026-08-27
+  CUDA_VISIBLE_DEVICES:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  CXX:
+    backends:
+    - compile
+    default: g++
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 582463d1 2026-11-11
+  FAKE_EFFECT:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  FAKE_FAIL:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  FAKE_GPU:
+    backends:
+    - compile
+    default: NVIDIA TITAN RTX
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  FAKE_SALT:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  FAKE_SLEEP_UNLESS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  FAKE_USD_PER_CALL:
+    backends:
+    - compile
+    default: '0.01'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  FD_THREADS:
+    backends:
+    - htp
+    default: '8'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f350cc79 2026-12-01
+  FIRESIM_ENV:
+    backends:
+    - microbench
+    - optimize
+    - runtime
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 38bc6c74 2026-04-28
+  FIRESIM_FAULT_SETTLE:
+    backends:
+    - validation
+    default: '5.0'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: f2067496 2026-05-12
+  FIRESIM_PROJECT:
+    backends:
+    - validation
+    default: modelblaster
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 4d261edf 2026-08-03
+  FIRESIM_QUEUE:
+    backends:
+    - validation
+    default: '0'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 94956966 2026-05-27
+  FIRESIM_QUEUE_BIN:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 94956966 2026-05-27
+  FIRESIM_QUEUE_PRIORITY:
+    backends:
+    - validation
+    default: '5'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 94956966 2026-05-27
+  FIRESIM_QUEUE_TIMEOUT:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 0ac7a718 2026-05-29
+  FIRESIM_ROOT:
+    backends:
+    - microbench
+    - optimize
+    - runtime
+    - scripts
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 38bc6c74 2026-04-28
+  FIRESIM_SKIP_INFRASETUP:
+    backends:
+    - validation
+    default: '0'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: f2067496 2026-05-12
+  FIRESIM_SLOT:
+    backends:
+    - microbench
+    - optimize
+    - runtime
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 38bc6c74 2026-04-28
+  FIRESIM_TIMEOUT:
+    backends:
+    - optimize
+    default: '1800'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 20ce9333 2026-04-29
+  FIRESIM_TRANSPORT:
+    backends:
+    - optimize
+    default: fq
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FIRESIM_WORKLOAD_NAME:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: ed6d9ce5 2026-05-27
+  FQ_DIR:
+    backends:
+    - optimize
+    default: /home/ubuntu/fpga_queue
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_HOST:
+    backends:
+    - optimize
+    default: ubuntu@3.88.218.39
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_HW_CONFIG:
+    backends:
+    - optimize
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_KEY:
+    backends:
+    - optimize
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_MAX_PARALLEL:
+    backends:
+    - optimize
+    default: '6'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_REMOTE_ROOT:
+    backends:
+    - optimize
+    default: /home/ubuntu/r
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_SOCKET:
+    backends:
+    - optimize
+    default: ''
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_STAGGER:
+    backends:
+    - optimize
+    default: '12'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_TIMEOUT:
+    backends:
+    - optimize
+    default: '3000'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  FQ_TREE:
+    backends:
+    - optimize
+    default: /home/ubuntu/chipyard-rose
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: dfe69b07 2026-08-28
+  G16_HOIST:
+    backends:
+    - adreno
+    default: null
+    doc: 'opt-in: see the header'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6a17f90a 2026-12-01
+  G16_IMPL:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: c7dae0f6 2026-12-01
+  G16_INFO_ONLY:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: d90ff8ff 2026-12-01
+  G16_NOFAIL:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: d90ff8ff 2026-12-01
+  G16_OPTS:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d90ff8ff 2026-12-01
+  G16_PERF:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d90ff8ff 2026-12-01
+  G16_PROF:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: c7dae0f6 2026-12-01
+  G16_WAIT:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: c7dae0f6 2026-12-01
+  GB_SVM:
+    backends:
+    - adreno
+    default: null
+    doc: A and C as coarse-grained SVM (what aocl uses for tensors)
+    kind: env
+    numerics: unknown
+    owner: null
+    since: e4c1ff18 2026-11-28
+  GEMINI_MODEL:
+    backends:
+    - benchmarks
+    default: gemini-2.5-flash
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 3018f1c2 2026-05-20
+  GLSLC:
+    backends:
+    - compile
+    default: glslc
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 644a298b 2026-11-21
+  HF_HOME:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 253a2ca6 2026-05-20
+  HF_HUB_OFFLINE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  HOME:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 38bc6c74 2026-04-28
+  HOST_CC:
+    backends:
+    - compile
+    default: cc
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 71795327 2026-04-28
+  HTP_ATT_TINY:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 428c2958 2026-11-29
+  HTP_BMM_HMX:
+    backends:
+    - htp
+    default: '0'
+    doc: bmm_strided / matmul on HMX fp16 (bounded); dav2.sh sets it
+    kind: env
+    numerics: changes
+    owner: null
+    since: 0539e479 2026-11-28
+  HTP_C16DDR:
+    backends:
+    - htp
+    default: '0'
+    doc: 'vq-ports: stride-2 conv16 phase planes in DDR (NPU instead of the CPU reference)'
+    kind: env
+    numerics: changes
+    owner: null
+    since: 24436b94 2026-12-01
+  HTP_CHECK_KINDS:
+    backends:
+    - htp
+    default: null
+    doc: 'vq-lang-gd: check only these kinds (comma separated names); others run on the NPU'
+    kind: env
+    numerics: debug
+    owner: null
+    since: f5c23198 2026-12-02
+  HTP_CPU_KINDS:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_DAV4_ARENA_KB:
+    backends:
+    - htp
+    default: 3072u
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f87d1ed0 2026-11-30
+  HTP_DAV4_DBG:
+    backends:
+    - htp
+    default: '0'
+    doc: debug bits 1..
+    kind: env
+    numerics: debug
+    owner: null
+    since: 384f746d 2026-11-30
+  HTP_DAV4_DUMP:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: f87d1ed0 2026-11-30
+  HTP_DAV4_NOADD2:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 96d941eb 2026-11-30
+  HTP_DAV4_NOARENA:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f87d1ed0 2026-11-30
+  HTP_DAV4_NOS2D:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 384f746d 2026-11-30
+  HTP_DQOLD:
+    backends:
+    - htp
+    default: '0'
+    doc: pre-fix dspqueue take (C595 A/B only)
+    kind: env
+    numerics: debug
+    owner: null
+    since: 67cec00c 2026-11-30
+  HTP_ELU:
+    backends:
+    - htp
+    default: '0'
+    doc: 'vq-ports: elu / relu6 on HVX (bounded, vexp) instead of the CPU reference'
+    kind: env
+    numerics: changes
+    owner: null
+    since: 24436b94 2026-12-01
+  HTP_EPI_SERIAL:
+    backends:
+    - htp
+    default: '0'
+    doc: fp32 instead of binary16 transcendental epilogues (debug)
+    kind: env
+    numerics: debug
+    owner: null
+    since: 85b4fd32 2026-11-29
+  HTP_EPI_SF:
+    backends:
+    - htp
+    default: '0'
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 85b4fd32 2026-11-29
+  HTP_EWAKE_US:
+    backends:
+    - htp
+    default: '1000'
+    doc: early-wakeup packet lead before htp_wait_release (us); -1 off
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: bd25f170 2026-11-29
+  HTP_F16HMX:
+    backends:
+    - htp
+    default: 0 (the exact K3 path; clip.sh / student.sh / fd.sh / dav2.sh set 1)
+    doc: 'fp16 HMX kernel variant (linears, convs, fusions): bounded error vs the exact path; per plan, set by the runner
+      scripts'
+    kind: env
+    numerics: changes
+    owner: null
+    since: 692ef143 2026-11-29
+  HTP_FD_ACC:
+    backends:
+    - htp
+    default: null
+    doc: '1: separate vmpy / vadd (faster than vmpyacc: 249 vs 305 us on dec5)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 3805de7d 2026-11-29
+  HTP_FD_CPU:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 3805de7d 2026-11-29
+  HTP_FD_DBG:
+    backends:
+    - htp
+    default: '0'
+    doc: 'debug: 1 no compute, 2 no output DMA'
+    kind: env
+    numerics: debug
+    owner: null
+    since: 3805de7d 2026-11-29
+  HTP_FD_DF:
+    backends:
+    - htp
+    default: '1'
+    doc: 'dataflow schedule (n2 bit 21; HTP_FD_DF=0: step loop)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: b021f97e 2026-11-30
+  HTP_FD_DWR:
+    backends:
+    - htp
+    default: '0'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: b021f97e 2026-11-30
+  HTP_FD_EPU:
+    backends:
+    - htp
+    default: '16'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f6c17f72 2026-11-30
+  HTP_FD_EXPMB:
+    backends:
+    - htp
+    default: 5.0 * 1048576
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: c010c302 2026-11-29
+  HTP_FD_HMXDW:
+    backends:
+    - htp
+    default: '0'
+    doc: opt-in HMX depthwise for the FastDepth decoder (fp32 sums, one rounding)
+    kind: env
+    numerics: changes
+    owner: null
+    since: 87bb94f7 2026-11-30
+  HTP_FD_KTRIM:
+    backends:
+    - htp
+    default: '0'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 4319df6d 2026-11-30
+  HTP_FD_NB:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f6c17f72 2026-11-30
+  HTP_FD_NOCASTF:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: f6c17f72 2026-11-30
+  HTP_FD_NOEXP:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: c010c302 2026-11-29
+  HTP_FD_NOFUSE:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 3805de7d 2026-11-29
+  HTP_FD_NOHEAD:
+    backends:
+    - htp
+    default: null
+    doc: 'the head: HVX dot kind MBH_FDH'
+    kind: env
+    numerics: debug
+    owner: null
+    since: 3805de7d 2026-11-29
+  HTP_FD_NOHEADF:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 3805de7d 2026-11-29
+  HTP_FD_NORELU6:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 3805de7d 2026-11-29
+  HTP_FD_NOSKIP:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: b3240235 2026-11-29
+  HTP_FD_NOSTEM:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 3805de7d 2026-11-29
+  HTP_FD_NOTILE:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 4319df6d 2026-11-30
+  HTP_FD_NOWPF:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: b021f97e 2026-11-30
+  HTP_FD_PKU:
+    backends:
+    - htp
+    default: 16 << 8
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f6c17f72 2026-11-30
+  HTP_FD_R0:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f6c17f72 2026-11-30
+  HTP_FD_SEG:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f6c17f72 2026-11-30
+  HTP_FD_STEMR:
+    backends:
+    - htp
+    default: '16'
+    doc: 'pipelined stem: output rows per band (0: serial)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f6c17f72 2026-11-30
+  HTP_FD_STEMTR:
+    backends:
+    - htp
+    default: '0'
+    doc: 'debug: stem per-step trace (an FDX row)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: b021f97e 2026-11-30
+  HTP_FD_TL:
+    backends:
+    - htp
+    default: '-1'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: b021f97e 2026-11-30
+  HTP_FORCE_CPU:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6ce935cf 2026-11-29
+  HTP_FWD:
+    backends:
+    - htp
+    default: '1'
+    doc: VTCM output forwarding in WPF ranges (0 off)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 57333f3f 2026-11-29
+  HTP_HANDOFF:
+    backends:
+    - htp
+    default: '1'
+    doc: output handoff in WPF ranges (0 off); forced off by the 2d76c3ef guard where it was nondeterministic
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 57333f3f 2026-11-29
+  HTP_HANDOFF_FORCE:
+    backends:
+    - htp
+    default: '0'
+    doc: skip the WPF handoff guard (reproduces the nondeterminism; repro only)
+    kind: env
+    numerics: debug
+    owner: null
+    since: 2d76c3ef 2026-12-02
+  HTP_HOIST:
+    backends:
+    - htp
+    default: '0'
+    doc: vq-dlm-resident DDPM loop hoisting (md5 identical on 64 windows)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 411c4200 2026-12-01
+  HTP_LDBG:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_LIN_MINM:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_LLM_DBG:
+    backends:
+    - htp
+    default: '0'
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 5c84f735 2026-12-02
+  HTP_LLM_DUMP:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 5c84f735 2026-12-02
+  HTP_LLM_HEADFIRST:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 5c84f735 2026-12-02
+  HTP_LNFUSE:
+    backends:
+    - htp
+    default: '1'
+    doc: layer norm in the fp16 HMX linear epilogue (same arithmetic as the HVX norm)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 428c2958 2026-11-29
+  HTP_LSTAT:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 97304b2e 2026-11-28
+  HTP_LSTAT_OP:
+    backends:
+    - htp
+    default: null
+    doc: one op alone (its inputs from the run above)
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: eae9d39b 2026-11-28
+  HTP_MBDIAG:
+    backends:
+    - htp
+    default: null
+    doc: 'r6-hang: executor state block (C595)'
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 67cec00c 2026-11-30
+  HTP_MBDL:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d9181ee9 2026-11-30
+  HTP_MBONLY:
+    backends:
+    - htp
+    default: '1'
+    doc: mailbox-only dispatch for whole-graph ranges (r5-stu default)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: b6255692 2026-11-30
+  HTP_MBPART:
+    backends:
+    - htp
+    default: '1'
+    doc: partial / per-op ranges on the mailbox (round-6 default)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 67cec00c 2026-11-30
+  HTP_MBRECOVER:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 67cec00c 2026-11-30
+  HTP_MSDA_DBG:
+    backends:
+    - htp
+    default: '0'
+    doc: timing experiments only
+    kind: env
+    numerics: debug
+    owner: null
+    since: 815b47cd 2026-12-02
+  HTP_MSDA_VX:
+    backends:
+    - htp
+    default: null
+    doc: '1: table path (faster: 14.7 vs 20.9 ms)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 815b47cd 2026-12-02
+  HTP_NOATT:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 85b4fd32 2026-11-29
+  HTP_NOCONVK:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NOCONVRES:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 211b3e86 2026-11-29
+  HTP_NOCONVT16:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NODWC:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 24436b94 2026-12-01
+  HTP_NOEPI:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 692ef143 2026-11-29
+  HTP_NOFUSE:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: ae6e1a1d 2026-11-28
+  HTP_NOI2C:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: eae9d39b 2026-11-28
+  HTP_NOLINP:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NOLNF:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 211b3e86 2026-11-29
+  HTP_NOLSADD:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NOMMW:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NOMSDA:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: f5c23198 2026-12-02
+  HTP_NONORM4:
+    backends:
+    - htp
+    default: '0'
+    doc: four-row interleaved norm off (byte-identical either way)
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NOP1HI:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 211b3e86 2026-11-29
+  HTP_NOPATCH:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NOPWC:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NORSZH:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NOSDPAIO:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6708ee46 2026-11-29
+  HTP_NOSIN:
+    backends:
+    - htp
+    default: '20'
+    doc: 'vq-lang-gd: rsqrt on HVX (3 Newton steps)'
+    kind: env
+    numerics: debug
+    owner: null
+    since: f5c23198 2026-12-02
+  HTP_NOSPIN:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: af71d25c 2026-11-29
+  HTP_NOWATTN:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: f5c23198 2026-12-02
+  HTP_NOWT32:
+    backends:
+    - htp
+    default: null
+    doc: direct Q^T / V^T tiles (data movement only) */            /* pass-1 maxima from the hi key limb (bounded class)
+    kind: env
+    numerics: debug
+    owner: null
+    since: 10055d8a 2026-11-29
+  HTP_NO_GLUE:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_OPS:
+    backends:
+    - htp
+    default: 1 << 30
+    doc: 'debug: NPU only for ops < N'
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_PAD_MB:
+    backends:
+    - htp
+    default: null
+    doc: 'debug: large-arena effects'
+    kind: env
+    numerics: debug
+    owner: null
+    since: 97304b2e 2026-11-28
+  HTP_PROF:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_PWR:
+    backends:
+    - htp
+    default: 1 (burst)
+    doc: HAP power vote
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_Q8ARENA_CUTS:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: cd23601e 2026-12-01
+  HTP_Q8ARENA_DUMP:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 2eb988f0 2026-11-29
+  HTP_Q8ARENA_KB:
+    backends:
+    - htp
+    default: 'rtbit ? 5120 : 3584'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 2eb988f0 2026-11-29
+  HTP_Q8DIRONLY:
+    backends:
+    - htp
+    default: null
+    doc: 'debug: direct read on one op'
+    kind: env
+    numerics: debug
+    owner: null
+    since: 2eb988f0 2026-11-29
+  HTP_Q8RT_L2:
+    backends:
+    - htp
+    default: '0'
+    doc: 'layer 2 on RT: measured ~0 gain (Tpr = 2 HMX waste)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 68b8de27 2026-11-29
+  HTP_Q8STAT:
+    backends:
+    - htp
+    default: null
+    doc: reset the q8 counters (timed loop)
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 64003339 2026-11-29
+  HTP_Q8V:
+    backends:
+    - htp
+    default: 4024574959 (ViPlanner, set by board/paired.sh)
+    doc: q8 option word
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6414fd7c 2026-11-29
+  HTP_Q8X:
+    backends:
+    - htp
+    default: 0x40805f3 (ViPlanner, set by board/paired.sh)
+    doc: q8 (static W8A8) scheduling options
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 2eb988f0 2026-11-29
+  HTP_REUSE:
+    backends:
+    - htp
+    default: '0'
+    doc: arena liveness reuse (prepares twice; falls back to distinct tensors when decisions differ)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: c772f5d5 2026-12-01
+  HTP_RSTAT:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 428c2958 2026-11-29
+  HTP_RSTAT_SEQ:
+    backends:
+    - htp
+    default: null
+    doc: 'r4-stu: the per-step range series'
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: b6255692 2026-11-30
+  HTP_SDPA_HMX:
+    backends:
+    - htp
+    default: '0'
+    doc: sdpa on HMX fp16 (bounded, rel-L2 8.2e-4 vs 7.5e-4 on DA-V2); dav2.sh sets it
+    kind: env
+    numerics: changes
+    owner: null
+    since: eae9d39b 2026-11-28
+  HTP_SDPA_KV_HVX:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 18d88bdb 2026-12-01
+  HTP_SDPA_NOKC:
+    backends:
+    - htp
+    default: '0'
+    doc: key centring off (debug)
+    kind: env
+    numerics: debug
+    owner: null
+    since: eae9d39b 2026-11-28
+  HTP_SDPA_NOPIPE:
+    backends:
+    - htp
+    default: '1'
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 85b4fd32 2026-11-29
+  HTP_SDPA_SFEXP:
+    backends:
+    - htp
+    default: '0'
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 85b4fd32 2026-11-29
+  HTP_SDPA_VIAKV:
+    backends:
+    - htp
+    default: '0'
+    doc: 'vq-ports: equal-length sdpa through the explicit-stride HMX attention (mbh_attn16); the unequal-length path always
+      uses it'
+    kind: env
+    numerics: changes
+    owner: null
+    since: 51eae0bf 2026-12-02
+  HTP_SHAPES:
+    backends:
+    - htp
+    default: null
+    doc: shape line for per-shape attribution
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: eae9d39b 2026-11-28
+  HTP_SPIN:
+    backends:
+    - htp
+    default: '0'
+    doc: spin variant (arm ours_spin)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 23f800a1 2026-11-29
+  HTP_STU:
+    backends:
+    - htp
+    default: '0x7c'
+    doc: student fast-path flag bits (r5-stu default; 0 opts out)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 24384174 2026-11-30
+  HTP_TF_ADSTAT:
+    backends:
+    - htp
+    default: null
+    doc: r3 mbh_attn16d counters (they reuse the linear slots)
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: a1177a5d 2026-11-30
+  HTP_TF_ATT1P:
+    backends:
+    - htp
+    default: null
+    doc: opt-in single-pass scores (numerics change)
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0337b642 2026-11-29
+  HTP_TF_CONVNB:
+    backends:
+    - htp
+    default: '4'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: c02dbcac 2026-11-29
+  HTP_TF_CONVNBG:
+    backends:
+    - htp
+    default: '0'
+    doc: generic conv16
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f93ca178 2026-11-29
+  HTP_TF_LN2P:
+    backends:
+    - htp
+    default: null
+    doc: opt-in two-pass fused layer norm (numerics change)
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f93ca178 2026-11-29
+  HTP_TF_NOATTD:
+    backends:
+    - htp
+    default: null
+    doc: 'r3: one continuous pipeline per op (mbh_attn16d, byte-identical)'
+    kind: env
+    numerics: debug
+    owner: null
+    since: a1177a5d 2026-11-30
+  HTP_TF_NOATTF:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: dfb91be2 2026-11-29
+  HTP_TF_NOBAND:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: c02dbcac 2026-11-29
+  HTP_TF_NOCONVTV:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 9870c39a 2026-11-29
+  HTP_TF_NOKC:
+    backends:
+    - htp
+    default: null
+    doc: 'experiment: no key centring (one key limb; numerics change)'
+    kind: env
+    numerics: debug
+    owner: null
+    since: dfb91be2 2026-11-29
+  HTP_TF_NOLINX:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: dfb91be2 2026-11-29
+  HTP_TF_NOLN4:
+    backends:
+    - htp
+    default: null
+    doc: fused layer norms one row at a time (ln_rows4 off)
+    kind: env
+    numerics: debug
+    owner: null
+    since: c02dbcac 2026-11-29
+  HTP_TF_NOLNFA:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: dfb91be2 2026-11-29
+  HTP_TF_NOMERGE:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: b52fcd53 2026-11-29
+  HTP_TF_NOP1HI:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: dfb91be2 2026-11-29
+  HTP_TF_NOPIPE:
+    backends:
+    - htp
+    default: null
+    doc: cross-group pipelined mbh_attn16c (byte-identical)
+    kind: env
+    numerics: debug
+    owner: null
+    since: dfb91be2 2026-11-29
+  HTP_TF_NOR4:
+    backends:
+    - htp
+    default: null
+    doc: 'r4-clip: old softmax exp / sums and transposes (opt-out)'
+    kind: env
+    numerics: debug
+    owner: null
+    since: e8266dd8 2026-11-30
+  HTP_TF_NOWES:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: dfb91be2 2026-11-29
+  HTP_TF_NOWT32:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: dfb91be2 2026-11-29
+  HTP_TF_PFSKIP:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: a4d2348f 2026-11-29
+  HTP_TF_R4K0:
+    backends:
+    - htp
+    default: null
+    doc: 'r4-clip: old key mean / centring'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: e8266dd8 2026-11-30
+  HTP_TF_R4T0:
+    backends:
+    - htp
+    default: null
+    doc: 'r4-clip: old output DMA order (all in the tail)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: e8266dd8 2026-11-30
+  HTP_TF_R4Z0:
+    backends:
+    - htp
+    default: null
+    doc: 'r4-clip: old staging zeroing / DMA order'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: e8266dd8 2026-11-30
+  HTP_TF_RCSWAP:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6ecf3a41 2026-11-29
+  HTP_TF_RZMM:
+    backends:
+    - htp
+    default: null
+    doc: 'opt-in: byte-identical, measured break-even (1.19 vs 1.22 ms)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f93ca178 2026-11-29
+  HTP_TF_VERBOSE:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: c02dbcac 2026-11-29
+  HTP_TIMEOUT_MS:
+    backends:
+    - htp
+    default: '20000'
+    doc: host wait timeout
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: ae6e1a1d 2026-11-28
+  HTP_TRACE:
+    backends:
+    - htp
+    default: null
+    doc: one more step with per-op DSP stamps (probe 23)
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 428c2958 2026-11-29
+  HTP_TRACE_GAP_US:
+    backends:
+    - htp
+    default: '0'
+    doc: host gap before each run
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 24384174 2026-11-30
+  HTP_TRACE_IO:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 24384174 2026-11-30
+  HTP_TRACE_LOOP:
+    backends:
+    - htp
+    default: '-1'
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 24384174 2026-11-30
+  HTP_TRACE_N:
+    backends:
+    - htp
+    default: '5'
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 24384174 2026-11-30
+  HTP_UNITTRACE:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 784189f7 2026-12-01
+  HTP_UNITTRACE_EXEC:
+    backends:
+    - htp
+    default: '40'
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 784189f7 2026-12-01
+  HTP_UNITTRACE_MB:
+    backends:
+    - htp
+    default: '256'
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 784189f7 2026-12-01
+  HTP_UNITTRACE_OUT:
+    backends:
+    - htp
+    default: unittrace
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 784189f7 2026-12-01
+  HTP_VERBOSE:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_VOWN:
+    backends:
+    - htp
+    default: '1'
+    doc: VTCM owner tracking across graphs (init bit 28 when 0)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 9f8a69b0 2026-12-01
+  HTP_WAKE:
+    backends:
+    - htp
+    default: 1 (on since 2026-11-30, Q273 / Q377)
+    doc: wake dispatch scheme (init bit 15); 0 = the old default
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 5e0aa23a 2026-11-30
+  HTP_WAKE_LEAD_US:
+    backends:
+    - htp
+    default: '50'
+    doc: pre-wake lead before a release (us)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 5e0aa23a 2026-11-30
+  HTP_WAKE_US:
+    backends:
+    - htp
+    default: 0 (kernel default 100)
+    doc: worker spin window of the wake scheme (us)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 5e0aa23a 2026-11-30
+  HTP_WORKERS:
+    backends:
+    - htp
+    default: '4'
+    doc: HVX worker threads
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 6948092f 2026-11-28
+  HTP_WPF:
+    backends:
+    - htp
+    default: on when HTP_F16HMX=1 and the graph is decode-like
+    doc: cross-op weight prefetch ring; per graph HTP_WPF_<tag>; nondeterminism with output handoff + fused HMX attention
+      + M > 32 linears is guarded (2d76c3ef)
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 428c2958 2026-11-29
+  HTP_WPF_CAP:
+    backends:
+    - htp
+    default: null
+    doc: prefetch descriptor chunk / bytes in flight
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 428c2958 2026-11-29
+  HTP_WPF_CHUNK:
+    backends:
+    - htp
+    default: null
+    doc: prefetch descriptor chunk / bytes in flight
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 428c2958 2026-11-29
+  HTP_WPF_KB:
+    backends:
+    - htp
+    default: '4096'
+    doc: prefetch ring size (KB); per graph HTP_WPF_KB_<tag>
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: 428c2958 2026-11-29
+  HTP_XSPIN:
+    backends:
+    - htp
+    default: '1'
+    doc: DSP executor polling of the dspqueue (init bit 14); 0 opts out
+    kind: env
+    numerics: byte-identical
+    owner: null
+    since: bd25f170 2026-11-29
+  IISWC_ROOT:
+    backends:
+    - compile
+    default: /nonexistent
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 527a2cf5 2026-09-18
+  K3IR_TCM_LOCKDIR:
+    backends:
+    - k3ir
+    default: null
+    doc: 'default: the working directory'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 967bbf1b 2026-11-27
+  K3_ATTN_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 7009d5ce 2026-11-26
+  K3_ATTN_PB:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 1149b8c6 2026-11-28
+  K3_ATTN_PF:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: c0485e82 2026-11-28
+  K3_ATTN_PH:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: c0485e82 2026-11-28
+  K3_BIL_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: f0d392e5 2026-11-28
+  K3_DCONV_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6736c8a2 2026-11-28
+  K3_DC_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 8c743e93 2026-11-30
+  K3_DC_LIST:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 8c743e93 2026-11-30
+  K3_DC_PROF:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 8c743e93 2026-11-30
+  K3_GEMM_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 20e709af 2026-11-26
+  K3_GEMM_SHAPES:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: f9a418fa 2026-11-28
+  K3_HIME_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 5bf97be5 2026-12-02
+  K3_HSMM_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 6d5d81fb 2026-11-28
+  K3_I2CQ_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 11699589 2026-11-28
+  K3_I2CQ_GRP:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 92c4cc55 2026-11-27
+  K3_I2PX_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 877a50f9 2026-11-27
+  K3_I2PX_PH:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 12e81277 2026-11-28
+  K3_LAY_SKIPK:
+    backends:
+    - k3ir
+    default: null
+    doc: 'probe (k3_kernopt10): ",K1,K2," not packed'
+    kind: env
+    numerics: debug
+    owner: null
+    since: 12e81277 2026-11-28
+  K3_NO_IME:
+    backends:
+    - k3ir
+    default: null
+    doc: harness_k3ir build without the IME kernels (make spike); int8 GEMMs exact either way
+    kind: define
+    numerics: build
+    owner: null
+    since: e461730e 2026-11-26
+  K3_OPINFO:
+    backends:
+    - k3ir
+    default: null
+    doc: 'k3_kernopt9: operand shapes for the per-op tables'
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 190b7fe9 2026-11-28
+  K3_S8_PROF:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: a4d5fe71 2026-12-01
+  K3_SILU_FAST_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 8c743e93 2026-11-30
+  K3_SPIKE:
+    backends:
+    - k3ir
+    default: null
+    doc: harness_k3ir build for Spike + pk with the K3 IME extension (single thread, no TCM / AI DMA)
+    kind: define
+    numerics: build
+    owner: null
+    since: 82687699 2026-11-29
+  K3_T2_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 88791845 2026-11-28
+  K3_X34_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 9d64eee8 2026-11-28
+  KB_FAULT:
+    backends:
+    - compile
+    default: null
+    doc: SIGKILL inside the 2nd LLM call of the first half
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KB_KNOWLEDGE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KB_KNOWLEDGE_SEED_DIR:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KB_STOP_WITH_PARENT:
+    backends:
+    - compile
+    default: null
+    doc: KernelBlaster children stop when this process dies
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KB_TELEMETRY:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KB_TEST_EVAL_LOG:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KB_TEST_LLM_LOG:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KB_TRACE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_BUILD_CACHE:
+    backends:
+    - compile
+    default: 'os.environ.get("MB_BUILD_CACHE", '
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_BUILD_CACHE_MAX_GB:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_BUILD_CACHE_NEG_TTL:
+    backends:
+    - compile
+    default: '3600'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_BUILD_CACHE_STATS_DIR:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_CLOCK_GUARD:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_EXPERIMENT_INGEST:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_EXPERIMENT_PROMPT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_EXPERIMENT_RECORD:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_GPU_FLOCK:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_GPU_LOCK_DIR:
+    backends:
+    - compile
+    default: /dev/shm
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_MULTISLOT_ROLLOUT_ACCEPT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_MULTISLOT_ROLLOUT_RESYNC:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_MULTITURN:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_MULTITURN_BUDGET:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_NCU_CLOCK_CONTROL:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_REMOTE_BUILD:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  KERNELBLASTER_SEED_MINED:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  LB_IMGH:
+    backends:
+    - adreno
+    default: '2048'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d90ff8ff 2026-12-01
+  LB_IMGW:
+    backends:
+    - adreno
+    default: 1024, IH = getenv("LB_IMGH
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d90ff8ff 2026-12-01
+  LB_N:
+    backends:
+    - adreno
+    default: '256'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d90ff8ff 2026-12-01
+  LEROBOT_ROOT:
+    backends:
+    - scripts
+    default: ''
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 253a2ca6 2026-05-20
+  MB:
+    backends:
+    - htp
+    default: /scratch2/dima/k3_stacks/modelblaster
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 71795327 2026-04-28
+  MBB_CNN_DATA:
+    backends:
+    - htp
+    default: /scratch2/dima/vsros_sweep/a9_ventuno
+    doc: cal banks a15/, eval sets a17/, yolo_eval/
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 52ebea99 2026-11-30
+  MBB_CNN_ONNX:
+    backends:
+    - htp
+    default: /scratch2/dima/vsros_sweep/a7_riscv/onnx
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 52ebea99 2026-11-30
+  MBB_CNN_SIM:
+    backends:
+    - htp
+    default: /scratch2/dima/ventuno_qnn252/cnn/sim
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 52ebea99 2026-11-30
+  MBB_JSON:
+    backends:
+    - htp
+    default: os.path.join(os.environ.get("MBB_WORK", os.path.expanduser("~/ventuno_bench
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 52ebea99 2026-11-30
+  MBB_LOGS:
+    backends:
+    - htp
+    default: P + "/logs
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 52ebea99 2026-11-30
+  MBB_TABLE:
+    backends:
+    - htp
+    default: P + "/final/paired_table.txt
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 52ebea99 2026-11-30
+  MBB_WL:
+    backends:
+    - htp
+    default: P + "/roofline/wl.json
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 52ebea99 2026-11-30
+  MBB_WORK:
+    backends:
+    - htp
+    default: os.path.expanduser("~/ventuno_bench
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 52ebea99 2026-11-30
+  MBHTP_SDK_ENV:
+    backends:
+    - tools
+    default: /scratch/dima/ventuno/hexagon/sdk_env.sh
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6948092f 2026-11-28
+  MBH_UNITTRACE:
+    backends:
+    - htp
+    default: null
+    doc: skel built with the HMX / HVX unit-trace recorder (default skel unchanged)
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: 784189f7 2026-12-01
+  MBH_UT_X_DMA:
+    backends:
+    - htp
+    default: null
+    doc: if defined(MBH_UNITTRACE) && defined(MBH_UT_X_DMA)
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: 2b99fd9b 2026-12-01
+  MBH_UT_X_HMX:
+    backends:
+    - htp
+    default: null
+    doc: if defined(MBH_UNITTRACE) && defined(MBH_UT_X_HMX)
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: 2b99fd9b 2026-12-01
+  MBH_UT_X_PAUSE:
+    backends:
+    - htp
+    default: null
+    doc: if defined(MBH_UNITTRACE) && defined(MBH_UT_X_PAUSE)
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: 2b99fd9b 2026-12-01
+  MBH_UT_X_TASK:
+    backends:
+    - htp
+    default: null
+    doc: if defined(MBH_UNITTRACE) && defined(MBH_UT_X_TASK)
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: 2b99fd9b 2026-12-01
+  MB_AAP_VEC_MIN:
+    backends:
+    - rvv
+    default: '8'
+    doc: ifndef MB_AAP_VEC_MIN
+    kind: define
+    numerics: unknown
+    owner: null
+    since: e18bbb2e 2026-08-29
+  MB_ABLATE_POLL_S:
+    backends:
+    - compile
+    default: '0.5'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_ABLATE_ROOT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_ACC_FLUSH:
+    backends:
+    - compile
+    default: '16'
+    doc: ifndef MB_ACC_FLUSH
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_ACC_HALF:
+    backends:
+    - compile
+    default: '0'
+    doc: ifndef MB_ACC_HALF
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_BIG_GPU_TESTS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_BLIS_F1:
+    backends:
+    - runtime
+    default: '0.5'
+    doc: ifndef MB_BLIS_F1
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 8efc0592 2026-11-27
+  MB_BLIS_F2:
+    backends:
+    - runtime
+    default: '0.5'
+    doc: ifndef MB_BLIS_F2
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 8efc0592 2026-11-27
+  MB_BLIS_FC:
+    backends:
+    - runtime
+    default: '0.0'
+    doc: ifndef MB_BLIS_FC
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 8efc0592 2026-11-27
+  MB_BN_S8_LUT_MIN:
+    backends:
+    - gemmini_q31
+    default: '128'
+    doc: ifndef MB_BN_S8_LUT_MIN
+    kind: define
+    numerics: unknown
+    owner: null
+    since: c510a476 2026-09-02
+  MB_BN_S8_NHWC_LUT_MIN:
+    backends:
+    - gemmini
+    - gemmini_q31
+    - gemmini_q31_rvv
+    default: '256'
+    doc: ifndef MB_BN_S8_NHWC_LUT_MIN
+    kind: define
+    numerics: unknown
+    owner: null
+    since: e9a17bed 2026-09-02
+  MB_BN_S8_NHWC_MAX_C:
+    backends:
+    - gemmini
+    - gemmini_q31
+    - gemmini_q31_rvv
+    default: '128'
+    doc: ifndef MB_BN_S8_NHWC_MAX_C
+    kind: define
+    numerics: unknown
+    owner: null
+    since: e9a17bed 2026-09-02
+  MB_BUF_ALIGN64:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: e9a17bed 2026-09-02
+  MB_BUILD_CACHE:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_BUILD_UNITS:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CACHE_BESIDE_REJECTED:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CC_ACT:
+    backends:
+    - compile
+    default: gelu
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: efa661cd 2026-12-02
+  MB_CF16_FLAT_OB_RULE:
+    backends:
+    - rvv_f16
+    default: null
+    doc: ifdef MB_CF16_FLAT_OB_RULE
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 8758f46b 2026-11-30
+  MB_CF16_KB_G:
+    backends:
+    - rvv_f16
+    default: null
+    doc: ifdef MB_CF16_KB_G
+    kind: define
+    numerics: unknown
+    owner: null
+    since: c34f206a 2026-12-02
+  MB_CF16_KB_SZ:
+    backends:
+    - rvv_f16
+    default: '256'
+    doc: ifndef MB_CF16_KB_SZ
+    kind: define
+    numerics: unknown
+    owner: null
+    since: cbd69a5e 2026-12-02
+  MB_CF16_L1W:
+    backends:
+    - rvv_f16
+    default: '16384'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 8758f46b 2026-11-30
+  MB_CF16_NOKB:
+    backends:
+    - rvv_f16
+    default: null
+    doc: ifndef MB_CF16_NOKB
+    kind: define
+    numerics: unknown
+    owner: null
+    since: cbd69a5e 2026-12-02
+  MB_CF16_OCT:
+    backends:
+    - rvv_f16
+    default: '4'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 24a8fa6a 2026-11-30
+  MB_CF16_OCVEC:
+    backends:
+    - rvv_f16
+    - scripts
+    default: null
+    doc: ifdef MB_CF16_OCVEC
+    kind: define
+    numerics: unknown
+    owner: null
+    since: fe528552 2026-12-02
+  MB_CF16_OCV_MINIC:
+    backends:
+    - rvv_f16
+    default: '512'
+    doc: ifndef MB_CF16_OCV_MINIC
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b6784835 2026-12-02
+  MB_CF16_OCV_POOL:
+    backends:
+    - rvv_f16
+    default: (2u << 20)
+    doc: ifndef MB_CF16_OCV_POOL
+    kind: define
+    numerics: unknown
+    owner: null
+    since: fe528552 2026-12-02
+  MB_CF16_OCV_SLOTS:
+    backends:
+    - rvv_f16
+    default: '64'
+    doc: ifndef MB_CF16_OCV_SLOTS
+    kind: define
+    numerics: unknown
+    owner: null
+    since: fe528552 2026-12-02
+  MB_CLIPSEG_IMAGES:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_CLIPSEG_P3_INPUTS:
+    backends:
+    - compile
+    default: /scratch2/kris/vq_loop/models/clip/in
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 0b4ec14c 2026-12-01
+  MB_CLIPSEG_P3_UNROLL:
+    backends:
+    - compile
+    default: '1'
+    doc: '0: batch-5 decoder exactly as the export'
+    kind: env
+    numerics: compile
+    owner: null
+    since: 0b4ec14c 2026-12-01
+  MB_CLIPSEG_PROMPT:
+    backends:
+    - compile
+    default: a dirt path
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_CLIP_IMAGES:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 3a40f2c6 2026-12-01
+  MB_CLIP_PROMPTS:
+    backends:
+    - compile
+    default: p4
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 3a40f2c6 2026-12-01
+  MB_CLIP_SIZE:
+    backends:
+    - compile
+    default: '224'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 3a40f2c6 2026-12-01
+  MB_CL_DEVICE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CL_DEVICE_TYPE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_CL_FP16:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CL_OPTS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CL_PLATFORM:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CL_STD:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CL_STD_DEFAULT:
+    backends:
+    - compile
+    default: '"auto"'
+    doc: ifndef MB_CL_STD_DEFAULT
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CONC_TIMEOUT_S:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_CONV_F16_MAX_TAPS:
+    backends:
+    - rvv_f16
+    default: '256'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 9224f517 2026-11-29
+  MB_CONV_SPLIT_AXIS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 7cea765d 2026-11-20
+  MB_CONV_TILE:
+    backends:
+    - ime
+    - riscv
+    - rvv
+    - rvv_f16
+    - rvv_x60
+    default: '4'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 54e32eea 2026-08-05
+  MB_CORE_X100:
+    backends:
+    - rvv_f16
+    default: null
+    doc: if !defined(MB_CORE_X100) && (!defined(__riscv_v_min_vlen) || __riscv_v_min_vlen < 1024)
+    kind: define
+    numerics: unknown
+    owner: null
+    since: c34f206a 2026-12-02
+  MB_CP_ACT:
+    backends:
+    - compile
+    default: gelu
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: efa661cd 2026-12-02
+  MB_DA2_ALPHA:
+    backends:
+    - compile
+    default: '0.5'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DA2_CONVQ:
+    backends:
+    - compile
+    default: '1'
+    doc: DPT head convs as int8 linears (int8_mixed.conv_as_linear)
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DA2_FD_INPUTS:
+    backends:
+    - compile
+    default: /scratch2/kris/vq_loop/models/da2/in
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 0b4ec14c 2026-12-01
+  MB_DA2_H:
+    backends:
+    - compile
+    default: '280'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DA2_IMAGES:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DA2_W:
+    backends:
+    - compile
+    default: '378'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DATA_ALIGN64K:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8dfb194c 2026-11-30
+  MB_DLM_ALPHA:
+    backends:
+    - compile
+    default: '0.5'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DLM_CKPT:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DLM_DATA:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DLM_INT8:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DLM_POLICIES:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DLM_REPO:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MB_DRIFT_ATOL:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: bd1f4598 2026-08-28
+  MB_DTRAV_H:
+    backends:
+    - compile
+    default: '224'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 28f255f5 2026-12-02
+  MB_DTRAV_HEAD:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 28f255f5 2026-12-02
+  MB_DTRAV_IMAGES:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 28f255f5 2026-12-02
+  MB_DTRAV_REPO:
+    backends:
+    - compile
+    default: facebook/dinov2-small
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 28f255f5 2026-12-02
+  MB_DTRAV_W:
+    backends:
+    - compile
+    default: '308'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 28f255f5 2026-12-02
+  MB_DW3_NORING:
+    backends:
+    - rvv_f16
+    default: null
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 39dac82f 2026-12-02
+  MB_DW5_NOUNROLL:
+    backends:
+    - rvv_f16
+    default: null
+    doc: ifndef MB_DW5_NOUNROLL
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 74ea2757 2026-12-02
+  MB_DW_NO_S2SEG:
+    backends:
+    - rvv_f16
+    default: null
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 7e3dd9ce 2026-12-02
+  MB_DW_NO_SLIDE5:
+    backends:
+    - rvv_f16
+    default: null
+    doc: ifndef MB_DW_NO_SLIDE5
+    kind: define
+    numerics: unknown
+    owner: null
+    since: fe528552 2026-12-02
+  MB_ELU_MEMO_MIN:
+    backends:
+    - rvv
+    default: '32'
+    doc: ifndef MB_ELU_MEMO_MIN
+    kind: define
+    numerics: unknown
+    owner: null
+    since: f206506b 2026-08-27
+  MB_ENABLE_FUSION:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: dfe69b07 2026-08-28
+  MB_EXPORT_CONDITIONING:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_EXPORT_LOCK:
+    backends:
+    - compile
+    default: /tmp/krisd/export_walk.lock
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_EXPORT_LOCK_GB:
+    backends:
+    - compile
+    default: '4'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_EXTRA_PYTHONPATH:
+    backends:
+    - tools
+    default: ''
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_FD_A18_TESTS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8dfce781 2026-11-29
+  MB_FD_BASELINE_IR:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8dfce781 2026-11-29
+  MB_FIRESIM_LOADMEM:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5d979780 2026-08-04
+  MB_FIRESIM_LOADMEM_ARGS:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5d979780 2026-08-04
+  MB_FORCE_IGEMM:
+    backends:
+    - ime
+    - riscv
+    - rvv
+    - rvv_x60
+    default: null
+    doc: if defined(MB_FORCE_IGEMM)
+    kind: define
+    numerics: unknown
+    owner: null
+    since: df2f52fd 2026-08-28
+  MB_FP16_ISLANDS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: a3aa4e56 2026-11-29
+  MB_FUSED_CALIB_PKL:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8c5c506d 2026-08-06
+  MB_FUSED_FP16_FC:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: ee41f5b4 2026-08-05
+  MB_FUSED_HYBRID:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d428f31b 2026-08-05
+  MB_FUSED_LOWDIM_FLOAT:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8c5c506d 2026-08-06
+  MB_FUSION_TARGET:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 6a6a8556 2026-08-28
+  MB_FX_TRACER:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_GANG_SPIN_ITERS:
+    backends:
+    - runtime
+    default: '20000'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: aa4279fe 2026-11-26
+  MB_GATES_NO_SYSTEMD:
+    backends:
+    - compile
+    default: null
+    doc: 'no user bus (ssh): prlimit'
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_GDP_SHAPES:
+    backends:
+    - compile
+    default: small
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_ALPHA:
+    backends:
+    - compile
+    default: '0.5'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_EXTRA:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_FRAME:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_FUSE2:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: e31e9e50 2026-12-02
+  MB_GD_GNMM:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_HF_HOME:
+    backends:
+    - compile
+    default: /scratch2/dima/lang_event/hf
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_KEEP:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_MSDASMX:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 97a3fc57 2026-12-02
+  MB_GD_PART:
+    backends:
+    - compile
+    default: image
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_T:
+    backends:
+    - compile
+    default: '16'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GD_WATTN:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5c23198 2026-12-02
+  MB_GELU_MEMO_MIN:
+    backends:
+    - rvv
+    - rvv_f16
+    default: '256'
+    doc: ifndef MB_GELU_MEMO_MIN
+    kind: define
+    numerics: unknown
+    owner: null
+    since: c0555a02 2026-08-28
+  MB_GEM_PHASE_TRACE:
+    backends:
+    - gemmini
+    - gemmini_q31
+    - gemmini_q31_rvv
+    default: null
+    doc: if defined(MB_GEM_PHASE_TRACE) && defined(CONFIG_PRINTK)
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: e3119b1f 2026-09-01
+  MB_GRAPH_CONCURRENCY:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_HALFWAY_POLL_S:
+    backends:
+    - compile
+    default: '1.0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_HIMAX_DATASET:
+    backends:
+    - scripts
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5524c48d 2026-11-26
+  MB_HWDESC:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8efc0592 2026-11-27
+  MB_HWDESC_NOSYSFS:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 8efc0592 2026-11-27
+  MB_IFP_4K:
+    backends:
+    - ime
+    default: null
+    doc: ifdef MB_IFP_4K
+    kind: define
+    numerics: unknown
+    owner: null
+    since: bd2d9ac5 2026-12-02
+  MB_IFP_BATCH:
+    backends:
+    - ime
+    default: '8'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 7f424794 2026-11-30
+  MB_IFP_NOEPI:
+    backends:
+    - ime
+    default: null
+    doc: if MB_IFP_BATCH > 0 && !defined(MB_IFP_QOUTER) && !defined(MB_IFP_NOEPI)
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 7f424794 2026-11-30
+  MB_IFP_NO_SATN:
+    backends:
+    - ime
+    default: null
+    doc: ifndef MB_IFP_NO_SATN
+    kind: define
+    numerics: unknown
+    owner: null
+    since: bd2d9ac5 2026-12-02
+  MB_IFP_PLANE_MARGIN:
+    backends:
+    - ime
+    default: null
+    doc: ifdef MB_IFP_PLANE_MARGIN
+    kind: define
+    numerics: unknown
+    owner: null
+    since: bd2d9ac5 2026-12-02
+  MB_IFP_PROF:
+    backends:
+    - ime
+    default: null
+    doc: 'ifdef MB_IFP_PROF   /* bench-only phase timers (rdtime, 24 MHz): pack, tiles + epilogue, compaction, calls'
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: 7f424794 2026-11-30
+  MB_IFP_QB:
+    backends:
+    - ime
+    default: '128'
+    doc: ifndef MB_IFP_QB
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 7f424794 2026-11-30
+  MB_IFP_QOUTER:
+    backends:
+    - ime
+    default: null
+    doc: if MB_IFP_BATCH > 0 && !defined(MB_IFP_QOUTER) && !defined(MB_IFP_NOEPI)
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 7f424794 2026-11-30
+  MB_IFP_TILES_ONLY:
+    backends:
+    - ime
+    default: null
+    doc: 'ifdef MB_IFP_TILES_ONLY   /* bench-only: time the tiles without their epilogue (output not written)'
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 7f424794 2026-11-30
+  MB_IFP_ZIP:
+    backends:
+    - ime
+    default: '1'
+    doc: ifndef MB_IFP_ZIP
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 7f424794 2026-11-30
+  MB_IGEMM_1X1:
+    backends:
+    - ime
+    - riscv
+    - rvv
+    - rvv_x60
+    default: null
+    doc: if !defined(MB_IGEMM_1X1) || (MB_IGEMM_1X1 == 0)
+    kind: define
+    numerics: unknown
+    owner: null
+    since: df2f52fd 2026-08-28
+  MB_IME_PROF:
+    backends:
+    - ime_k3_a100
+    default: null
+    doc: null
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: e65c5cf4 2026-11-11
+  MB_INFRA_AWARE:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_INFRA_RETRY:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_INGEST_FUSED:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_INPUT_MAX_ABS:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_INT8_CALIB_POLICY:
+    backends:
+    - compile
+    default: max
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 527a2cf5 2026-09-18
+  MB_INT8_CLAMP_AWARE_RANGES:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8960da72 2026-09-05
+  MB_INT8_DUMP_ACTIVATIONS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 527a2cf5 2026-09-18
+  MB_INT8_FUSE_ATTENTION:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 527a2cf5 2026-09-18
+  MB_INT8_GELU_AWARE_RANGES:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 527a2cf5 2026-09-18
+  MB_INT8_GOLDEN_C_FLOAT:
+    backends:
+    - compile
+    - k3ir
+    default: '0'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 527a2cf5 2026-09-18
+  MB_INT8_PC_DEPTHWISE:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8960da72 2026-09-05
+  MB_K3_LUT_MEMO_N:
+    backends:
+    - rvv_k3
+    - rvv_k3_a100
+    default: '128'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 7cea765d 2026-11-20
+  MB_KB_PYTHON:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_KB_RISCV:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 7cea765d 2026-11-20
+  MB_KB_RISCV_CACHE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 7cea765d 2026-11-20
+  MB_KB_ROOT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_LP_H:
+    backends:
+    - compile
+    default: '256'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 3a40f2c6 2026-12-01
+  MB_LP_IMAGES:
+    backends:
+    - compile
+    default: /scratch2/dima/vq_light_percep/data/x3_png
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 3a40f2c6 2026-12-01
+  MB_LP_NET:
+    backends:
+    - compile
+    default: segf_cs
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 3a40f2c6 2026-12-01
+  MB_LP_W:
+    backends:
+    - compile
+    default: '448'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 3a40f2c6 2026-12-01
+  MB_LSTM_MAX_HIDDEN:
+    backends:
+    - rvv
+    default: '1024'
+    doc: ifndef MB_LSTM_MAX_HIDDEN
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b098d860 2026-11-16
+  MB_LSTM_Q_MAX_HIDDEN:
+    backends:
+    - gemmini_q31
+    - gemmini_q31_rvv
+    - rvv
+    default: '1024'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_MAX_RCL_TIMERS:
+    backends:
+    - harness_microros
+    default: '4'
+    doc: ifndef MB_MAX_RCL_TIMERS
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 46a6bce6 2026-11-29
+  MB_MUL_C1_S8_LUT_MIN:
+    backends:
+    - gemmini_q31
+    default: '32'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: c510a476 2026-09-02
+  MB_MUL_S8_TABLE_MIN:
+    backends:
+    - gemmini_q31
+    default: '512'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: c510a476 2026-09-02
+  MB_NET_COUNT:
+    backends:
+    - harness_microros
+    default: null
+    doc: elif MB_NET_COUNT <= MB_MAX_RCL_TIMERS
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 46a6bce6 2026-11-29
+  MB_NO_BN_FOLDING:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 707d9a77 2026-08-28
+  MB_NO_FP16_PRELUDE:
+    backends:
+    - compile
+    default: null
+    doc: ifdef MB_NO_FP16_PRELUDE
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_N_BUF_SETS:
+    backends:
+    - harness_xpurt
+    default: null
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 540e0357 2026-11-16
+  MB_OPENCL_ARCH:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_OPENCL_CXX:
+    backends:
+    - compile
+    default: g++
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_OPENCL_F16_MATH:
+    backends:
+    - compile
+    default: auto
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_OT:
+    backends:
+    - compile
+    default: '8'
+    doc: ifndef MB_OT
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_PATH_EXCLUDE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_PK:
+    backends:
+    - tools
+    default: f"{_GARDEN_RT}/riscv64-unknown-elf/bin/pk
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_PK_DIR:
+    backends:
+    - compile
+    default: /scratch2/dima/loco_hybrid/sim/parkour_track/student_untrained
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 24436b94 2026-12-01
+  MB_PK_NET:
+    backends:
+    - compile
+    default: enc
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 24436b94 2026-12-01
+  MB_PLATFORM_POSIX:
+    backends:
+    - harness_xpurt
+    - runtime
+    default: null
+    doc: '* modelblaster_pool and every TU build with -DMB_PLATFORM_POSIX, which'
+    kind: define
+    numerics: build
+    owner: null
+    since: bf1f8211 2026-11-11
+  MB_POSIX_TICKS_PER_SEC:
+    backends:
+    - runtime
+    default: 24000000ull
+    doc: ifndef MB_POSIX_TICKS_PER_SEC
+    kind: define
+    numerics: build
+    owner: null
+    since: 2c142617 2026-08-27
+  MB_PRECISION_POLICY:
+    backends:
+    - compile
+    default: 'off'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_PRESEED_RECOVER:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: dfe69b07 2026-08-28
+  MB_PRUNE_DEAD:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_PY:
+    backends:
+    - tools
+    default: sys.executable
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6d1e6327 2026-08-28
+  MB_QEMU_A78_CPU:
+    backends:
+    - tools
+    default: cortex-a76
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_QEMU_AARCH64:
+    backends:
+    - tools
+    default: shutil.which("qemu-aarch64
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_QEMU_RISCV64:
+    backends:
+    - tools
+    default: shutil.which("qemu-riscv64
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_QWEN_ALPHA:
+    backends:
+    - compile
+    default: '0.65'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_DIR:
+    backends:
+    - compile
+    default: /scratch2/dima/vq_ports/ext_qwen/Qwen2.5-1.5B-Instruct
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_GOLDEN_K:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_GROUP:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_HEAD_CAT:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5c84f735 2026-12-02
+  MB_QWEN_HEAD_CHUNKS:
+    backends:
+    - compile
+    default: '4'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5c84f735 2026-12-02
+  MB_QWEN_INT8:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_LAYERS_TOTAL:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_N:
+    backends:
+    - compile
+    default: '7'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_PART:
+    backends:
+    - compile
+    default: block
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_REAL:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_S:
+    backends:
+    - compile
+    default: '512'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_QWEN_T:
+    backends:
+    - compile
+    default: '32'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: d7ba7b43 2026-12-02
+  MB_RECURRENT_CLASS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_REF_LIB:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_REGION_DEAD_MOVE:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_REGION_LOOP:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_REGION_MAX_MEMBERS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_REGION_SEED_PARALLEL:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_REGION_SLOTS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_REGION_WINDOWS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_REQUIRE_NHWC:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: e9a17bed 2026-09-02
+  MB_RVV_CROSS:
+    backends:
+    - tools
+    default: _GARDEN_CROSS
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_RVV_KERNEL_MARCH:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1d1a3c1a 2026-11-29
+  MB_SATURN_L2_SHARE:
+    backends:
+    - rvv
+    default: '0'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: a0ef091e 2026-11-27
+  MB_SENT_ON_SUCCESS:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SENT_RETRY_MAX:
+    backends:
+    - compile
+    default: '2'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SHARD_FACTOR:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: bc0845a3 2026-08-28
+  MB_SIG_LUT_MIN:
+    backends:
+    - rvv
+    default: '16'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_SMOLVLA_CAL:
+    backends:
+    - scripts
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5524c48d 2026-11-26
+  MB_SMOLVLA_CALIB:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: ea73957f 2026-11-21
+  MB_SMOLVLA_FRAMES:
+    backends:
+    - scripts
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5524c48d 2026-11-26
+  MB_SMOLVLA_HOIST_KV:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 742631ea 2026-11-22
+  MB_SMOLVLA_IMG:
+    backends:
+    - compile
+    default: '256'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_SMOLVLA_INPUTS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_SMOLVLA_INT8:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: ea73957f 2026-11-21
+  MB_SMOLVLA_IR_ROOT:
+    backends:
+    - scripts
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5524c48d 2026-11-26
+  MB_SMOLVLA_LANG:
+    backends:
+    - compile
+    default: '16'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_SMOLVLA_LAYERS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_SMOLVLA_MODEL:
+    backends:
+    - compile
+    default: lerobot/smolvla_base
+    doc: fine-tuned checkpoint path from the environment
+    kind: env
+    numerics: compile
+    owner: null
+    since: fc417ddb 2026-11-26
+  MB_SMOLVLA_PART:
+    backends:
+    - compile
+    default: vision
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_SMOLVLA_REAL:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_SMOLVLA_STEPS:
+    backends:
+    - compile
+    default: '5'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: ea73957f 2026-11-21
+  MB_SMOLVLA_TEST_REAL:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_SMOLVLA_VLAYERS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_SMTIME_LIB:
+    backends:
+    - tools
+    default: /scratch/dima/spike_ime/build/libsmtime.so
+    doc: K3 IME extension for Spike
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_SM_BUDGET_POLICY:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SOFTMAX_MAX_K:
+    backends:
+    - rvv
+    - rvv_f16
+    default: '1024'
+    doc: ifndef MB_SOFTMAX_MAX_K
+    kind: define
+    numerics: unknown
+    owner: null
+    since: f8db3e8d 2026-08-29
+  MB_SOL_BENCH:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SOL_BOUND:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SOL_GATE:
+    backends:
+    - compile
+    default: 'off'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SOL_GOLDEN_MARGIN:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SOL_REF:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SOL_SLOT_FRAC:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SOL_TOLERANCE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_SPIKE:
+    backends:
+    - tools
+    default: f"{_GARDEN_RT}/bin/spike
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_SPIKE_ISA:
+    backends:
+    - tools
+    default: rv64gcv_zicntr_zicbop_zicboz_zfh_zvfh_zba_zbb_zbs_zicond
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_SP_T:
+    backends:
+    - compile
+    default: S
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 6d82a8e3 2026-12-02
+  MB_STRICT_SHAPES:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_TACIT_HW:
+    backends:
+    - harness
+    default: null
+    doc: if defined(MB_TACIT_HW)
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_TACIT_TRACE_BUF:
+    backends:
+    - harness
+    default: 0x90000000UL
+    doc: ifndef MB_TACIT_TRACE_BUF
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_TACIT_TRACE_MODEL:
+    backends:
+    - harness
+    default: null
+    doc: if defined(MB_TACIT_TRACE_MODEL)
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: 4196d27a 2026-07-29
+  MB_TENSOR_FIDELITY_BANKS:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8cb5cc2d 2026-11-29
+  MB_TEST_ARCH:
+    backends:
+    - compile
+    default: '75'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_TEST_KEEP:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_TEST_LLM_LOG:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_TEST_SECRET_TOKEN:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_TEST_TMP:
+    backends:
+    - compile
+    default: tempfile.gettempdir(
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_TL_DEFINE_STORAGE:
+    backends:
+    - runtime
+    default: null
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_TL_MAX_EV:
+    backends:
+    - runtime
+    default: '256'
+    doc: ifndef MB_TL_MAX_EV
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_TL_MAX_HARTS:
+    backends:
+    - runtime
+    default: '2'
+    doc: ifndef MB_TL_MAX_HARTS
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_TL_SYNC_ROUNDS:
+    backends:
+    - runtime
+    default: '8'
+    doc: ifndef MB_TL_SYNC_ROUNDS
+    kind: define
+    numerics: unknown
+    owner: null
+    since: b9f7104b 2026-11-21
+  MB_TOOLING_OUT:
+    backends:
+    - tools
+    default: /tmp/mb_tooling_out
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1d05c0f2 2026-12-02
+  MB_TORCH_PYTHON:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_TORCH_SRC:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  MB_UPS_F16_NODUP2:
+    backends:
+    - rvv_f16
+    default: null
+    doc: ifndef MB_UPS_F16_NODUP2
+    kind: define
+    numerics: unknown
+    owner: null
+    since: cbd69a5e 2026-12-02
+  MB_VIPL_ALPHA:
+    backends:
+    - compile
+    default: '0.0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: dffb782a 2026-11-26
+  MB_VIPL_CKPT:
+    backends:
+    - compile
+    - htp
+    default: /scratch2/dima/k3_stacks/dl/viplanner/model.pt
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: dffb782a 2026-11-26
+  MB_VIPL_FOLD_DEPTH:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: dffb782a 2026-11-26
+  MB_VIPL_INPUTS:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: dffb782a 2026-11-26
+  MB_VIPL_SAMPLE:
+    backends:
+    - compile
+    default: '16'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: dffb782a 2026-11-26
+  MB_VIPL_SPIKE:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: dffb782a 2026-11-26
+  MB_VK_ALLOW_CPU:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_ASYNC_COMPUTE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_CHUNK_MB:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_DEVICE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_DIRECT_CONV:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_DQ_TILE:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: c4e48c62 2026-11-21
+  MB_VK_ELIDE:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: c4e48c62 2026-11-21
+  MB_VK_FLUSH:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_GEMM:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_INT_DOT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_LIB:
+    backends:
+    - compile
+    default: DEFAULT_LIB
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_MEM:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_NOVEC:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_NO_INT_DOT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_PACK:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_SKINNY:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_SKINNY_KU:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_SKINNY_KW:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_SKINNY_S8_NC:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: c4e48c62 2026-11-21
+  MB_VK_SKINNY_WG:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_SPLITK:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_SPLITK_WG:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_TIMEOUT_S:
+    backends:
+    - compile
+    default: '120'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_VK_VERBOSE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 644a298b 2026-11-21
+  MB_WENC_CLIPS:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 4123e56c 2026-12-01
+  MB_WENC_CONV:
+    backends:
+    - compile
+    default: conv
+    doc: 'conv: nn.Conv1d; lin: the two convolutions as shifted-slice concat + linear'
+    kind: env
+    numerics: compile
+    owner: null
+    since: 4123e56c 2026-12-01
+  MB_WENC_T:
+    backends:
+    - compile
+    default: '150'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 4123e56c 2026-12-01
+  MB_X60_SILU_SLOTS:
+    backends:
+    - rvv_x60
+    default: '128'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: d249d451 2026-11-30
+  MB_ZVT_MIN_N:
+    backends:
+    - zvt
+    default: '8'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 0d7772ab 2026-11-07
+  MB_ZVT_TMAX:
+    backends:
+    - zvt
+    default: '128'
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 0d7772ab 2026-11-07
+  MODEL:
+    backends:
+    - compile
+    default: DEFAULT_MODEL
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 71795327 2026-04-28
+  MODELBLASTER_ACT_PERCENTILE:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_AI_CPUS:
+    backends:
+    - harness_linux
+    - harness_xpurt
+    - k3ir
+    - runtime
+    - scripts
+    default: '""'
+    doc: .o -lm -lpthread
+    kind: define
+    numerics: build
+    owner: null
+    since: 2a37f69b 2026-11-11
+  MODELBLASTER_AI_THREAD_PATH:
+    backends:
+    - runtime
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 2a37f69b 2026-11-11
+  MODELBLASTER_BOARD_FLOCK:
+    backends:
+    - scripts
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: a746b46f 2026-11-26
+  MODELBLASTER_BOARD_IDLE:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: a746b46f 2026-11-26
+  MODELBLASTER_BOARD_LOCK:
+    backends:
+    - scripts
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: e65c5cf4 2026-11-11
+  MODELBLASTER_CPU:
+    backends:
+    - harness_linux
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f5698ad6 2026-08-27
+  MODELBLASTER_CURATED_VERIFY:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 62e7b7e1 2026-05-26
+  MODELBLASTER_DISABLE_UNMANGLED:
+    backends:
+    - harness_xpurt
+    default: null
+    doc: null
+    kind: define
+    numerics: build
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_DRONET_CALIB:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b9f7104b 2026-11-21
+  MODELBLASTER_DRONET_CHANNELS:
+    backends:
+    - compile
+    default: '3'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b9f7104b 2026-11-21
+  MODELBLASTER_DRONET_CKPT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_DRONET_INPUT:
+    backends:
+    - compile
+    default: '112'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: c49d2101 2026-09-03
+  MODELBLASTER_EXTRA_CMAKE_ARGS:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f74cb944 2026-09-08
+  MODELBLASTER_FASTDEPTH_CALIB:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: ac87ee69 2026-09-05
+  MODELBLASTER_FASTDEPTH_CKPT:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b4afc935 2026-09-05
+  MODELBLASTER_FASTDEPTH_DECODER_CH:
+    backends:
+    - compile
+    default: '64'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 4ca938fd 2026-09-04
+  MODELBLASTER_FASTDEPTH_DRONET_INPUT:
+    backends:
+    - compile
+    default: '128'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5d1cacf0 2026-09-04
+  MODELBLASTER_FASTDEPTH_INPUT:
+    backends:
+    - compile
+    default: '128'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 4ca938fd 2026-09-04
+  MODELBLASTER_FASTDEPTH_MIXED:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8dfce781 2026-11-29
+  MODELBLASTER_FASTDEPTH_NYU_DIR:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8960da72 2026-09-05
+  MODELBLASTER_FASTDEPTH_PRETRAINED:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b4afc935 2026-09-05
+  MODELBLASTER_FASTDEPTH_SKIPS:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b4afc935 2026-09-05
+  MODELBLASTER_FASTDEPTH_WIDTH_MULT:
+    backends:
+    - compile
+    default: '0.25'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 4ca938fd 2026-09-04
+  MODELBLASTER_FUSED_CKPT:
+    backends:
+    - compile
+    default: _CKPT
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 0c1a619b 2026-08-05
+  MODELBLASTER_GEMMINI_CONFIG:
+    backends:
+    - compile
+    default: default16x16
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 5d979780 2026-08-04
+  MODELBLASTER_GEMMINI_LIB:
+    backends:
+    - compile
+    default: _GEMMINI_LIB_FALLBACK
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_GEMMINI_Q31_ACC_SCALE:
+    backends:
+    - gemmini
+    - gemmini_q31
+    - gemmini_q31_rvv
+    default: null
+    doc: ifdef MODELBLASTER_GEMMINI_Q31_ACC_SCALE
+    kind: define
+    numerics: build
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_GEMMINI_SPIKE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_IME2_TILES:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 7cea765d 2026-11-20
+  MODELBLASTER_ITERS:
+    backends:
+    - harness_linux
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6302a74b 2026-08-27
+  MODELBLASTER_K1_CPU:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5698ad6 2026-08-27
+  MODELBLASTER_K1_HOST:
+    backends:
+    - scripts
+    default: k1
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5698ad6 2026-08-27
+  MODELBLASTER_K1_REMOTE_ROOT:
+    backends:
+    - scripts
+    default: /root/mb_k1
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f5698ad6 2026-08-27
+  MODELBLASTER_K3_SHARD_TILES:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 7cea765d 2026-11-20
+  MODELBLASTER_LOCAL_FLOCK:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: a746b46f 2026-11-26
+  MODELBLASTER_MLP_CONTROL_CKPT:
+    backends:
+    - compile
+    default: _DEFAULT_CKPT
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_MLP_HIDDEN:
+    backends:
+    - compile
+    default: 256,128,64
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: c49d2101 2026-09-03
+  MODELBLASTER_MOBILENETV2_INPUT:
+    backends:
+    - compile
+    default: '96'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_MOBILENETV2_NUM_CLASSES:
+    backends:
+    - compile
+    default: '1000'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_MOBILENETV2_WIDTH_MULT:
+    backends:
+    - compile
+    default: '0.25'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_OCTO_ATTN:
+    backends:
+    - compile
+    default: sdpa
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_BRIDGE:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_CKPT:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_GN:
+    backends:
+    - compile
+    default: native
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_GOAL:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_LAYERS:
+    backends:
+    - compile
+    default: '12'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_MASK_NEG:
+    backends:
+    - compile
+    default: '10.0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 44b5c3c4 2026-09-07
+  MODELBLASTER_OCTO_NORM:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 77196e8f 2026-09-07
+  MODELBLASTER_OCTO_PART:
+    backends:
+    - compile
+    default: full
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_PRIMARY:
+    backends:
+    - compile
+    default: '256'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_SPLITFC:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: fe5ee473 2026-09-07
+  MODELBLASTER_OCTO_TIME:
+    backends:
+    - compile
+    default: fourier
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 77196e8f 2026-09-07
+  MODELBLASTER_OCTO_WINDOW:
+    backends:
+    - compile
+    default: '2'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_OCTO_WRIST:
+    backends:
+    - compile
+    default: '128'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 8226f0fa 2026-09-07
+  MODELBLASTER_PIN_HART:
+    backends:
+    - harness
+    default: '1'
+    doc: ifndef MODELBLASTER_PIN_HART
+    kind: define
+    numerics: build
+    owner: null
+    since: a33b974f 2026-09-08
+  MODELBLASTER_PLATFORM_LINUX:
+    backends:
+    - harness_linux
+    - k3ir
+    - runtime
+    - scripts
+    default: null
+    doc: null
+    kind: define
+    numerics: build
+    owner: null
+    since: 2c142617 2026-08-27
+  MODELBLASTER_POOL_THREADS:
+    backends:
+    - harness_linux
+    - harness_xpurt
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_PROFILE_ITERS:
+    backends:
+    - harness
+    default: '1'
+    doc: ifndef MODELBLASTER_PROFILE_ITERS
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: b9f7104b 2026-11-21
+  MODELBLASTER_REMOTE_WRAP:
+    backends:
+    - validation
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: aa4279fe 2026-11-26
+  MODELBLASTER_RVV_IHWOC_WEIGHTS:
+    backends:
+    - ime
+    - rvv_x60
+    default: null
+    doc: if defined(MODELBLASTER_RVV_IHWOC_WEIGHTS)
+    kind: define
+    numerics: build
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_SMOLVLA_DEVICE:
+    backends:
+    - compile
+    default: _DEFAULT_DEVICE
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 253a2ca6 2026-05-20
+  MODELBLASTER_SMOLVLA_IMAGE_HW:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 253a2ca6 2026-05-20
+  MODELBLASTER_SMOLVLA_MODEL_ID:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 253a2ca6 2026-05-20
+  MODELBLASTER_SMOLVLA_PROMPT_LEN:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 253a2ca6 2026-05-20
+  MODELBLASTER_SSH_CONFIG:
+    backends:
+    - scripts
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 2a37f69b 2026-11-11
+  MODELBLASTER_USE_POOL:
+    backends:
+    - harness_linux
+    - harness_xpurt
+    default: null
+    doc: null
+    kind: define
+    numerics: build
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_VINT_ALL_INT8:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 7cea765d 2026-11-20
+  MODELBLASTER_VINT_CFG:
+    backends:
+    - compile
+    default: _DEFAULT_CFG
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_VINT_CKPT:
+    backends:
+    - compile
+    default: _DEFAULT_CKPT
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_VINT_GOALS:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b9f7104b 2026-11-21
+  MODELBLASTER_VINT_OBS_DATASET:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_VINT_VARIANT:
+    backends:
+    - compile
+    default: stateless
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: b9f7104b 2026-11-21
+  MODELBLASTER_VITFLY_MODELS:
+    backends:
+    - compile
+    default: vitfly/models
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 388a4993 2026-11-16
+  MODELBLASTER_XPURT_STREAM:
+    backends:
+    - harness_xpurt
+    default: null
+    doc: null
+    kind: define
+    numerics: build
+    owner: null
+    since: ffefb56c 2026-08-29
+  MODELBLASTER_XPURT_TRACE:
+    backends:
+    - harness_xpurt
+    default: null
+    doc: null
+    kind: define
+    numerics: instrumentation
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_YOLOV8N_CALIB_DIR:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f6db403c 2026-05-18
+  MODELBLASTER_YOLOV8N_CALIB_IMAGE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: f6db403c 2026-05-18
+  MODELBLASTER_YOLOV8N_INPUT:
+    backends:
+    - compile
+    default: '160'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_YOLOV8N_NC:
+    backends:
+    - compile
+    default: '80'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_YOLOV8N_PRETRAINED:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 1c54da6d 2026-05-17
+  MODELBLASTER_YOLOV8N_WEIGHTS:
+    backends:
+    - compile
+    default: STOCK_WEIGHTS
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644fe217 2026-08-28
+  MODELBLASTER_YOLOV8X_WEIGHTS:
+    backends:
+    - compile
+    default: yolov8x.pt
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 21ec611e 2026-11-26
+  MODELBLASTER_ZVT_SPIKE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 2657f3b5 2026-11-07
+  NEON_ASMALL:
+    backends:
+    - neon_a78
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: ab6ae965 2026-12-01
+  NEON_ATTN16:
+    backends:
+    - neon_a78
+    default: '0'
+    doc: fp16 attention arithmetic on NEON (opt-in numerics)
+    kind: env
+    numerics: changes
+    owner: null
+    since: 443df911 2026-12-02
+  NEON_H16:
+    backends:
+    - neon_a78
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: ab6ae965 2026-12-01
+  NEON_HKB:
+    backends:
+    - neon_a78
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: ab6ae965 2026-12-01
+  NEON_NOCONVTNOV:
+    backends:
+    - neon_a78
+    default: null
+    doc: '(OC >= 4: col2im_range over channels is faster)'
+    kind: env
+    numerics: debug
+    owner: null
+    since: 443df911 2026-12-02
+  NEON_NOHCONV:
+    backends:
+    - neon_a78
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: e73019d3 2026-12-02
+  NEON_NORELUFUSE:
+    backends:
+    - neon_a78
+    default: null
+    doc: null
+    kind: env
+    numerics: debug
+    owner: null
+    since: 443df911 2026-12-02
+  NHWC_TRANSPOSE_IN:
+    backends:
+    - k3ir
+    default: '1'
+    doc: NCHW-sourced KxK int8 convs
+    kind: env
+    numerics: unknown
+    owner: null
+    since: e256abc5 2026-11-27
+  NVCC_APPEND_FLAGS:
+    backends:
+    - compile
+    default: null
+    doc: compiler environment
+    kind: env
+    numerics: compile
+    owner: null
+    since: 582463d1 2026-11-11
+  OMP_NUM_THREADS:
+    backends:
+    - htp
+    default: '6'
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 582463d1 2026-11-11
+  OVH_EWAKE_US:
+    backends:
+    - htp
+    default: '-1'
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 6ce935cf 2026-11-29
+  OVH_IO:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 6ce935cf 2026-11-29
+  OVH_XSPIN:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 6ce935cf 2026-11-29
+  PROFILE_HW_NAME:
+    backends:
+    - validation
+    default: null
+    doc: null
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: 2a37f69b 2026-11-11
+  PY:
+    backends:
+    - scripts
+    default: null
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 4b3cb1a6 2026-06-02
+  PYTHONPATH:
+    backends:
+    - compile
+    - tools
+    default: null
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: f2396975 2026-04-28
+  Q8_CONTRIB_FRAMES:
+    backends:
+    - htp
+    default: null
+    doc: e.g. "0:24:2" (subset of the set's frames, for speed)
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 375a39e4 2026-11-29
+  Q8_CONTRIB_NOTRAIL:
+    backends:
+    - htp
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 375a39e4 2026-11-29
+  Q8_PHASE_LAYERS:
+    backends:
+    - htp
+    default: '1'
+    doc: stride-1 3x3 layers on the phase layout
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 840dfd04 2026-11-29
+  RISCV:
+    backends:
+    - compile
+    - scripts
+    - validation
+    default: ''
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 388a4993 2026-11-16
+  RMW_IMPLEMENTATION:
+    backends:
+    - k3ir
+    default: (default
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 978dc47e 2026-11-28
+  SOL_BLOB_ROOT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: tooling
+    owner: null
+    since: 582463d1 2026-11-11
+  SPIKE_TIMEOUT:
+    backends:
+    - compile
+    default: '300'
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 843e9998 2026-05-04
+  SPIKE_VERIFY_TIMEOUT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 843e9998 2026-05-04
+  TMPDIR:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 582463d1 2026-11-11
+  UB_BIN:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6b732585 2026-11-28
+  UB_INFO:
+    backends:
+    - adreno
+    default: null
+    doc: register footprint / wave size of any kernel, no launch
+    kind: env
+    numerics: unknown
+    owner: null
+    since: a619ae6c 2026-11-28
+  UB_MASK:
+    backends:
+    - adreno
+    default: '0xffff'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6b732585 2026-11-28
+  UB_N:
+    backends:
+    - adreno
+    default: 256, mask = getenv("UB_MASK
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 6b732585 2026-11-28
+  USER:
+    backends:
+    - benchmarks
+    default: '?'
+    doc: null
+    kind: env
+    numerics: external
+    owner: null
+    since: 34f55a19 2026-05-25
+  VQ_A9:
+    backends:
+    - k3ir
+    default: null
+    doc: 'vsros A9: our own kernels on every kind (neon, htp, aocl), not QNN / reference kernels'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 1344a4d2 2026-11-29
+  VQ_A9_CORES:
+    backends:
+    - k3ir
+    default: ''
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 83a9c8a7 2026-11-29
+  VULKAN_INCLUDE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 644a298b 2026-11-21
+  XK_AOCL:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: define
+    numerics: build
+    owner: null
+    since: 1344a4d2 2026-11-29
+  XK_HTP:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: define
+    numerics: build
+    owner: null
+    since: 1344a4d2 2026-11-29
+  XK_HTP_POWER:
+    backends:
+    - k3ir
+    default: '1'
+    doc: null
+    kind: env
+    numerics: build
+    owner: null
+    since: 1344a4d2 2026-11-29
+  XK_ORT:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: define
+    numerics: build
+    owner: null
+    since: 07af5f36 2026-11-29
+  XK_QNN:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: define
+    numerics: build
+    owner: null
+    since: f567f6ca 2026-11-28
+  XPURT_COMPACT_APER:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: dafdcba4 2026-11-30
+  XPURT_COMPACT_KEEP_FULL:
+    backends:
+    - compile
+    default: null
+    doc: 'validation build: compact block, then the full per-entry trace'
+    kind: env
+    numerics: compile
+    owner: null
+    since: dafdcba4 2026-11-30
+  XPURT_COMPACT_TRACE:
+    backends:
+    - compile
+    default: null
+    doc: vsros fig510 compact trace (coordinator [D])
+    kind: env
+    numerics: instrumentation
+    owner: null
+    since: dafdcba4 2026-11-30
+  XPURT_PY:
+    backends:
+    - scripts
+    default: null
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 51b9b47c 2026-08-28
+  XPURT_ROOT:
+    backends:
+    - benchmarks
+    - scripts
+    default: str(Path(__file__
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 2c104fb2 2026-06-02
+  XPURT_TICKS_PER_SEC:
+    backends:
+    - runtime
+    default: CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC
+    doc: null
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 2c142617 2026-08-27
+  ZCS_ROOT:
+    backends:
+    - scripts
+    default: os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__
+    doc: null
+    kind: env
+    numerics: compile
+    owner: null
+    since: 388a4993 2026-11-16
