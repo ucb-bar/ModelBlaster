@@ -1438,7 +1438,8 @@ static void hlinear_run(k3_graph *g, k3_op *op)
 #ifndef K3_NO_IME
     if (w->hime && __riscv_vlenb() == 128) { hime_run(g, op, w->hime, w->bias); return; }
 #endif
-    const int M = (int)P(0), nw = k3_pool_size(), R = hg_rows(w->cfg);
+    const int a16 = K1SEL(8192) && w->cfg == 2 && !hg32_on() && K1SEL(64) && k3_hkc > 0 && w->K > k3_hkc;   /* opt-in fp16 accumulation */
+    const int M = (int)P(0), nw = k3_pool_size(), R = a16 ? (k3_h16rows == 6 ? 6 : 12) : hg_rows(w->cfg);   /* row groups in whole blocks */
     hlin_ctx c = {g, op, M, 1, NULL};
     if (w->wt32) {                              /* (Q428) --hgemm32 2: activations to fp32 once per op */
         const size_t need = (size_t)M * w->K;
@@ -1456,8 +1457,8 @@ static void hlinear_run(k3_graph *g, k3_op *op)
     while (c.mgroups < (M + R - 1) / R && w->nblk * c.mgroups < 3 * nw) c.mgroups++;
     c.mper = ((M + c.mgroups - 1) / c.mgroups + R - 1) / R * R;
     c.mgroups = (M + c.mper - 1) / c.mper;
-    const int kc7 = R == 7 && w->cfg == 2 && !hg32_on() && K1SEL(64) && k3_hkc > 0 && w->K > k3_hkc;
-    if (kc7 && K1SEL(2048) && M <= 3 * 7 && c.mgroups > 1) { c.mgroups = 1; c.mper = M; }   /* (k1-opt2) small M: all rows per unit, tail K-blocked */
+    const int kc7 = (R == 7 || a16) && w->cfg == 2 && !hg32_on() && K1SEL(64) && k3_hkc > 0 && w->K > k3_hkc;
+    if (kc7 && !a16 && K1SEL(2048) && M <= 3 * 7 && c.mgroups > 1) { c.mgroups = 1; c.mper = M; }   /* (k1-opt2) small M: all rows per unit, tail K-blocked */
     const int hmb = (k3_hmb + 6) / 7 * 7;
     if (kc7 && K1SEL(512) && !K1SEL(8192) && w->K >= k3_hpk_kmin && M >= 2 * 7 && hmb > 0) {      /* (k1-opt2) packed A, m-major units */
         const int ng = M / 7;
@@ -1468,7 +1469,7 @@ static void hlinear_run(k3_graph *g, k3_op *op)
         else k3_parallel(ng, 1, hpk_range, &pc);
         c.ap = hpk_p; c.mmaj = 1; c.mper = hmb; c.mgroups = (M + hmb - 1) / hmb;
     } else if (kc7 && K1SEL(1024) && nw > 4 && hmb > 0 && M > 2 * hmb) {         /* (k1-opt2) m-major units, both clusters */
-        c.mmaj = 1; c.mper = 2 * hmb; c.mgroups = (M + c.mper - 1) / c.mper;
+        c.mmaj = 1; c.mper = a16 ? (2 * hmb + R - 1) / R * R : 2 * hmb; c.mgroups = (M + c.mper - 1) / c.mper;
     }
     if (kc7 && K1SEL(8192) && k3_h16rows == 6) { c.pair = 1; c.mmaj = 0; }
     const int64_t nu = (int64_t)(c.pair ? (w->nblk + 1) / 2 : w->nblk) * c.mgroups;
