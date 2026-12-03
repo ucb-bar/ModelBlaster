@@ -846,7 +846,12 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_i2px_b; k3_i2px_b = atoi(argval(argc, argv, "--i2px-b", "-1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
-    k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
+    /* k1-envelope: on the K1's X60 harts (k3_cpu_x60, kern_f16.c) small row ops go parallel from 2048 elements and pool 0
+     * splits statically (--pool 1): DiffuseLoco student (M = 16) 19.9 -> 14.3 ms per action on 4 harts, 14.2 -> 9.5 on 8,
+     * outputs byte-identical (only the partition of rows / units over the team changes). Elsewhere unchanged. */
+    extern int k3_cpu_x60(void) __attribute__((weak));
+    const int x60 = k3_cpu_x60 && k3_cpu_x60();
+    k3_par_min = atoi(argval(argc, argv, "--par-min", x60 ? "2048" : "32768"));
     { extern int k3_gemm_order, k3_mc_kb; k3_gemm_order = atoi(argval(argc, argv, "--gemm-order", "-1"));
       k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
@@ -878,9 +883,10 @@ static void setup_flags(int argc, char **argv)
     k3_cbozero = !argflag(argc, argv, "--no-cbozero");
     extern int k3_vperm, k3_hg_cfg;
     k3_hg_cfg = atoi(argval(argc, argv, "--hg-cfg", "0"));
+    { extern int k3_hg_kc; k3_hg_kc = atoi(argval(argc, argv, "--hg-kc", "-1")); }   /* k1-envelope: small-M k-chunk */
     k3_vperm = argflag(argc, argv, "--no-vperm") ? 0 : argflag(argc, argv, "--vperm") ? 1 : -1;
     k3_attn_mode = atoi(argval(argc, argv, "--attn", "0"));
-    k3_pool_mode = atoi(argval(argc, argv, "--pool", "0"));
+    k3_pool_mode = atoi(argval(argc, argv, "--pool", x60 ? "1" : "0"));
     k3_pool2_mode = atoi(argval(argc, argv, "--pool2", "0"));
     g_spin_max = 1ull << atoi(argval(argc, argv, "--spin-log2", "22"));
     k3_pool_block = atoi(argval(argc, argv, "--pool-block", "0"));
