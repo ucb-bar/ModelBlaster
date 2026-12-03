@@ -887,7 +887,7 @@ static void gemm_blocks_kc_g(gemm_ctx *c, const int8_t *abase0, size_t astride, 
  * n-block's weights: per chunk, per owned n-block, every m-block (the activation chunk, shared by the workers in L2)
  * against the chunk held in L1; the int32 tiles of (m-block, n-block) wait in a per-worker buffer between chunks.
  * Exact int32 sums per tile, then the per-block epilogue of the 2 x 4 path: byte-identical. -1 auto, 0 off, 1 force. */
-int k3_kouter = -1, k3_kouter_kb = 16;
+int k3_kouter = 0, k3_kouter_kb = 16;
 static void gemm_kouter_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     init_tiles();
@@ -925,7 +925,7 @@ static void gemm_kouter_range(void *vc, int64_t u0, int64_t u1, int wid)
  * over the unit's m-blocks: the chunk is reused from L1 by every m-block (the whole n-block, 24 KB at K = 1536, does not
  * stay in L1 next to the activations). Board bench 32 x 1536 x 8960 on 4 harts: 61.8 -> 71.3 MAC/ns. Integer sums:
  * byte-identical. -1 auto (K1: 4 KB, units of 2..8 m-blocks), 0 off, N > 0: N KB on any X100 tile. */
-int k3_kc_small = -1;
+int k3_kc_small = 0;
 static inline int use_kc_small(gemm_ctx *c, int nmb)
 {
     extern int k3_is_k1(void);
@@ -3116,7 +3116,7 @@ static __thread size_t lay_stage_n;
  * 8-byte strided stores (each tile writes half of every line of its m-block, at a different time); the producers'
  * ranges become m-block aligned (k3_lay_par). Same bytes in the packed tensor (rows past M zero, as allocated):
  * byte-identical. -1 auto (K1 X100 tiles), 0 off, 1 on. */
-int k3_laymb = -1;
+int k3_laymb = 0;
 static inline int lay_rows(const k3_op *q)
 {
     extern int k3_is_k1(void);
