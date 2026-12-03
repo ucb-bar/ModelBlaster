@@ -38,11 +38,17 @@ const char *k3_kind_names[K_NKINDS] = {
     "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
     "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce",
-    "topk", "row_gather", "msda", "wattn"};
+    "topk", "row_gather", "msda", "wattn",
+    "conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8", "qin_s8", "dq_s8"};
 
 int k3_backend = BK_REF;
 int k3_opt_mask = -1;
 static int g_check = 0;
+static void hime_report(void)
+{
+    extern long k3_hime_bad, k3_hime_nchk;
+    printf("HIME_CHECK checked=%ld mismatches=%ld\n", k3_hime_nchk, k3_hime_bad);
+}
 int k3_check_on;                       /* --check, for kernels that skip writing fused intermediates */
 
 uint64_t k3_host_ns(void)
@@ -462,6 +468,10 @@ static void prepare_tag(k3_graph *g, const char *tag)
         op->impl = 0;
         op->cl = g_place_ops ? is_gemm_kind(op->kind) : gp;
         op->f16 = k3_op_is_f16(g, op);
+        if (op->kind >= K_CONV_S8) {            /* (k3_m5) static int8 path */
+            if (k3_backend != BK_REF) op->impl = k3_s8_prepare(g, op);
+            continue;
+        }
         if (k3_backend != BK_REF && ((k3_opt_mask >> op->kind) & 1)) {
             prep_arg a = {g, op, 0};
             k3_remote(op->cl, prep_one, &a);        /* packed layouts follow the owning cluster's vlenb */
@@ -481,6 +491,9 @@ static void prepare_tag(k3_graph *g, const char *tag)
     if (k3_backend != BK_REF && k3_layout_mode) printf("LAYOUT %s packed_tensors=%d\n", tag, k3_layout_plan(g));
     { extern int k3_bil, k3_bil_plan(k3_graph *); if (k3_backend != BK_REF && k3_bil) { const int nb = k3_bil_plan(g); if (nb) printf("BIL %s chains=%d\n", tag, nb); } }
     { extern int k3_dconv, k3_dconv_plan(k3_graph *); if (k3_backend != BK_REF && k3_dconv && !g_check) printf("DCONV %s convs=%d\n", tag, k3_dconv_plan(g)); }
+    if (k3_backend != BK_REF) k3_s8_plan(g);
+    { extern int k3_dc, k3_dc_plan(k3_graph *); extern void k3_dc_report(k3_graph *, const char *);
+      if (k3_backend != BK_REF && k3_dc && !g_check) { k3_dc_plan(g); k3_dc_report(g, tag); } }
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
 }
 #define prepare(g) prepare_tag(g, #g)
@@ -491,7 +504,7 @@ int k3_attn_check;                    /* --attn-check: each fused attention re-r
 
 static int is_s8_kind(int k)
 {
-    return k == K_QUANTIZE_ROWS_S8 || k == K_LINEAR_DQ_S8 || k == K_LINEAR3_DQ_S8 || k == K_LINEAR_DQ_ADD_S8;
+    return k == K_QUANTIZE_ROWS_S8 || k == K_LINEAR_DQ_S8 || k == K_LINEAR3_DQ_S8 || k == K_LINEAR_DQ_ADD_S8 || k >= K_CONV_S8;
 }
 
 /* packed IME A layout [m-block of 2 tiles][k-slab][2][tm x tk] (kern_opt.c gemm_run), zero padded */
@@ -616,6 +629,7 @@ static void run_op_here(k3_graph *g, k3_op *op, int idx)
     } else if (op->impl == 4) {
         k3_rowq_run(g, op);
     } else if (op->impl == 5) k3_f16_run(g, op);
+    else if (op->impl && op->kind >= K_CONV_S8) k3_s8_run(g, op);
     else if (op->impl) k3_opt_run(g, op);
     else k3_ref_run(g, op);
     if (g_prof_on) g->prof[idx] += k3_now_ns() - t0;
@@ -775,6 +789,10 @@ static void setup_flags(int argc, char **argv)
     k3_opt_mask = (int)strtol(argval(argc, argv, "--opt-mask", "-1"), NULL, 0);
     g_check = argflag(argc, argv, "--check");
     k3_check_on = g_check;
+    { extern int k3_dw_s2, k3_i2c1; k3_dw_s2 = atoi(argval(argc, argv, "--dw-s2", "2"));   /* Q427 (every build) */
+      k3_i2c1 = atoi(argval(argc, argv, "--i2c1", "2")); }
+    { extern int k3_tseg; k3_tseg = atoi(argval(argc, argv, "--tseg", "-1")); }   /* every build (was IME-only) */
+    { extern int k3_hgemm32; k3_hgemm32 = atoi(argval(argc, argv, "--hgemm32", "-1")); }   /* Q428 */
     { extern int k3_i2cq_enable; k3_i2cq_enable = atoi(argval(argc, argv, "--fuse-i2cq", "1")); }
     k3_frm_once = atoi(argval(argc, argv, "--frm-once", "-1"));
     k3_frm_a100 = atoi(argval(argc, argv, "--frm-a100", "4"));
@@ -799,8 +817,22 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_smvec; k3_smvec = atoi(argval(argc, argv, "--smvec", "0")); }
 #endif
     { extern int k3_relufuse; k3_relufuse = atoi(argval(argc, argv, "--relufuse", "1")); }
+    { extern int k3_silufuse, k3_hew_w; k3_silufuse = atoi(argval(argc, argv, "--silufuse", "1")); k3_hew_w = atoi(argval(argc, argv, "--hew-w", "1")); }
+    { extern int k3_silu_blk; k3_silu_blk = atoi(argval(argc, argv, "--silu-blk", "0")); }
+    { extern int k3_copyfast; k3_copyfast = atoi(argval(argc, argv, "--copyfast", "1")); }
+    { extern int k3_silu_fast; k3_silu_fast = atoi(argval(argc, argv, "--silu-fast", "1")); }
+    { extern int k3_dc, k3_dc_check, k3_dc_sl; extern const char *k3_dc_ops; k3_dc = atoi(argval(argc, argv, "--dc", "0"));
+      k3_dc_check = atoi(argval(argc, argv, "--dc-check", "0")); k3_dc_sl = atoi(argval(argc, argv, "--dc-sl", "1"));
+      { extern int k3_dc_1x1, k3_dc_nchw; k3_dc_1x1 = atoi(argval(argc, argv, "--dc-1x1", "1")); k3_dc_nchw = atoi(argval(argc, argv, "--dc-nchw", "1"));
+        { extern int k3_dc_nbmaj, k3_dc_cat; k3_dc_nbmaj = atoi(argval(argc, argv, "--dc-nbmaj", "1")); k3_dc_cat = atoi(argval(argc, argv, "--dc-cat", "1")); }
+        { extern int k3_dc_pw, k3_dc_vst; k3_dc_pw = atoi(argval(argc, argv, "--dc-pw", "1")); k3_dc_vst = atoi(argval(argc, argv, "--dc-vst", "0")); }
+        { extern int k3_s8, k3_s8_pw; k3_s8 = atoi(argval(argc, argv, "--s8", "1")); k3_s8_pw = atoi(argval(argc, argv, "--s8-pw", "1"));
+          extern int k3_s8_vst; k3_s8_vst = atoi(argval(argc, argv, "--s8-vst", "1")); } }
+      k3_dc_ops = argval(argc, argv, "--dc-ops", NULL); }
+    { extern int k3_hime, k3_hime_check; k3_hime = g_check ? 0 : atoi(argval(argc, argv, "--hime", "0"));   /* idle-opt: opt-in, off under --check */
+      k3_hime_check = atoi(argval(argc, argv, "--hime-check", "0"));
+      { extern int k3_hime_sc, k3_hime_tm; k3_hime_sc = atoi(argval(argc, argv, "--hime-sc", "3")); k3_hime_tm = atoi(argval(argc, argv, "--hime-tm", "0")); { extern int k3_hime_tcm, k3_hime_own; k3_hime_tcm = atoi(argval(argc, argv, "--hime-tcm", "0")); k3_hime_own = atoi(argval(argc, argv, "--hime-own", "1")); { extern int k3_hime_bt, k3_hime_pkv; k3_hime_bt = atoi(argval(argc, argv, "--hime-bt", "0")); k3_hime_pkv = atoi(argval(argc, argv, "--hime-pkv", "0")); } } { extern int k3_hime_dbg; const char *e = getenv("K3_HIME_DBG"); k3_hime_dbg = e ? atoi(e) : 0; } } if (k3_hime_check) atexit(hime_report); }
     { extern int k3_i2cs; k3_i2cs = atoi(argval(argc, argv, "--i2cs", "1")); }
-    { extern int k3_tseg; k3_tseg = atoi(argval(argc, argv, "--tseg", "-1")); }
     { extern int k3_i2px_tcm; k3_i2px_tcm = atoi(argval(argc, argv, "--i2px-tcm", "1")); }
     { extern int k3_mr3; k3_mr3 = atoi(argval(argc, argv, "--mr3", "0")); }
     { extern int k3_tcm_minmb; k3_tcm_minmb = atoi(argval(argc, argv, "--tcm-minmb", "16")); }
@@ -1069,6 +1101,11 @@ static int cmd_run(int argc, char **argv)
     for (int i = 0; i < iters; i++) { mn = wall[i] < mn ? wall[i] : mn; mx = wall[i] > mx ? wall[i] : mx; }
     printf("RESULT wall_ms_median=%.3f min=%.3f max=%.3f iters=%d check_mismatches=%ld\n",
            median(wall, iters) / 1e6, mn / 1e6, mx / 1e6, iters, g_check_bad);
+    { extern int k3_dc_check; extern long k3_dc_bad; if (k3_dc_check) printf("DC_CHECK mismatches=%ld\n", k3_dc_bad); }
+    { extern void k3_dc_prof_dump(k3_graph *); k3_dc_prof_dump(&g); }
+    { extern void k3_s8_prof_dump(k3_graph *); k3_s8_prof_dump(&g); }
+    { extern int g_silu_fast_cache[2]; if (g_silu_fast_cache[0] >= 0 || g_silu_fast_cache[1] >= 0)
+        printf("SILU_FAST x100=%d a100=%d (1: fast form identical on all 65536 inputs, 0: vfdiv form, -1: not run)\n", g_silu_fast_cache[0], g_silu_fast_cache[1]); }
     const char *outp = argval(argc, argv, "--out", NULL);
     if (outp) {
         uint8_t *o = malloc(out_bytes(&g) * (size_t)nrec);

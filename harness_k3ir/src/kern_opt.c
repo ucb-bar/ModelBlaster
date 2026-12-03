@@ -1838,7 +1838,19 @@ static void dconv_run(k3_graph *g, k3_op *op, gemm_ctx *c)
 }
 #endif
 
+static void gemm_run_inner(k3_graph *g, k3_op *op);
+void k3_f16_silu_par(void *y, int64_t n);
+extern int k3_silu_blk;
+int k3_dc_run(k3_graph *g, k3_op *op);
 static void gemm_run(k3_graph *g, k3_op *op)
+{
+    if (op->dc && k3_dc_run(g, op)) return;     /* (k3_dconv) direct conv, silu applied in its epilogue */
+    gemm_run_inner(g, op);
+    /* (k3_dconv) a fused silu (k3_f16_prepare silu_try): one parallel pass over the binary16 output at full vector length */
+    if (op->relu_to > 0 && g->ops[op->relu_to].kind == K_SILU && !k3_silu_blk && g->t[g->ops[op->relu_to].out[0]].dtype == DT_F16)
+        k3_f16_silu_par(k3_ptr(g, g->ops[op->relu_to].out[0]), g->t[g->ops[op->relu_to].out[0]].nelem);
+}
+static void gemm_run_inner(k3_graph *g, k3_op *op)
 {
     init_tiles();
 #ifdef K3_NO_IME
@@ -1881,7 +1893,7 @@ static void gemm_run(k3_graph *g, k3_op *op)
         }
         if (any && op->relu_to > 0 && op->nout == 1 && e16.is16[0]) {    /* fused relu (k3_f16_prepare) */
             e16.out[0] = k3_ptr(g, g->ops[op->relu_to].out[0]);
-            e16.relu = 1;
+            if (g->ops[op->relu_to].kind == K_SILU) e16.silu = 1; else e16.relu = 1;
         }
         if (any) {
             e16.M = c.M; e16.N = w->N; e16.N0 = w->N0; e16.N1 = w->N1; e16.N2 = w->N2;
