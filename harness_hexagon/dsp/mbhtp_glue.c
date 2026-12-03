@@ -1116,6 +1116,32 @@ static int trans_op(const mbh_op *op, uint8_t *base)
 /* ======================= rope_half, binary16, half = 32 =======================
  * y[j] = x[j] c - x[h+j] s, y[h+j] = x[h+j] c + x[j] s with the reference's fp32 products and one rounding each:
  * byte-identical. ip: R, H, half; in0 x [R][H][2 half], in1 cos [R][half], in2 sin [R][half] */
+/* idle-opt (2026-12-02): rows spread over the HVX workers (rows are independent; per element the same instructions:
+ * byte-identical). The single-threaded loop was 12-16 us of executor time per SmolVLA step rope (R 50, H 5..15). */
+typedef struct { const uint16_t *x, *cs, *sn; uint16_t *y; int R, H; atomic_int next; } rope_ctx;
+static void rope_task(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    rope_ctx *t = vc;
+    const int H = t->H;
+    for (;;) {
+        const int r = atomic_fetch_add(&t->next, 1);
+        if (r >= t->R) break;
+        HVX_Vector c0, c1, s0, s1;
+        /* rows of 32 halves are 64-byte aligned only: unaligned loads (only lanes 0..31, c0 / s0, are used) */
+        HVX_Vector cu = *(const HVX_UVector *)(t->cs + (size_t)r * 32), su = *(const HVX_UVector *)(t->sn + (size_t)r * 32);
+        ld64((const uint8_t *)&cu, 1, &c0, &c1);
+        ld64((const uint8_t *)&su, 1, &s0, &s1);
+        for (int h = 0; h < H; h++) {
+            const size_t o = ((size_t)r * H + h) * 64;
+            HVX_Vector a0, a1;
+            ld64((const uint8_t *)(t->x + o), 1, &a0, &a1);
+            HVX_Vector y0 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a0, c0), Q6_Vsf_vmpy_VsfVsf(a1, s0));
+            HVX_Vector y1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a1, c0), Q6_Vsf_vmpy_VsfVsf(a0, s0));
+            st64((uint8_t *)(t->y + o), 1, y0, y1);
+        }
+    }
+}
 static int rope_op(const mbh_op *op, uint8_t *base)
 {
     const int R = op->ip[0], H = op->ip[1];
@@ -1127,21 +1153,9 @@ static int rope_op(const mbh_op *op, uint8_t *base)
     mbh_dma_1d(x, base + op->in0, nx);
     mbh_dma_1d(cs, base + op->in1, nc);
     mbh_dma_wait(mbh_dma_1d(sn, base + op->in2, nc));
-    for (int r = 0; r < R; r++) {
-        HVX_Vector c0, c1, s0, s1;
-        /* rows of 32 halves are 64-byte aligned only: unaligned loads (only lanes 0..31, c0 / s0, are used) */
-        HVX_Vector cu = *(const HVX_UVector *)(cs + (size_t)r * 32), su = *(const HVX_UVector *)(sn + (size_t)r * 32);
-        ld64((const uint8_t *)&cu, 1, &c0, &c1);
-        ld64((const uint8_t *)&su, 1, &s0, &s1);
-        for (int h = 0; h < H; h++) {
-            const size_t o = ((size_t)r * H + h) * 64;
-            HVX_Vector a0, a1;
-            ld64((const uint8_t *)(x + o), 1, &a0, &a1);
-            HVX_Vector y0 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a0, c0), Q6_Vsf_vmpy_VsfVsf(a1, s0));
-            HVX_Vector y1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a1, c0), Q6_Vsf_vmpy_VsfVsf(a0, s0));
-            st64((uint8_t *)(y + o), 1, y0, y1);
-        }
-    }
+    rope_ctx t = {x, cs, sn, y, R, H};
+    atomic_store(&t.next, 0);
+    mbh_parallel(rope_task, &t, mbh_nworkers());
     mbh_dma_wait(mbh_dma_1d(base + op->out0, y, nx));
     return 0;
 }

@@ -248,6 +248,26 @@ int htp_probe(int which, const void *src, int n, void *dst, int m, int64_t *st, 
 size_t htp_tbytes(htp_graph *G, int id) { return (size_t)G->g.t[id].nelem * k3_esz(G->g.t[id].dtype); }
 uint32_t htp_off(htp_graph *G, int tid) { return (uint32_t)((uint8_t *)G->g.t[tid].data - G->arena); }
 
+/* per-graph override of an HTP_* variable (idle-opt, 2026-12-02): NAME_<tag> (tag with non-alphanumerics as '_'), then
+ * NAME_<last '.'-component of the tag> (the walker tags hchunk graphs "svla.prefix", the htp chunk driver "prefix"), then
+ * NAME. Lets one graph keep a setting another graph cannot use (SmolVLA: the 4 MB prefetch ring fails the prefix graph). */
+static const char *htp_genv(const htp_graph *G, const char *name)
+{
+    char k[96];
+    const char *v;
+    int n = snprintf(k, sizeof k, "%s_", name);
+    for (const char *c = G->tag; *c && n < (int)sizeof k - 1; c++)
+        k[n++] = ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9')) ? *c : '_';
+    k[n] = 0;
+    if ((v = getenv(k))) return v;
+    const char *d = strrchr(G->tag, '.');
+    if (d && d[1]) {
+        snprintf(k, sizeof k, "%s_%s", name, d + 1);
+        if ((v = getenv(k))) return v;
+    }
+    return getenv(name);
+}
+
 static void *read_file(const char *path, int64_t *size)
 {
     FILE *f = fopen(path, "rb");
@@ -820,11 +840,13 @@ static void prepare_impl(htp_graph *G)
     if (npin && getenv("HTP_VERBOSE")) printf("HTP_PIN %s linears=%d\n", G->tag, npin);
     /* opt-in cross-op weight prefetch (fp16 HMX variant, dsp/mbhtp_pf.c): decode-like graphs only (every fp16 HMX
      * linear has M <= 64 rows, no fp16 HMX conv), so the kernels fit in VTCM minus the ring; linears whose packed
-     * weights fit half the ring are marked MBH_F_WPF. HTP_WPF=0 disables, HTP_WPF_KB sets the ring (default 4 MB). */
+     * weights fit half the ring are marked MBH_F_WPF. HTP_WPF=0 disables, HTP_WPF_KB sets the ring (default 4 MB); both also per graph
+     * (HTP_WPF_<tag>, HTP_WPF_KB_<tag>: htp_genv). */
     int nwpf = 0;
     G->wpf_kb = 0;
-    if (getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")) && !(getenv("HTP_WPF") && !atoi(getenv("HTP_WPF")))) {
-        const uint32_t kb = getenv("HTP_WPF_KB") ? (uint32_t)atoi(getenv("HTP_WPF_KB")) & ~3u : 4096;
+    const char *wpf_on = htp_genv(G, "HTP_WPF"), *wpf_kb = htp_genv(G, "HTP_WPF_KB");
+    if (getenv("HTP_F16HMX") && atoi(getenv("HTP_F16HMX")) && !(wpf_on && !atoi(wpf_on))) {
+        const uint32_t kb = wpf_kb ? (uint32_t)atoi(wpf_kb) & ~3u : 4096;
         int ok = kb >= 512;
         for (int i = 0; i < g->n_ops && ok; i++)
             if (G->oi[i].npu == 1 && ((G->tab[i].kind == MBH_LIN16 && G->tab[i].M > 64) || G->tab[i].kind == MBH_CONV16)) ok = 0;
@@ -838,6 +860,22 @@ static void prepare_impl(htp_graph *G)
         }
         if (nwpf) G->wpf_kb = kb | (getenv("HTP_HANDOFF") && !atoi(getenv("HTP_HANDOFF")) ? 0x80000000u : 0) |
                               (getenv("HTP_FWD") && !atoi(getenv("HTP_FWD")) ? 0x40000000u : 0);
+    }
+    /* idle-opt guard (2026-12-02): output handoff + fused HMX attention + a WPF-range fp16 HMX linear on the general
+     * kernel (M > 32: mbh_lin16, not the student's mbh_lin16s) gave nondeterministic outputs (SmolVLA step: rel-L2 1-5 %,
+     * byte-identical with HTP_HANDOFF=0 or HTP_NOATT=1); such graphs run without handoff. Graphs without that
+     * combination (every deployed student: M <= 32) are unchanged. HTP_HANDOFF_FORCE=1 skips the guard (repro only). */
+    if (nwpf && !(G->wpf_kb & 0x80000000u) && !(getenv("HTP_HANDOFF_FORCE") && atoi(getenv("HTP_HANDOFF_FORCE")))) {
+        int att = 0, big = 0;
+        for (int i = 0; i < g->n_ops; i++) {
+            if (G->oi[i].npu != 1) continue;
+            if (G->oi[i].impl && !strncmp(G->oi[i].impl, "hmx16_attn", 10)) att = 1;
+            if (G->tab[i].kind == MBH_LIN16 && G->tab[i].M > 32) big = 1;
+        }
+        if (att && big) {
+            G->wpf_kb |= 0x80000000u;
+            if (getenv("HTP_VERBOSE")) printf("HTP_WPF_GUARD %s handoff off (fused HMX attention + M > 32 linears)\n", G->tag);
+        }
     }
     if (nwpf) G->wpf_kb |= htp_tf_wpf_bits(G);                  /* src/htp_tf.c: prefetch start offset (bits 16-23) */
     if (nwpf && getenv("HTP_VERBOSE")) printf("HTP_WPF %s linears=%d ring_kb=%u\n", G->tag, nwpf, G->wpf_kb);
