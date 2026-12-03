@@ -846,7 +846,13 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_i2px_b; k3_i2px_b = atoi(argval(argc, argv, "--i2px-b", "-1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
-    k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
+    /* k1-envelope: on the K1's X60 harts (k3_cpu_x60, kern_f16.c) small row ops go parallel from 2048 elements (the
+     * DiffuseLoco student's softmax / layer norm / bmm / gelu ran serial at the K3 threshold); byte-identical (only the
+     * partition of rows over the team changes). Elsewhere unchanged. --pool 1 (static split) saves another ~7 % on the
+     * student at 4 harts but costs ViPlanner W8A8 +8 % (437 -> 467 ms), so it is not a default. */
+    extern int k3_cpu_x60(void) __attribute__((weak));
+    const int x60 = k3_cpu_x60 && k3_cpu_x60();
+    k3_par_min = atoi(argval(argc, argv, "--par-min", x60 ? "2048" : "32768"));
     { extern int k3_gemm_order, k3_mc_kb; k3_gemm_order = atoi(argval(argc, argv, "--gemm-order", "-1"));
       k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }

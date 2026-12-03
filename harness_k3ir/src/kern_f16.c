@@ -104,6 +104,25 @@ static void par(int64_t n, int64_t work, k3_range_fn fn, void *ctx)
     k3_parallel(n, grain < 1 ? 1 : grain, fn, ctx);
 }
 
+/* k1-envelope: the SpacemiT K1's X60 harts (VLEN 256 like the K3's X100; 32 KB L1D, 512 KB L2 per cluster). From the
+ * "model name" line of /proc/cpuinfo, read once; 0 elsewhere (K3, VENTUNO, hosts). Only speed choices depend on it. */
+int k3_cpu_x60(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        int r = 0;
+#if defined(__riscv) && defined(__linux__)
+        FILE *f = fopen("/proc/cpuinfo", "r");
+        char ln[256];
+        while (f && fgets(ln, sizeof ln, f))
+            if (!strncmp(ln, "model name", 10) && strstr(ln, "X60")) { r = 1; break; }
+        if (f) fclose(f);
+#endif
+        v = r;
+    }
+    return v;
+}
+
 /* register blocking for a GEMM with M rows: forced by --hg-cfg, else 4 rows x e32m4 except on the X100 (vlenb 32)
  * for M <= 64, where the 4-row panel [K][32] fp16 outgrows L1 for the few row groups that reuse it (SmolVLA
  * step, M = 50: 57 ms with 8 x m2 vs 71 ms with 4 x m4 on 8 X100) */
@@ -111,7 +130,7 @@ static int k1_on(void);
 static int cfg_m(int64_t M)
 {
     if (k3_hg_cfg) return k3_hg_cfg;
-    if (K1SEL(2)) return 2;         /* k1-envelope: 4/7 rows x e32m4 beat 8 rows x e32m2 by 30 % on the X60 (bench b01/b02) */
+    if (K1SEL(2) || k3_cpu_x60()) return 2;   /* k1-envelope: 4/7 rows x e32m4 beat 8 rows x e32m2 on the X60 (f16 bench b01/b02; students M = 16) */
     return (__riscv_vlenb() == 32 && M <= 64) ? 1 : 2;
 }
 
