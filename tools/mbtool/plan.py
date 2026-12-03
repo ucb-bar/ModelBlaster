@@ -123,3 +123,41 @@ def load(prefix: str) -> Plan:
         nm = names.get("ops", [""] * no)[i] if names else ""
         ops.append(Op(i, k, kn[k] if k < len(kn) else SPECIAL_KINDS.get(k, f"kind{k}"), ins, outs, wv, ip, fp, nm))
     return Plan(prefix, T, inputs, outputs, ops, names)
+
+
+IP_WN, IP_WF16 = 32, 39
+
+
+def op_cost(P: Plan, o: Op) -> dict:
+    """MACs and minimum bytes moved (operands in + out + weights) of one op, from its plan parameters (the rules of
+    harness_k3ir/tools/macs.py, plus grouped conv and unequal-length sdpa)"""
+    ip, k = o.ip, o.kname
+    macs = 0
+    if k in ("linear_dq_s8", "linear_dq_add_s8", "linear", "matmul"):
+        macs = ip[0] * ip[1] * ip[2]
+    elif k == "linear3_dq_s8":
+        macs = ip[0] * ip[1] * (ip[2] + ip[3] + ip[4])
+    elif k == "bmm_strided":
+        macs = ip[0] * ip[1] * ip[2] * ip[3] * ip[4]
+    elif k == "sdpa":
+        macs = 2 * ip[0] * ip[1] * (ip[3] or ip[1]) * ip[2]
+    elif k in ("conv2d", "conv2d_grouped"):
+        g = max(1, ip[15])
+        macs = ip[0] * ip[4] * ip[5] * ip[6] * (ip[1] // g) * ip[7] * ip[8]
+    elif k == "conv_transpose2d":
+        macs = ip[0] * ip[1] * ip[2] * ip[3] * ip[4] * ip[7] * ip[8]
+    byt = sum(P.tensors[t][2] * ESZ[P.tensors[t][0]] for t in list(o.ins) + list(o.outs) if t >= 0)
+    for j in range(NW):
+        if o.w[j] >= 0:
+            n = ip[IP_WN + j]
+            byt += n * (2 if (ip[IP_WF16] >> j) & 1 else (1 if (k.endswith("_s8") and j == 0) else 4))
+    return {"macs": int(macs), "bytes": int(byt)}
+
+
+def memory(P: Plan) -> dict:
+    act = sum(t[2] * ESZ[t[0]] for t in P.tensors if t[1] == 0)
+    from pathlib import Path as _P
+    wb = _P(P.prefix + ".wblob").stat().st_size
+    cb = _P(P.prefix + ".cblob").stat().st_size
+    return {"weights_bytes": wb, "consts_bytes": cb, "activations_bytes_all_distinct": act,
+            "io_bytes": P.io_bytes(P.inputs) + P.io_bytes(P.outputs)}

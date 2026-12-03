@@ -25,6 +25,7 @@ from . import env
 
 W8A8_POLICY = {"base": "linear", "alpha": 0.5, "keep_fp32": [], "conv_as_linear": True}
 VARIANTS = ("fp32", "fp16", "w8a8", "mixed")
+CACHE_VERSION = 2
 
 _HDR = '''import math
 import torch
@@ -201,9 +202,12 @@ def compile_bench(bench: str, out: str, variant: str, log: str | None = None, po
     pk = env.K3IR / "pack_ir.py"
     py = env.PY
     src_arg = ["--model", bench[6:]] if bench.startswith("model:") else ["--bench-file", bench]
+    if variant not in VARIANTS:
+        raise ValueError(variant)
+    # the fp32 extract always runs: its io.npz output is the fp32 torch golden of the sample input
+    if _run([py, eg, *src_arg, "--quant", "fp32", "--out-dir", o / "ir_fp32"], log, ex):
+        return {"ok": False, "stage": "extract", "error": _tail(log)}
     if variant in ("fp32", "fp16"):
-        if _run([py, eg, *src_arg, "--quant", "fp32", "--out-dir", o / "ir_fp32"], log, ex):
-            return {"ok": False, "stage": "extract", "error": _tail(log)}
         if _run([py, f16, "fused", o / "ir_fp32", o / "ir_fused"], log, ex):
             return {"ok": False, "stage": "fused", "error": _tail(log)}
         src = o / "ir_fused"
@@ -211,31 +215,33 @@ def compile_bench(bench: str, out: str, variant: str, log: str | None = None, po
             if _run([py, f16, "f16", src, o / "ir_f16"], log, ex):
                 return {"ok": False, "stage": "f16", "error": _tail(log)}
             src = o / "ir_f16"
-    elif variant in ("w8a8", "mixed"):
+    else:
         pol = [] if (bench.startswith("model:") and policy is None) else ["--int8-mixed", json.dumps(policy or W8A8_POLICY)]
-        if _run([py, eg, *src_arg, "--quant", "int8", *pol,
-                 "--out-dir", o / "ir_w8a8"], log, ex):
+        if _run([py, eg, *src_arg, "--quant", "int8", *pol, "--out-dir", o / "ir_w8a8"], log, ex):
             return {"ok": False, "stage": "extract_int8", "error": _tail(log)}
         src = o / "ir_w8a8"
         if variant == "mixed":
             if _run([py, f16, "f16", src, o / "ir_mixed"], log, ex):
                 return {"ok": False, "stage": "f16", "error": _tail(log)}
             src = o / "ir_mixed"
-    else:
-        raise ValueError(variant)
     prefix = o / f"pk_{variant}"
     if _run([py, pk, src, prefix], log, ex):
         return {"ok": False, "stage": "pack", "error": _tail(log)}
     io = np.load(src / "io.npz")
     np.asarray(io["input"], np.float32).tofile(str(o / "in.bin"))
     return {"ok": True, "prefix": str(prefix), "ir": str(src), "input": str(o / "in.bin"),
-            "golden": np.asarray(io["output"], np.float64).ravel()}
+            "golden": golden_of(o), "walk": np.asarray(io["output"], np.float64).ravel()}
+
+
+def golden_of(d) -> np.ndarray:
+    """fp32 torch output of the sample input (the fp32 extract's io.npz)"""
+    return np.asarray(np.load(Path(d) / "ir_fp32" / "io.npz")["output"], np.float64).ravel()
 
 
 def compile_case(family: str, params: dict, variant: str, root: str, seed: int = 0) -> dict:
     cid = case_id(family, params)
     src = bench_source(family, params, seed)
-    h = hashlib.sha1((src + variant).encode()).hexdigest()[:10]
+    h = hashlib.sha1((src + variant + str(CACHE_VERSION)).encode()).hexdigest()[:10]
     d = Path(root) / f"{cid}__{variant}__{h}"
     d.mkdir(parents=True, exist_ok=True)
     b = d / "bench.py"
@@ -244,11 +250,12 @@ def compile_case(family: str, params: dict, variant: str, root: str, seed: int =
     if done.exists():                       # cache: same source + variant
         r = json.loads(done.read_text())
         if r.get("ok"):
-            r["golden"] = np.load(Path(r["ir"]) / "io.npz")["output"].astype(np.float64).ravel()
+            r["golden"] = golden_of(d)
+            r["walk"] = np.load(Path(r["ir"]) / "io.npz")["output"].astype(np.float64).ravel()
         return r
     r = compile_bench(str(b), str(d), variant)
     r.update({"case": cid, "family": family, "params": params, "variant": variant, "dir": str(d)})
-    done.write_text(json.dumps({k: v for k, v in r.items() if k != "golden"}))
+    done.write_text(json.dumps({k: v for k, v in r.items() if k not in ("golden", "walk")}))
     return r
 
 
