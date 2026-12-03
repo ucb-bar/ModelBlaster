@@ -919,6 +919,21 @@ static void prepare_impl(htp_graph *G)
             if (getenv("HTP_VERBOSE")) printf("HTP_WPF_GUARD %s handoff off (fused HMX attention + M > 32 linears)\n", G->tag);
         }
     }
+    /* vq-stairs-port guard (2026-12-02): the opt-in HVX elu / relu6 glue (HTP_ELU=1, ewise1 opcodes 20 / 15) reading a
+     * WPF linear's output while output handoff is on gave stale activations (stairs teacher MLP: every 2nd record = the
+     * previous record's action, nondeterministic on some graphs; byte-identical to HTP_ELU=0 with HTP_HANDOFF=0 or
+     * HTP_WPF=0): such graphs run without handoff. Without HTP_ELU=1 these ops are never on the NPU, so every other
+     * graph is unchanged. HTP_HANDOFF_FORCE=1 skips the guard (repro only). */
+    if (nwpf && !(G->wpf_kb & 0x80000000u) && !(getenv("HTP_HANDOFF_FORCE") && atoi(getenv("HTP_HANDOFF_FORCE")))) {
+        for (int i = 0; i < g->n_ops; i++) {
+            const k3_op *op = &g->ops[i];
+            if (G->oi[i].npu == 1 && op->kind == K_EWISE1 && (op->ip[0] == 20 || op->ip[0] == 15)) {
+                G->wpf_kb |= 0x80000000u;
+                if (getenv("HTP_VERBOSE")) printf("HTP_WPF_GUARD %s handoff off (HVX elu / relu6 glue, HTP_ELU)\n", G->tag);
+                break;
+            }
+        }
+    }
     if (nwpf) G->wpf_kb |= htp_tf_wpf_bits(G);                  /* src/htp_tf.c: prefetch start offset (bits 16-23) */
     if (nwpf && getenv("HTP_VERBOSE")) printf("HTP_WPF %s linears=%d ring_kb=%u\n", G->tag, nwpf, G->wpf_kb);
     int nci1 = 0, nqf = 0;
