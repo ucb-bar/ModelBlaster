@@ -371,6 +371,17 @@ static int prep_softmax(aocl_graph *G, k3_op *op, aocl_op *o)
     char d[256];
     iodefs(G, op, d, sizeof d);
     int lw = row_lws(K);
+    if (getenv("AOCL_SM2") && atoi(getenv("AOCL_SM2"))) {      /* vq-offload: sub-group rows (opt-in: exp * 1/sum) */
+        cl_kernel k = aocl_kernel("softmax2", "softmax2", d);
+        aocl_arg_ptr(k, 0, G->g.t[op->in[0]].data);
+        aocl_arg_ptr(k, 1, G->g.t[op->out[0]].data);
+        aocl_arg_i(k, 2, (int)K);
+        size_t g = (size_t)M * 64, l = 64;
+        aocl_add(o, k, 1, &g, &l);
+        o->impl = "softmax2";
+        o->bytes = (double)(tb(G, op->in[0]) + tb(G, op->out[0]));
+        return 1;
+    }
     snprintf(d + strlen(d), sizeof d - strlen(d), "-DLWS=%d", lw);
     cl_kernel k = aocl_kernel("softmax", "softmax", d);
     aocl_arg_ptr(k, 0, G->g.t[op->in[0]].data);
@@ -817,6 +828,24 @@ static int prep_convt(aocl_graph *G, k3_op *op, aocl_op *o)
     char d[256];
     iodefs(G, op, d, sizeof d);
     snprintf(d + strlen(d), sizeof d - strlen(d), "-DWT=%s", wf16(op, 0) ? "half" : "float");
+    if (N == 1 && Gp == 1 && KH == 4 && KW == 4 && P(9) == 4 && P(10) == 4 && !P(11) && !P(12) && P(13) == 1 && P(14) == 1 &&
+        OH == 4 * P(2) && OW == 4 * P(3) && !getenv("AOCL_NOCONVTS4")) {
+        cl_kernel k = aocl_kernel("convts4", "convts4", d);       /* vq-offload: 4 x 4 block per input pixel */
+        int a = 0;
+        aocl_arg_ptr(k, a++, G->g.t[op->in[0]].data);
+        aocl_arg_ptr(k, a++, op->wp[0]);
+        aocl_arg_ptr(k, a++, bias);
+        aocl_arg_ptr(k, a++, G->g.t[op->out[0]].data);
+        int v[4] = {IC, (int)P(2), (int)P(3), OC};
+        for (int i = 0; i < 4; i++) aocl_arg_i(k, a++, v[i]);
+        const size_t HW = (size_t)P(2) * P(3);
+        size_t g[2] = {(HW + 63) / 64 * 64, (size_t)OC}, l[2] = {64, 1};
+        aocl_add(o, k, 2, g, l);
+        o->impl = "convts4";
+        o->flops = 2.0 * OC * OH * OW * (double)IC;
+        o->bytes = (double)(tb(G, op->in[0]) + tb(G, op->out[0]));
+        return 1;
+    }
     if (N == 1 && Gp == 1 && P(9) == KH && P(10) == KW && !P(11) && !P(12) && P(13) == 1 && P(14) == 1) {
         cl_kernel k = aocl_kernel("convts", "convts", d);
         int a = 0;
