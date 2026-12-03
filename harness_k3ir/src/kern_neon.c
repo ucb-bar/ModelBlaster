@@ -790,6 +790,7 @@ static float ref_unary(int kind, int opc, float x, float p0, float p1)
     case K_GELU_EXACT: return 0.5f * x * (1.0f + tanhf(0.79788456080286536f * (x + 0.044715f * x * x * x)));
     case K_TANH: return tanhf(x);
     case K_SOFTPLUS: return x > 20.0f ? x : log1pf(expf(x));
+    case K_RELU: return x > 0 ? x : 0.0f;
     case K_EWISE1:
         switch (opc) {
         case 0: return -x;
@@ -1563,6 +1564,33 @@ static void col2im_range(void *vc, int64_t o0, int64_t o1, int wid)
     }
     free(acc);
 }
+/* vq-offload: kernel == stride, no padding / dilation: each output pixel gets exactly one column term, out = bias + col
+ * (the same two-operand sum as col2im_range), gathered in parallel over output rows (col2im_range parallelises over
+ * output channels only: CLIPSeg's last 4x4 / 4 transposed conv has one output channel) */
+static void col2im_nov_range(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    (void)wid;
+    convt_t *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t IH = P(2), IW = P(3), OC = P(4), OH = P(5), OW = P(6), KH = P(7), KW = P(8);
+    const float *b = wf(op, 1);
+    const int yh = DT(op->out[0]) == DT_F16;
+    float *row = amalloc((size_t)OW * 4 + 64);
+    for (int64_t rr = r0; rr < r1; rr++) {
+        const int64_t oc = rr / OH, oh = rr % OH, ih = oh / KH, kh = oh % KH;
+        const float bv = b ? b[oc] : 0.0f;
+        for (int64_t ow = 0; ow < OW; ow++) {
+            const int64_t iw = ow / KW, kw = ow % KW;
+            row[ow] = bv + c->col[((oc * KH + kh) * KW + kw) * IH * IW + ih * IW + iw];
+        }
+        void *y = (uint8_t *)OUT(0) + ((c->n * OC + oc) * OH + oh) * OW * (yh ? 2 : 4);
+        int64_t i = 0;
+        for (; i + 4 <= OW; i += 4) stx4(y, yh, i, vld1q_f32(row + i));
+        for (; i < OW; i++) stx1(y, yh, i, row[i]);
+    }
+    free(row);
+}
 static void convt_run(k3_graph *g, k3_op *op)
 {
     const int64_t N = P(0), IC = P(1), IH = P(2), IW = P(3), OC = P(4), KH = P(7), KW = P(8);
@@ -1577,7 +1605,11 @@ static void convt_run(k3_graph *g, k3_op *op)
         s.c = c.col; s.cms = PP; s.cns = 1; s.alpha = 1.0f;
         sgemm_par(&s);
         c.n = n;
-        par(OC, OC * P(5) * P(6) * 4, col2im_range, &c, 1);
+        if (P(7) == P(9) && P(8) == P(10) && !P(11) && !P(12) && P(13) == 1 && P(14) == 1 && P(5) == IH * KH &&
+            P(6) == IW * KW && OC < 4 && !getenv("NEON_NOCONVTNOV"))    /* (OC >= 4: col2im_range over channels is faster) */
+            par(OC * P(5), OC * P(5) * P(6) * 4, col2im_nov_range, &c, 8);
+        else
+            par(OC, OC * P(5) * P(6) * 4, col2im_range, &c, 1);
     }
     free(c.col);
 }
@@ -2200,10 +2232,176 @@ static void attn_small_range(void *vc, int64_t u0, int64_t u1, int wid)
     }
 }
 
+/* vq-offload (2026-12-02): binary16 FMLA attention for small heads (D % 8 == 0, D <= 64, DV == 16; fp16 Q / K / V / O),
+ * opt-in numerics (NEON_ATTN16=1 at prepare, or --attn-h16k 1): S = Q K^T accumulated in binary16 over D (<= 64 terms),
+ * then fp32 scale / max / exp / sum; P stored as binary16 (row max 1); O = P V with binary16 FMLA over blocks of 32
+ * keys, each block's sums added in fp32; O / sum rounded once to binary16. Units = (head, 8-row block range); K^T and V
+ * of the unit's head packed once per unit (keys padded to 16). NEON_ATTN16=5: exp in binary16 arithmetic (opt-in
+ * variant, see the softmax block). NEON_ATTN16=2 / 3 / 4: timing probes without the exp /
+ * PV / QK phase (outputs wrong). CLIPSeg's decoder (4 heads x 485 x 485, D = 16): the
+ * fp32 tile path (attn_unit_range) spends 1.39 ms per layer on 4 A78. */
+int k3_attn_h16k = -1;
+#define AHR 8
+#define AHU 8              /* units per head */
+typedef __fp16 hf_t;
+static void attn_h16_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    attnc_t *c = vc;
+    k3_graph *g = c->g;
+    attn_d *a = c->a;
+    const int64_t M = a->M, N = a->N, D = a->D, Np = (N + 15) & ~(int64_t)15;
+    const hf_t *Q = k3_ptr(g, a->qt), *K = k3_ptr(g, a->kt), *V = k3_ptr(g, a->vt);
+    hf_t *O = k3_ptr(g, a->ot);
+    hf_t *kt = amalloc((size_t)(D * Np) * 2 + 64), *vv = amalloc((size_t)(Np * 16) * 2 + 64);
+    hf_t *P = amalloc((size_t)(AHR * Np) * 2 + 64);
+    float *S = amalloc((size_t)(AHR * Np) * 4 + 64);
+    const int64_t rows_per = ((M + AHU - 1) / AHU + AHR - 1) / AHR * AHR;
+    for (int64_t u = u0; u < u1; u++) {
+        const int64_t b = u / AHU, r0 = (u % AHU) * rows_per, r1 = r0 + rows_per < M ? r0 + rows_per : M;
+        if (r0 >= r1) continue;
+        /* pack K^T [D][Np] and V [Np][16] (zero padding) */
+        for (int64_t n = 0; n < Np; n++) {
+            const hf_t *kr = n < N ? K + ak_off(a, b, n) : NULL;
+            for (int64_t d = 0; d < D; d++) kt[d * Np + n] = kr ? kr[d] : (hf_t)0;
+            const hf_t *vr = n < N ? V + av_off(a, b, n) : NULL;
+            if (vr) { vst1q_f16(vv + n * 16, vld1q_f16(vr)); vst1q_f16(vv + n * 16 + 8, vld1q_f16(vr + 8)); }
+            else { vst1q_f16(vv + n * 16, vdupq_n_f16(0)); vst1q_f16(vv + n * 16 + 8, vdupq_n_f16(0)); }
+        }
+        for (int64_t i0 = r0; i0 < r1; i0 += AHR) {
+            const int64_t mr = r1 - i0 < AHR ? r1 - i0 : AHR;
+            const hf_t *qr[AHR];
+            for (int r = 0; r < AHR; r++) qr[r] = Q + aq_off(a, b, i0 + (r < mr ? r : 0));
+            /* S = Q K^T (binary16 accumulation over D) */
+            for (int64_t n0 = 0; n0 < (k3_attn_h16k == 4 ? 0 : Np); n0 += 16) {   /* probe 4: no QK (outputs wrong) */
+                float16x8_t c0[AHR], c1[AHR];
+                for (int r = 0; r < AHR; r++) { c0[r] = vdupq_n_f16(0); c1[r] = vdupq_n_f16(0); }
+                for (int64_t d = 0; d < D; d++) {
+                    const float16x8_t k0 = vld1q_f16(kt + d * Np + n0), k1 = vld1q_f16(kt + d * Np + n0 + 8);
+                    for (int r = 0; r < AHR; r++) {
+                        const hf_t qv = qr[r][d];
+                        c0[r] = vfmaq_n_f16(c0[r], k0, qv);
+                        c1[r] = vfmaq_n_f16(c1[r], k1, qv);
+                    }
+                }
+                for (int r = 0; r < AHR; r++) {
+                    float *sr = S + r * Np + n0;
+                    vst1q_f32(sr, vcvt_f32_f16(vget_low_f16(c0[r])));
+                    vst1q_f32(sr + 4, vcvt_high_f32_f16(c0[r]));
+                    vst1q_f32(sr + 8, vcvt_f32_f16(vget_low_f16(c1[r])));
+                    vst1q_f32(sr + 12, vcvt_high_f32_f16(c1[r]));
+                }
+            }
+            float sums[AHR];
+            if (k3_attn_h16k == 5) {
+                /* variant 5: scores rounded to binary16, exp in binary16 arithmetic (2^t = 2^n p(r), degree-3, t < -14
+                 * flushed to 0), sums in fp32 */
+                const float16x8_t sl = vdupq_n_f16((hf_t)(a->scale * 1.44269504f)), c1 = vdupq_n_f16((hf_t)0.6931472f),
+                                  c2 = vdupq_n_f16((hf_t)0.2402265f), c3 = vdupq_n_f16((hf_t)0.0555041f),
+                                  one = vdupq_n_f16((hf_t)1.0f), lo = vdupq_n_f16((hf_t)-14.0f);
+                for (int r = 0; r < AHR; r++) {
+                    float *sr = S + r * Np;
+                    hf_t *pr = P + r * Np;
+                    float32x4_t mx4 = vdupq_n_f32(-INFINITY);
+                    int64_t n = 0;
+                    for (; n + 4 <= N; n += 4) mx4 = vmaxq_f32(mx4, vld1q_f32(sr + n));
+                    float m1 = vmaxvq_f32(mx4);
+                    for (; n < N; n++) m1 = sr[n] > m1 ? sr[n] : m1;
+                    for (n = N; n < Np; n++) sr[n] = -INFINITY;
+                    const float32x4_t vm = vdupq_n_f32(m1);
+                    float32x4_t vs = vdupq_n_f32(0.0f);
+                    for (n = 0; n < Np; n += 8) {
+                        const float16x8_t d = vcombine_f16(vcvt_f16_f32(vsubq_f32(vld1q_f32(sr + n), vm)),
+                                                           vcvt_f16_f32(vsubq_f32(vld1q_f32(sr + n + 4), vm)));
+                        float16x8_t t = vmulq_f16(d, sl);
+                        const uint16x8_t z = vcltq_f16(t, lo);
+                        t = vmaxq_f16(t, lo);
+                        const float16x8_t nn = vrndnq_f16(t), rr = vsubq_f16(t, nn);
+                        float16x8_t pp = vfmaq_f16(c2, c3, rr);
+                        pp = vfmaq_f16(c1, pp, rr);
+                        pp = vfmaq_f16(one, pp, rr);
+                        const int16x8_t e = vshlq_n_s16(vcvtq_s16_f16(nn), 10);
+                        float16x8_t ev = vreinterpretq_f16_s16(vaddq_s16(vreinterpretq_s16_f16(pp), e));
+                        ev = vreinterpretq_f16_u16(vbicq_u16(vreinterpretq_u16_f16(ev), z));
+                        vst1q_f16(pr + n, ev);
+                        vs = vaddq_f32(vs, vaddq_f32(vcvt_f32_f16(vget_low_f16(ev)), vcvt_high_f32_f16(ev)));
+                    }
+                    sums[r] = vaddvq_f32(vs);
+                }
+            } else {
+            /* softmax numerators (fp32), P in binary16 */
+            const float32x4_t sca = vdupq_n_f32(a->scale);
+            for (int r = 0; r < AHR; r++) {
+                float *sr = S + r * Np;
+                float32x4_t mx = vdupq_n_f32(-INFINITY);   /* (default: fp32 exp) */
+                int64_t n = 0;
+                for (; n + 4 <= N; n += 4) mx = vmaxq_f32(mx, vld1q_f32(sr + n));
+                float m1 = vmaxvq_f32(mx);
+                for (; n < N; n++) m1 = sr[n] > m1 ? sr[n] : m1;
+                const float32x4_t vm = vdupq_n_f32(m1 * a->scale);
+                float32x4_t vs = vdupq_n_f32(0.0f);
+                hf_t *pr = P + r * Np;
+                for (n = 0; n + 4 <= N; n += 4) {
+                    const float32x4_t x = vsubq_f32(vmulq_f32(vld1q_f32(sr + n), sca), vm);
+                    const float32x4_t e = k3_attn_h16k == 2 ? x : vexpq(x);          /* probe 2: no exp */
+                    vs = vaddq_f32(vs, e);
+                    vst1_f16(pr + n, vcvt_f16_f32(e));
+                }
+                float ts = vaddvq_f32(vs);
+                for (; n < N; n++) { const float e = expf(sr[n] * a->scale - m1 * a->scale); ts += e; pr[n] = (hf_t)e; }
+                for (; n < Np; n++) pr[n] = (hf_t)0;
+                sums[r] = ts;
+            }
+            }
+            /* O = P V: binary16 FMLA over 32-key blocks, block sums added in fp32 */
+            float32x4_t o32[AHR][4];
+            for (int r = 0; r < AHR; r++) for (int j = 0; j < 4; j++) o32[r][j] = vdupq_n_f32(0.0f);
+            for (int64_t k0 = 0; k0 < (k3_attn_h16k == 3 ? 0 : Np); k0 += 32) {    /* probe 3: no PV */
+                const int64_t k1 = k0 + 32 < Np ? k0 + 32 : Np;
+                float16x8_t a0[AHR], a1[AHR];
+                for (int r = 0; r < AHR; r++) { a0[r] = vdupq_n_f16(0); a1[r] = vdupq_n_f16(0); }
+                for (int64_t n = k0; n < k1; n++) {
+                    const float16x8_t v0 = vld1q_f16(vv + n * 16), v1 = vld1q_f16(vv + n * 16 + 8);
+                    for (int r = 0; r < AHR; r++) {
+                        const hf_t pv = P[r * Np + n];
+                        a0[r] = vfmaq_n_f16(a0[r], v0, pv);
+                        a1[r] = vfmaq_n_f16(a1[r], v1, pv);
+                    }
+                }
+                for (int r = 0; r < AHR; r++) {
+                    o32[r][0] = vaddq_f32(o32[r][0], vcvt_f32_f16(vget_low_f16(a0[r])));
+                    o32[r][1] = vaddq_f32(o32[r][1], vcvt_high_f32_f16(a0[r]));
+                    o32[r][2] = vaddq_f32(o32[r][2], vcvt_f32_f16(vget_low_f16(a1[r])));
+                    o32[r][3] = vaddq_f32(o32[r][3], vcvt_high_f32_f16(a1[r]));
+                }
+            }
+            for (int64_t r = 0; r < mr; r++) {
+                const float32x4_t vi = vdupq_n_f32(1.0f / sums[r]);
+                hf_t *orow = O + ao_off(a, b, i0 + r);
+                vst1q_f16(orow, vcombine_f16(vcvt_f16_f32(vmulq_f32(o32[r][0], vi)), vcvt_f16_f32(vmulq_f32(o32[r][1], vi))));
+                vst1q_f16(orow + 8, vcombine_f16(vcvt_f16_f32(vmulq_f32(o32[r][2], vi)), vcvt_f16_f32(vmulq_f32(o32[r][3], vi))));
+            }
+        }
+    }
+    free(kt); free(vv); free(P); free(S);
+}
+static int attn_h16_ok(k3_graph *g, const attn_d *a)
+{
+    if (k3_attn_h16k < 0) k3_attn_h16k = getenv("NEON_ATTN16") ? atoi(getenv("NEON_ATTN16")) : 0;
+    if (k3_attn_h16k <= 0 || a->mode != 1 || a->mt >= 0) return 0;
+    if (a->D % 8 || a->D > 64 || a->DV != 16) return 0;
+    if (DT(a->qt) != DT_F16 || DT(a->kt) != DT_F16 || DT(a->vt) != DT_F16 || DT(a->ot) != DT_F16) return 0;
+    return 1;
+}
+
 void k3_attn_run(k3_graph *g, k3_op *op)
 {
     attn_d *a = op->prep.wpack;
     attnc_t c = {g, a};
+    if (attn_h16_ok(g, a)) {
+        par(a->NB * AHU, (int64_t)a->NB * a->M * a->N * (a->D + a->DV), attn_h16_range, &c, 1);
+        return;
+    }
     if (a->small) {
         const int64_t nrb = (a->M + ASR - 1) / ASR;
         par(a->NB * nrb, (int64_t)a->NB * a->M * a->N * (a->D + a->DV), attn_small_range, &c, 1);
@@ -2442,6 +2640,7 @@ typedef struct {
     int nsib, sib[3];         /* k3_neon_fuse: later linears on the same input computed in this op's dispatch */
     int post;                 /* k3_neon_fuse: index of a fused consumer (gelu-type LUT op or residual add), -1 none */
     const uint16_t *lut;      /* fused LUT op: y = lut[f16(acc + bias)] */
+    int relu;                 /* vq-offload: fused relu, y = maxnm(f16(acc + bias), 0) (= the reference's x > 0 ? x : 0) */
 } hlin_t;
 typedef struct { const __fp16 *a; __fp16 *y; const hlin_t *L; int64_t M, mg, nmg; const __fp16 *res; } hlin_run_t;
 
@@ -2723,6 +2922,7 @@ static inline void hstore(const hlin_run_t *c, const float *s, int64_t m0, int R
         if (nn == HN && !T) {
             for (int j = 0; j < HN; j += 4) {
                 float16x4_t h = vcvt_f16_f32(vaddq_f32(vld1q_f32(t + j), vld1q_f32(bias + j)));
+                if (c->L->relu) h = vmaxnm_f16(h, vdup_n_f16(0));
                 if (res) h = vcvt_f16_f32(vaddq_f32(vcvt_f32_f16(h), vcvt_f32_f16(vld1_f16(res + j))));
                 vst1_f16(y + j, h);
             }
@@ -2739,6 +2939,7 @@ static inline void hstore(const hlin_run_t *c, const float *s, int64_t m0, int R
         for (int64_t j = 0; j < nn; j++) {
             __fp16 h = (__fp16)(t[j] + bias[j]);
             if (T) { uint16_t u; memcpy(&u, &h, 2); u = T[u]; memcpy(&h, &u, 2); }
+            if (c->L->relu) h = (float)h > 0 ? h : (__fp16)0.0f;
             if (res) h = (__fp16)((float)h + (float)res[j]);
             y[j] = h;
         }
@@ -2863,6 +3064,113 @@ static void hlin_run(k3_graph *g, k3_op *op)
     par(np * h.nmg, work, hlin_range, &h, 1);
 }
 
+/* vq-offload: conv2d (N = 1, groups 1) and conv_transpose2d (stride == kernel, no padding) on the --neon-h16 GEMM: the
+ * conv is a linear over pixels (im2col rows, K = IC KH KW; transposed conv: K = IC, N = OC KH KW), y = f16(s + bias)
+ * rounded once as hlin, then a layout pass (transpose / pixel scatter, exact copies). Same mode as the linears; off with
+ * NEON_NOHCONV=1. CLIPSeg decoder: conv2d 0.57 ms and conv_transpose2d 0.38 + 0.52 ms per prompt on the fp32 path. */
+typedef struct { hlin_t L; int t; } hconv_t;
+static hconv_t *hconv_pack(int mode, const uint16_t *W, int64_t K, int64_t N, int64_t sn, int64_t sk, const float *bias, int64_t bdiv)
+{
+    hconv_t *H = calloc(1, sizeof *H);
+    hlin_t *L = &H->L;
+    const char *ekb = getenv("NEON_HKB");
+    const int kb = k3_neon_hkb > 0 ? k3_neon_hkb : ekb ? atoi(ekb) : 32;
+    L->mode = mode; L->post = -1; L->kb = kb >= 8 ? kb / 8 * 8 : 8;
+    L->K = K; L->N = N; L->Np = rup(N, HN);
+    uint16_t *bp = amalloc((size_t)(L->Np * K) * 2);
+    for (int64_t p = 0; p < L->Np / HN; p++)
+        for (int64_t k = 0; k < K; k++)
+            for (int j = 0; j < HN; j++) {
+                const int64_t n = p * HN + j;
+                bp[(p * K + k) * HN + j] = n < N ? W[n * sn + k * sk] : 0;
+            }
+    L->bp = (__fp16 *)bp;
+    L->bias = amalloc((size_t)L->Np * 4);
+    for (int64_t n = 0; n < L->Np; n++) L->bias[n] = bias && n < N ? bias[n / bdiv] : 0.0f;
+    return H;
+}
+static int hconv_prepare(k3_graph *g, k3_op *op)
+{
+    const char *e = getenv("NEON_H16");
+    const int mode = k3_neon_h16 ? k3_neon_h16 : e ? atoi(e) : 0;
+    if (mode < 1 || mode > 3 || getenv("NEON_NOHCONV") || !all_f16(g, op) || !op->wp[0] || !(P(K3_IP_WF16) & 1) || P(0) != 1) return 0;
+    const int64_t IC = P(1), OC = P(4), KH = P(7), KW = P(8);
+    hconv_t *H;
+    if (op->kind == K_CONV2D) {
+        if (P(15) > 1) return 0;                        /* groups */
+        H = hconv_pack(mode, op->wp[0], IC * KH * KW, OC, IC * KH * KW, 1, wf(op, 1), 1);
+        H->t = 0;
+    } else {
+        if (P(15) != 1 || P(9) != KH || P(10) != KW || P(11) || P(12) || P(13) != 1 || P(14) != 1 || P(5) != P(2) * KH ||
+            P(6) != P(3) * KW) return 0;
+        H = hconv_pack(mode, op->wp[0], IC, OC * KH * KW, 1, OC * KH * KW, wf(op, 1), KH * KW);
+        H->t = 1;
+    }
+    op->prep.wpack = H;
+    return 1;
+}
+typedef struct { k3_graph *g; k3_op *op; __fp16 *col, *yt; } hconvc_t;
+static void hcol_range(void *vc, int64_t p0, int64_t p1, int wid)      /* im2col rows (pixel-major) / x^T rows */
+{
+    (void)wid;
+    hconvc_t *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t IC = P(1), IH = P(2), IW = P(3), OW = P(6), KH = P(7), KW = P(8), SH = P(9), SW = P(10), PH = P(11),
+                  PW = P(12), DH = P(13), DW = P(14);
+    const __fp16 *x = IN(0);
+    const hconv_t *H = op->prep.wpack;
+    const int64_t K = H->L.K;
+    for (int64_t p = p0; p < p1; p++) {
+        __fp16 *r = c->col + p * K;
+        if (H->t) { for (int64_t ic = 0; ic < IC; ic++) r[ic] = x[ic * IH * IW + p]; continue; }
+        const int64_t oh = p / OW, ow = p % OW;
+        for (int64_t ic = 0; ic < IC; ic++)
+            for (int64_t kh = 0; kh < KH; kh++) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    const int64_t iw = ow * SW - PW + kw * DW;
+                    r[(ic * KH + kh) * KW + kw] = ih >= 0 && ih < IH && iw >= 0 && iw < IW ? x[(ic * IH + ih) * IW + iw] : (__fp16)0.0f;
+                }
+            }
+    }
+}
+static void hlay_range(void *vc, int64_t r0, int64_t r1, int wid)      /* yt [P][N] -> NCHW output */
+{
+    (void)wid;
+    hconvc_t *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const hconv_t *H = op->prep.wpack;
+    const int64_t IH = P(2), IW = P(3), OH = P(5), OW = P(6), KH = P(7), KW = P(8), N = H->L.N;
+    __fp16 *y = OUT(0);
+    for (int64_t r = r0; r < r1; r++) {                 /* r = output row (oc, oh) */
+        const int64_t oc = r / OH, oh = r % OH;
+        __fp16 *yr = y + (oc * OH + oh) * OW;
+        if (!H->t) { for (int64_t ow = 0; ow < OW; ow++) yr[ow] = c->yt[(oh * OW + ow) * N + oc]; continue; }
+        const int64_t ih = oh / KH, kh = oh % KH;
+        for (int64_t ow = 0; ow < OW; ow++) yr[ow] = c->yt[(ih * IW + ow / KW) * N + (oc * KH + kh) * KW + ow % KW];
+        (void)IH;
+    }
+}
+static void hconv_run(k3_graph *g, k3_op *op)
+{
+    const hconv_t *H = op->prep.wpack;
+    const int64_t PP = H->t ? P(2) * P(3) : P(5) * P(6);
+    hconvc_t c = {g, op, amalloc((size_t)(PP * H->L.K) * 2 + 64), amalloc((size_t)(PP * H->L.N) * 2 + 64)};
+    par(PP, PP * H->L.K, hcol_range, &c, 8);
+    hlin_multi_t h;
+    h.ns = 1;
+    h.s[0] = (hlin_run_t){c.col, c.yt, &H->L, PP, 0, 0, NULL};
+    h.pfx[0] = 0; h.pfx[1] = H->L.Np / HN;
+    const int nw = k3_cur_team ? k3mm_team_size(k3_cur_team) : k3_pool_size();
+    h.mg = PP; h.nmg = 1;
+    while (h.pfx[1] * h.nmg < 2 * nw && h.mg > 8) { h.mg = rup((h.mg + 1) / 2, 8); h.nmg = (PP + h.mg - 1) / h.mg; }
+    par(h.pfx[1] * h.nmg, PP * H->L.Np * H->L.K, hlin_range, &h, 1);
+    par(P(4) * P(5), P(4) * P(5) * P(6), hlay_range, &c, 4);
+    free(c.col); free(c.yt);
+}
+
 static int lut_kind(int k) { return k == K_SIGMOID || k == K_SILU || k == K_GELU || k == K_GELU_EXACT || k == K_TANH || k == K_SOFTPLUS || k == K_EWISE1; }
 static int producer(k3_graph *g, int t)
 {
@@ -2897,6 +3205,8 @@ static int hlin_fuse(k3_graph *g)
         if (lut_kind(q->kind) && q->in[0] == t && q->prep.wpack && (q->kind == K_EWISE1 ? q->ip[1] : q->ip[0]) == MN) {
             if (q->kind == K_EWISE1) continue;            /* ip[0] is the opcode: rowinv does not shorten it */
             L->lut = q->prep.wpack;
+        } else if (q->kind == K_RELU && q->in[0] == t && q->ip[0] == MN && !getenv("NEON_NORELUFUSE")) {
+            L->relu = 1;                                  /* vq-offload: relu in the store (exact) */
         } else if (q->kind == K_ADD && q->ip[0] == MN && (q->in[0] == t) != (q->in[1] == t)) {
             const int r = q->in[0] == t ? q->in[1] : q->in[0];
             if (g->t[r].nelem != MN || g->t[r].dtype != DT_F16 || producer(g, r) >= i || overlap(g, q->out[0], r)) continue;
@@ -2990,8 +3300,10 @@ static int neon_prepare(k3_graph *g, k3_op *op)
         if (hlin_prepare(g, op)) return 2;
         return float_io(g, op) && op->wp[0];
     case K_CONV2D:
+        if (hconv_prepare(g, op)) return 2;
         return float_io(g, op) && op->wp[0];
     case K_CONV_T2D:
+        if (hconv_prepare(g, op)) return 2;
         return float_io(g, op) && op->wp[0] && P(15) == 1;
     default:
         return 0;
@@ -3036,8 +3348,8 @@ static void neon_run(k3_graph *g, k3_op *op)
     case K_MATMUL: matmul_run(g, op); break;
     case K_SDPA: sdpa_run(g, op); break;
     case K_LINEAR: if (op->prep.wpack) hlin_run(g, op); else linear_run(g, op); break;
-    case K_CONV2D: conv_run(g, op); break;
-    case K_CONV_T2D: convt_run(g, op); break;
+    case K_CONV2D: if (op->prep.wpack) hconv_run(g, op); else conv_run(g, op); break;
+    case K_CONV_T2D: if (op->prep.wpack) hconv_run(g, op); else convt_run(g, op); break;
     default: k3_ref_run(g, op); break;
     }
 }
