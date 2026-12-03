@@ -140,6 +140,49 @@ alone is the back-to-back figure.
   (4.6-7.1 ms, p99 within 0.2 ms).
 - Both need the closed-loop check (A3): 2 steps instead of the forest's 5, plus a new conditioning.
 
+
+## 1c. Blind ft_T3 student (the Isaac runner's `$FT3`, 2-step DDPM on T=3)
+
+- **Model:** `models/dlm_student.py` on `/scratch2/dima/dlm_fewstep/weights/ft_T3.pt`, policies from
+  `diffloco_steer/code` (env `/scratch2/sam/rockydata/ft3_env.sh`, `MB_DLM_TS=1,0`). Do = 45 (blind).
+  - The checkpoint carries its own T=3 cosine scheduler, so `make_ddpm.py`'s rows (prev = t - Tn//S) equal
+    `fs.glue_rows("T=3,m=ddpm,ts=1.0")` (deviation 0) and `sched.step` equals the fs sampler's update (0).
+  - Re-stated denoiser vs the release module: max |eps diff| 7.2e-7.
+- **Data:** 8187 observation windows from the runner itself (`isaac_hybrid.py --dump_student`, hfgrid
+  stairs / rough / rubble x 3 seeds, the blind student alone; `hil/walker/stu/ft3_hist.npz`). That run stalls on stairs and
+  rubble at x = 0.33 m (as the earlier student-only cells) and falls on rough, so the windows are standing / pushing plus
+  some walking.
+- **Recipe:** as 1b. int8_mixed: 65 int8 linears, 80 calibration inputs, denoiser cosine 0.999980. fp16: 183 fp16 ops,
+  no fp32 islands, cosine 0.9999999.
+- Board job `dfaf92`.
+
+**A1** (idx8 action error vs the fp32 student, 64 held-out windows; host = `mb-interp_host`):
+
+| build | host median / max | X100 median / max | A100 median / max | check_mismatches |
+|---|---|---|---|---|
+| int8_mixed | 0.071 / 0.219 | 0.069 / 0.215 | 0.067 / 0.215 | 0 |
+| fp16 | 0.0056 / 0.013 | **0.0051 / 0.013** | **0.0047 / 0.021** | 0 |
+
+`--ddpm-hoist 1` and `0` are byte-identical everywhere.
+
+**A2, back to back** (ms per action):
+
+| build | X100 1 | X100 2 | X100 4 | X100 8 | A100 1 | A100 2 | A100 4 | A100 8 |
+|---|---|---|---|---|---|---|---|---|
+| int8_mixed | 8.17 | 4.78 | 3.35 | 2.17 | 9.01 | 5.46 | 3.56 | 2.67 |
+| fp16 | 18.86 | 10.20 | 5.93 | 3.69 | 23.44 | 12.45 | 7.03 | **4.54** |
+
+**A2, at 50 Hz** (response median / p99 (max), 250 actions):
+
+| build | X100 1 | X100 2 | X100 4 | X100 8 | A100 1 | A100 2 | A100 4 | A100 8 |
+|---|---|---|---|---|---|---|---|---|
+| int8_mixed | 8.2 / 8.5 (8.6) | 4.8 / 5.2 (5.4) | 3.4 / 3.7 (3.9) | 2.2 / 5.7 (12.6) | 9.2 / 9.3 (9.4) | 5.6 / 5.7 (5.8) | 3.7 / 3.8 (3.9) | 2.8 / 2.9 (2.9) |
+| fp16 | 18.9 / 32.3, **14 misses** | 10.3 / 10.6 (10.7) | 6.0 / 6.3 (6.4) | 3.8 / 15.6 (23.3), **1 miss** | 455 / 872, **250 misses** | 12.5 / 12.8 (12.9) | 7.1 / 7.3 (7.3) | **4.6 / 4.7 (4.8)** |
+
+- Same cost as 1b (same graph); the walker tables' 4.6 ms student entry on 8 A100 is the measured fp16 time.
+- **Used in the walker:** fp16 on 8 A100 cores, one table entry per tick, as the live wire model `stu`
+  (XPU-RT `mk_k3loco.py --stu ft3`; the host sends cond | x_T | noise, the board returns the chunk).
+
 ## 3a. DINOv2-S/14 traversability (fp16)
 
 - **Model:** `models/dinov2_trav.py`, an unchanged copy of `acb68f87`. It is DINOv2 ViT-S/14 patch features plus a
