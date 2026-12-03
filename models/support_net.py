@@ -88,6 +88,8 @@ class SupportNet(nn.Module):
         fd = np.where(np.isfinite(fd), np.minimum(fd, 20.0), 20.0).astype(np.float32)
         fdp = torch.from_numpy(fd).view(1, 1, h, w)
         self.register_buffer("flat_patch", F.avg_pool2d(fdp, 14, 14))       # [1, 1, ph, pw]
+        self.pool = nn.Conv2d(1, 1, 14, stride=14, bias=False)                # per-patch mean depth as a plain conv
+        self.pool.weight.data.fill_(1.0 / 196.0)                              # (avg_pool lowered to a CPU grouped conv)
         torch.manual_seed(0)
         self.dec = nn.Sequential(nn.Conv2d(C + 2, 128, 1), nn.ReLU(), nn.Conv2d(128, 64, 3, padding=1), nn.ReLU(),
                                  nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(), nn.Conv2d(64, 3, 1))
@@ -95,7 +97,7 @@ class SupportNet(nn.Module):
     def forward(self, x):
         img, dep = x[:, :3], x[:, 3:4]
         tok = self.b(pixel_values=img).last_hidden_state[:, 1:, :]               # [1, P, C]
-        dp = F.avg_pool2d(dep, 14, 14)                                            # [1, 1, ph, pw]
+        dp = self.pool(dep)                                                       # [1, 1, ph, pw]
         dd = dp - self.flat_patch
         geo = torch.cat([dp, dd], 1).flatten(2).transpose(1, 2)                  # [1, P, 2]
         f = torch.cat([tok, geo], 2).transpose(1, 2)                              # [1, C + 2, P]
