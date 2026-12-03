@@ -1231,6 +1231,22 @@ __constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK
 #ifndef ROLL
 #define ROLL 0
 #endif
+#ifndef PU4
+#define PU4 0
+#endif
+/* PU4 (idle-opt probe of the TP >= 3 cliff): the 8 lanes as a rolled loop of 2 x (4 unrolled lanes); every accumulator
+ * still sees lanes 0..7 in order (byte-identical), with half the unrolled body and 4 weight texels live */
+#if HM == 0
+#define ASH(j, c) ((float8)((float)(b##j.s##c)))
+#else
+#define ASH(j, c) ((half8)(b##j.s##c))
+#endif
+#define LAH(j) const half4 b##j = h ? a##j.hi : a##j.lo;
+#define MH0(j) acc##j = mad(ASH(j, 0), wv, acc##j);
+#define MH1(j) acc##j = mad(ASH(j, 1), wv, acc##j);
+#define MH2(j) acc##j = mad(ASH(j, 2), wv, acc##j);
+#define MH3(j) acc##j = mad(ASH(j, 3), wv, acc##j);
+#define STEPH(c) wv = WCV(RW8(Wt, ocb, kr + 4 * h + c)); REP(MH##c)
 #define LSEL(v, c) ((c) & 4 ? ((c) & 2 ? ((c) & 1 ? v.s7 : v.s6) : ((c) & 1 ? v.s5 : v.s4)) : ((c) & 2 ? ((c) & 1 ? v.s3 : v.s2) : ((c) & 1 ? v.s1 : v.s0)))
 #if HM == 0
 #define MJR(j) acc##j = mad((float8)((float)LSEL(a##j, c)), wv, acc##j);
@@ -1381,6 +1397,12 @@ __kernel void cconv(CXARG X, int xrow, int IH, int IW, int XWp, int ICB,
 #if SC > 7
                 STEP(7)
 #endif
+#elif PU4
+#pragma unroll 1
+                for (int h = 0; h < 2; h++) {
+                    REP(LAH)
+                    STEPH(0) STEPH(1) STEPH(2) STEPH(3)
+                }
 #elif ROLL
                 /* ROLL (idle-opt probe of the TP >= 3 cliff): the 8 lanes as a rolled loop (small code, lane by selects) */
 #pragma unroll 1

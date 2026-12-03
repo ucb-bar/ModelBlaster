@@ -206,9 +206,9 @@ static int prep_cconv(cnn_t *c, int i, int out, int res, int act, int j, int out
     for (int v = 0; v < ((tune && !fixed) ? 6 : 1); v++) {
         const int tp = (tune && !fixed) ? tps[v / 3] : TP, lw = (tune && !fixed) ? lws[v % 3] : LW;
         char d[512];
-        snprintf(d, sizeof d, "-DKH=%d -DKW=%d -DSH=%d -DSW=%d -DPH=%d -DPW=%d -DTP=%d -DHM=%d -DHCH=%d -DACT=%d -DRES=%d -DRDIMG=%d -DOCFAST=%d -DG2=%d -DSTEM=%d -DSC=%d -DOB2=%d -DROLL=%d",
+        snprintf(d, sizeof d, "-DKH=%d -DKW=%d -DSH=%d -DSW=%d -DPH=%d -DPW=%d -DTP=%d -DHM=%d -DHCH=%d -DACT=%d -DRES=%d -DRDIMG=%d -DOCFAST=%d -DG2=%d -DSTEM=%d -DSC=%d -DOB2=%d -DROLL=%d -DPU4=%d",
                  KH, KW, (int)P(9), (int)P(10), (int)P(11), (int)P(12), tp, HM, envi("AOCL_CNN_HCH", 4), act, res >= 0, c->rdimg, ocf,
-                 opj != NULL, x32 != NULL, IC, ob2, !x32 && envi("AOCL_CNN_ROLL", 0));
+                 opj != NULL, x32 != NULL, IC, ob2, !x32 && envi("AOCL_CNN_ROLL", 0), !x32 && envi("AOCL_CNN_PU4", 0));
         cl_kernel k = aocl_kernel("cnn", "cconv", d);
         int a = 0;
         if (x32) aocl_arg_ptr(k, a++, x32);
