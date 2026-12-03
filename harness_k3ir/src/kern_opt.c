@@ -1478,6 +1478,24 @@ static const mb_hwdesc *hwd_get(int *dom)
     return &g_hwd;
 }
 
+/* k1-envelope: 1 on the SpacemiT K1 (/proc/cpuinfo names the X60 core; env K3IR_K1=0/1 overrides), for K1-only
+ * defaults. Read from cpuinfo, not from the cache-probe row (hwd_get caches the calling thread's cluster on the K3). */
+int k3_is_k1(void)
+{
+    static int k1 = -1;
+    if (k1 < 0) {
+        const char *e = getenv("K3IR_K1");
+        if (e) k1 = atoi(e);
+        else {
+            k1 = 0;
+            FILE *f = fopen("/proc/cpuinfo", "r");
+            char ln[256];
+            while (f && fgets(ln, sizeof ln, f)) if (strstr(ln, "model name") && strstr(ln, "X60")) { k1 = 1; break; }
+            if (f) fclose(f);
+        }
+    }
+    return k1;
+}
 #ifdef K3_NO_IME
 /* functional stand-in of the IME micro-kernel (Spike and other cores without IME): vmadot tile semantics on the same
  * packed operands, C[i][j] (TM x TN row-major) += A_i (TM x TK) . B_j (TN x TK)^T; exact int32 */

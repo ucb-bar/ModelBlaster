@@ -854,7 +854,10 @@ static void setup_flags(int argc, char **argv)
     const int x60 = k3_cpu_x60 && k3_cpu_x60();
     k3_par_min = atoi(argval(argc, argv, "--par-min", x60 ? "2048" : "32768"));
     { extern int k3_gemm_order, k3_mc_kb; k3_gemm_order = atoi(argval(argc, argv, "--gemm-order", "-1"));
-      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
+      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1"));
+      /* k1-envelope: on the K1 the auto packed-activation chunk is 48 KB (board: ViPlanner 4 harts 437 -> 425 ms, Qwen
+       * group 188 -> 187, DA-V2 154 int8 unchanged; byte-identical: the chunking changes no operand or order) */
+      { extern int k3_is_k1(void); if (k3_mc_kb < 0 && k3_backend == BK_X100 && k3_is_k1()) k3_mc_kb = 48; } }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
     { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "-1"));

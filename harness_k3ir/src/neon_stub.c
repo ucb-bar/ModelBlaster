@@ -78,3 +78,4 @@ int k3_hgemm32;
 int k3_hime, k3_hime_check, k3_hime_sc, k3_hime_tm, k3_hime_tcm, k3_hime_own, k3_hime_bt, k3_hime_pkv, k3_hime_dbg;
 int k3_k1opt, k3_k1sel, k3_hkc;   /* k1-envelope track A (kern_f16.c) */
 long k3_hime_bad, k3_hime_nchk;
+int k3_is_k1(void) { return 0; }    /* k1-envelope (kern_opt.c on riscv) */
