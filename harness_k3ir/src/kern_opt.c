@@ -1478,6 +1478,18 @@ static const mb_hwdesc *hwd_get(int *dom)
     return &g_hwd;
 }
 
+/* k1-envelope: 1 on the SpacemiT K1 (X60 cores: the cache probe names the k1_x60 row), for K1-only defaults */
+int k3_is_k1(void)
+{
+    static int k1 = -1;
+    if (k1 < 0) {
+        const char *e = getenv("K3IR_K1");
+        int dom;
+        init_tiles();
+        k1 = e ? atoi(e) : (TM == 4 && !strcmp(hwd_get(&dom)->name, "k1_x60"));
+    }
+    return k1;
+}
 #ifdef K3_NO_IME
 /* functional stand-in of the IME micro-kernel (Spike and other cores without IME): vmadot tile semantics on the same
  * packed operands, C[i][j] (TM x TN row-major) += A_i (TM x TK) . B_j (TN x TK)^T; exact int32 */

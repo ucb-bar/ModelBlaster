@@ -2854,6 +2854,134 @@ static void i2px_tcm_unit(void *vc, int64_t u0, int64_t u1, int wid)
         }
     }
 }
+/* ---- k1-envelope --i2px-one (auto on the K1): the per-pixel im2col + quantize when the column factors are all 1.0
+ * (SmoothQuant alpha 0, e.g. ViPlanner): the products x * c are the widened inputs (an exact multiply by one), so
+ * phase 1 keeps only each pixel's absmax and phase 2 reads the fp16 input pixels directly (NHWC taps, contiguous)
+ * instead of an fp32 product image (the product image of a 90 x 160 x 64 conv is 3.7 MB: streamed 9 times from DRAM
+ * on the K1's 512 KB L2). A batch of rows is scaled in round-to-nearest-even (x * inv, the same fp32 multiply as the
+ * scale pass) into an L1 buffer, then converted under one RMM window (k3_q8_rmm's instruction sequence): the same
+ * scales, products and conversions as the default path: byte-identical q8 and row scales. */
+int k3_i2px_one = -1;                /* --i2px-one -1 auto (K1) / 0 / 1 */
+int k3_is_k1(void);
+static void i2one_max(void *vc, int64_t p0, int64_t p1, int wid)
+{
+    (void)wid;
+    i2px_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t IC = P(0);
+    const h16 *x = IN(0);
+    for (int64_t p = p0; p < p1; p++) {
+        const h16 *xp = x + p * IC;
+        size_t vlm = __riscv_vsetvlmax_e32m4();
+        vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
+        for (int64_t k = 0; k < IC;) {
+            size_t vl = __riscv_vsetvl_e32m4(IC - k);
+            vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, __riscv_vfabs_v_f32m4(ld16(xp + k, vl), vl), vl);
+            k += (int64_t)vl;
+        }
+        c->pm[p] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vmax, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+    }
+}
+/* d[k] = (float)x[k] * inv (RNE) for n fp16 inputs; zeros when x is NULL */
+static inline void i2one_s(float *d, const h16 *x, int64_t n, float inv)
+{
+    for (int64_t k = 0; k < n;) {
+        size_t vl = __riscv_vsetvl_e32m8(n - k);
+        vfloat32m8_t v = x ? __riscv_vfmul_vf_f32m8(__riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4((const _Float16 *)x + k, vl), vl), inv, vl)
+                           : __riscv_vfmv_v_f_f32m8(0.0f, vl);
+        __riscv_vse32_v_f32m8(d + k, v, vl);
+        k += (int64_t)vl;
+    }
+}
+/* rows nb rows of K scaled values -> int8 under one RMM window (k3_q8_rmm per row, one frm switch) */
+static inline void i2one_q(int8_t *const *o, const float *v, int64_t K, int nb)
+{
+    unsigned long t, vl, sh, n;
+    const float *vp;
+    int8_t *op;
+    __asm__ volatile("frrm %[t]\n\tfsrmi 4" : [t] "=r"(t) : : "memory");
+    for (int j = 0; j < nb; j++) {
+        n = (unsigned long)K; vp = v + (size_t)j * K; op = o[j];
+        __asm__ volatile("1:\n\tvsetvli %[vl],%[n],e32,m8,ta,ma\n\tvle32.v v8,(%[v])\n\t"
+                         "vsetvli zero,%[vl],e16,m4,ta,ma\n\tvfncvt.x.f.w v24,v8\n\tvmax.vx v24,v24,%[m]\n\t"
+                         "vsetvli zero,%[vl],e8,m2,ta,ma\n\tvnclip.wi v0,v24,0\n\tvse8.v v0,(%[o])\n\t"
+                         "sub %[n],%[n],%[vl]\n\tslli %[sh],%[vl],2\n\tadd %[v],%[v],%[sh]\n\tadd %[o],%[o],%[vl]\n\t"
+                         "bnez %[n],1b"
+                         : [vl] "=&r"(vl), [sh] "=&r"(sh), [n] "+r"(n), [v] "+r"(vp), [o] "+r"(op)
+                         : [m] "r"(-127L)
+                         : "memory", "v0", "v1", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v24", "v25", "v26", "v27");
+    }
+    __asm__ volatile("fsrm %[t]" : : [t] "r"(t) : "memory");
+}
+static void i2one_rows(void *vc, int64_t R0, int64_t R1, int wid)
+{
+    (void)wid;
+    i2px_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op, *q = c->q;
+    const int64_t IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
+                  PH = P(9), PW = P(10), DH = P(11), DW = P(12), IC = P(0), KK = IC * KH * KW, M = P(3) * P(4);
+    const h16 *x = IN(0);
+    int8_t *out = k3_ptr(g, q->out[0]);
+    float *rs = k3_ptr(g, q->out[1]);
+    h16 *y = k3_check_on ? OUT(0) : NULL;
+    const float *pm = c->pm;
+    const int B = q->lay ? q->lay_tm : 8;
+    float *buf = scratch(7, sizeof(float) * (size_t)KK * (size_t)B);
+    int8_t *orow[64];
+    for (int64_t r0 = R0; r0 < R1;) {
+        int64_t r1 = (r0 / B + 1) * B;               /* batches on multiples of B (the layout's staged m-tiles) */
+        if (r1 > R1) r1 = R1;
+        const int nb = (int)(r1 - r0);
+        for (int64_t r = r0; r < r1; r++) {
+            const int64_t oh = r / OW, ow = r % OW, iw0 = ow * SW - PW;
+            float amax = 0.0f;
+            for (int64_t kh = 0; kh < KH; kh++) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                if (ih < 0 || ih >= IH) continue;
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    const int64_t iw = iw0 + kw * DW;
+                    if (iw >= 0 && iw < IW) { const float m = pm[ih * IW + iw]; amax = m > amax ? m : amax; }
+                }
+            }
+            const float s = amax > 0.0f ? amax / 127.0f : 1.0f, inv = 1.0f / s;
+            rs[r] = s;
+            float *d = buf + (size_t)(r - r0) * KK;
+            for (int64_t kh = 0; kh < KH; kh++, d += KW * IC) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                const int in = ih >= 0 && ih < IH;
+                if (in && DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { i2one_s(d, x + (ih * IW + iw0) * IC, KW * IC, inv); continue; }
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    const int64_t iw = iw0 + kw * DW;
+                    i2one_s(d + kw * IC, in && iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC, inv);
+                }
+            }
+            if (y)                              /* --check: the im2col matrix for the quantize's reference rerun */
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    h16 *dy = y + r * KK + kh * KW * IC;
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        const int64_t iw = iw0 + kw * DW;
+                        vcopy16(dy + kw * IC, ih >= 0 && ih < IH && iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC);
+                    }
+                }
+            orow[r - r0] = k3_lay_row(q, out, KK, r);
+        }
+        i2one_q(orow, buf, KK, nb);
+        for (int64_t r = r0; r < r1; r++) k3_lay_done(q, out, KK, r, M);
+        r0 = r1;
+    }
+}
+static int i2one_ok(k3_graph *g, k3_op *op, k3_op *q)
+{
+    if (!(k3_i2px_one > 0 || (k3_i2px_one < 0 && k3_is_k1()))) return 0;
+    if ((k3_frm_bits() & 5) != 1) return 0;          /* the scale-then-convert arithmetic of the default X100 path */
+    if (q->lay && q->lay_tm > 64) return 0;
+    const float *ci = k3_ptr(g, q->in[1]);
+    for (int64_t k = 0; k < P(0); k++) if (ci[k] != 1.0f) return 0;
+    return 1;
+}
 static __thread i2px_ctx i2px_keep;
 static void i2px_prod(void *vc, int64_t r0, int64_t r1) { i2px_rows(vc, r0, r1, 0); }
 /* the factors repeat with period IC (checked once per op; exact compare) */
@@ -3180,6 +3308,13 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
         const int64_t npx = P(1) * P(2), need = npx * (P(0) + 1) * 4 + 128;
         if ((int64_t)i2px_n < need) { free(i2px_p); i2px_n = ((size_t)need + 4095) & ~(size_t)4095; i2px_p = aligned_alloc(64, i2px_n); }
         i2px_ctx d = {g, op, c.q, i2px_p, (float *)i2px_p + npx * P(0), 0};
+        if (i2one_ok(g, op, c.q)) {                  /* k1-envelope: unit column factors, no product image */
+            op->i2fuse = 0;
+            par(npx, npx * P(0) * k3_rowop_w, i2one_max, &d);
+            if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2one_rows, &d);
+            else par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2one_rows, &d);
+            return;
+        }
 #ifdef K3_NO_IME
         const int i2t_kind = 0;                     /* no TCM: the ring path only when forced (--i2px-tcm 2) */
 #else
