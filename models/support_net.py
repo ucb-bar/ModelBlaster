@@ -12,7 +12,7 @@ Lift:   a fixed bilinear inverse-perspective map (camera pose nominal for the Go
         linear layer over the patch axis (NPU-friendly; no scatter). Depth enters as the per-patch mean depth and its
         deviation from the flat-ground depth of that patch (a geometric height cue), concatenated to the features.
 Decoder: per-cell 1x1 conv (C + 2 -> 128) + 2 x [3x3 conv 128 -> 64 / 64 -> 64] + 1x1 -> 3.
-Env: MB_SUP_REPO (dinov2 small / base snapshot), MB_SUP_H / MB_SUP_W (default 224 x 308), MB_SUP_GRID (GX,GY, default
+Env: MB_SUP_DEC (trained decoder state dict), MB_SUP_REPO (dinov2 small / base snapshot), MB_SUP_H / MB_SUP_W (default 224 x 308), MB_SUP_GRID (GX,GY, default
 26,21), MB_SUP_RES (0.10 m), MB_SUP_IMAGES (jpg/png frames; depth is synthesised as flat ground for samples)."""
 import glob
 import math
@@ -109,7 +109,12 @@ class SupportNet(nn.Module):
 def get_model():
     if "m" not in _M:
         from transformers import Dinov2Model
-        _M["m"] = SupportNet(Dinov2Model.from_pretrained(REPO).eval()).eval()
+        net = SupportNet(Dinov2Model.from_pretrained(REPO).eval()).eval()
+        if os.environ.get("MB_SUP_DEC"):                     # trained decoder (code/train_heads.py support_dec_*.pt)
+            sd = torch.load(os.environ["MB_SUP_DEC"], map_location="cpu")
+            missing, unexpected = net.load_state_dict(sd, strict=False)
+            assert not unexpected and all(k.startswith("b.") for k in missing), (missing, unexpected)
+        _M["m"] = net
     return _M["m"]
 
 
