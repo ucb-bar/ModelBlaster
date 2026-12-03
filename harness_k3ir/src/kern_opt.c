@@ -755,6 +755,14 @@ static inline __attribute__((always_inline)) void gemm_block(gemm_ctx *c, const 
     }
 }
 
+/* k1-opt2 --ktouch (X60): the K1 has no data prefetch (prefetch.r is a no-op), so the first m-block's pass over a cold
+ * weight chunk waits on DRAM line by line. During every pass over chunk c, scalar loads into x0 touch a share of chunk
+ * c + 1 (or of the next n-block's first chunk), one line per slab: the chunk arrives while the IME works. Loads only:
+ * byte-identical. 0 off, 1 on, -1 auto (X60). */
+int k3_ktouch = 0;
+static __thread const int8_t *g_tp;      /* touch cursor of the current pass (NULL: none) */
+static __thread size_t g_tstep;          /* bytes per slab */
+#define KTOUCH(s) do { if (g_tp) __asm__ volatile("lb zero, 0(%0)" ::"r"(g_tp + (size_t)(s) * g_tstep)); } while (0)
 /* K-chunk of one block: slabs [s0, s1) accumulated onto acc (8 int32 tiles; zero when first) */
 static inline __attribute__((always_inline)) void gemm_kchunk(const int8_t *ap, const int8_t *bp, int ns, int32_t *acc,
                                                               int first)
@@ -773,6 +781,7 @@ static inline __attribute__((always_inline)) void gemm_kchunk(const int8_t *ap, 
     const int gl = use_gload();
     for (int s = 0; s < ns; s++, ap += MBT * tt, bp += NBT * tt) {
         size_t vl8 = __riscv_vsetvl_e8m1(tt);
+        KTOUCH(s);
         if (gl) { SLAB_GLOAD(ap, bp); continue; }
         vint8m1_t a0 = __riscv_vle8_v_i8m1(ap, vl8), a1 = __riscv_vle8_v_i8m1(ap + tt, vl8);
         vint8m1_t b0 = __riscv_vle8_v_i8m1(bp, vl8), b1 = __riscv_vle8_v_i8m1(bp + tt, vl8);
@@ -798,17 +807,25 @@ static inline __attribute__((always_inline)) void gemm_kchunk(const int8_t *ap, 
  * of once per m-block (an A100 n-block of a K = 26000 layer is 832 KB). The int32 accumulators of the m-blocks
  * wait in an L1 buffer between chunks; integer sums do not depend on the split: byte-identical. */
 static void gemm_blocks_kc(gemm_ctx *c, const int8_t *abase0, size_t astride, const int8_t *bbase, int mb0, int mb1,
-                           int nb, int32_t *cbuf, float *ybuf)
+                           int nb, int32_t *cbuf, float *ybuf, const int8_t *bnext)
 {
     const int tt = TM * TK, ks = c->ks, tsz = TM * TN, n8 = MBT * NBT * tsz;
     int kcs = (int)((size_t)g_kc_kb * 1024 / ((size_t)NBT * tt));
     if (kcs < 1) kcs = 1;
     int32_t *acc = scratch(4, sizeof(int32_t) * (size_t)n8 * (mb1 - mb0));
+    const int nm = mb1 - mb0;
     for (int s0 = 0; s0 < ks; s0 += kcs) {
         const int ns = s0 + kcs < ks ? kcs : ks - s0;
-        for (int mb = mb0; mb < mb1; mb++)
+        /* --ktouch: the next chunk (or the next unit's first chunk), its kcs x NBT x tt bytes spread over the nm passes */
+        const int8_t *tb = s0 + kcs < ks ? bbase + (size_t)(s0 + kcs) * NBT * tt : bnext;
+        const int nsn = s0 + kcs < ks ? (s0 + 2 * kcs < ks ? kcs : ks - s0 - kcs) : (kcs < ks ? kcs : ks);
+        g_tstep = (size_t)nsn * NBT * tt / ((size_t)nm * ns);     /* floor: never past the next chunk */
+        for (int mb = mb0; mb < mb1; mb++) {
+            g_tp = k3_ktouch && tb ? tb + (size_t)(mb - mb0) * ns * g_tstep : NULL;
             gemm_kchunk(abase0 + (size_t)(mb - mb0) * astride + (size_t)s0 * MBT * tt, bbase + (size_t)s0 * NBT * tt, ns,
                         acc + (size_t)(mb - mb0) * n8, s0 == 0);
+        }
+        g_tp = NULL;
     }
     for (int mb = mb0; mb < mb1; mb++) {
         /* block_epilogue reads the tiles as [i][j]: c00 c01 c02 c03 c10 .. = acc order */
@@ -863,6 +880,63 @@ static void gemm_blocks_kc_g(gemm_ctx *c, const int8_t *abase0, size_t astride, 
         }
 }
 
+/* k1-opt2 --kouter (X60): weight-heavy GEMMs whose activations exceed the workers' L2 share (ViPlanner's decoder conv,
+ * 180 x 26000 x 512: 13.3 MB of weights, 4.7 MB of packed activations). The 3 x 4 / 2 x 6 paths give each worker units
+ * of a few m-blocks and sweep ALL the weights per unit (there: 12 units, ~160 MB of weight traffic from DRAM). Here each
+ * worker owns a range of n-blocks (the weights are read once in total) and walks K in chunks of --kouter-kb KB of one
+ * n-block's weights: per chunk, per owned n-block, every m-block (the activation chunk, shared by the workers in L2)
+ * against the chunk held in L1; the int32 tiles of (m-block, n-block) wait in a per-worker buffer between chunks.
+ * Exact int32 sums per tile, then the per-block epilogue of the 2 x 4 path: byte-identical. -1 auto, 0 off, 1 force. */
+int k3_kouter = -1, k3_kouter_kb = 16;
+static void gemm_kouter_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    init_tiles();
+    (void)wid;
+    gemm_ctx *c = vc;
+    gemm_w *w = c->w;
+    g_gl_bigm = c->mblk >= 16;
+    const int tt = TM * TK, ks = c->ks, tsz = TM * TN, n8 = MBT * NBT * tsz;
+    const size_t mbb = (size_t)ks * MBT * tt, nbs = (size_t)ks * NBT * tt;
+    float *ybuf = scratch(0, sizeof(float) * (MBT * NBT + 1) * tsz);
+    int32_t *cbuf = scratch(3, sizeof(int32_t) * n8);
+    int kcs = (int)((size_t)k3_kouter_kb * 1024 / ((size_t)NBT * tt));
+    if (kcs < 1) kcs = 1;
+    for (int64_t u = u0; u < u1; u++) {
+        const int nb0 = (int)(u * w->nblk / c->mgroups), nb1 = (int)((u + 1) * w->nblk / c->mgroups), nn = nb1 - nb0;
+        if (nn <= 0) continue;
+        int32_t *acc = scratch(4, sizeof(int32_t) * (size_t)n8 * nn * c->mblk);
+        for (int s0 = 0; s0 < ks; s0 += kcs) {
+            const int ns = s0 + kcs < ks ? kcs : ks - s0;
+            for (int nb = nb0; nb < nb1; nb++)
+                for (int mb = 0; mb < c->mblk; mb++)
+                    gemm_kchunk(c->ap + (size_t)mb * mbb + (size_t)s0 * MBT * tt, w->bp + (size_t)nb * nbs + (size_t)s0 * NBT * tt,
+                                ns, acc + ((size_t)(nb - nb0) * c->mblk + mb) * n8, s0 == 0);
+        }
+        for (int nb = nb0; nb < nb1; nb++)
+            for (int mb = 0; mb < c->mblk; mb++) {
+                memcpy(cbuf, acc + ((size_t)(nb - nb0) * c->mblk + mb) * n8, sizeof(int32_t) * n8);
+                block_epilogue(c, cbuf, mb * MBT, nb * NBT, ybuf);
+            }
+    }
+}
+
+/* k1-opt2 --kc-small (X60): in the n-block order (units of one n-block and a few m-blocks: the Qwen parser's M = 32
+ * linears, 4 m-blocks), K chunks of --kc-small KB of the n-block's weights when they exceed twice that, each chunk run
+ * over the unit's m-blocks: the chunk is reused from L1 by every m-block (the whole n-block, 24 KB at K = 1536, does not
+ * stay in L1 next to the activations). Board bench 32 x 1536 x 8960 on 4 harts: 61.8 -> 71.3 MAC/ns. Integer sums:
+ * byte-identical. -1 auto (K1: 4 KB, units of 2..8 m-blocks), 0 off, N > 0: N KB on any X100 tile. */
+int k3_kc_small = -1;
+static inline int use_kc_small(gemm_ctx *c, int nmb)
+{
+    extern int k3_is_k1(void);
+    if (k3_kc_small == 0 || k3_kc_kb == 0 || k3_mtail || TM != 4 || nmb < 2) return 0;
+    const int kb = k3_kc_small > 0 ? k3_kc_small : (k3_is_k1() && nmb <= 8 ? 4 : 0);
+    if (!kb) return 0;
+    const size_t nbb = (size_t)c->ks * NBT * TN * TK;
+    if (nbb <= (size_t)2 * kb * 1024) return 0;
+    g_kc_kb = kb;
+    return 1;
+}
 static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     init_tiles();
@@ -882,8 +956,10 @@ static void gemm_range(void *vc, int64_t u0, int64_t u1, int wid)
             int8_t *tp = nbb <= TCM_BLK && mb1 - mb0 >= 2 && c->mblk >= k3_tcm_minmb ? tcm_get() : NULL;
             if (tp) { vcopy8(tp, bbase, nbb); bbase = tp; }
         }
-        if (use_kc(c, mb1 - mb0)) {
-            gemm_blocks_kc(c, c->ap + (size_t)mb0 * ks * MBT * tt, (size_t)ks * MBT * tt, bbase, mb0, mb1, nb, cbuf, ybuf);
+        if (use_kc(c, mb1 - mb0) || use_kc_small(c, mb1 - mb0)) {
+            const int nbn = u + 1 < u1 ? (int)((u + 1) / c->mgroups) : -1;      /* --ktouch: the next unit's n-block */
+            gemm_blocks_kc(c, c->ap + (size_t)mb0 * ks * MBT * tt, (size_t)ks * MBT * tt, bbase, mb0, mb1, nb, cbuf, ybuf,
+                           nbn >= 0 && nbn != nb ? w->bp + (size_t)nbn * ks * NBT * tt : NULL);
             continue;
         }
         for (int mb = mb0; mb < mb1; mb++)
@@ -948,7 +1024,7 @@ static void gemm_mc_range(void *vc, int64_t u0, int64_t u1, int wid)
         }
         for (int nb = 0; nb < w->nblk; nb++) {
             const int8_t *bbase = w->bp + (size_t)nb * ks * NBT * tt;
-            if (use_kc(c, mb1 - mb0)) { gemm_blocks_kc(c, la, mbb, bbase, mb0, mb1, nb, cbuf, ybuf); continue; }
+            if (use_kc(c, mb1 - mb0)) { gemm_blocks_kc(c, la, mbb, bbase, mb0, mb1, nb, cbuf, ybuf, NULL); continue; }
             for (int mb = mb0; mb < mb1; mb++)
                 gemm_block(c, la + (size_t)(mb - mb0) * mbb, bbase, mb, nb, k3_bpf && mb == mb0, cbuf, ybuf,
                            k3_apf ? la + (size_t)(mb + 1 < mb1 ? mb + 1 - mb0 : 0) * mbb : NULL);
@@ -1419,7 +1495,7 @@ static void gemm_t2_range(void *vc, int64_t u0, int64_t u1, int wid)
         for (int nb = nb0; nb < nb1; nb++) {
             const int8_t *bbase = w->bp + (size_t)nb * nbb;
             if (bt) { if (!(t2dbg & 1) || nb == nb0) vcopy8(bt, bbase, nbb); bbase = bt; }
-            if (use_kc(c, mb1 - mb0)) { gemm_blocks_kc(c, abase, mbb, bbase, mb0, mb1, nb, cbuf, ybuf); continue; }
+            if (use_kc(c, mb1 - mb0)) { gemm_blocks_kc(c, abase, mbb, bbase, mb0, mb1, nb, cbuf, ybuf, NULL); continue; }
             for (int mb = mb0; mb < mb1; mb++) {
                 gemm_block(c, abase + (size_t)(mb - mb0) * mbb, bbase, mb, nb, 0, cbuf, ybuf, NULL);
             }
@@ -1968,6 +2044,23 @@ static void gemm_run_inner(k3_graph *g, k3_op *op)
     /* k3_kernopt9: not with one worker when the pair's weights need the K split (board p1, C2 485 x 3072 -> 768 on one X100:
      * 2 x 6 8.57 vs 3 x 4 8.16 ms; C1 (K 768, no split) 9.47 vs 9.83, and C2 on 4 X100 2.59 vs 2.99 keep 2 x 6): alone on
      * its L2 the A stream is not the limit and 3 x 4's smaller weight chunks win */
+    /* --kouter auto (X100 tiles, k3_is_k1): weights over 2 MB and packed activations over 512 KB per worker, so the
+     * 3 x 4 / 2 x 6 units would sweep the weights several times */
+    {
+        extern int k3_is_k1(void);
+        const size_t wbytes = (size_t)w->nblk * nbb, abytes = (size_t)c.mblk * mbb;
+        const int ko = k3_kouter > 0 || (k3_kouter < 0 && k3_is_k1() && x34ok && wbytes > ((size_t)2 << 20) &&
+                                         abytes > (size_t)nw * 512 * 1024);
+        if (ko && !c.prod && !k3_mtail && TM == 4 && w->nblk >= nw) {
+            if (op->lay == 2) { c.ap = (int8_t *)c.x; k3_parallel(c.mblk, 1, pats_range, &c); }
+            else { c.ap = shared_scratch(0, (size_t)c.Mp * w->Kp); k3_parallel(c.mblk, 1, pack_a_range, &c); }
+            c.mgroups = nw;
+            { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_X34_DBG"); dbg = e ? atoi(e) : 0; }
+              if (dbg) fprintf(stderr, "KOUTER M=%d N=%d K=%d nblk=%d mblk=%d units=%d kb=%d\n", c.M, w->N, w->K, w->nblk, c.mblk, nw, k3_kouter_kb); }
+            k3_parallel(nw, 1, gemm_kouter_range, &c);
+            return;
+        }
+    }
     const int x26_split1 = nw == 1 && (size_t)c.ks * 12 * TN * TK > (size_t)k3_x26_split * 1024;
     if (x34ok && w->bp6 && (k3_x26 > 0 || (k3_x26 < 0 && !x26_split1 && (size_t)((c.mblk + nw - 1) / nw) * mbb > (size_t)k3_x26_l1 * 1024))) {
         /* --x26: K split when a pair's weights (K x 48 B) exceed --x26-split KB, chunks of --x26-kc KB of the pair;
@@ -3018,12 +3111,26 @@ int k3_layout_plan(k3_graph *g)
  * last row (or the op's last row M - 1) is done. Ranges are tile-aligned (k3_lay_par). */
 static __thread int8_t *lay_stage;
 static __thread size_t lay_stage_n;
+/* k1-opt2 --laymb (X60): stage a whole m-block (MBT m-tiles) and write it with k3_lay_put_block (packed in an L1 / L2
+ * buffer, then one contiguous copy: whole 64-byte lines in order) instead of packing each m-tile into the tensor with
+ * 8-byte strided stores (each tile writes half of every line of its m-block, at a different time); the producers'
+ * ranges become m-block aligned (k3_lay_par). Same bytes in the packed tensor (rows past M zero, as allocated):
+ * byte-identical. -1 auto (K1 X100 tiles), 0 off, 1 on. */
+int k3_laymb = -1;
+static inline int lay_rows(const k3_op *q)
+{
+    extern int k3_is_k1(void);
+    static int on = -2;
+    if (on == -2) on = k3_laymb > 0 || (k3_laymb < 0 && k3_is_k1());
+    return on && q->lay_tm == 4 ? MBT * q->lay_tm : q->lay_tm;
+}
 int8_t *k3_lay_row(const k3_op *q, int8_t *out, int64_t K, int64_t m)
 {
     if (!q->lay) return out + (size_t)m * K;
-    const size_t need = (size_t)q->lay_tm * K + 128;
+    const int sr = lay_rows(q);
+    const size_t need = (size_t)sr * K + 128;
     if (lay_stage_n < need) { free(lay_stage); lay_stage_n = (need + 4095) & ~(size_t)4095; lay_stage = aligned_alloc(64, lay_stage_n); }
-    return lay_stage + (size_t)(m % q->lay_tm) * K;
+    return lay_stage + (size_t)(m % sr) * K;
 }
 #ifndef K3_NO_IME
 /* X100 (TK 8): rows of a staged m-tile -> [k-slab][MBT][TM x TK] tiles (one 64-bit element per slab, strided
@@ -3075,7 +3182,12 @@ void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M)
     (void)q; (void)out; (void)K; (void)m; (void)M;
 #else
     if (!q->lay) return;
-    const int tm = q->lay_tm;
+    const int tm = q->lay_tm, sr = lay_rows(q);
+    if (sr != tm) {                              /* --laymb: the whole m-block at its last row */
+        if (m % sr != sr - 1 && m != M - 1) return;
+        k3_lay_put_block(q, out, K, lay_stage, m / sr, (int)(m % sr + 1));
+        return;
+    }
     if (m % tm != tm - 1 && m != M - 1) return;
     init_tiles();
     const int64_t mt = m / tm;
@@ -3129,6 +3241,6 @@ void k3_lay_par_rows(int64_t M, int rows, int64_t work, k3_range_fn fn, void *ct
 void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx)
 {
     if (!q->lay) { par(M, work, fn, ctx); return; }
-    lay_tramp c = {fn, ctx, M, q->lay_tm};
+    lay_tramp c = {fn, ctx, M, lay_rows(q)};
     par((M + q->lay_tm - 1) / q->lay_tm, work, lay_tramp_fn, &c);
 }

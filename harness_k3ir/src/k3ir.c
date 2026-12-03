@@ -860,6 +860,11 @@ static void setup_flags(int argc, char **argv)
       { extern int k3_is_k1(void); if (k3_mc_kb < 0 && k3_backend == BK_X100 && k3_is_k1()) k3_mc_kb = 48; } }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
+    { extern int k3_ktouch; k3_ktouch = atoi(argval(argc, argv, "--ktouch", "0")); }   /* k1-opt2 */
+    { extern int k3_kouter, k3_kouter_kb; k3_kouter = atoi(argval(argc, argv, "--kouter", "-1"));    /* k1-opt2 */
+      k3_kouter_kb = atoi(argval(argc, argv, "--kouter-kb", "16")); }
+    { extern int k3_laymb; k3_laymb = atoi(argval(argc, argv, "--laymb", "-1")); }   /* k1-opt2 */
+    { extern int k3_kc_small; k3_kc_small = atoi(argval(argc, argv, "--kc-small", "-1")); }   /* k1-opt2 */
     { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "-1"));
       k3_x34_nmin = atoi(argval(argc, argv, "--x34-nmin", "0"));
       k3_x34_kc = atoi(argval(argc, argv, "--x34-kc", "0"));
