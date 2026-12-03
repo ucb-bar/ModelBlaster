@@ -880,6 +880,7 @@ static void setup_flags(int argc, char **argv)
     k3_hg_cfg = atoi(argval(argc, argv, "--hg-cfg", "0"));
     { extern int k3_k1opt; k3_k1opt = atoi(argval(argc, argv, "--k1opt", "-1")); }   /* k1-envelope track A */
     { extern int k3_k1sel; const char *v = argval(argc, argv, "--k1sel", NULL); if (v) k3_k1sel = atoi(v); }
+    { extern int k3_hkc; k3_hkc = atoi(argval(argc, argv, "--hkc", "128")); }
     k3_vperm = argflag(argc, argv, "--no-vperm") ? 0 : argflag(argc, argv, "--vperm") ? 1 : -1;
     k3_attn_mode = atoi(argval(argc, argv, "--attn", "0"));
     k3_pool_mode = atoi(argval(argc, argv, "--pool", "0"));

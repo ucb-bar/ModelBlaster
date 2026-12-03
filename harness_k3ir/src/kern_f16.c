@@ -36,9 +36,10 @@ extern int k3_par_min;
  * cluster, no fp16 IME). --k1opt: -1 auto (on when /proc/cpuinfo names the X60), 0 off, 1 on. Every K1 path keeps each
  * output's fp32 accumulation sequence of the default kernels, so the bytes are the same; the K3 never takes them. */
 int k3_k1opt = -1;
-/* --k1sel (K1 only, each bit a byte-identical variant, for board A/B): 1 GEMM 7-row block, 2 GEMM 4 x m4 for M <= 64,
- * 4 sdpa P.V 6 rows (else 4), 8 sdpa vector K transpose, 16 direct stride-1 conv, 32 sdpa P.V multi-row at all */
-int k3_k1sel = 16 | 32;
+/* --k1sel (K1 only, each bit a byte-identical variant, for board A/B): 1 7-row blocks in the K-blocked GEMM (else 4),
+ * 2 GEMM 4 x m4 for M <= 64, 4 sdpa P.V 6 rows (else 4), 8 sdpa vector K transpose, 16 direct stride-1 conv, 32 sdpa P.V
+ * multi-row, 64 K-blocked GEMM (--hkc k steps per chunk, fp16 outputs, K > hkc), 128 7-row blocks in the plain GEMM */
+int k3_k1sel = 1 | 2 | 16 | 32 | 64;   /* board A/B (f16 ab / ab6 / ab7, 2026-12-03): 6-row P.V (4), vector transpose (8) and plain 7-row blocks (128) measured slower or equal */
 #define K1SEL(b) (k1_on() && (k3_k1sel & (b)))
 static int k1_det = -1;
 static int k1_on(void)
@@ -187,9 +188,95 @@ static void hgemm_m2(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
     }
 }
 
+/* (k1-envelope, --k1sel 64) K-blocked GEMM on the K1: the B panel [K][32] fp16 is consumed in chunks of KC k steps for
+ * every row block before the next chunk, so the chunk stays in the 32 KB L1; the R x 32 fp32 accumulators of a row block
+ * go to a scratch between chunks (stored and reloaded exactly), so each output sees the same fp32 FMA sequence. */
+int k3_hkc = 128;                   /* --hkc: KC of the K-blocked GEMM (k steps per chunk) */
+static __thread float *kcb_p;
+static __thread size_t kcb_n;
+static float *kcbuf(size_t n)
+{
+    if (kcb_n < n) { free(kcb_p); kcb_n = (n + 1023) & ~(size_t)1023; kcb_p = aligned_alloc(64, kcb_n * sizeof(float)); }
+    return kcb_p;
+}
+static int hgemm_m4_kc4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                         int K, int N, const h16 *bias, int bias_first, int out16, int kc)
+{
+    const int mr = m0 + (m1 - m0) / 4 * 4;
+    if (mr == m0) return m0;
+    float *P = kcbuf((size_t)(mr - m0) * 32);
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        vfloat32m4_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + n0, vl), vl) : z;
+        vfloat32m4_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        for (int k0 = 0; k0 < K; k0 += kc) {
+            const int k1 = k0 + kc < K ? k0 + kc : K;
+            for (int m = m0; m < mr; m += 4) {
+                float *pp = P + (size_t)(m - m0) * 32;
+                vfloat32m4_t c0 = k0 ? __riscv_vle32_v_f32m4(pp + 0 * 32, vl) : init; vfloat32m4_t c1 = k0 ? __riscv_vle32_v_f32m4(pp + 1 * 32, vl) : init; vfloat32m4_t c2 = k0 ? __riscv_vle32_v_f32m4(pp + 2 * 32, vl) : init; vfloat32m4_t c3 = k0 ? __riscv_vle32_v_f32m4(pp + 3 * 32, vl) : init;
+                const h16 *a0 = A + (size_t)(m + 0) * lda; const h16 *a1 = A + (size_t)(m + 1) * lda; const h16 *a2 = A + (size_t)(m + 2) * lda; const h16 *a3 = A + (size_t)(m + 3) * lda;
+                const h16 *b = B + n0 + (size_t)k0 * ldb;
+                for (int k = k0; k < k1; k++, b += ldb) {
+                    vfloat16m2_t v = __riscv_vle16_v_f16m2(b, vl);
+                    c0 = __riscv_vfwmacc_vf_f32m4(c0, a0[k], v, vl); c1 = __riscv_vfwmacc_vf_f32m4(c1, a1[k], v, vl); c2 = __riscv_vfwmacc_vf_f32m4(c2, a2[k], v, vl); c3 = __riscv_vfwmacc_vf_f32m4(c3, a3[k], v, vl);
+                }
+                if (k1 < K) {
+                    __riscv_vse32_v_f32m4(pp + 0 * 32, c0, vl); __riscv_vse32_v_f32m4(pp + 1 * 32, c1, vl); __riscv_vse32_v_f32m4(pp + 2 * 32, c2, vl); __riscv_vse32_v_f32m4(pp + 3 * 32, c3, vl);
+                    continue;
+                }
+                if (addb) { c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl); c2 = __riscv_vfadd_vv_f32m4(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m4(c3, bv, vl); }
+                ST4(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl); ST4(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST4(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+            }
+        }
+        n0 += (int)vl;
+    }
+    return mr;
+}
+static int hgemm_m4_kc7(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                         int K, int N, const h16 *bias, int bias_first, int out16, int kc)
+{
+    const int mr = m0 + (m1 - m0) / 7 * 7;
+    if (mr == m0) return m0;
+    float *P = kcbuf((size_t)(mr - m0) * 32);
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        vfloat32m4_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + n0, vl), vl) : z;
+        vfloat32m4_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        for (int k0 = 0; k0 < K; k0 += kc) {
+            const int k1 = k0 + kc < K ? k0 + kc : K;
+            for (int m = m0; m < mr; m += 7) {
+                float *pp = P + (size_t)(m - m0) * 32;
+                vfloat32m4_t c0 = k0 ? __riscv_vle32_v_f32m4(pp + 0 * 32, vl) : init; vfloat32m4_t c1 = k0 ? __riscv_vle32_v_f32m4(pp + 1 * 32, vl) : init; vfloat32m4_t c2 = k0 ? __riscv_vle32_v_f32m4(pp + 2 * 32, vl) : init; vfloat32m4_t c3 = k0 ? __riscv_vle32_v_f32m4(pp + 3 * 32, vl) : init; vfloat32m4_t c4 = k0 ? __riscv_vle32_v_f32m4(pp + 4 * 32, vl) : init; vfloat32m4_t c5 = k0 ? __riscv_vle32_v_f32m4(pp + 5 * 32, vl) : init; vfloat32m4_t c6 = k0 ? __riscv_vle32_v_f32m4(pp + 6 * 32, vl) : init;
+                const h16 *a0 = A + (size_t)(m + 0) * lda; const h16 *a1 = A + (size_t)(m + 1) * lda; const h16 *a2 = A + (size_t)(m + 2) * lda; const h16 *a3 = A + (size_t)(m + 3) * lda; const h16 *a4 = A + (size_t)(m + 4) * lda; const h16 *a5 = A + (size_t)(m + 5) * lda; const h16 *a6 = A + (size_t)(m + 6) * lda;
+                const h16 *b = B + n0 + (size_t)k0 * ldb;
+                for (int k = k0; k < k1; k++, b += ldb) {
+                    vfloat16m2_t v = __riscv_vle16_v_f16m2(b, vl);
+                    c0 = __riscv_vfwmacc_vf_f32m4(c0, a0[k], v, vl); c1 = __riscv_vfwmacc_vf_f32m4(c1, a1[k], v, vl); c2 = __riscv_vfwmacc_vf_f32m4(c2, a2[k], v, vl); c3 = __riscv_vfwmacc_vf_f32m4(c3, a3[k], v, vl); c4 = __riscv_vfwmacc_vf_f32m4(c4, a4[k], v, vl); c5 = __riscv_vfwmacc_vf_f32m4(c5, a5[k], v, vl); c6 = __riscv_vfwmacc_vf_f32m4(c6, a6[k], v, vl);
+                }
+                if (k1 < K) {
+                    __riscv_vse32_v_f32m4(pp + 0 * 32, c0, vl); __riscv_vse32_v_f32m4(pp + 1 * 32, c1, vl); __riscv_vse32_v_f32m4(pp + 2 * 32, c2, vl); __riscv_vse32_v_f32m4(pp + 3 * 32, c3, vl); __riscv_vse32_v_f32m4(pp + 4 * 32, c4, vl); __riscv_vse32_v_f32m4(pp + 5 * 32, c5, vl); __riscv_vse32_v_f32m4(pp + 6 * 32, c6, vl);
+                    continue;
+                }
+                if (addb) { c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl); c2 = __riscv_vfadd_vv_f32m4(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m4(c3, bv, vl); c4 = __riscv_vfadd_vv_f32m4(c4, bv, vl); c5 = __riscv_vfadd_vv_f32m4(c5, bv, vl); c6 = __riscv_vfadd_vv_f32m4(c6, bv, vl); }
+                ST4(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl); ST4(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST4(C, (size_t)(m + 3) * ldc + n0, c3, vl); ST4(C, (size_t)(m + 4) * ldc + n0, c4, vl); ST4(C, (size_t)(m + 5) * ldc + n0, c5, vl); ST4(C, (size_t)(m + 6) * ldc + n0, c6, vl);
+            }
+        }
+        n0 += (int)vl;
+    }
+    return mr;
+}
 static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
                      int K, int N, const h16 *bias, int bias_first, int out16)
 {
+    if (K1SEL(64) && k3_hkc > 0 && K > k3_hkc && out16) {
+        m0 = (k3_k1sel & 1) ? hgemm_m4_kc7(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16, k3_hkc)
+                            : hgemm_m4_kc4(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16, k3_hkc);
+        if (m0 >= m1) return;
+    }
     for (int n0 = 0; n0 < N;) {
         size_t vl = __riscv_vsetvl_e32m4(N - n0);
         vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
@@ -197,7 +284,7 @@ static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
         vfloat32m4_t init = bias_first ? bv : z;
         const int addb = bias && !bias_first;
         int m = m0;
-        if (K1SEL(1))   /* k1-envelope: 7 rows x e32m4 (30 of 32 vector registers): 1.0-1.6x the 4-row block on the X60 for
+        if (K1SEL(128)) /* k1-envelope (--k1sel 128, off): 7 rows x e32m4 outside the K-blocked kernel (30 of 32 vector registers): 1.0-1.6x the 4-row block on the X60 for
                          * K >= 768 on 4 harts (bench b01: B panels re-read 7/4 times less from L2); same k order per output */
             for (; m + 7 <= m1; m += 7) {
                 vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init;
@@ -497,7 +584,7 @@ static void hgemm_m4g(const float *A, int64_t lda, const float *B, int64_t ldb, 
     }
 }
 
-static inline int hg_rows(int c) { return c == 2 ? (K1SEL(1) ? 7 : 4) : 8; }
+static inline int hg_rows(int c) { return c == 2 ? (K1SEL(1) && K1SEL(64) ? 7 : 4) : 8; }
 static inline int hg_nb(int c) { return c == 2 ? (int)__riscv_vsetvlmax_e32m4() : (int)__riscv_vsetvlmax_e32m2(); }
 
 static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,

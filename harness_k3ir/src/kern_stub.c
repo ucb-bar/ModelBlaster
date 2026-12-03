@@ -88,5 +88,5 @@ int k3_dw_s2, k3_i2c1;
 int k3_hgemm32;
 /* idle-opt --hime (kern_f16.c, K3 only): flags k3ir.c sets from its arguments (ventuno-scenarios merge: host build links) */
 int k3_hime, k3_hime_check, k3_hime_sc, k3_hime_tm, k3_hime_tcm, k3_hime_own, k3_hime_bt, k3_hime_pkv, k3_hime_dbg;
-int k3_k1opt, k3_k1sel;   /* k1-envelope track A (kern_f16.c) */
+int k3_k1opt, k3_k1sel, k3_hkc;   /* k1-envelope track A (kern_f16.c) */
 long k3_hime_bad, k3_hime_nchk;
