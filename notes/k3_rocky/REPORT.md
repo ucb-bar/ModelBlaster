@@ -139,3 +139,202 @@ alone is the back-to-back figure.
 - fp16 is about 10x more accurate and runs fully on the K3 fp16 kernels. At 50 Hz it is comfortable on 4-8 A100 cores
   (4.6-7.1 ms, p99 within 0.2 ms).
 - Both need the closed-loop check (A3): 2 steps instead of the forest's 5, plus a new conditioning.
+
+## 3a. DINOv2-S/14 traversability (fp16)
+
+- **Model:** `models/dinov2_trav.py`, an unchanged copy of `acb68f87`. It is DINOv2 ViT-S/14 patch features plus a
+  per-patch MLP head (three 1x1 convs) giving `trav` [1, 1, H/14, W/14] and `feat` [1, 384, H/14, W/14].
+  - The backbone is the local `facebook/dinov2-small` snapshot.
+  - **The head is the fixed-seed initialisation (untrained), as decided.** Timing and op coverage don't depend on its
+    weights; trained weights can be repacked later.
+- **Recipe:** `extract_graph --quant fp32` -> `f16_ir fused` -> `f16_ir f16` -> `pack_ir`, at three resolutions.
+  - Op counts match Dima's `loco_vision/ir/dt_*/f16` exactly: linear 72, sdpa 12, layer_norm 25, ...
+  - Plan md5s: 168x224 `8aef6ecd`, 224x308 `d53a135e`, 252x448 `7896cfa5`.
+- **A1 inputs:** the 65 frames of `forest_val64`, against fp32 PyTorch. Check script: `scripts/check_dtrav.py`. Board
+  jobs `5a5312` (sweep) and `e330fb` (attention modes).
+
+**A1** (min cosine over frames / rel-L2; check_mismatches 0 everywhere):
+
+| run | trav | feat |
+|---|---|---|
+| host, reference kernels (8 frames, all 3 sizes) | 0.9999998 / 5e-4 | 0.999993 / 3.5e-3 |
+| board, `--attn 1` or no fused attention (168x224, X100 8) | 0.9999997 / 5.8e-4 | **0.999989 / 3.6e-3** |
+| board, `--attn 6` (all 3 sizes, both clusters) | 0.999997 / 1.8e-3 | 0.99989-0.99991 / 1.1-1.2e-2 |
+
+- **Finding:** the `--attn 6` fused-attention kernel costs about 3.4x the feat error of the other attention paths.
+  The error is spread evenly over frames and channels. It misses the 0.9999 cosine bar in 3 of 6 cells.
+  - With `--attn 1` the board matches the host reference.
+  - The deployment flags borrowed from CLIPSeg/DA2 (`--pool 1 --attn 6`) should be `--pool 1 --attn 1` for this
+    model, unless the downstream head tolerates 1% feature error.
+
+**A2, back to back** with `--pool 1 --attn 6` (ms per frame, median; the max is within 1-20 ms of it):
+
+| size | X100 1 | X100 2 | X100 4 | X100 8 | A100 1 | A100 2 | A100 4 | A100 8 |
+|---|---|---|---|---|---|---|---|---|
+| 168x224 | 283 | 151 | 81 | **43** | 396 | 203 | 109 | 59 |
+| 224x308 | 528 | 279 | 149 | **79** | 737 | 374 | 197 | 104 |
+| 252x448 | 894 | 468 | 252 | **133** | 1218 | 620 | 325 | 169 |
+
+**With the accurate `--pool 1 --attn 1`, 8 cores:**
+
+| size | X100 | A100 |
+|---|---|---|
+| 168x224 | 46 | 67 |
+| 224x308 | 98 | 129 |
+| 252x448 | 181 | 244 |
+
+**Notes:**
+- Scaling is near-linear to 8 cores on both clusters.
+- X100 is 1.3-1.4x faster than A100 on this fp16 model: the A100's VLEN 1024 doesn't pay off for these GEMM shapes in
+  fp16.
+- At 168x224 the accurate path costs only 7% (46 vs 43 ms). At 252x448 it costs 36% (181 vs 133 ms).
+- For scale: the DA2 forest model (with its DPT head) was ~400-570 ms at 252x448.
+
+**Choice (for Dima):**
+- Resolution vs rate: at 10 Hz, 168x224 fits on 4-8 X100 cores with either attention mode; 224x308 needs 8 X100
+  cores.
+- The attention mode (accuracy vs up to 36% speed at 252x448).
+- The trained head.
+
+## 2. gmpc sampling MPC on the K3 CPU (XPU-RT `runtime/gpu_mpc`)
+
+**Code:** XPU-RT `k3-rocky`, commits `9d9a5f35` (copy of `9e212c76`), `d3162b68` (K3 build) and `bcf0d603`
+(placement).
+- **Build:** `make k3 CROSS=...` gives a static riscv64 `gmpc_bench_cpu` (rv64gcv_zfh_zvfh). The generic 4-lane
+  GCC-vector path (`GMPC_VEC`) is unchanged.
+- **Compiler bug:** SpacemiT GCC 14.3 at -O1 and up compiles `(VI)(-x) & mask` to a masked *integer* negate. The
+  model's and/or `VSEL` therefore broke `VABS` and every select of a negated value: the first build had a reward error
+  of 391% after a single iteration. `VSEL` is now an XOR select on RISC-V. Found with qemu against the replica, before
+  any timing was trusted.
+- **Phase B:**
+  - `VFLOOR` without the per-lane `floorf` libm call (bit-exact, tested on 8e7 values).
+  - The clamped height-map index floors are now truncation, and the build uses `-fno-math-errno`.
+  - Output is byte-identical to the libm-floor build (`-DGMPC_LIBM_FLOOR`, the phase-A baseline). It is **1.7x
+    faster**: c1 on 1 X100 core 317 -> 183 ms, on 8 cores 44.5 -> 26.0 ms; c5 on 1 X100 core 2492 -> 1439 ms.
+- **Placement:** `GMPC_CPU_PIN` and `--pin` now place each thread itself (`runtime/k3_place.h`, see 3b). Before
+  this, the "A100" runs silently stayed on the X100.
+
+**Configs:** `--hn 5 --nsub 2`, with v4 `GMPC_P` = `17=0.10,18=0.27,63=1,64=40,65=0.02,66=1.0,31..36=jrange`.
+`GMPC_CPU_SPIN_US=50`.
+- c1 = v4m3 N256 H25 nd4 (main)
+- c2 = N256 H25 nd2
+- c3 = N512 H25 nd4
+- c4 = M1 N512 H16 nd2
+- c5 = M2 N2048 H25 nd4
+
+The bench's `GMPC model=...` line prints the CLI defaults (`costv1=0 ...`); the `GMPC_P` values are applied after it.
+
+**A1:** `check_plan.py make --gp GMPC_P` -> board `gmpc_bench_cpu --in/--out` -> `check_plan.py cmp --prec 32`
+(fp32 scalar replica). Flat terrain.
+
+| config | K3 nodes max-abs | x86 build | K3 traj max-abs | x86 build | rank corr |
+|---|---|---|---|---|---|
+| k1 N256 H25 nd1 | 4.6e-6 | 2.5e-6 | 3.3e-5 | 8.4e-5 | 1.0 |
+| k3 N512 H25 nd1 | 4.7e-5 | 1.3e-4 | 3.3e-5 | 8.4e-5 | 1.0 |
+| k4 N512 H16 nd1 | 1.3e-5 | 9.2e-6 | 3.5e-5 | 3.9e-5 | 1.0 |
+| k5 N2048 H25 nd1 | 1.5e-5 | 3.0e-5 | 3.3e-5 | 8.4e-5 | 1.0 |
+| c1 | 1.0e-3 | 1.9e-4 | 2.3e-3 | 1.0e-3 | 1.0 |
+| c2 | 4.8e-5 | 1.2e-5 | 8.4e-5 | 4.2e-5 | 1.0 |
+| c3 | 2.2e-3 | 7.1e-3 | 0.10 | 0.30 | 1.0 |
+| c4 | 1.8e-5 | 1.1e-5 | 2.8e-4 | 2.1e-4 | 1.0 |
+| c5 | 1.4e-3 | 1.5e-3 | 6.0e-3 | 3.8e-3 | 1.0 |
+
+- **Reading:** one DIAL iteration (k*) isolates the rollout kernel. It is within the 2e-5 bar except at N512, where
+  the x86 build misses it too.
+- Over 2-4 iterations the softmax update amplifies last-bit differences: FMA contraction on the K3, none in the fp32
+  replica. Both builds drift by the same order and keep the sample ranking (rank corr 1.0).
+- On rough terrain (c1r) the drift is large even on x86 (traj 6.0, rank 0.68; K3 2.5 / 0.94). That is chaos in the
+  contact rollouts, not a port error, so the bar uses flat terrain.
+- **Determinism:** output is byte-identical across 1 and 8 threads, X100 and A100, and repeated runs (40 / 40
+  repeats).
+
+**A2, back to back** (ms per plan, median of 20; all 8 cells on each cluster pinned; jobs `66d846` X100, `88361e`
+A100):
+
+| config | X100 1 | X100 2 | X100 4 | X100 8 | A100 1 | A100 2 | A100 4 | A100 8 |
+|---|---|---|---|---|---|---|---|---|
+| c1 N256 H25 nd4 | 183 | 93 | 48 | **26.0** | 710 | 363 | 188 | 101 |
+| c2 N256 H25 nd2 | 92 | 47 | 25 | **13.3** | 356 | 182 | 95 | 51 |
+| c3 N512 H25 nd4 | 361 | 183 | 94 | **48.6** | 1409 | 713 | 364 | 189 |
+| c4 N512 H16 nd2 | 118 | 60 | 31 | **16.3** | 455 | 231 | 119 | 62 |
+| c5 N2048 H25 nd4 | 1439 | 721 | 363 | **183** | 5603 | 2819 | 1417 | 716 |
+
+**At a 20 ms period** (50 plans; plan time median / p99 on 8 X100 cores):
+- c2: 13.3 / 18.3 ms (fits)
+- c4: 16.3 / 21.2 ms (p99 over)
+- c1: 25.9 / 34.7 ms, c3: 48.6 ms, c5: 183 ms (all overrun)
+
+Every A100 cell overruns.
+
+**Notes:**
+- Scaling is linear to 8 cores. The X100 is **3.9x faster than the A100** per core on this code: branchy, scalar-heavy
+  rollouts on 4-wide vectors. The MPC belongs on the X100.
+- **For Dima:**
+  - Only c2 (and c4, marginally) meets 20 ms, and it takes all 8 X100 cores. The main config c1 needs ~26 ms.
+  - Options:
+    - A slower MPC rate (c1 at 40 ms on 8 X100, or at ~50 ms on 4).
+    - Fewer samples or iterations.
+    - The next optimisation: 8-lane vectors for the X100's VLEN 256. That means refactoring the hard-coded 4-sample
+      groups in `gmpc_cpu.c` (`l < 4`, `4 * i`, `(N + 4) / 4`).
+
+## 3b. Elevation map on the K3 CPU (XPU-RT `runtime/emap`)
+
+**Code:** XPU-RT `k3-rocky`, commits `7048a6f8` (copy of `9e212c76`), `2e24722d` (K3 build plus RVV) and `bcf0d603`
+(placement).
+- **Build:** `make k3 CROSS=...`, static, `-ffp-contract=off`.
+- **Phase A:** the scalar `row_points` (`K3DEF=-DEMAP_SCALAR`).
+- **Phase B:** an RVV 1.0 `row_points`, the NEON block op for op (separate mul/add, true divide, RNE convert),
+  VL = the whole row.
+- **A100 placement:**
+  - The K3 lets a thread onto CPUs 8-15 only after it writes its own TID to `/proc/set_ai_thread`, which
+    `GOMP_CPU_AFFINITY`, `taskset` and pthread affinity cannot do (EINVAL; libgomp failed to create its threads).
+  - `runtime/k3_place.h` ports ModelBlaster's `mb_placement` from k3-bringup. With `EMAP_CPUS=c0,..` the bench body
+    thread places itself on c0, and the OpenMP threads place themselves in a placement-only region at open.
+  - Every update re-checks each thread's CPU: 0 misses in all 79 placed runs.
+- **Data:** VENTUNO `vq_newcomp/emap_data` frames (106x60, 212x120, 424x240) x configs {61, 101 @ 4 cm; 64, 128 @
+  2 cm}. `OMP_WAIT_POLICY=passive`.
+
+**A1:** `emap_check.py` vs `emap_ref`, all 12 configs.
+- On both clusters (X100 4 threads, A100 8 threads): `centre_mismatch` 0, `valid_disagree` 0, `cost_frac_diff` 0.
+- `h_maxabs` is equal to the VENTUNO NEON dumps' own values in every config: 6e-8 to 4.6e-6, and 6.1e-4 at
+  212x120/128.
+- The RVV `row_points` is byte-identical to the scalar one, on the board and under qemu at VLEN 256 and 1024.
+
+**A2, back to back** (ms per update, p50 over 5 passes of the recorded sequence; jobs `4d8e43` X100, `88361e` A100):
+
+| image / map | X100 1 | X100 2 | X100 4 | X100 8 | A100 1 | A100 2 | A100 4 | A100 8 |
+|---|---|---|---|---|---|---|---|---|
+| 106x60 / 61 4 cm | 0.53 | 0.38 | **0.30** | 0.40 | 1.23 | 0.87 | 0.70 | 0.89 |
+| 106x60 / 101 4 cm | 1.28 | 0.78 | **0.56** | 0.56 | 3.10 | 1.86 | 1.38 | 1.37 |
+| 106x60 / 64 2 cm | 0.72 | 0.48 | **0.37** | 0.53 | 1.59 | 1.07 | 0.85 | 1.07 |
+| 106x60 / 128 2 cm | 2.56 | 1.50 | **0.99** | 1.22 | 5.84 | 3.31 | 2.23 | 2.43 |
+| 212x120 / 61 4 cm | 0.77 | 0.51 | **0.38** | 0.44 | 1.65 | 1.11 | 0.83 | 0.94 |
+| 212x120 / 101 4 cm | 1.50 | 0.91 | 0.62 | **0.59** | 3.50 | 2.09 | 1.47 | 1.44 |
+| 212x120 / 64 2 cm | 0.94 | 0.61 | **0.44** | 0.56 | 1.95 | 1.32 | 0.98 | 1.13 |
+| 212x120 / 128 2 cm | 2.62 | 1.58 | **1.04** | 1.24 | 6.12 | 3.51 | 2.32 | 2.49 |
+| 424x240 / 61 4 cm | 1.72 | 1.02 | 0.65 | **0.58** | 3.36 | 2.10 | 1.33 | 1.20 |
+| 424x240 / 101 4 cm | 2.47 | 1.42 | 0.88 | **0.73** | 5.29 | 3.05 | 1.94 | 1.75 |
+| 424x240 / 64 2 cm | 1.83 | 1.12 | **0.70** | 0.70 | 3.43 | 2.24 | 1.47 | 1.39 |
+| 424x240 / 128 2 cm | 3.53 | 2.07 | **1.29** | 1.37 | 7.79 | 4.46 | 2.79 | 2.78 |
+
+**At 10 Hz** (100 updates released every 100 ms, p50 / p99): all three VENTUNO rate configs stay far below the period
+on either cluster.
+- X100: 106x60/61 0.33 / 0.55 ms at 4 threads; 212x120/101 0.61 / 2.9 ms at 8 threads; 424x240/128 1.31 / 1.46 ms
+  at 4 threads.
+- A100: 0.71-2.77 ms p50 at 4 threads.
+
+**RVV vs scalar `row_points`** (1 thread):
+
+| config | X100 | A100 |
+|---|---|---|
+| 106x60/61 | 1.8x | 1.5x |
+| 212x120/101 | 2.1x | 1.8x |
+| 424x240/128 | 2.9x | 2.4x |
+
+The RVV `row_points` gives 1.8-2.9x end to end.
+
+**Notes:**
+- emap is cheap on the K3: about 1 ms or less on 4 X100 cores in every config.
+- 8 X100 threads are no better than 4, and have tails (cluster interference, as in 1a/1b).
+- The A100 is 2-2.3x slower than the X100.
+- Recommendation: 4 X100 threads.
