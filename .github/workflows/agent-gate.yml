@@ -1,0 +1,81 @@
+# Agent gate (docs/CONTRIBUTING_AGENTS.md): the host-runnable part of `make check` on every push / PR to main and
+# ventuno-scenarios. No secrets, no boards, no vendor SDKs: the HTP / Adreno placement checks run their x86 dry-run
+# builds (tools/dryrun), numerics run on ModelBlaster's host reference. The NEON job emulates the A78 kernels with
+# qemu-user (functional only); it is informational until it has a record on the hosted runners.
+name: agent-gate
+
+on:
+  push:
+    branches: [main, ventuno-scenarios]
+  pull_request:
+    branches: [main, ventuno-scenarios]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MB_TOOLING_OUT: ${{ github.workspace }}/../mb_tooling_out
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y opencl-c-headers
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e '.[dev]' --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Flag registry
+        run: python tools/flags_registry.py check
+      - name: Coverage matrix
+        run: make check-coverage PY=python
+      - name: Dry-run builds (HTP / Adreno preparation on x86)
+        run: make check-dryrun
+      - name: Tooling + host golden + HTP op-table regression tests
+        run: python -m pytest -q -p no:cacheprovider tests/test_agent_tooling.py
+      - name: Shape fuzz (host reference + HTP / Adreno preparation)
+        run: python tools/fuzz_kernels.py --n 1 --jobs 2 --backend htp --backend adreno
+      - name: Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-gate-reports
+          path: |
+            ${{ github.workspace }}/../mb_tooling_out/COVERAGE.md
+            ${{ github.workspace }}/../mb_tooling_out/coverage.json
+            ${{ github.workspace }}/../mb_tooling_out/fuzz/summary.*
+          if-no-files-found: ignore
+
+  neon-emulated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true
+    env:
+      MB_TOOLING_OUT: ${{ github.workspace }}/../mb_tooling_out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user gcc-10-aarch64-linux-gnu clang
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e '.[dev]' --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Shape fuzz on the NEON kernels (qemu-aarch64, functional)
+        run: python tools/fuzz_kernels.py --n 1 --jobs 2 --backend neon_a78 --no-random
