@@ -1267,7 +1267,90 @@ static int hlinear_prepare(k3_op *op)
     return 1;
 }
 
-typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; const float *x32; const h16 *ap; int mmaj; } hlin_ctx;
+/* (k1-opt2, --k1sel 8192, OFF by default: OPT-IN NUMERICS) fp16-accumulate GEMM on the K1. The X60 issues the
+ * non-widening e16 vfmacc at 2x the MAC rate of the widening vfwmacc (ime16 LMUL sweep ef0adb: 16 vs 8 MAC / cycle). Each
+ * output sums --h16kc consecutive products in fp16 (vfmacc.vf e16, rounded to fp16 after every FMA), then widens the
+ * partial into an fp32 accumulator (vfwadd.wv); y = fp16(acc32 + bias). 12 rows x 32 columns (e16m2 accumulators) per
+ * block, B chunks of 128 k steps from L1; the rows past the last 12-row block use the default (fp32) kernel. */
+int k3_h16kc = 32;
+#define HA2(c, s) c = __riscv_vfmacc_vf_f16m2(c, s, v, vl)
+#define HAF(r, c) do { float *q = P + (size_t)(m - m0 + (r)) * 32;                                                         \
+        vfloat32m4_t w_ = first ? __riscv_vfwcvt_f_f_v_f32m4(c, vl) : __riscv_vfwadd_wv_f32m4(__riscv_vle32_v_f32m4(q, vl), c, vl); \
+        if (last) { if (bias) w_ = __riscv_vfadd_vv_f32m4(w_, bv, vl);                                                    \
+                    __riscv_vse16_v_f16m2((h16 *)C + (size_t)(m + (r)) * ldc + n0, __riscv_vfncvt_f_f_w_f16m2(w_, vl), vl); } \
+        else __riscv_vse32_v_f32m4(q, w_, vl); } while (0)
+static int hgemm_acc16(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1, int K, int N,
+                       const h16 *bias, int kc)
+{
+    const int mr = m0 + (m1 - m0) / 12 * 12;
+    if (mr == m0) return m0;
+    if (kc < 1) kc = K;
+    float *P = kcbuf((size_t)(mr - m0) * 32);
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        vfloat32m4_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + n0, vl), vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        for (int k0 = 0; k0 < K; k0 += 128) {
+            const int k1 = k0 + 128 < K ? k0 + 128 : K;
+            for (int m = m0; m < mr; m += 12) {
+                const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda,
+                          *a6 = a5 + lda, *a7 = a6 + lda, *a8 = a7 + lda, *a9 = a8 + lda, *a10 = a9 + lda, *a11 = a10 + lda;
+                for (int s0 = k0; s0 < k1; s0 += kc) {
+                    const int s1 = s0 + kc < k1 ? s0 + kc : k1, first = s0 == 0, last = s1 == K;
+                    vfloat16m2_t z = __riscv_vfmv_v_f_f16m2(0, vl), c0 = z, c1 = z, c2 = z, c3 = z, c4 = z, c5 = z, c6 = z, c7 = z, c8 = z, c9 = z, c10 = z, c11 = z;
+                    const h16 *b = B + n0 + (size_t)s0 * ldb;
+                    for (int k = s0; k < s1; k++, b += ldb) {
+                        vfloat16m2_t v = __riscv_vle16_v_f16m2(b, vl);
+                        HA2(c0, a0[k]); HA2(c1, a1[k]); HA2(c2, a2[k]); HA2(c3, a3[k]); HA2(c4, a4[k]); HA2(c5, a5[k]);
+                        HA2(c6, a6[k]); HA2(c7, a7[k]); HA2(c8, a8[k]); HA2(c9, a9[k]); HA2(c10, a10[k]); HA2(c11, a11[k]);
+                    }
+                    HAF(0, c0); HAF(1, c1); HAF(2, c2); HAF(3, c3); HAF(4, c4); HAF(5, c5); HAF(6, c6); HAF(7, c7); HAF(8, c8); HAF(9, c9); HAF(10, c10); HAF(11, c11);
+                }
+            }
+        }
+        n0 += (int)vl;
+    }
+    return mr;
+}
+/* --h16rows 6 (default): 6 rows x 64 columns from two adjacent 32-column panels in one e16m4 group (acc16 bench: 1.2-1.4x the
+ * widening kernel at 1 hart; the 12 x 32 form reaches 0.85-1.15x); units of panel pairs. --h16rows 12: hgemm_acc16. */
+int k3_h16rows = 6;
+#define HA4(c, s) c = __riscv_vfmacc_vf_f16m4(c, s, v, 64)
+#define HFH(r, c, h) do { vfloat16m2_t ch_ = __riscv_vget_v_f16m4_f16m2(c, h); float *q = P + ((size_t)(h) * (mr - m0) + (m - m0 + (r))) * 32; \
+        vfloat32m4_t w_ = first ? __riscv_vfwcvt_f_f_v_f32m4(ch_, 32) : __riscv_vfwadd_wv_f32m4(__riscv_vle32_v_f32m4(q, 32), ch_, 32); \
+        if (last) { if (bias) w_ = __riscv_vfadd_vv_f32m4(w_, h ? bv1 : bv0, 32);                                         \
+                    __riscv_vse16_v_f16m2((h16 *)C + (size_t)(m + (r)) * ldc + 32 * (h), __riscv_vfncvt_f_f_w_f16m2(w_, 32), 32); } \
+        else __riscv_vse32_v_f32m4(q, w_, 32); } while (0)
+#define HF4(r, c) do { HFH(r, c, 0); HFH(r, c, 1); } while (0)
+/* two full 32-column panels B0 (columns 0..31 of C) and B1 (32..63), rows [m0, m1) in blocks of 6; returns the first row not done */
+static int hgemm_acc16x6(const h16 *A, int64_t lda, const h16 *B0, const h16 *B1, void *C, int64_t ldc, int m0, int m1, int K,
+                         const h16 *bias, int kc)
+{
+    const int mr = m0 + (m1 - m0) / 6 * 6;
+    if (mr == m0) return m0;
+    if (kc < 1) kc = K;
+    float *P = kcbuf((size_t)(mr - m0) * 64);
+    vfloat32m4_t bv0 = __riscv_vfmv_v_f_f32m4(0.0f, 32), bv1 = bv0;
+    if (bias) { bv0 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias, 32), 32); bv1 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + 32, 32), 32); }
+    for (int k0 = 0; k0 < K; k0 += 128) {
+        const int k1 = k0 + 128 < K ? k0 + 128 : K;
+        for (int m = m0; m < mr; m += 6) {
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda, *a5 = a4 + lda;
+            for (int s0 = k0; s0 < k1; s0 += kc) {
+                const int s1 = s0 + kc < k1 ? s0 + kc : k1, first = s0 == 0, last = s1 == K;
+                vfloat16m4_t z = __riscv_vfmv_v_f_f16m4(0, 64), c0 = z, c1 = z, c2 = z, c3 = z, c4 = z, c5 = z;
+                const h16 *b = B0 + (size_t)s0 * 32, *bq = B1 + (size_t)s0 * 32;
+                for (int k = s0; k < s1; k++, b += 32, bq += 32) {
+                    vfloat16m4_t v = __riscv_vset_v_f16m2_f16m4(__riscv_vundefined_f16m4(), 0, __riscv_vle16_v_f16m2(b, 32));
+                    v = __riscv_vset_v_f16m2_f16m4(v, 1, __riscv_vle16_v_f16m2(bq, 32));
+                    HA4(c0, a0[k]); HA4(c1, a1[k]); HA4(c2, a2[k]); HA4(c3, a3[k]); HA4(c4, a4[k]); HA4(c5, a5[k]);
+                }
+                HF4(0, c0); HF4(1, c1); HF4(2, c2); HF4(3, c3); HF4(4, c4); HF4(5, c5);
+            }
+        }
+    }
+    return mr;
+}
+typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; const float *x32; const h16 *ap; int mmaj, pair; } hlin_ctx;
 /* (k1-opt2) --k1sel 512: linears on the K-blocked 7-row path with K >= --hpk-kmin pack A once per op (7-row groups,
  * hgemm_m4_kc7p) and run m-major units of --hmb rows (all harts on one m-block: its A stays in the shared L2, each B
  * panel is re-read M / hmb times); --k1sel 1024: m-major units of 2 hmb rows without the pack on teams of more than 4
@@ -1306,12 +1389,34 @@ static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
     const h16 *x = IN(0);
     h16 *y = OUT(0);
     for (int64_t u = u0; u < u1; u++) {
+        if (c->pair) {                          /* (k1-opt2) --h16rows 6: unit = a pair of panels x an m-group */
+            const int nb = 2 * (int)(u / c->mgroups), mg = (int)(u % c->mgroups);
+            int m0 = mg * c->mper;
+            const int m1 = m0 + c->mper < M ? m0 + c->mper : M;
+            if (m0 >= m1) continue;
+            const h16 *bias = w->bias ? w->bias + nb * w->NB : NULL;
+            if (nb + 1 < w->nblk && N - nb * w->NB >= 64)
+                m0 = hgemm_acc16x6(x, K, w->wt + (size_t)nb * K * w->NB, w->wt + (size_t)(nb + 1) * K * w->NB, y + nb * w->NB, N, m0, m1, K, bias, k3_h16kc);
+            for (int q = nb; q < nb + 2 && q < w->nblk; q++) {
+                const int n0 = q * w->NB, nn = N - n0 < w->NB ? N - n0 : w->NB;
+                const h16 *bt = w->wt + (size_t)q * K * w->NB;
+                int ma = m0;
+                if (ma == mg * c->mper) ma = hgemm_acc16(x, K, bt, w->NB, y + n0, N, ma, m1, K, nn, w->bias ? w->bias + n0 : NULL, k3_h16kc);
+                if (ma < m1) hgemm_c(w->cfg, x, K, bt, w->NB, y + n0, N, ma, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+            }
+            continue;
+        }
         const int nb = (int)(c->mmaj ? u % w->nblk : u / c->mgroups), mg = (int)(c->mmaj ? u / w->nblk : u % c->mgroups);
         int m0 = mg * c->mper;
         const int m1 = m0 + c->mper < M ? m0 + c->mper : M;
         const int n0 = nb * w->NB, nn = N - n0 < w->NB ? N - n0 : w->NB;
         const h16 *bt = w->wt + (size_t)nb * K * w->NB;
         if (m0 >= m1) continue;
+        if (K1SEL(8192) && w->cfg == 2 && !hg32_on()) {   /* (k1-opt2) opt-in fp16 accumulation */
+            m0 = hgemm_acc16(x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, k3_h16kc);
+            if (m0 < m1) hgemm_c(w->cfg, x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+            continue;
+        }
         if (c->ap) {                            /* (k1-opt2) packed A: the 7-row groups, then the rows past them in place */
             m0 = hgemm_m4_kc7p(c->ap, x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1, k3_hkc);
             if (m0 < m1) hgemm_c(w->cfg, x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
@@ -1354,7 +1459,7 @@ static void hlinear_run(k3_graph *g, k3_op *op)
     const int kc7 = R == 7 && w->cfg == 2 && !hg32_on() && K1SEL(64) && k3_hkc > 0 && w->K > k3_hkc;
     if (kc7 && K1SEL(2048) && M <= 3 * 7 && c.mgroups > 1) { c.mgroups = 1; c.mper = M; }   /* (k1-opt2) small M: all rows per unit, tail K-blocked */
     const int hmb = (k3_hmb + 6) / 7 * 7;
-    if (kc7 && K1SEL(512) && w->K >= k3_hpk_kmin && M >= 2 * 7 && hmb > 0) {      /* (k1-opt2) packed A, m-major units */
+    if (kc7 && K1SEL(512) && !K1SEL(8192) && w->K >= k3_hpk_kmin && M >= 2 * 7 && hmb > 0) {      /* (k1-opt2) packed A, m-major units */
         const int ng = M / 7;
         const size_t need = (size_t)ng * w->K * 8;
         if (hpk_n < need) { free(hpk_p); hpk_n = (need + 4095) & ~(size_t)4095; hpk_p = aligned_alloc(64, hpk_n * sizeof(h16)); }
@@ -1365,7 +1470,8 @@ static void hlinear_run(k3_graph *g, k3_op *op)
     } else if (kc7 && K1SEL(1024) && nw > 4 && hmb > 0 && M > 2 * hmb) {         /* (k1-opt2) m-major units, both clusters */
         c.mmaj = 1; c.mper = 2 * hmb; c.mgroups = (M + c.mper - 1) / c.mper;
     }
-    const int64_t nu = (int64_t)w->nblk * c.mgroups;
+    if (kc7 && K1SEL(8192) && k3_h16rows == 6) { c.pair = 1; c.mmaj = 0; }
+    const int64_t nu = (int64_t)(c.pair ? (w->nblk + 1) / 2 : w->nblk) * c.mgroups;
     if (nw == 1 || nu < 2) hlinear_range(&c, 0, nu, 0);
     else k3_parallel(nu, 1, hlinear_range, &c);
 }
