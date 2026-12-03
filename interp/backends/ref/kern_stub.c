@@ -86,3 +86,16 @@ int k3_bil_plan(mbpi_graph *g) { (void)g; return 0; }
 long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed) { (void)H; (void)W; (void)C; (void)H2; (void)W2; (void)seed; return -1; }
 int k3_dw_s2, k3_i2c1;
 int k3_hgemm32;
+int k3_hime, k3_hime_dbg, k3_hime_tcm, k3_hime_hg;
+int k3_hime_prof;
+void k3_hime_prof_print(void) {}
+int k3_hime_mtail;
+int k3_hime_epi, k3_hime_pfw, k3_hime_scale;
+long k3_hime_scaled_tiles, k3_hime_sub_tiles;
+long k3_hime_wscaled_ops;
+int k3_hime_ppf;
+int k3_hime_btcm;
+int k3_hime_bpf;
+int k3_hime_fuse_epi;
+int k3_hime_pack2;
+int k3_attn9_rb, k3_attn9_s16;

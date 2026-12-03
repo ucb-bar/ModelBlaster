@@ -462,12 +462,22 @@ static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb,
     hgemm_c(cfg_m((m1) - (m0)), A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bf, o16)
 
 /* ---- linear: W [N, K] packed at load into [n-block][K][NB] (NB = the GEMM's vector length) */
-typedef struct { h16 *wt; h16 *bias; float *wt32; int NB, nblk, N, K, cfg; } hlin_w;
+typedef struct { h16 *wt; h16 *bias; float *wt32; int NB, nblk, N, K, cfg; k3_hime_w *hime; } hlin_w;
 
 static int hlinear_prepare(mbpi_op *op)
 {
     const int K = (int)P(1), N = (int)P(2);
     if (!((P(K3_IP_WF16) & 1)) || (op->wp[1] && !((P(K3_IP_WF16) >> 1) & 1))) return 0;
+#ifndef K3_NO_IME
+    if (k3_hime && __riscv_vlenb() == 128) {          /* (k3_a100ime) A100 IME: weights packed in its tile layout only */
+        hlin_w *w = calloc(1, sizeof(hlin_w));
+        w->N = N; w->K = K;
+        w->hime = k3_hime_pack(op->wp[0], K, 1, N, K, op->wp[1]);
+        op->prep.wpack = w;
+        op->hime = 1;
+        return 1;
+    }
+#endif
     hlin_w *w = calloc(1, sizeof(hlin_w));
     w->cfg = cfg_m(P(0));
     w->NB = hg_nb(w->cfg);
@@ -532,6 +542,9 @@ static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
 static void hlinear_run(mbpi_graph *g, mbpi_op *op)
 {
     hlin_w *w = op->prep.wpack;
+#ifndef K3_NO_IME
+    if (w->hime) { k3_hime_gemm(w->hime, IN(0), w->K, (int)P(0), OUT(0), w->N, 1, 0); return; }
+#endif
     const int M = (int)P(0), nw = mbpi_pool_size(), R = hg_rows(w->cfg);
     hlin_ctx c = {g, op, M, 1, NULL};
     if (w->wt32) {                              /* (Q428) --hgemm32 2: activations to fp32 once per op */
@@ -909,7 +922,7 @@ static void hbmm_run(mbpi_graph *g, mbpi_op *op)
 }
 
 /* ---- conv2d (N = 1): im2col chunk [CR][KK] (fp16, exact) -> GEMM with W^T [KK][OC] -> fp32 tile -> NCHW */
-typedef struct { h16 *wt; int KK; } hconv_w;
+typedef struct { h16 *wt; int KK; k3_hime_w *hime; } hconv_w;
 #define CR 32
 
 static int hconv_prepare(mbpi_op *op)
@@ -918,6 +931,14 @@ static int hconv_prepare(mbpi_op *op)
     const int IC = (int)P(1), OC = (int)P(4), KH = (int)P(7), KW = (int)P(8);
     hconv_w *w = calloc(1, sizeof(hconv_w));
     w->KK = IC * KH * KW;
+#ifndef K3_NO_IME
+    if (k3_hime && __riscv_vlenb() == 128 && w->KK >= 8) {   /* (k3_a100ime) W [OC][KK] in the IME tile layout */
+        w->hime = k3_hime_pack(op->wp[0], w->KK, 1, OC, w->KK, op->wp[1]);
+        op->prep.wpack = w;
+        op->hime = 1;
+        return 1;
+    }
+#endif
     w->wt = xalloc(sizeof(h16) * (size_t)w->KK * OC);
     const h16 *src = op->wp[0];
     for (int oc = 0; oc < OC; oc++)
@@ -970,6 +991,13 @@ static void hconv_range(void *vc, int64_t u0, int64_t u1, int wid)
             }
             last = pc;
         }
+#ifndef K3_NO_IME
+        if (w->hime) {                                  /* (k3_a100ime) bias in the packed weights' epilogue */
+            k3_hime_w *v = scratch(3, k3_hime_wsize());
+            k3_hime_view(v, w->hime, oc0, noc);
+            k3_hime_gemm_st(v, col, KK, nr, tmp, noc, 0, 0);
+        } else
+#endif
         hgemm(col, KK, w->wt + oc0, OC, tmp, noc, 0, nr, KK, noc, bias ? bias + oc0 : NULL, 0, 0);
         for (int oc = 0; oc < noc; oc++) {
             h16 *yo = y + (size_t)(oc0 + oc) * OHW + r0;
@@ -3592,7 +3620,12 @@ int k3_f16_prepare(mbpi_graph *g, mbpi_op *op)
     case K_CAST: return 1;
     case K_LINEAR: return all_f16(g, op) && hlinear_prepare(op);
     case K_MATMUL: if (!all_f16(g, op)) return 0; op->prep.wpack = hsmm_prepare(g, op); return 1;
-    case K_BMM_STRIDED: return all_f16(g, op) && hbmm_ok(op);
+    case K_BMM_STRIDED:
+        if (!(all_f16(g, op) && hbmm_ok(op))) return 0;
+#ifndef K3_NO_IME
+        if (k3_hime && __riscv_vlenb() == 128 && k3_hime_bmm_ok(op)) op->hime = 1;   /* (k3_a100ime) */
+#endif
+        return 1;
     case K_CONV2D: return all_f16(g, op) && hconv_prepare(op);
     case K_CONV_T2D: return all_f16(g, op) && hconvt_prepare(op);
     case K_SDPA: return all_f16(g, op);
@@ -3642,7 +3675,11 @@ void k3_f16_run(mbpi_graph *g, mbpi_op *op)
     case K_MATMUL:
         if (op->prep.wpack) { par((P(0) + 15) / 16, P(0) * P(2) * 4, hsmm_range, &c); break; }
         par((P(0) + 15) / 16, P(0) * P(1) * P(2) / 8, hmatmul_range, &c); break;
-    case K_BMM_STRIDED: hbmm_run(g, op); break;
+    case K_BMM_STRIDED:
+#ifndef K3_NO_IME
+        if (op->hime) { k3_hime_bmm(g, op); break; }
+#endif
+        hbmm_run(g, op); break;
     case K_CONV2D: hconv_run(g, op); break;
     case K_CONV_T2D: hconvt_run(g, op); break;
     case K_SDPA: hsdpa_run(g, op); break;
@@ -3737,3 +3774,6 @@ void k3_f16_dconv_q(const uint16_t *x, int IW, int IC, int PH, int PW, int Hp, i
 }
 
 #include "kern_dconv.c"
+/* (k3_a100ime) fp16 GEMMs on the A100 IME: compiled with this file (fp16 -march), so every build that compiles
+ * kern_f16.c (this Makefile, the XPU-RT canonical walker) gets them without a build change */
+#include "kern_hime.c"

@@ -573,6 +573,56 @@ static void check_op(mbpi_graph *g, mbpi_op *op, int idx)
     free(packed_un);
 }
 
+/* (k3_a100ime) --hime-check: every IME GEMM op (op->hime) recomputed by the reference kernel and compared within
+ * bounds (rel-L2, cosine, max abs difference), one HIME_CHECK line per op, a summary at exit */
+static int g_hime_check;
+static double g_hc_worst = 0.0, g_hc_mincos = 1.0;
+static long g_hc_ops, g_hc_nonfinite;
+static int g_hc_worst_op = -1;
+static double h2d_bits(uint16_t h)
+{
+    const int e = (h >> 10) & 31, m = h & 1023;
+    double v = e == 0 ? m * (1.0 / 16777216.0) : e == 31 ? (m ? NAN : INFINITY) : (1024 + m) * ldexp(1.0, e - 25);
+    return (h & 0x8000) ? -v : v;
+}
+static void hime_check_summary(void)
+{
+    if (g_hime_check) printf("HIME_CHECK_SUMMARY ops=%ld worst_rel_l2=%.3e worst_op=%d min_cos=%.9f nonfinite=%ld\n", g_hc_ops,
+                             g_hc_worst, g_hc_worst_op, g_hc_mincos, g_hc_nonfinite);
+}
+static void hime_check_op(mbpi_graph *g, mbpi_op *op, int idx)
+{
+    mbpi_tensor *t = &g->t[op->out[0]];
+    const size_t n = (size_t)t->nelem, sz = n * mbpi_esz(t->dtype);
+    void *save = t->data, *ref = malloc(sz + 64);
+    memcpy(ref, save, sz);
+    t->data = ref;
+    mbpi_ref_run(g, op);
+    t->data = save;
+    double sd = 0, sr = 0, sg = 0, sx = 0, mx = 0, mr = 0;
+    long nd = 0, nf = 0;
+    for (size_t i = 0; i < n; i++) {
+        double a, b;
+        if (t->dtype == DT_F16) { a = h2d_bits(((const uint16_t *)save)[i]); b = h2d_bits(((const uint16_t *)ref)[i]); }
+        else { a = ((const float *)save)[i]; b = ((const float *)ref)[i]; }
+        if (!isfinite(a) || !isfinite(b)) { nf += !(isfinite(a) == isfinite(b)); continue; }
+        const double d = a - b;
+        sd += d * d; sr += b * b; sg += a * a; sx += a * b;
+        if (fabs(d) > mx) mx = fabs(d);
+        if (fabs(b) > mr) mr = fabs(b);
+        nd += d != 0;
+    }
+    free(ref);
+    const double rel = sr > 0 ? sqrt(sd / sr) : sqrt(sd), cs = sr > 0 && sg > 0 ? sx / sqrt(sr * sg) : 1.0;
+    g_hc_ops++;
+    g_hc_nonfinite += nf;
+    if (rel > g_hc_worst) { g_hc_worst = rel; g_hc_worst_op = idx; }
+    if (cs < g_hc_mincos) g_hc_mincos = cs;
+    if (g_hime_check > 1 || rel > 1e-3)
+        printf("HIME_CHECK op %d %s n=%zu rel_l2=%.3e cos=%.9f max_abs=%.3e max_ref=%.3e differ=%ld nonfinite=%ld\n", idx,
+               mbpi_kind_names[op->kind], n, rel, cs, mx, mr, nd, nf);
+}
+
 static volatile int g_cur_op = -1, g_cur_kind = -1;
 #include <ucontext.h>
 static void on_fault(int sig, siginfo_t *si, void *uc_)
@@ -628,8 +678,9 @@ static void run_op_here(mbpi_graph *g, mbpi_op *op, int idx)
     /* a GEMM that produced its im2col + quantize rows: the quantize is checked once they exist */
     if (g_check && idx >= 2 && g->ops[idx - 2].impl == 4 && g->ops[idx - 2].i2fuse && g->ops[idx - 2].prep.npad == idx - 1)
         check_op(g, &g->ops[idx - 1], idx - 1);
-    if (g_check && ((op->impl == 1 && is_s8_kind(op->kind)) || (op->impl == 5 && k3_f16_exact_kind(op->kind))))
+    if (g_check && ((op->impl == 1 && is_s8_kind(op->kind)) || (op->impl == 5 && k3_f16_exact_kind(op->kind) && !op->hime)))
         check_op(g, op, idx);
+    if (g_hime_check && op->hime) hime_check_op(g, op, idx);
 }
 
 static void run_graph(mbpi_graph *g)
@@ -771,6 +822,22 @@ static void setup_flags(int argc, char **argv)
       k3_i2c1 = atoi(argval(argc, argv, "--i2c1", "2")); }
     { extern int k3_tseg; k3_tseg = atoi(argval(argc, argv, "--tseg", "-1")); }   /* every build (was IME-only) */
     { extern int k3_hgemm32; k3_hgemm32 = atoi(argval(argc, argv, "--hgemm32", "-1")); }   /* Q428 */
+    k3_hime = atoi(argval(argc, argv, "--hime", "0"));                    /* (k3_a100ime) fp16 GEMMs on the A100 IME */
+    k3_hime_dbg = argflag(argc, argv, "--hime-dbg");
+    k3_hime_tcm = atoi(argval(argc, argv, "--hime-tcm", "1"));
+    k3_hime_hg = atoi(argval(argc, argv, "--hime-hg", "0"));
+    { extern int k3_hime_mtail, k3_hime_epi, k3_hime_pfw, k3_hime_scale;
+      k3_hime_mtail = atoi(argval(argc, argv, "--hime-mtail", "1")); k3_hime_epi = atoi(argval(argc, argv, "--hime-epi", "1"));
+      k3_hime_pfw = atoi(argval(argc, argv, "--hime-pfw", "0")); k3_hime_scale = atoi(argval(argc, argv, "--hime-scale", argval(argc, argv, "--hime-sc", NULL) ? (atoi(argval(argc, argv, "--hime-sc", "3")) ? "3" : "0") : "3"));   /* --hime-sc: idle-opt name (0 off, else on) */
+      extern int k3_hime_ppf, k3_hime_btcm; k3_hime_ppf = atoi(argval(argc, argv, "--hime-ppf", "0"));
+      k3_hime_btcm = atoi(argval(argc, argv, "--hime-btcm", "1"));
+      extern int k3_hime_bpf, k3_hime_fuse_epi; k3_hime_bpf = atoi(argval(argc, argv, "--hime-bpf", "0"));
+      k3_hime_fuse_epi = atoi(argval(argc, argv, "--hime-fepi", "1"));
+      extern int k3_hime_pack2; k3_hime_pack2 = atoi(argval(argc, argv, "--hime-pack2", "1"));
+      extern int k3_attn9_rb, k3_attn9_s16; k3_attn9_rb = atoi(argval(argc, argv, "--attn9-rb", "128")); k3_attn9_s16 = atoi(argval(argc, argv, "--attn9-s16", "1")); }
+    { extern int k3_hime_prof; extern void k3_hime_prof_print(void); k3_hime_prof = argflag(argc, argv, "--hime-prof"); if (k3_hime_prof) atexit(k3_hime_prof_print); }
+    g_hime_check = atoi(argval(argc, argv, "--hime-check", "0"));   /* 1: lines for ops over 1e-3, 2: every op */
+    if (g_hime_check) atexit(hime_check_summary);
     { extern int k3_i2cq_enable; k3_i2cq_enable = atoi(argval(argc, argv, "--fuse-i2cq", "1")); }
     k3_frm_once = atoi(argval(argc, argv, "--frm-once", "-1"));
     k3_frm_a100 = atoi(argval(argc, argv, "--frm-a100", "4"));
@@ -1412,6 +1479,40 @@ static int cmd_bench(int argc, char **argv)
         mbpi_pool_stop();
         return 0;
     }
+    if (!strcmp(kind, "bmm_f16")) {      /* (k3_a100ime) fp16 bmm_strided: --heads H, --bn 1 = B with unit n-stride */
+        const int H = atoi(argval(argc, argv, "--heads", "1")), bn = atoi(argval(argc, argv, "--bn", "0"));
+        mbpi_graph g = {0};
+        g.n_tensors = 3;
+        g.t = calloc(3, sizeof(mbpi_tensor));
+        const int64_t ne[3] = {(int64_t)H * M * K, (int64_t)H * K * N, (int64_t)H * M * N};
+        for (int i = 0; i < 3; i++) {
+            g.t[i].dtype = DT_F16; g.t[i].nelem = ne[i]; g.t[i].kind = TK_BUF;
+            g.t[i].data = aligned_alloc(64, ((size_t)ne[i] * 2 + 127) & ~63ull);
+        }
+        srand(2);
+        for (int i = 0; i < 2; i++)
+            for (int64_t j = 0; j < ne[i]; j++) ((_Float16 *)g.t[i].data)[j] = (_Float16)((rand() % 2001 - 1000) / 500.0f);
+        mbpi_op op = {0};
+        op.kind = K_BMM_STRIDED; op.nin = 2; op.nout = 1; op.in[0] = 0; op.in[1] = 1; op.out[0] = 2; op.f16 = 1;
+        const int64_t ip[21] = {1, H, M, K, N, 0, 0, (int64_t)M * K, K, 1, 0, 0, (int64_t)K * N, bn ? N : 1, bn ? 1 : K,
+                                0, 0, (int64_t)M * N, N, 1, (int64_t)H * M * N};
+        memcpy(op.ip, ip, sizeof ip);
+        setup(argc, argv);
+        op.impl = mbpi_backend == BK_REF ? 0 : (k3_f16_prepare(&g, &op) ? 5 : 0);
+        uint64_t *t = calloc(iters, 8);
+        for (int i = -2; i < iters; i++) {
+            uint64_t t0 = mbpi_now_ns();
+            if (op.impl == 5) k3_f16_run(&g, &op); else mbpi_ref_run(&g, &op);
+            if (i >= 0) t[i] = mbpi_now_ns() - t0;
+        }
+        if (g_check) check_op(&g, &op, 0);
+        if (g_hime_check && op.hime) hime_check_op(&g, &op, 0);
+        const double ms = median(t, iters) / 1e6;
+        printf("RESULT bench bmm_f16 H=%d M=%d K=%d N=%d bn=%d hime=%d ms=%.4f mac_per_ns=%.1f check_mismatches=%ld\n", H, M, K, N, bn,
+               op.hime, ms, (double)H * M * K * N / (ms * 1e6), g_check_bad);
+        mbpi_pool_stop();
+        return 0;
+    }
     mbpi_graph g = {0};
     g.n_tensors = 4;
     g.t = calloc(4, sizeof(mbpi_tensor));
@@ -1432,6 +1533,8 @@ static int cmd_bench(int argc, char **argv)
         else if (f32) xf[i] = (rand() % 255 - 127) / 64.0f;
         else x[i] = (int8_t)(rand() % 255 - 127);
     }
+    if (f16 && atoi(argval(argc, argv, "--sub", "0")))   /* (k3_a100ime) every 5th activation a binary16 subnormal */
+        for (int64_t i = 0; i < ne[0]; i += 5) ((_Float16 *)xf)[i] = (_Float16)((rand() % 1000 + 1) * 5.9604645e-08f);
     for (int i = 0; i < M; i++) ((float *)g.t[1].data)[i] = 1e-3f * (1 + rand() % 100);
     mbpi_op op = {0};
     op.kind = f32 ? K_LINEAR : K_LINEAR_DQ_S8;
@@ -1467,8 +1570,9 @@ static int cmd_bench(int argc, char **argv)
         if (i >= 0) t[i] = mbpi_now_ns() - t0;
     }
     if (g_check) check_op(&g, &op, 0);
+    if (g_hime_check && op.hime) hime_check_op(&g, &op, 0);
     const double ms = median(t, iters) / 1e6;
-    printf("RESULT bench %s M=%d K=%d N=%d ms=%.4f mac_per_ns=%.1f check_mismatches=%ld\n", kind, M, K, N, ms,
+    printf("RESULT bench %s M=%d K=%d N=%d hime=%d ms=%.4f mac_per_ns=%.1f check_mismatches=%ld\n", kind, M, K, N, op.hime, ms,
            (double)M * K * N / (ms * 1e6), g_check_bad);
     mbpi_pool_stop();
     return 0;

@@ -23,6 +23,9 @@
 #include "mb_interp.h"
 
 int k3_attn_mode = 0;
+int k3_attn9_rb = 128;        /* (k3_a100ime) --attn9-rb: query rows per mode-9 unit (multiple of 32) */
+int k3_attn9_s16 = 1;         /* (k3_a100ime) --attn9-s16 0/1: scores rounded to binary16 (as the unfused chain) by the IME
+                                 register epilogue; 0: fp32 scores */
 int k3_attn_i8_min = 128;     /* --attn 5: int8 path when N >= this, fp32 fused below */
 static int g_dbg = -1;          /* K3_ATTN_DBG bits: 1 no K smoothing, 2 fp32 P V (int8 Q K^T only) */
 static uint64_t g_tprep, g_tprepa, g_tmask, g_tunit, g_tcvt, g_tm1, g_nm1, g_tm1p;
@@ -111,6 +114,10 @@ typedef struct {
      * bound, like the int8 modes. */
     int f16, nh, hid[5];
     float *hbuf[5];
+    /* (k3_a100ime) mode 9: binary16 chain on the A100 IME (kern_hime.c); K / V of every batch packed per call */
+    void *hk, *hv;                          /* NB descriptors each (k3_hime_wsize bytes) */
+    int8_t *kp, *vp;                        /* [NB][k3_hime_wbytes] */
+    size_t kwb, vwb;
 } attn_d;
 
 /* ======================================================================== matching */
@@ -260,6 +267,19 @@ static void geometry(attn_d *a)
 {
     tiles();
     a->NB = a->B0 * a->B1;
+#ifndef K3_NO_IME
+    if (a->mode == 9) {                         /* (k3_a100ime) IME binary16 attention */
+        a->RB = k3_attn9_rb > 0 ? (k3_attn9_rb + 31) / 32 * 32 : 128;
+        a->nrb = (a->M + a->RB - 1) / a->RB;
+        a->kwb = k3_hime_wbytes(a->N, a->D);
+        a->vwb = k3_hime_wbytes(a->DV, a->N);
+        a->kp = xalloc((size_t)a->NB * a->kwb);
+        a->vp = xalloc((size_t)a->NB * a->vwb);
+        a->hk = xalloc((size_t)a->NB * k3_hime_wsize());
+        a->hv = xalloc((size_t)a->NB * k3_hime_wsize());
+        return;
+    }
+#endif
     if (a->mode >= 3 && TM) {
         const int T = TM * TN;
         a->RB = MBT * TM;
@@ -307,11 +327,18 @@ int k3_attn_fuse(mbpi_graph *g)
         a->mode = k3_attn_mode;
         if (k3_attn_mode == 5) a->mode = (int64_t)a->N >= k3_attn_i8_min ? 3 : 1;   /* auto: int8 for long key sets */
         if (k3_attn_mode == 7) a->mode = (int64_t)a->N >= k3_attn_i8_min ? 6 : 1;   /* auto with 16-bit Q */
+        if (k3_attn_mode == 9) {                     /* (k3_a100ime) IME binary16 chain: A100, every operand binary16 */
+            const int ids[4] = {a->qt, a->kt, a->vt, a->ot};
+            int ok = __riscv_vlenb() == 128 && a->D >= 8;
+            for (int k = 0; k < 4; k++) ok &= g->t[ids[k]].dtype == DT_F16;
+            if (a->mt >= 0) ok &= g->t[a->mt].dtype == DT_F16 || g->t[a->mt].dtype == DT_F32;
+            a->mode = ok ? 9 : 1;
+        }
 #ifdef K3_NO_IME
         a->mode = 1;
 #endif
         geometry(a);
-        {
+        if (a->mode != 9) {
             const int ids[5] = {a->qt, a->kt, a->vt, a->mt, a->ot};
             for (int k = 0; k < 5; k++) {
                 if (ids[k] < 0 || g->t[ids[k]].dtype != DT_F16) continue;
@@ -2547,9 +2574,13 @@ static void i8_unit(void *vc, int64_t u0, int64_t u1, int wid)
 
 /* ======================================================================== run */
 static void attn_run32(mbpi_graph *g, mbpi_op *op, int hf);
+static void attn_run_hime(mbpi_graph *g, mbpi_op *op);
 void k3_attn_run(mbpi_graph *g, mbpi_op *op)
 {
     attn_d *a = op->prep.wpack;
+#ifndef K3_NO_IME
+    if (a->mode == 9) { attn_run_hime(g, op); return; }
+#endif
     if (!a->f16) { attn_run32(g, op, 0); return; }
     int hf = 0;                                   /* tensors the int8 kernels read / write as binary16 in place */
     if (k3_attn_h16 && (a->mode >= 3 || (a->mode == 1 && k3_attn_h16 != 2)) && !k3_attn_check) {
@@ -2620,6 +2651,115 @@ static void attn_run32(mbpi_graph *g, mbpi_op *op, int hf)
 #undef PAR
 }
 
+
+#ifndef K3_NO_IME
+/* ======================================================================== mode 9 (k3_a100ime): IME binary16 attention
+ * Per call: K and V of every batch packed into the IME B layouts (K rows = keys, d contiguous; V transposed by the
+ * 2-byte vpack network). Per unit (batch, 32 query rows): S = Q K^T on the IME into fp32 (never rounded to binary16,
+ * unlike the unfused chain), t = S scale (+ mask), softmax in fp32 (max, exp, sum as mode 1), P rounded once to
+ * binary16 (with the subnormal prescale of kern_hime.c's A pack), O = P V on the IME, one rounding to binary16. */
+static void hm_prep(void *vc, int64_t b0, int64_t b1, int wid)
+{
+    (void)wid;
+    actx *c = vc;
+    attn_d *a = c->a;
+    mbpi_graph *g = c->g;
+    const _Float16 *k = mbpi_ptr(g, a->kt), *v = mbpi_ptr(g, a->vt);
+    for (int64_t b = b0; b < b1; b++) {
+        k3_hime_w *kd = (k3_hime_w *)((char *)a->hk + (size_t)b * k3_hime_wsize());
+        k3_hime_w *vd = (k3_hime_w *)((char *)a->hv + (size_t)b * k3_hime_wsize());
+        k3_hime_pack_into(kd, a->kp + (size_t)b * a->kwb, k + kbase(a, (int)b), a->ksn, 1, a->N, a->D);
+        k3_hime_pack_bn_into(vd, a->vp + (size_t)b * a->vwb, v + vbase(a, (int)b), a->vsn, a->DV, a->N);
+    }
+}
+static void hm_unit(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    actx *c = vc;
+    attn_d *a = c->a;
+    mbpi_graph *g = c->g;
+    const int N = a->N, Np = (N + 15) / 16 * 16, RB = a->RB, s16 = k3_attn9_s16;
+    const _Float16 *q = mbpi_ptr(g, a->qt);
+    _Float16 *o = mbpi_ptr(g, a->ot);
+    const void *mk = a->mt >= 0 ? mbpi_ptr(g, a->mt) : NULL;
+    const int hm = a->mt >= 0 && g->t[a->mt].dtype == DT_F16;
+    float *S = scratch(0, sizeof(float) * (size_t)RB * Np + 256);
+    _Float16 *S16 = (_Float16 *)S;
+    _Float16 *P = scratch(1, sizeof(_Float16) * (size_t)RB * Np + 256);
+    float *mrow = scratch(3, sizeof(float) * ((size_t)N + 64));
+    float *t = scratch(4, sizeof(float) * ((size_t)N + 64));
+    long fr;
+    __asm__ volatile("frrm %0" : "=r"(fr));
+    const int dyn = fr == 0;
+    for (int64_t u = u0; u < u1; u++) {
+        uint64_t p0 = mbpi_now_ns(), p1;
+        const int bt = (int)(u / a->nrb), i0 = (int)(u % a->nrb) * RB, i1 = i0 + RB < a->M ? i0 + RB : a->M, nr = i1 - i0;
+        const k3_hime_w *kd = (const k3_hime_w *)((const char *)a->hk + (size_t)bt * k3_hime_wsize());
+        const k3_hime_w *vd = (const k3_hime_w *)((const char *)a->hv + (size_t)bt * k3_hime_wsize());
+        if (s16) k3_hime_gemm_st(kd, q + qbase(a, bt) + (int64_t)i0 * a->qsm, a->qsm, nr, S16, Np, 1, 0);
+        else k3_hime_gemm_st(kd, q + qbase(a, bt) + (int64_t)i0 * a->qsm, a->qsm, nr, S, Np, 0, 0);
+        p1 = mbpi_now_ns(); g_ph[wid & 15][1] += p1 - p0; p0 = p1;
+        for (int r = 0; r < nr; r++) {
+            const float *mr = NULL;
+            int msn = (int)a->msn;
+            if (mk) {
+                const int64_t mo = a->mrow[(int64_t)bt * a->M + i0 + r];
+                if (hm) {
+                    const _Float16 *m16 = (const _Float16 *)mk + mo;
+                    if (a->msn) for (int k = 0; k < N; k++) mrow[k] = (float)m16[k * a->msn];
+                    else mrow[0] = (float)m16[0];
+                    mr = mrow;
+                    msn = a->msn ? 1 : 0;
+                } else mr = (const float *)mk + mo;
+            }
+            const size_t vlm = __riscv_vsetvlmax_e32m4();
+            vfloat32m4_t vm = __riscv_vfmv_v_f_f32m4(-INFINITY, vlm);
+            for (int k = 0; k < N;) {
+                const size_t vl = __riscv_vsetvl_e32m4(N - k);
+                vfloat32m4_t x = s16 ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(S16 + (size_t)r * Np + k, vl), vl)
+                                     : __riscv_vle32_v_f32m4(S + (size_t)r * Np + k, vl);
+                x = __riscv_vfmul_vf_f32m4(x, a->scale, vl);
+                if (mr) x = __riscv_vfadd_vv_f32m4(x, msn ? __riscv_vle32_v_f32m4(mr + k, vl) : __riscv_vfmv_v_f_f32m4(mr[0], vl), vl);
+                __riscv_vse32_v_f32m4(t + k, x, vl);
+                vm = __riscv_vfmax_vv_f32m4_tu(vm, vm, x, vl);
+                k += (int)vl;
+            }
+            const float mx = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vm, __riscv_vfmv_s_f_f32m1(-INFINITY, 1), vlm));
+            vfloat32m4_t vs = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
+            for (int k = 0; k < N;) {
+                const size_t vl = __riscv_vsetvl_e32m4(N - k);
+                vfloat32m4_t e = dyn ? vexp_dyn(__riscv_vfsub_vf_f32m4(__riscv_vle32_v_f32m4(t + k, vl), mx, vl), vl)
+                                     : vexp_acc(__riscv_vfsub_vf_f32m4(__riscv_vle32_v_f32m4(t + k, vl), mx, vl), vl);
+                __riscv_vse32_v_f32m4(t + k, e, vl);
+                vs = __riscv_vfadd_vv_f32m4_tu(vs, vs, e, vl);
+                k += (int)vl;
+            }
+            const float inv = 1.0f / __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vs, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+            _Float16 *pr = P + (size_t)r * Np;
+            for (int k = 0; k < N;) {
+                const size_t vl = __riscv_vsetvl_e32m4(N - k);
+                __riscv_vse16_v_f16m2(pr + k, __riscv_vfncvt_f_f_w_f16m2(__riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(t + k, vl), inv, vl), vl), vl);
+                k += (int)vl;
+            }
+        }
+        p1 = mbpi_now_ns(); g_ph[wid & 15][2] += p1 - p0; p0 = p1;
+        k3_hime_gemm_st(vd, P, Np, nr, o + obase(a, bt) + (int64_t)i0 * a->osm, a->osm, 1, 0);
+        p1 = mbpi_now_ns(); g_ph[wid & 15][4] += p1 - p0;
+    }
+}
+static void attn_run_hime(mbpi_graph *g, mbpi_op *op)
+{
+    attn_d *a = op->prep.wpack;
+    actx c = {g, a, 0, 32};
+    const int nw = mbpi_pool_size();
+    uint64_t t0 = mbpi_now_ns();
+    g_ncall++;
+    if (nw == 1 || a->NB < 2) hm_prep(&c, 0, a->NB, 0); else mbpi_parallel(a->NB, 1, hm_prep, &c);
+    const uint64_t t1 = mbpi_now_ns();
+    const int64_t nu = (int64_t)a->NB * a->nrb;
+    if (nw == 1 || nu < 2) hm_unit(&c, 0, nu, 0); else mbpi_parallel(nu, 1, hm_unit, &c);
+    g_tprep += t1 - t0; g_tunit += mbpi_now_ns() - t1;
+}
+#endif
 /* ======================================================================== --attn-check */
 static double g_worst_rel = 0.0, g_worst_l2 = 0.0;
 static long g_nverify = 0;

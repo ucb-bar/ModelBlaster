@@ -11,7 +11,7 @@ RT      := $(MBROOT)/runtime
 COMMON  := -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wno-unused-function -I core -I backends/ref -I backends/k3 -I $(RT)
 CORE    := core/mb_interp.c core/mb_interp_mm.c core/rowinv.c
 REF     := backends/ref/kern_ref.c backends/ref/kern_s8_ref.c
-K3BE    := backends/k3/kern_opt.c backends/k3/kern_attn.c backends/k3/kern_f16.c backends/k3/kern_dconv.c backends/k3/kern_s8.c
+K3BE    := backends/k3/kern_opt.c backends/k3/kern_attn.c backends/k3/kern_f16.c backends/k3/kern_hime.c backends/k3/kern_dconv.c backends/k3/kern_s8.c
 HDR     := core/mb_interp.h
 # CROSS: prefix of a riscv64 glibc toolchain with static libs (SpacemiT toolchain v1.1.2 used for the K3)
 CROSS   ?= riscv64-unknown-linux-gnu-
@@ -46,7 +46,7 @@ build/mb-interp_spike_ime: $(CORE) $(REF) $(K3BE) $(HDR) $(RT)/mb_hwdesc.h $(RT)
 
 spike: build/mb-interp_spike
 	$(call alias,spike)
-build/mb-interp_spike: $(CORE) $(REF) backends/k3/kern_opt.c backends/k3/kern_attn.c backends/k3/kern_f16.c $(HDR) $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
+build/mb-interp_spike: $(CORE) $(REF) backends/k3/kern_opt.c backends/k3/kern_attn.c backends/k3/kern_f16.c backends/k3/kern_hime.c $(HDR) $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
 	mkdir -p build/o_spike && for f in ref/kern_ref k3/kern_f16 k3/kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
 	  -DK3_NO_IME -c backends/$$f.c -o build/o_spike/$$(basename $$f).o || exit 1; done
 	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DK3_NO_IME \

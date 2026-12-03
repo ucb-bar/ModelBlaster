@@ -68,6 +68,8 @@ typedef struct mbpi_op {
     void *s8;                     /* (k3_m5) kern_s8.c descriptor of a static int8 conv */
     int dcskip;                   /* (k3_m5) impl 2 set by the direct-conv plan (kern_dconv.c): the op's work is done by a
                                      direct conv or its producer; a walker cut before / after it is safe */
+    int hime;                     /* (k3_a100ime) 1: this fp16 GEMM runs on the A100 IME (kern_hime.c, --hime 1): not
+                                     byte-identical to the reference; --check skips it, --hime-check compares within bounds */
     int fuse3;                    /* fp16 x * sigmoid(c x) chain: > 0 on the mul_scalar (index of the final mul), -1 on
                                      the sigmoid and the mul (computed by the mul_scalar) */
 } mbpi_op;
@@ -145,6 +147,20 @@ typedef struct {
                                      after each block store: the separate silu op's arithmetic on the same values */
 } k3_epi16;
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0);
+
+/* (k3_a100ime) fp16 GEMMs on the A100 IME (kern_hime.c) */
+extern int k3_hime, k3_hime_dbg, k3_hime_tcm, k3_hime_hg;
+typedef struct k3_hime_w k3_hime_w;
+k3_hime_w *k3_hime_pack(const void *W, int64_t sn, int64_t sk, int N, int K, const void *bias);
+void k3_hime_gemm(const k3_hime_w *w, const void *x, int64_t ldx, int M, void *y, int64_t ldy, int out16, int relu);
+void k3_hime_gemm_st(const k3_hime_w *w, const void *x, int64_t ldx, int M, void *y, int64_t ldy, int out16, int relu);
+void k3_hime_view(k3_hime_w *v, const k3_hime_w *w, int n0, int nn);
+size_t k3_hime_wsize(void);
+size_t k3_hime_wbytes(int N, int K);
+void k3_hime_pack_into(k3_hime_w *w, void *buf, const void *W, int64_t sn, int64_t sk, int N, int K);
+void k3_hime_pack_bn_into(k3_hime_w *w, void *buf, const void *B, int64_t sk, int N, int K);
+int k3_hime_bmm_ok(const mbpi_op *op);
+void k3_hime_bmm(mbpi_graph *g, mbpi_op *op);
 
 /* fused attention (kern_attn.c): QK^T [-> * c] [-> + mask] -> softmax -> PV chains and sdpa ops.
  * k3_attn_mode: 0 off (unfused kernels), 1 fused fp32, 3 int8 QK^T (IME, K smoothed) + u8 P x s8 V (IME) */
