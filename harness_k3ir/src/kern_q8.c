@@ -284,7 +284,7 @@ int k3_q8_ng = 256;                                /* (default 256: board j23b /
 int k3_q8_ngmax = 4;                               /* --q8-ngmax: at most this many groups (else K-outer / plain) */
 int k3_q8_epi4 = 1;                                /* (default on: j23b / j24) --q8-epi4 1: output stage of 4 positions x 16 channels per vector op */
 extern int k3_q8_mb3, k3_q8_dpf;
-int k3_q8_depiv = 0;                               /* --q8-depiv 1: vector decoder epilogue */
+int k3_q8_depiv = 1;                               /* --q8-depiv: vector decoder epilogue (default on: board j30, --check 0) */
 int k3_q8_eclip = 0;                               /* --q8-eclip 1: narrowing-clip U8 output stage in the epi4 path */
 int k3_q8_sfast = 1;                               /* (default on: j23b / j24) --q8-sfast 1: direct stem A blocks (see q8k.sfast) */
 static inline uint64_t q8_rt(void) { uint64_t t; __asm__ volatile("rdtime %0" : "=r"(t)); return t; }
