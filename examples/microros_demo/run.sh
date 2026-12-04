@@ -283,9 +283,17 @@ if [[ -n "${ZEPHYR_MODULES_OVR:-}" ]]; then
 fi
 # 5) west build.
 echo "[microros_demo] west build (BACKENDS=${BACKENDS}, MODELS=${MODELS})"
+if [[ -n "${ZEPHYR_MODULES_OVR:-}" ]]; then
+    # hw-suite H22f (opt-in): ZEPHYR_BASE outside the west workspace (west has no 'build' command there): the same
+    # pristine configure + build west build does, as plain cmake + ninja. Unset = the west build below, unchanged.
+    rm -rf "${BUILD_DIR}"
+    cmake -GNinja -B "${BUILD_DIR}" -S harness_microros -DBOARD="${BOARD_TARGET}" "${WEST_CMAKE_ARGS[@]}" "${WEST_BUILD_EXTRA[@]}"
+    ninja -C "${BUILD_DIR}"
+else
 west build -p -b "${BOARD_TARGET}" harness_microros \
     --build-dir "${BUILD_DIR}" \
     -- "${WEST_CMAKE_ARGS[@]}" "${WEST_BUILD_EXTRA[@]}"
+fi
 
 # 6) Run.
 if [[ "${STOP_AFTER}" == "build" ]]; then
