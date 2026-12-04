@@ -201,6 +201,10 @@ if [[ -n "${EDGE:-}" ]]; then
     fi
     WEST_CMAKE_ARGS+=("-DMODEL_EDGE=$(IFS=';'; echo "${EDGE_LIST[*]}")")
 fi
+# hw-suite FireSim P3 (opt-in): EDGES=a,b;c,d;... = several edges (MODEL_EDGES); EDGE must be the first pair.
+if [[ -n "${EDGES:-}" ]]; then
+    WEST_CMAKE_ARGS+=("-DMODEL_EDGES=$(echo "${EDGES}" | tr ',' ';')")
+fi
 for _v in MICROROS_EDGE_MODE MICROROS_INSTANCE_WINDOW \
           MICROROS_WINDOW_DEADLINE_MS MICROROS_EDGE_WAIT_MS \
           MICROROS_EDGE_SPIN_MS NET_A_MAX_ITERS ROS_TRACE_MAX \
