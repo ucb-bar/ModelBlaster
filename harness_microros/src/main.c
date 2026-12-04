@@ -1211,19 +1211,35 @@ static bool mb_group_done(const struct mb_hart_group *g)
 #if defined(MICROROS_NET_EDGES)
 static rcl_subscription_t   mb_edges_sub[MICROROS_NET_EDGES];
 static std_msgs__msg__Int32 mb_edges_msg[MICROROS_NET_EDGES];
+/* Fan-in (several edges into one consumer, e.g. depth, seg -> planner): instance i of the consumer runs once every one of
+ * its incoming edges has delivered at least i + 1 producer instances (an AND-join over the "/<from>/done" topics, as a
+ * message_filters-style exact-sequence synchroniser). Single-input consumers behave exactly as before (one run per message). */
+static uint32_t mb_edges_recv[MICROROS_NET_EDGES];
 static void mb_edges_sub_run(int k, const void *msgin)
 {
 	const std_msgs__msg__Int32 *m = (const std_msgs__msg__Int32 *)msgin;
-	struct net_ctx *c = &mb_ctx[mb_edges_to[k]];
-	if (m == NULL || c->iter >= c->target_iters) {
+	int to = mb_edges_to[k];
+	struct net_ctx *c = &mb_ctx[to];
+	if (m == NULL) {
 		return;
 	}
-	MB_CB_T0();
-	c->inst = (uint64_t)m->data;
-	c->run_graph();
-	c->iter++;
-	atomic_inc(&edge_runs);
-	MB_CB_T1(mb_edges_to[k]);
+	mb_edges_recv[k]++;
+	for (;;) {
+		if (c->iter >= c->target_iters) {
+			return;
+		}
+		for (int e = 0; e < MICROROS_NET_EDGES; e++) {
+			if (mb_edges_to[e] == to && mb_edges_recv[e] <= (uint32_t)c->iter) {
+				return;   /* another input of this consumer has not delivered instance c->iter yet */
+			}
+		}
+		MB_CB_T0();
+		c->inst = c->iter;
+		c->run_graph();
+		c->iter++;
+		atomic_inc(&edge_runs);
+		MB_CB_T1(to);
+	}
 }
 #define MB_EDGES_CB(k) static void mb_edges_sub_cb_##k(const void *msgin) { mb_edges_sub_run(k, msgin); }
 MB_EDGES_CB(0) MB_EDGES_CB(1) MB_EDGES_CB(2) MB_EDGES_CB(3) MB_EDGES_CB(4) MB_EDGES_CB(5) MB_EDGES_CB(6) MB_EDGES_CB(7)
@@ -1363,7 +1379,11 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 		mb_ctx[g->net[i]].session_idx = g->session_idx;
 	}
 #if MB_TIMER_PER_NET
+#if defined(MICROROS_NET_EDGES)
+	rclc_executor_init(&executor, &support.context, g->n_nets + MICROROS_NET_EDGES, &allocator);   /* fan-in: one handle per edge */
+#else
 	rclc_executor_init(&executor, &support.context, g->n_nets, &allocator);
+#endif
 	for (int i = 0; i < g->n_nets; i++) {
 		struct net_ctx *c = &mb_ctx[g->net[i]];
 #if defined(MICROROS_NET_EDGES)
@@ -1380,20 +1400,24 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 			c->pub_live = true;
 		}
 		if (mb_edge_of_consumer(g->net[i]) >= 0) {
-			int k = mb_edge_of_consumer(g->net[i]);
-			if (rclc_subscription_init_default(&mb_edges_sub[k], &node,
-					ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
-					mb_ctx[mb_edges_from[k]].done_topic) != RCL_RET_OK ||
-			    (std_msgs__msg__Int32__init(&mb_edges_msg[k]), false) ||
-			    rclc_executor_add_subscription(&executor, &mb_edges_sub[k], &mb_edges_msg[k],
-					mb_edges_cbs[k], ON_NEW_DATA) != RCL_RET_OK) {
-				printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=edge_subscription -- run is INVALID !!!\n",
-				       c->node_name);
-				atomic_inc(&net_init_failures);
-				return;
+			for (int k = 0; k < MICROROS_NET_EDGES; k++) {
+				if (mb_edges_to[k] != g->net[i]) {
+					continue;
+				}
+				if (rclc_subscription_init_default(&mb_edges_sub[k], &node,
+						ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
+						mb_ctx[mb_edges_from[k]].done_topic) != RCL_RET_OK ||
+				    (std_msgs__msg__Int32__init(&mb_edges_msg[k]), false) ||
+				    rclc_executor_add_subscription(&executor, &mb_edges_sub[k], &mb_edges_msg[k],
+						mb_edges_cbs[k], ON_NEW_DATA) != RCL_RET_OK) {
+					printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=edge_subscription -- run is INVALID !!!\n",
+					       c->node_name);
+					atomic_inc(&net_init_failures);
+					return;
+				}
+				printk("[%s] edge consumer %s subscribed to %s (no timer)\n", g->node_name, c->node_name,
+				       mb_ctx[mb_edges_from[k]].done_topic);
 			}
-			printk("[%s] edge consumer %s subscribed to %s (no timer)\n", g->node_name, c->node_name,
-			       mb_ctx[mb_edges_from[k]].done_topic);
 			continue;
 		}
 #else
