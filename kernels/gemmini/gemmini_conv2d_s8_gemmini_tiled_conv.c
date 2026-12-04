@@ -1,5 +1,6 @@
 /* source: curated */
 /* algorithm: gemmini_tiled_conv */
+/* hw-suite H8f-gt3 variant: 1280 KiB workspace + 1x1 stride-1 convs as one tiled_matmul (transpose_A on the NCHW input) + Gemmini identity-matmul transposes (unwindowed calls) + workspace bands for layers above GEMMINI_WS_BYTES (no scalar fallback for them) */
 /* accuracy_class: numeric_drift */
 /* origin: tiled_conv_auto — gemmini hardware im2col + GEMM + float-scale
  *         requantize in one call.  Validated on Saturn FireSim May 2026.
@@ -59,7 +60,10 @@
  *   yolov8 max input:  IC=3,   IH=160, IW=160      →   75 KB
  *   yolov8 max output: IC=16,  OH=80,  OW=80        →  100 KB
  * All three fit well within 512 KB. */
-enum { GEMMINI_WS_BYTES = 512 * 1024 };
+/* hw-suite H8f-gt3: 1280 KiB (was 512 KiB) so every yolov8 s / m layer at 320 (max 1,228,800 B: 48x160x160, 192x80x80)
+ * runs unbanded through the Gemmini-transpose / 1x1-matmul paths; the band path stays for anything larger. BSS cost
+ * 2 x 4 slots x 1.25 MiB = 10 MiB (FireSim RAM 256 MiB; m P ELF 186 MiB before). */
+enum { GEMMINI_WS_BYTES = 1280 * 1024 };
 
 /* REENTRANCY (added 2026-09-01, quad-hetero ablation).
  * The workspaces below used to be plain function-scope statics. That is safe
@@ -210,6 +214,65 @@ static inline int8_t *mb_gem_win_out(int8_t *out, const struct mb_gem_ohwin *w,
 }
 
 
+
+/* GEMMINI TRANSPOSES (hw-suite H8f exhaustion pass, 2026-12-04). The NCHW<->NHWC
+ * activation transposes around tiled_conv_auto were CPU loops on the Rocket hart
+ * (~6-10 cycles/byte, 87 % of the conv time on dronet, fq 475). Here they run on
+ * Gemmini itself as identity matmuls, block by block over channels:
+ *   NCHW -> NHWC:  ws[p][c0+j] = sum_k X[c0+k][p] * I[k][j]   (A = X block, transpose_A)
+ *   NHWC -> NCHW:  out[c0+i][p] = sum_k I[i][k] * ws[p][c0+k]  (B = ws block, transpose_B)
+ * Every accumulator value is one int8 element (one product with 1, the rest with 0),
+ * and the mvout scale is INT32_MAX: (acc*(2^31-1) + 2^30) >> 31 == acc for |acc| < 2^30,
+ * so both are exact permutations (the build's output must be byte-identical to the
+ * CPU-transpose build). The graph, buffers and dispatch list stay NCHW. */
+enum { MB_GEM_TB = 128 };
+/* Identity mvout scale for the transpose matmuls: on the Q0.31 bitstream (acc_scale_t = int32) INT32_MAX is exact for
+ * |acc| < 2^30; on the float-scale bitstream ACC_SCALE_IDENTITY (1.0f) is. */
+#ifdef MODELBLASTER_GEMMINI_Q31_ACC_SCALE
+#define MB_GEM_ACC_ONE ((acc_scale_t)INT32_MAX)
+#else
+#define MB_GEM_ACC_ONE ACC_SCALE_IDENTITY
+#endif
+static elem_t mb_gem_eye[MB_GEM_TB][MB_GEM_TB] __attribute__((aligned(64)));
+static int mb_gem_eye_ready;
+static void mb_gem_eye_init(void)
+{
+    if (mb_gem_eye_ready) return;
+    for (int i = 0; i < MB_GEM_TB; i++)
+        for (int j = 0; j < MB_GEM_TB; j++)
+            mb_gem_eye[i][j] = (elem_t)(i == j);
+    mb_gem_eye_ready = 1;
+    asm volatile("fence" ::: "memory");
+}
+
+/* in: [C][P] (NCHW, one image) -> out: [P][C] */
+static void mb_gem_nchw_to_nhwc(const elem_t *in, elem_t *out, int C, int P)
+{
+    for (int c0 = 0; c0 < C; c0 += MB_GEM_TB) {
+        int cb = C - c0 < MB_GEM_TB ? C - c0 : MB_GEM_TB;
+        tiled_matmul_auto(P, cb, cb,
+                          in + (size_t)c0 * P, &mb_gem_eye[0][0], NULL, out + c0,
+                          P, MB_GEM_TB, 0, C,
+                          MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY,
+                          NO_ACTIVATION, MB_GEM_ACC_ONE, 0,
+                          false, true, false, false, false, 0, WS);
+    }
+}
+
+/* in: [P][C] (NHWC) -> out: [C][P] with plane stride `ostride` */
+static void mb_gem_nhwc_to_nchw(const elem_t *in, elem_t *out, int C, int P, size_t ostride)
+{
+    for (int c0 = 0; c0 < C; c0 += MB_GEM_TB) {
+        int cb = C - c0 < MB_GEM_TB ? C - c0 : MB_GEM_TB;
+        tiled_matmul_auto(cb, P, cb,
+                          &mb_gem_eye[0][0], in + c0, NULL, out + (size_t)c0 * ostride,
+                          MB_GEM_TB, C, 0, ostride,
+                          MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY,
+                          NO_ACTIVATION, MB_GEM_ACC_ONE, 0,
+                          false, false, true, false, false, 0, WS);
+    }
+}
+
 void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
                       const int32_t *bias, int8_t *output,
                       int N, int IC, int IH, int IW, int OC,
@@ -232,6 +295,7 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
 
     int OH = (IH + 2*PH - KH) / SH + 1;
     int OW = (IW + 2*PW - KW) / SW + 1;
+    const int mb_gem_mm1x1 = (!win->active && KH == 1 && KW == 1 && SH == 1 && SW == 1 && PH == 0 && PW == 0);
 
     /* The windowed paths index the parent as a single image. apply_split_hint
      * only ever emits N == 1 tiles, so this is unreachable -- but a silent
@@ -240,6 +304,51 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
      * make impossible. */
     if (win->active && N != 1)
         return;
+
+    /* WORKSPACE BANDS (hw-suite H8f, 2026-12-04). A layer whose input or
+     * output exceeds the static workspace used to take the scalar fallback
+     * below (yolov8 s / m at 320: e.g. 32x160x160 = 800 KiB outputs), which
+     * on the Rocket hart costs seconds per layer. Instead split the output
+     * rows into bands that fit the workspace and run each band through the
+     * SAME windowed gemmini path an OH split tile uses (mb_gem_ohwin): the
+     * band's input rows are read from the parent in place, vertical padding
+     * comes from the window bounds, horizontal padding is folded into the
+     * band's IW, and the band's output rows land in the parent. Per-element
+     * arithmetic is identical to the unbanded gemmini path (same tiled_conv
+     * call per band, same Q0.31 scale and +1 bias), so the numerics equal
+     * the gemmini path the layer would take with a large enough workspace. */
+    if (!win->active
+            && KH == KW && SH == SW && PH == PW
+            && input_offset == 0 && filter_offset == 0 && output_offset == 0
+#ifdef MODELBLASTER_GEMMINI_Q31_ACC_SCALE
+            && output_shift >= 0 && output_shift <= 30
+#endif
+            && ((size_t)(N * IH * IW * IC) > GEMMINI_WS_BYTES
+                || (size_t)(N * OH * OW * OC) > GEMMINI_WS_BYTES)) {
+        const int IWp = IW + 2 * PW;
+        int b = OH;
+        while (b > 0 && ((size_t)b * OW * OC > GEMMINI_WS_BYTES
+                         || (size_t)((b - 1) * SH + KH) * IWp * IC > GEMMINI_WS_BYTES))
+            b--;
+        if (b > 0) {
+            for (int n = 0; n < N; n++) {
+                const int8_t *in_n  = input  + (size_t)n * IC * IH * IW;
+                int8_t       *out_n = output + (size_t)n * OC * OH * OW;
+                for (int oh0 = 0; oh0 < OH; oh0 += b) {
+                    int bn = OH - oh0 < b ? OH - oh0 : b;
+                    mb_gem_ohwin_set(oh0 * SH - PH, IH, IW, PW, OH, oh0);
+                    kernel_conv2d_s8(in_n, weight, bias, out_n,
+                                     1, IC, (bn - 1) * SH + KH, IWp, OC,
+                                     KH, KW, SH, SW, 0, 0,
+                                     0, 0, 0,
+                                     output_multiplier, output_shift,
+                                     activation_min, activation_max);
+                    mb_gem_ohwin_clear();
+                }
+            }
+            return;
+        }
+    }
 
     /* Fall back to scalar for non-square kernels, non-zero offsets, tensors
      * that exceed the static workspace, or output_shift outside the foldable
@@ -347,7 +456,16 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
                 }
             }
         }
+    } else if (mb_gem_mm1x1) {
+        /* input transpose not needed: the 1x1 GEMM reads NCHW via transpose_A */
     } else {
+        mb_gem_eye_init();
+        int HW = IH * IW;
+        for (int n = 0; n < N; n++)
+            mb_gem_nchw_to_nhwc(input + (size_t)n * IC * HW, ws_input + (size_t)n * HW * IC, IC, HW);
+        gemmini_fence();
+    }
+    if (0) {
         const int TB = 32;
         int HW = IH * IW;
         for (int n = 0; n < N; n++) {
@@ -417,6 +535,8 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
      * effective_scale = output_multiplier * 2^(-(31 + output_shift)). f32
      * has ~24 bits of mantissa precision; loses ~1 LSB per layer. */
     float scale = ldexpf((float)output_multiplier, -(31 + output_shift));
+    /* (was undeclared on this float-scale path, so the gemmini (non-Q31) build of this kernel did not compile) */
+    const acc_t *bias_used = bias;
 #endif
 
     /* RELU (1) clamps to [0, INT8_MAX]; NO_ACTIVATION (0) allows full range. */
@@ -425,6 +545,23 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
     /* Drain CPU store buffer before gemmini mvin reads ws_input/ws_weight. */
     asm volatile("fence" ::: "memory");
 
+    if (mb_gem_mm1x1) {
+        /* 1x1 / stride 1 / no pad (H8f-gt2): the conv is the GEMM
+         *   out_nhwc[p][oc] = sum_ic X[ic][p] * W[ic][oc] + bias[oc]
+         * with A = the NCHW input read through transpose_A (no input
+         * transpose pass), B = the HWIO weight ([IC][OC] for 1x1), D = the
+         * same +1 bias row (repeating), and the same mvout scale / act as
+         * tiled_conv_auto, so every output element is computed identically. */
+        int P = IH * IW;
+        for (int n = 0; n < N; n++)
+            tiled_matmul_auto(P, OC, IC,
+                              input + (size_t)n * IC * P, weight, bias_used,
+                              ws_output + (size_t)n * P * OC,
+                              P, OC, 0, OC,
+                              MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY,
+                              act_kind, scale, 0,
+                              true, true, false, false, false, 0, WS);
+    } else
     /* tiled_conv_auto: gemmini does im2col + GEMM + requantize in hardware.
      * WS = weight-stationary dataflow. */
     tiled_conv_auto(
@@ -447,8 +584,16 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
     gemmini_flush(0);
 
     MB_GEM_PH(mb_ph_t2);
-    /* Transpose output NHWC → NCHW (same blocking as the input side). */
-    {
+    /* Transpose output NHWC → NCHW: on Gemmini when not windowed (see
+     * mb_gem_nhwc_to_nchw), else the CPU blocked walk below. */
+    if (!win->active) {
+        mb_gem_eye_init();
+        int OHW = OH * OW;
+        for (int n = 0; n < N; n++)
+            mb_gem_nhwc_to_nchw(ws_output + (size_t)n * OHW * OC, output + (size_t)n * OC * OHW, OC, OHW, (size_t)OHW);
+        gemmini_fence();
+        gemmini_flush(0);
+    } else {
         const int TB = 32;
         int OHW = OH * OW;
         for (int n = 0; n < N; n++) {
