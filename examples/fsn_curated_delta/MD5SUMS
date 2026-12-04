@@ -1,0 +1,4 @@
+c01919cbf3971ae34b0b3df728736c1a  rvv_f16/rvv_f16_adaptive_avg_pool2d_f16_cvec_exact.c
+bf67b1257bf9d6a7fe6ee3b38e7e4961  rvv_f16/rvv_f16_conv2d_f16_ow_vec.c
+98adcf90898ca37f424960876ec69175  rvv_f16/rvv_f16_depthwise_conv2d_f16_ow_vec.c
+bdd77fe4289ae6f7e5ebbf43977bd5d7  rvv_f16/rvv_f16_linear_f16_nvec_exact.c

@@ -2014,6 +2014,9 @@ def main() -> None:
     seen: set[str] = set()
     n_instances: dict[str, int] = {}
     known_nets = networks_of(sched["dispatches"].values())
+    # hw-suite fs-nets: a network whose name ends in digits (cosplace_r18) is split as name + instance when the
+    # schedule's module names carry no "<net>$" prefix; the walker build's MODELS list names the networks.
+    known_nets |= {m for m in os.environ.get("MODELS", "").split(",") if m}
     for d in sched["dispatches"].values():
         net, inst = _split_job_name(d["job_name"], known_nets)
         if net not in seen:

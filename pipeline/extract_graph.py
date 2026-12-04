@@ -1229,7 +1229,19 @@ def _sim_conv2d_s8(in_arr, sh, q, w_q, b_q):
     OIHW ([OC, IC, KH, KW]) — the raw pre-pack layout stored in the blob."""
     in_4d = in_arr.reshape(sh["N"], sh["IC"], sh["IH"], sh["IW"]).astype(np.int32)
     out = _conv2d_acc_exact(in_4d, w_q, b_q, sh, q["input_offset"], q["filter_offset"])
-    scaled = _requantize_int(out, q["output_multiplier"], q["output_shift"])
+    M_, s_ = int(q["output_multiplier"]), int(q["output_shift"])
+    if os.environ.get("MB_SIM_GEMMINI_TILED") == "1" and not (
+            sh["KH"] != sh["KW"] or sh["SH"] != sh["SW"] or sh["PH"] != sh["PW"] or q["input_offset"]
+            or q["filter_offset"] or q["output_offset"] or s_ < 0 or s_ > 30):
+        # hw-suite fs-nets: host emulation of the H8f Gemmini conv2d_s8 kernel gemmini_tiled_conv (with row bands: no
+        # workspace fallback), as hw_yolo's gemmini_tiled_emul.py (Spike-validated): acc' = acc + 1,
+        # scale = s == 0 ? M : (M + 2^(s-1)) >> s, y = sat8((acc' * scale + 2^30) >> 31), clamp to the activation range.
+        # Opt-in (host task-metric gates only); never on for an IR / golden that a build verifies against.
+        sc_ = M_ if s_ == 0 else (M_ + (1 << (s_ - 1))) >> s_
+        y = ((out.astype(np.int64) + 1) * np.int64(sc_) + (1 << 30)) >> 31
+        y = np.clip(np.clip(y, -128, 127), q["activation_min"], q["activation_max"])
+        return y.astype(np.int8)
+    scaled = _requantize_int(out, M_, s_)
     scaled += q["output_offset"]
     scaled = np.clip(scaled, q["activation_min"], q["activation_max"])
     return scaled.astype(np.int8)
@@ -1870,8 +1882,12 @@ def _apply_per_channel(ops, tensors_meta, weights_blob, fp32_stash, scales,
     """
     kinds = ((_PC_OPS_BASE if include_dense else ())
              + (_PC_OPS_DEPTHWISE if include_depthwise else ()))
+    # hw-suite fs-nets (opt-in): MB_INT8_PC_ONLY=<comma op names> restricts the conversion to those ops
+    _only = {x for x in os.environ.get("MB_INT8_PC_ONLY", "").split(",") if x}
     for op in ops:
         if op["name"] in skip_names or op["op"] not in kinds:
+            continue
+        if _only and op["name"] not in _only:
             continue
         wk = op.get("weight")
         w_fp32 = fp32_stash.get(wk)
@@ -2139,10 +2155,14 @@ def extract_int8(
     # dev-clean 765 against max's 38.14 % -- the policy is worth 25.81 WER points on a model whose
     # activations have outlier channels.
     _calib_policy = os.environ.get("MB_INT8_CALIB_POLICY", "max")
-    if _calib_policy != "max" and not (
+    if _calib_policy not in ("max", "mse") and not (
             _calib_policy.startswith("p") and _calib_policy[1:].replace(".", "", 1).isdigit()):
-        raise SystemExit(f"MB_INT8_CALIB_POLICY={_calib_policy!r}: expected 'max' or 'pNN[.N]'")
-    _calib_q = float(_calib_policy[1:]) / 100.0 if _calib_policy != "max" else None
+        raise SystemExit(f"MB_INT8_CALIB_POLICY={_calib_policy!r}: expected 'max', 'mse' or 'pNN[.N]'")
+    # "mse" (hw-suite fs-nets, opt-in): per tensor, the clip c = f * max (f on a 0.2..1.0 grid of 81) minimising the
+    # mean squared int8 (127-level symmetric) quantisation error over the pooled calibration |t| samples (the q8 htp
+    # build's S3 method). Pooled exactly like the percentile policy; never widens a range.
+    _calib_q = (float(_calib_policy[1:]) / 100.0 if _calib_policy.startswith("p") else
+                ("mse" if _calib_policy == "mse" else None))
     # |t| samples pooled across calibration samples, bounded so a long calibration cannot grow
     # without limit.  Only populated when a percentile policy is selected.
     _calib_pool: dict[str, list] = {}
@@ -2169,7 +2189,18 @@ def extract_int8(
         accumulated (so this can only narrow a range, never widen one)."""
         for nname, chunks in _calib_pool.items():
             v = torch.cat(chunks).double()
-            r = float(torch.quantile(v, _calib_q).item())
+            if _calib_q == "mse":
+                mx = float(v.max().item()); best = None
+                for f in np.linspace(0.2, 1.0, 81):
+                    c = mx * float(f); sc = c / 127.0
+                    if sc <= 0:
+                        continue
+                    e = float(((v - torch.clamp(torch.round(v / sc), -127, 127) * sc) ** 2).mean().item())
+                    if best is None or e < best[0]:
+                        best = (e, c)
+                r = best[1] if best else 0.0
+            else:
+                r = float(torch.quantile(v, _calib_q).item())
             if r > 0.0:
                 max_abs[nname] = min(max_abs.get(nname, r), r)
 

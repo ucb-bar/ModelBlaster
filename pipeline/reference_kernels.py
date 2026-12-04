@@ -6284,6 +6284,14 @@ void kernel_linear_f16(const _Float16 *input, const _Float16 *weight,
     ],
     argtypes_factory=_linear_f16_argtypes,
     algorithms=[
+        # hw-suite fs-nets: bit-exact sequential-order vector kernel (FireSim Saturn; unordered reductions diverged there)
+        AlgorithmCandidate(
+            name="nvec_exact",
+            target_affinity=("rvv_f16",),
+            description=("linear_f16 vectorised over output features, vfwmacc.vf over k in order; bit-exact"),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         # Kernel: kernels/rvv/rvv_linear_f16_narrow.c
         AlgorithmCandidate(
             name="narrow",
@@ -8086,6 +8094,14 @@ void kernel_linear_s8_elu_s8(
     ],
     argtypes_factory=_linear_s8_elu_s8_argtypes,
     algorithms=[
+        # hw-suite fs-nets: bit-exact sequential-order vector kernel (FireSim Saturn; unordered reductions diverged there)
+        AlgorithmCandidate(
+            name="cvec_exact",
+            target_affinity=("rvv_f16",),
+            description=("global adaptive avg pool vectorised over channels, fp32 sequential sums (vfwadd.wv); bit-exact"),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         AlgorithmCandidate(
             name="outerprod_with_in_register_elu",
             target_affinity=("rvv_opu",),
