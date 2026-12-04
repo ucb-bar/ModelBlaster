@@ -2928,6 +2928,13 @@ int main(void) {
     }
 #endif
 
+#if defined(MICROROS_BROKER_QUIET_RUN)
+    /* hw-suite FireSim P3 (opt-in): stop the broker's binary HDLC topic-data log (one framed copy of every published
+     * sample on the HTIF console) for the whole run. Its raw bytes are not UTF-8, and the F2 fq runner aborts the run
+     * on the first one it cannot decode (fq job 3557). Only that log is affected (broker_quiesce gates log_topic_emit);
+     * topic fan-out and the broker's text printks are unchanged. */
+    broker_quiesce();
+#endif
     global_t0 = (uint64_t)k_cycle_get_64();
 
 #if !defined(MICROROS_NO_BROKER) && !defined(MICROROS_NO_MICROROS)
