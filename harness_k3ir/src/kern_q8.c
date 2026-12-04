@@ -274,6 +274,7 @@ typedef struct {
     int sfast;                                     /* (k1-vipl-2, --q8-sfast) stem A m-blocks built directly from the input:
                                                       1 = stem32 K (C * S == 8: each slab of 8 rows is 64 contiguous bytes),
                                                       2 = kh8 K (C == 1, KW <= 8: k = kh * 8 + kw, slabs by vrgather) */
+    uint16_t *e4s16;                               /* (--q8-eclip) e4s as u16 */
     int32_t *e4c, *e4s;                            /* (--q8-epi4) per n-block 64 entries in tile order [j][rr][c]: corr + ib, sh */
     int opi;                                       /* op index (K3_Q8_PROF) */
     uint64_t ph[4], pcalls;                        /* K3_Q8_PROF thread-time ticks: gather / GEMM / output stage / pool+border */
@@ -283,6 +284,7 @@ int k3_q8_ng = 0;                                  /* --q8-ng KB: n-group blocki
 int k3_q8_ngmax = 4;                               /* --q8-ngmax: at most this many groups (else K-outer / plain) */
 int k3_q8_epi4 = 0;                                /* --q8-epi4 1: output stage of 4 positions x 16 channels per vector op */
 extern int k3_q8_mb3, k3_q8_dpf;
+int k3_q8_eclip = 0;                               /* --q8-eclip 1: narrowing-clip U8 output stage in the epi4 path */
 int k3_q8_sfast = 0;                               /* --q8-sfast 1: direct stem A blocks (see q8k.sfast) */
 static inline uint64_t q8_rt(void) { uint64_t t; __asm__ volatile("rdtime %0" : "=r"(t)); return t; }
 static int q8_prof_on(void) { static int on = -1; if (on < 0) on = getenv("K3_Q8_PROF") != NULL; return on; }
@@ -342,11 +344,13 @@ static q8k *q8k_build(const k3_op *op, int sub, int K, int N, int kt)
         for (int n = 0; n < N; n++) { d->sh[n] = 24 - (bankw(Bk, nbk, n, 0, 0) >> 10); d->ib[n] = bankw(Bk, nbk, n, 0, 1); }
         d->e4c = q8_xalloc(sizeof(int32_t) * d->nblk * 64);
         d->e4s = q8_xalloc(sizeof(int32_t) * d->nblk * 64);
+        d->e4s16 = q8_xalloc(sizeof(uint16_t) * d->nblk * 64);
         for (int nb = 0; nb < d->nblk; nb++)
             for (int e = 0; e < 64; e++) {         /* tile order: e = j * 16 + rr * 4 + c, channel nb * 16 + j * 4 + c */
                 const int n = nb * 16 + (e / 16) * 4 + e % 4;
                 d->e4c[nb * 64 + e] = (int32_t)((uint32_t)d->corr[n] + (uint32_t)d->ib[n]);
                 d->e4s[nb * 64 + e] = n < N ? d->sh[n] : 0;
+                d->e4s16[nb * 64 + e] = (uint16_t)d->e4s[nb * 64 + e];
             }
     }
     const size_t mbb = (size_t)d->ks * 64;
@@ -546,6 +550,13 @@ static inline void q8_conv_out4(const k3_op *op, const q8k *d, const int32_t *cb
     const size_t vl = __riscv_vsetvl_e32m8(64);
     vint32m8_t a = __riscv_vle32_v_i32m8(cbi, vl);
     a = __riscv_vadd_vv_i32m8(a, __riscv_vle32_v_i32m8(d->e4c + nb * 64, vl), vl);
+    if (mode == Q8CV_U8 && k3_q8_eclip) {          /* --q8-eclip: clamp(a >> sh, 0, 255) = clip_u8(clip_u16(max(a, 0) >> sh)), rdn */
+        const vuint32m8_t ap = __riscv_vreinterpret_v_i32m8_u32m8(__riscv_vmax_vx_i32m8(a, 0, vl));
+        const vuint16m4_t h = __riscv_vnclipu_wv_u16m4(ap, __riscv_vle16_v_u16m4(d->e4s16 + nb * 64, vl), __RISCV_VXRM_RDN, vl);
+        const vuint8m2_t b8 = __riscv_vnclipu_wx_u8m2(h, 0, __RISCV_VXRM_RDN, vl);
+        __riscv_vsuxei32_v_u32m2((uint32_t *)yp0, __riscv_vle32_v_u32m2(oi, 16), __riscv_vreinterpret_v_u8m2_u32m2(b8), 16);
+        return;
+    }
     vint32m8_t v = __riscv_vsra_vv_i32m8(a, __riscv_vreinterpret_v_i32m8_u32m8(__riscv_vle32_v_i32m8(d->e4s + nb * 64, vl)), vl);
     if (mode == Q8CV_U8) {
         v = __riscv_vmax_vx_i32m8(__riscv_vmin_vx_i32m8(v, 255, vl), 0, vl);
@@ -1325,7 +1336,7 @@ void k3_q8_prof_dump(void)
 /* ---------------------------------------------------------------- prepare / run */
 #ifndef Q8_IME
 int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
-int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0;
+int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0;
 #endif
 #ifdef Q8_IME
 static int q8_slide_ok(const k3_op *op);
