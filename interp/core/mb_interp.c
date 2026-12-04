@@ -21,6 +21,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "mb_interp.h"
 int k3_frm_once = -1, k3_frm_a100 = 0;
@@ -357,6 +360,37 @@ static void *read_file(const char *path, int64_t *size)
     return p;
 }
 
+/* --wmap 1 (k3-lang; default for llm, off elsewhere): the weight blob is mapped read-only from its file (MAP_PRIVATE)
+ * instead of read into an anonymous buffer, so after prepare has built the packed copies the raw pages can be dropped
+ * (mbpi_wblob_release: MADV_DONTNEED); any later reader of a raw weight (reference kernels, --check, kernels that use
+ * op->wp directly) faults the same bytes back in from the file. Read-only, so an in-place write to a weight traps. */
+static int g_wmap;
+static void *map_file(const char *path, int64_t *size)
+{
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) {
+        fprintf(stderr, "mb-interp: cannot open %s: %s\n", path, strerror(errno));
+        exit(2);
+    }
+    *size = st.st_size;
+    /* an anonymous read-only reservation one page longer than the file, the file mapped over its start: reads past the
+     * end (the read_file buffer has 64 B of padding) see zeros instead of SIGBUS */
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE), len = ((size_t)st.st_size + pg - 1) / pg * pg + pg;
+    void *p = mmap(NULL, len, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED && st.st_size) p = mmap(p, (size_t)st.st_size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    if (p == MAP_FAILED) {
+        fprintf(stderr, "mb-interp: mmap %s: %s\n", path, strerror(errno));
+        exit(2);
+    }
+    close(fd);
+    return p;
+}
+static void wblob_release(mbpi_graph *g)
+{
+    if (g_wmap && g->wbytes) madvise(g->wblob, (size_t)g->wbytes, MADV_DONTNEED);
+}
+
 static void load_graph(mbpi_graph *g, const char *plan, const char *wb, const char *cb)
 {
     int64_t nbytes;
@@ -371,7 +405,7 @@ static void load_graph(mbpi_graph *g, const char *plan, const char *wb, const ch
     g->n_out = (int)w[4];
     int64_t wbytes = w[5], cbytes = w[6];
     int64_t *p = w + 7;
-    g->wblob = read_file(wb, &g->wbytes);
+    g->wblob = g_wmap ? map_file(wb, &g->wbytes) : read_file(wb, &g->wbytes);
     g->cblob = read_file(cb, &g->cbytes);
     if (g->wbytes != wbytes || g->cbytes != cbytes) {
         fprintf(stderr, "mb-interp: blob sizes %lld/%lld do not match the plan %lld/%lld\n", (long long)g->wbytes,
@@ -1836,6 +1870,7 @@ static int cmd_llm(int argc, char **argv)
     static llm_t L;
     const char *dir = argv[2];
     L.ng = atoi(argval(argc, argv, "--groups", "4"));
+    g_wmap = atoi(argval(argc, argv, "--wmap", "1"));
     if (L.ng < 1 || L.ng > 16) { fprintf(stderr, "mb-interp llm: --groups 1..16\n"); return 2; }
     char a[1024], b[1024], c[1024];
     for (int g = 0; g < L.ng; g++) {
@@ -1847,9 +1882,10 @@ static int cmd_llm(int argc, char **argv)
     load_graph(&L.H, a, b, c);
     setup(argc, argv);
     uint64_t tl0 = mbpi_now_ns();
-    for (int g = 0; g < L.ng; g++) { char t[16]; snprintf(t, sizeof t, "g%d", g); prepare_tag(&L.G[g], t); }
+    for (int g = 0; g < L.ng; g++) { char t[16]; snprintf(t, sizeof t, "g%d", g); prepare_tag(&L.G[g], t); wblob_release(&L.G[g]); }
     prepare_tag(&L.H, "head");
-    printf("LLM_PREPARE ms=%.0f\n", (mbpi_now_ns() - tl0) / 1e6);
+    wblob_release(&L.H);
+    printf("LLM_PREPARE ms=%.0f wmap=%d\n", (mbpi_now_ns() - tl0) / 1e6, g_wmap);
     mbpi_graph *G0 = &L.G[0];
     const int D = atoi(argval(argc, argv, "--head-dim", "128")), kvh = atoi(argval(argc, argv, "--kv-heads", "2"));
     L.half = D / 2;
@@ -1871,7 +1907,7 @@ static int cmd_llm(int argc, char **argv)
     printf("LLM_SHAPE groups=%d T=%d S=%d N=%d d=%d kvd=%d V=%d head_outputs=%d\n", L.ng, L.T, L.S, L.N, L.d, L.kvd, L.V, L.H.n_out);
     int64_t nb, ne, ns;
     int *pr = read_file(argval(argc, argv, "--prompts", NULL), &nb);
-    L.emb = read_file(argval(argc, argv, "--emb", NULL), &ne);
+    L.emb = g_wmap ? map_file(argval(argc, argv, "--emb", NULL), &ne) : read_file(argval(argc, argv, "--emb", NULL), &ne);
     uint8_t *stop = read_file(argval(argc, argv, "--stop", NULL), &ns);
     if (ne != (int64_t)L.V * L.d * 2 || ns != L.V) { fprintf(stderr, "mb-interp llm: emb %lld / stop %lld bytes do not match V=%d d=%d\n", (long long)ne, (long long)ns, L.V, L.d); return 2; }
     const int maxnew = atoi(argval(argc, argv, "--maxnew", "20")), iters = atoi(argval(argc, argv, "--iters", "1")),
