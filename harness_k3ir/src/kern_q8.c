@@ -944,8 +944,241 @@ static void q8_in_k1(k3_graph *g, k3_op *op)
 }
 #endif
 
+
+/* ---------------------------------------------------------------- (power_b1) AArch64 NEON kernels for the A78C / A55 (VENTUNO Q)
+ * Same GEMM view as the K1 kernels: rows = output positions, K = the plan's HMX k index space, N = output channels;
+ * uint8 activations enter the signed SDOT as a - 128 (byte XOR 0x80) and every channel gets 128 * sum_k w[k][n] back
+ * (corr): exact int32 sums, so the outputs are byte-equal to q8_ref_* (--check). Weights repacked at prepare into
+ * [n-block of 8][k4][8 cols][4]; per m-block of 8 positions the gathered rows are packed [k4][8 rows][4] and an 8 x 8
+ * SDOT (vdotq_laneq_s32) tile runs per n-block; output stages = the reference arithmetic (q8_conv_out, the DCONV / FC
+ * fp32 epilogues). CONV (incl. stem32 and the fused 3x3 s2 maxpool), DCONV (one or two planes) and FC; IN / POOL / UP
+ * stay on the reference. Threads: m-blocks over the k3 pool. */
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#define Q8_NEON 1
+#include <arm_neon.h>
+typedef struct { int K, N, nb; int8_t *wp; int32_t *corr; } q8n;
+static void *q8n_alloc(size_t n) { void *p = aligned_alloc(64, (n + 127) & ~(size_t)63); memset(p, 0, (n + 127) & ~(size_t)63); return p; }
+static q8n *q8n_build(const k3_op *op, int sub, int K, int N, int kt)
+{
+    q8n *d = calloc(1, sizeof(q8n));
+    d->K = K; d->N = N; d->nb = (N + 7) / 8;
+    d->wp = q8n_alloc((size_t)d->nb * K * 8);
+    d->corr = q8n_alloc(sizeof(int32_t) * d->nb * 8);
+    for (int n = 0; n < N; n++) {
+        int64_t cs = 0;
+        for (int k = 0; k < K; k++) {
+            int32_t w;
+            if (sub == Q8_FC) w = (int32_t)((const uint8_t *)op->wp[0])[((size_t)(n >> 5) * (K / 4) + (k >> 2)) * 128 + (n & 31) * 4 + (k & 3)] - 128;
+            else w = wtile(op->wp[0], kt, k, n);
+            cs += w;
+            d->wp[(((size_t)(n / 8) * (K / 4) + k / 4) * 8 + (n % 8)) * 4 + (k % 4)] = (int8_t)w;
+        }
+        d->corr[n] = (int32_t)(128 * cs);
+    }
+    return d;
+}
+/* 8 x 8 tile: A [k4][8][4], B [k4][8][4] -> c[8 rows][8 cols] (int32, + corr) */
+static inline void q8n_tile(const int8_t *A, const int8_t *B, int nk4, const int32_t *corr, int32_t *c, int cpitch)
+{
+    int32x4_t c00 = vdupq_n_s32(0), c01 = c00, c10 = c00, c11 = c00, c20 = c00, c21 = c00, c30 = c00, c31 = c00;
+    int32x4_t c40 = c00, c41 = c00, c50 = c00, c51 = c00, c60 = c00, c61 = c00, c70 = c00, c71 = c00;
+    for (int k = 0; k < nk4; k++) {
+        const int8x16_t a0 = vld1q_s8(A), a1 = vld1q_s8(A + 16), b0 = vld1q_s8(B), b1 = vld1q_s8(B + 16);
+        c00 = vdotq_laneq_s32(c00, b0, a0, 0); c01 = vdotq_laneq_s32(c01, b1, a0, 0);
+        c10 = vdotq_laneq_s32(c10, b0, a0, 1); c11 = vdotq_laneq_s32(c11, b1, a0, 1);
+        c20 = vdotq_laneq_s32(c20, b0, a0, 2); c21 = vdotq_laneq_s32(c21, b1, a0, 2);
+        c30 = vdotq_laneq_s32(c30, b0, a0, 3); c31 = vdotq_laneq_s32(c31, b1, a0, 3);
+        c40 = vdotq_laneq_s32(c40, b0, a1, 0); c41 = vdotq_laneq_s32(c41, b1, a1, 0);
+        c50 = vdotq_laneq_s32(c50, b0, a1, 1); c51 = vdotq_laneq_s32(c51, b1, a1, 1);
+        c60 = vdotq_laneq_s32(c60, b0, a1, 2); c61 = vdotq_laneq_s32(c61, b1, a1, 2);
+        c70 = vdotq_laneq_s32(c70, b0, a1, 3); c71 = vdotq_laneq_s32(c71, b1, a1, 3);
+        A += 32; B += 32;
+    }
+    const int32x4_t r0 = vld1q_s32(corr), r1 = vld1q_s32(corr + 4);
+#define Q8N_ST(r, x0, x1) vst1q_s32(c + (r) * cpitch, vaddq_s32(x0, r0)); vst1q_s32(c + (r) * cpitch + 4, vaddq_s32(x1, r1))
+    Q8N_ST(0, c00, c01); Q8N_ST(1, c10, c11); Q8N_ST(2, c20, c21); Q8N_ST(3, c30, c31);
+    Q8N_ST(4, c40, c41); Q8N_ST(5, c50, c51); Q8N_ST(6, c60, c61); Q8N_ST(7, c70, c71);
+#undef Q8N_ST
+}
+static inline void q8n_cpx(int8_t *d, const uint8_t *s, int n)
+{
+    int i = 0;
+    for (; i + 16 <= n; i += 16) vst1q_s8(d + i, vreinterpretq_s8_u8(veorq_u8(vld1q_u8(s + i), vdupq_n_u8(0x80))));
+    for (; i < n; i++) d[i] = (int8_t)(s[i] ^ 0x80);
+}
+static __thread int8_t *q8n_scr[3];
+static __thread size_t q8n_scn[3];
+static void *q8n_scratch(int i, size_t n)
+{
+    if (q8n_scn[i] < n) { free(q8n_scr[i]); q8n_scn[i] = (n + 4095) & ~(size_t)4095; q8n_scr[i] = aligned_alloc(64, q8n_scn[i]); }
+    return q8n_scr[i];
+}
+/* gathered (a - 128) row of output position m: CONV (q8_conv_row's index map) or DCONV (stride 1, plane X) */
+static void q8n_row_conv(const k3_op *op, const uint8_t *X, int m, int8_t *row, int K)
+{
+    const int C = IP(4), pin = IP(5), KH = IP(6), KW = IP(7), S = IP(8), P = IP(9), IW = IP(3), OW = IP(11), st32 = IP(22);
+    const int IWp = IW + 2 * pin, oy = m / OW, ox = m % OW;
+    memset(row, 0x80, (size_t)K);
+    for (int kh = 0; kh < KH; kh++) {
+        const uint8_t *px = X + ((size_t)(oy * S - P + kh + pin) * IWp + (ox * S - P + pin)) * C;
+        q8n_cpx(row + (st32 ? kh * 32 : kh * KW * C), px, KW * C);   /* the KW pixels of a kernel row are adjacent */
+    }
+}
+static void q8n_row_dconv(const k3_op *op, const uint8_t *X, int m, int8_t *row, int K)
+{
+    const int IW = IP(3), C = IP(4), pin = IP(5), KH = IP(6), KW = IP(7), P = IP(8), OW = IP(10), IWp = IW + 2 * pin;
+    const int oy = m / OW, ox = m % OW;
+    memset(row, 0x80, (size_t)K);
+    for (int kh = 0; kh < KH; kh++)
+        q8n_cpx(row + kh * KW * C, X + ((size_t)(oy - P + kh + pin) * IWp + (ox - P + pin)) * C, KW * C);
+}
+/* rows [m0, m0 + 8) of one plane -> acc [8][nb * 8] */
+typedef void (*q8n_rowfn)(const k3_op *, const uint8_t *, int, int8_t *, int);
+static void q8n_block(const k3_op *op, const q8n *d, q8n_rowfn rf, const uint8_t *X, int m0, int M, int32_t *acc, int slot)
+{
+    const int K = d->K, nk4 = K / 4, np = d->nb * 8;
+    int8_t *rows = q8n_scratch(slot, (size_t)8 * K), *A = q8n_scratch(2, (size_t)8 * K);
+    for (int r = 0; r < 8; r++) {
+        if (m0 + r < M) rf(op, X, m0 + r, rows + (size_t)r * K, K);
+        else memset(rows + (size_t)r * K, 0, (size_t)K);
+    }
+    for (int k4 = 0; k4 < nk4; k4++)
+        for (int r = 0; r < 8; r++) memcpy(A + (size_t)k4 * 32 + r * 4, rows + (size_t)r * K + k4 * 4, 4);
+    for (int nb = 0; nb < d->nb; nb++) q8n_tile(A, d->wp + (size_t)nb * K * 8, nk4, d->corr + nb * 8, acc + nb * 8, np);
+}
+typedef struct { k3_graph *g; k3_op *op; uint8_t *Y; int opitch, ocoff, opad; } q8n_cx;
+static void q8n_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    q8n_cx *x = vc;
+    k3_graph *g = x->g; const k3_op *op = x->op;
+    const q8n *d = op->s8;
+    const uint8_t *X = TD(op->in[0]);
+    const uint8_t *Sk = op->nin > 1 && op->in[1] >= 0 ? TD(op->in[1]) : NULL;
+    const int OH = IP(10), OW = IP(11), N = IP(12), M = OH * OW, OWp = OW + 2 * x->opad, np = d->nb * 8;
+    int32_t *A32 = malloc(sizeof(int32_t) * 8 * np);
+    for (int64_t u = u0; u < u1; u++) {
+        const int m0 = (int)u * 8;
+        q8n_block(op, d, q8n_row_conv, X, m0, M, A32, 0);
+        for (int r = 0; r < 8 && m0 + r < M; r++) {
+            const int m = m0 + r, oy = m / OW, ox = m % OW;
+            uint8_t *yp = x->Y + ((size_t)(oy + x->opad) * OWp + ox + x->opad) * x->opitch + x->ocoff;
+            q8_conv_out(op, A32 + (size_t)r * np, yp, Sk, oy, ox, 0, N);
+        }
+    }
+    free(A32);
+}
+static void q8n_conv_to(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff, int opad)
+{
+    q8n_cx x = {g, op, Y, opitch, ocoff, opad};
+    const int64_t units = ((int64_t)IP(10) * IP(11) + 7) / 8;
+    if (k3_pool_size() == 1 || units < 2) q8n_conv_range(&x, 0, units, 0); else k3_parallel(units, 1, q8n_conv_range, &x);
+}
+static void q8n_conv(k3_graph *g, k3_op *op)
+{
+    if (op->ip[24] & 1) {
+        const int OH = IP(10), OW = IP(11), N = IP(12);
+        uint8_t *tmp = calloc((size_t)(OH + 2) * (OW + 2) * N, 1);
+        q8n_conv_to(g, op, tmp, N, 0, 1);
+        q8_ref_pool_buf(tmp, TD(op->out[0]), OW, N, 1, OH / 2, OW / 2, 1);
+        free(tmp);
+        return;
+    }
+    q8n_conv_to(g, op, TD(op->out[0]), IP(13), IP(14), IP(15));
+}
+typedef struct { k3_graph *g; k3_op *op; float *Gc; } q8n_dx;
+static void q8n_dconv_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    q8n_dx *x = vc;
+    k3_graph *g = x->g; const k3_op *op = x->op;
+    const q8n *d = op->s8;
+    const int in16 = IP(1), OH = IP(9), OW = IP(10), N = IP(11), goal = IP(14), M = OH * OW, np = d->nb * 8;
+    const uint8_t *Xl = TD(op->in[0]), *Xh = in16 ? TD(op->in[1]) : NULL;
+    const float *cs = (const float *)((const uint8_t *)op->wp[0] + op->ip[31]);
+    const float *sA = cs, *b = cs + N;
+    const float inv = (float)op->fp[0];
+    uint8_t *Yl = TD(op->out[0]), *Yh = TD(op->out[1]);
+    int32_t *al = malloc(sizeof(int32_t) * 8 * np), *ah = malloc(sizeof(int32_t) * 8 * np);
+    for (int64_t u = u0; u < u1; u++) {
+        const int m0 = (int)u * 8;
+        q8n_block(op, d, q8n_row_dconv, Xl, m0, M, al, 0);
+        if (in16) q8n_block(op, d, q8n_row_dconv, Xh, m0, M, ah, 0);
+        for (int r = 0; r < 8 && m0 + r < M; r++) {
+            const int m = m0 + r, oy = m / OW, ox = m % OW;
+            const int cls = (oy == 0 ? 0 : oy == OH - 1 ? 2 : 1) * 3 + (ox == 0 ? 0 : ox == OW - 1 ? 2 : 1);
+            const int32_t *pl = al + (size_t)r * np, *ph = ah + (size_t)r * np;
+            for (int n = 0; n < N; n++) {
+                float y;
+                if (in16) {
+                    float t = (float)ph[n] * 256.0f;
+                    t = t + (float)pl[n];
+                    t = t * sA[n];
+                    y = t + b[n];
+                } else {
+                    y = (float)pl[n] * sA[n];
+                    y = y + (goal ? x->Gc[cls * N + n] : b[n]);
+                }
+                const uint32_t qv = rq16(y, inv);
+                Yl[(size_t)m * N + n] = (uint8_t)(qv & 255);
+                Yh[(size_t)m * N + n] = (uint8_t)(qv >> 8);
+            }
+        }
+    }
+    free(al); free(ah);
+}
+static void q8n_dconv(k3_graph *g, k3_op *op)
+{
+    const int N = IP(11), goal = IP(14);
+    const float *cs = (const float *)((const uint8_t *)op->wp[0] + op->ip[31]);
+    const float *Bc = cs + N, *Ac = cs + N + 9 * N;
+    float *Gc = malloc(sizeof(float) * 9 * N);
+    if (goal) {
+        const float *gg = TD(op->in[2]);
+        for (int c = 0; c < 9; c++)
+            for (int n = 0; n < N; n++) {
+                float v = Bc[c * N + n] + Ac[(c * 3 + 0) * N + n] * gg[0];
+                v = v + Ac[(c * 3 + 1) * N + n] * gg[1];
+                v = v + Ac[(c * 3 + 2) * N + n] * gg[2];
+                Gc[c * N + n] = v;
+            }
+    }
+    q8n_dx x = {g, op, Gc};
+    const int64_t units = ((int64_t)IP(9) * IP(10) + 7) / 8;
+    if (k3_pool_size() == 1 || units < 2) q8n_dconv_range(&x, 0, units, 0); else k3_parallel(units, 1, q8n_dconv_range, &x);
+    free(Gc);
+}
+/* FC: GEMV of the two planes (rows 0 / 1 of one m-block) */
+static void q8n_row_fc(const k3_op *op, const uint8_t *X, int m, int8_t *row, int K) { (void)op; (void)m; q8n_cpx(row, X, K); }
+static void q8n_fc(k3_graph *g, k3_op *op)
+{
+    const q8n *d = op->s8;
+    const int N = IP(2), Np = IP(3), mode = IP(4), np = d->nb * 8;
+    const float *cs = (const float *)((const uint8_t *)op->wp[0] + op->ip[31]), *sA = cs, *b = cs + Np;
+    const float inv = (float)op->fp[0];
+    int32_t *al = malloc(sizeof(int32_t) * 8 * np), *ah = malloc(sizeof(int32_t) * 8 * np);
+    q8n_block(op, d, q8n_row_fc, TD(op->in[0]), 0, 1, al, 0);
+    q8n_block(op, d, q8n_row_fc, TD(op->in[1]), 0, 1, ah, 0);
+    for (int n = 0; n < N; n++) {
+        float t = (float)ah[n] * 256.0f;
+        t = t + (float)al[n];
+        t = t * sA[n];
+        const float y = t + b[n];
+        if (mode == 1) ((float *)TD(op->out[0]))[n] = y;
+        else {
+            const uint32_t qv = rq16(y, inv);
+            ((uint8_t *)TD(op->out[0]))[n] = (uint8_t)(qv & 255);
+            ((uint8_t *)TD(op->out[1]))[n] = (uint8_t)(qv >> 8);
+        }
+    }
+    free(al); free(ah);
+}
+#endif
+
 /* ---------------------------------------------------------------- prepare / run */
-#ifndef Q8_IME
+#if defined(Q8_NEON)
+int k3_q8k = -1, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0;
+#elif !defined(Q8_IME)
 int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0;
 #endif
 #ifdef Q8_IME
@@ -955,7 +1188,13 @@ static int8_t *q8_slide_w(const k3_op *op, const q8k *d);
 int k3_q8_prepare(k3_graph *g, k3_op *op)
 {
     (void)g;
-#ifndef Q8_IME
+#if defined(Q8_NEON)
+    if (!k3_q8k) return 0;
+    if (IP(0) == Q8_CONV) { op->s8 = q8n_build(op, Q8_CONV, IP(17) * 32, IP(12), IP(17)); return 1; }
+    if (IP(0) == Q8_DCONV) { op->s8 = q8n_build(op, Q8_DCONV, IP(13) * 32, IP(11), IP(13)); return 1; }
+    if (IP(0) == Q8_FC && IP(1) % 4 == 0) { op->s8 = q8n_build(op, Q8_FC, IP(1), IP(2), 0); return 1; }
+    return 0;
+#elif !defined(Q8_IME)
     (void)op;
     return 0;
 #else
@@ -978,6 +1217,11 @@ int k3_q8_prepare(k3_graph *g, k3_op *op)
 }
 void k3_q8_run(k3_graph *g, k3_op *op)
 {
+#ifdef Q8_NEON
+    if (IP(0) == Q8_CONV && op->s8) { q8n_conv(g, op); return; }
+    if (IP(0) == Q8_DCONV && op->s8) { q8n_dconv(g, op); return; }
+    if (IP(0) == Q8_FC && op->s8) { q8n_fc(g, op); return; }
+#endif
 #ifdef Q8_IME
     if (IP(0) == Q8_CONV && op->s8) { q8_conv_k1(g, op); return; }
     if (IP(0) == Q8_DCONV && op->s8) { q8_dconv_k1(g, op); return; }
