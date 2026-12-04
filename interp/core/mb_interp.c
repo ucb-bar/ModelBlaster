@@ -2066,7 +2066,10 @@ static int cmd_su(int argc, char **argv)
     if (cl) { setenv("EMAP_CPUS", cl, 0); setenv("SU_ASR_CPUS", cl, 0); }
     setup(argc, argv);
     su_set_par(su_ppar, NULL, mbpi_pool_size());
-    su_model *m = su_open(argval(argc, argv, "--spec", ""));
+    char spec[2048] = "";                      /* --spec "KIND ARGS", or the words after "su" up to the first --flag */
+    if (argval(argc, argv, "--spec", NULL)) snprintf(spec, sizeof spec, "%s", argval(argc, argv, "--spec", ""));
+    else for (int i = 2; i < argc && strncmp(argv[i], "--", 2); i++) { strncat(spec, argv[i], sizeof spec - strlen(spec) - 2); strcat(spec, " "); }
+    su_model *m = su_open(spec);
     if (!m) return 2;
     int r = 0;
     if (argval(argc, argv, "--period-ms", NULL)) r = periodic(argc, argv, su_job, m, argval(argc, argv, "--name", su_kind(m)));
