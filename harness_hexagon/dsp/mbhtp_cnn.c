@@ -120,6 +120,7 @@ static int cnn_restore(const mbh_op *op, uint8_t *base)
     }
     mbh_dma_drain();
     const int32_t *e = d + 1 + 3 * n;
+    g_cnn_ntk = e[1 + 4 * e[0]];             /* this graph's request count at the cut (another cnn graph's LOAD reset it) */
     for (int k = 0; k < e[0]; k++) {
         const int32_t *q = e + 1 + 4 * k;
         if (q[3] < 0 || q[3] >= g_cnn_ntk) return AEE_EBADPARM;
