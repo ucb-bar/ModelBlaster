@@ -613,6 +613,129 @@ def _drift_atol_applies(io_path) -> bool:
         return True
 
 
+# ---------------------------------------------------------------------------
+# Spike-harness verify SCHEDULING (opt-in; outputs unchanged).
+#
+# MB_VERIFY_CACHE_DIR: a content-addressed cache of spike-harness verify runs.
+# The key is everything the run depends on -- every kernel source in the
+# trial impls, the op list, the backend, the effective atol / rtol, the io
+# golden and every generated file of the model dir except the kernels files
+# the run itself writes -- so a hit returns the result the run would produce
+# (spike is deterministic) and the serial selection logic is untouched.
+# MB_VERIFY_JOBS=N (> 1, needs the cache dir): before the serial curated
+# probe, every curated candidate is verified in parallel against the pre-seed
+# baseline (the baseline the serial pass sees whenever the ops before it
+# accept their seed kernel), each in a private copy of the model dir and its
+# own build dir. The serial pass then hits the cache; a baseline that differs
+# (an earlier op ended on another kernel) is a miss and runs serially as before.
+# ---------------------------------------------------------------------------
+_VCACHE_SKIP = ("kernels.c", "kernels.h", "kernel_picks.json")
+_dir_digest_memo: dict = {}
+
+
+def _model_dir_digest(model_dir: str) -> str:
+    import hashlib
+    ents = []
+    for f in sorted(os.listdir(model_dir)):
+        fp = os.path.join(model_dir, f)
+        if f in _VCACHE_SKIP or not os.path.isfile(fp):
+            continue
+        st = os.stat(fp)
+        ents.append((f, st.st_size, st.st_mtime_ns))
+    memo_key = (os.path.abspath(model_dir), tuple(ents))
+    if memo_key in _dir_digest_memo:
+        return _dir_digest_memo[memo_key]
+    h = hashlib.sha256()
+    for f, _sz, _mt in ents:
+        h.update(f.encode() + b"\0")
+        with open(os.path.join(model_dir, f), "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 22), b""):
+                h.update(chunk)
+    d = h.hexdigest()
+    _dir_digest_memo[memo_key] = d
+    return d
+
+
+def _verify_cache_key(trial, specs, backend, atol, rtol, io_path, model_dir) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    for op in sorted(trial):
+        h.update(op.encode() + b"\0" + hashlib.sha256(trial[op].encode()).digest())
+    h.update(("|".join(sp.op for sp in specs)).encode())
+    h.update(f"|{backend.name}|{atol!r}|{rtol!r}|".encode())
+    with open(io_path, "rb") as fh:
+        h.update(hashlib.sha256(fh.read()).digest())
+    h.update(_model_dir_digest(model_dir).encode())
+    return h.hexdigest()
+
+
+def _cached_build_and_run(trial, specs, *, backend, model_dir, build_dir, repo_root,
+                          harness_dir, io_path, timeout, atol, rtol):
+    """build_and_run through MB_VERIFY_CACHE_DIR (identity when unset)."""
+    from modelblaster.pipeline.profile_kernel import build_and_run, ProfileError
+    cdir = os.environ.get("MB_VERIFY_CACHE_DIR")
+    key = path = None
+    if cdir:
+        import pickle
+        key = _verify_cache_key(trial, specs, backend, atol, rtol, io_path, model_dir)
+        path = os.path.join(cdir, key[:2], key + ".pkl")
+        if os.path.exists(path):
+            with open(path, "rb") as fh:
+                kind, val = pickle.load(fh)
+            print(f"  [verify-cache] hit {key[:12]}", flush=True)
+            if kind == "err":
+                raise ProfileError(val)
+            return val
+    try:
+        res = build_and_run(trial, specs, backend=backend, model_dir=model_dir,
+                            build_dir=build_dir, repo_root=repo_root,
+                            harness_dir=harness_dir, pristine=False,
+                            io_path=io_path, timeout=timeout, atol=atol, rtol=rtol)
+        out = ("ok", res)
+    except ProfileError as e:
+        out = ("err", str(e))
+        # a spike timeout is a wall-clock (host load) event, not a property of
+        # the inputs: never cache it
+        if "timeout" in str(e).lower() or "timed out" in str(e).lower():
+            raise
+    if cdir:
+        import pickle, tempfile
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+        with os.fdopen(fd, "wb") as fh:
+            pickle.dump(out, fh)
+        os.replace(tmp, path)
+    if out[0] == "err":
+        raise ProfileError(out[1])
+    return out[1]
+
+
+def _prefetch_verify_worker(args):
+    """One curated candidate verify in a private model-dir copy + build dir.
+    Runs in a forked child; only effect = the MB_VERIFY_CACHE_DIR entry."""
+    import tempfile, time as _t
+    (spec, algo, src, shapes, baseline, target, specs, repo_root, model_dir,
+     harness_dir, io_path, tmp_root) = args
+    t0 = _t.time()
+    tmp = tempfile.mkdtemp(prefix=f"vpf_{spec.op}_{algo}_", dir=tmp_root)
+    md = os.path.join(tmp, "ir", os.path.basename(model_dir.rstrip("/")))
+    shutil.copytree(model_dir, md, symlinks=True)
+    par = os.path.dirname(model_dir.rstrip("/"))
+    for f in os.listdir(par):   # graph.json etc. (build_and_run reads the model name there)
+        if os.path.isfile(os.path.join(par, f)):
+            shutil.copy2(os.path.join(par, f), os.path.join(tmp, "ir", f))
+    try:
+        r = _verify(spec, src, shapes, backend=target, impls=baseline, specs=specs,
+                    repo_root=repo_root, model_dir=md, build_dir=os.path.join(tmp, "build"),
+                    harness_dir=harness_dir, io_path=io_path, algorithm_name=algo)
+        msg = f"{'PASS' if r.ok else 'FAIL'} {r.message.splitlines()[0][:160]}"
+    except Exception as e:  # noqa: BLE001 -- the serial pass re-runs on a miss
+        msg = f"raised {type(e).__name__}: {str(e)[:160]}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return f"{spec.op}/{algo} {msg} ({_t.time() - t0:.0f}s)"
+
+
 def _verify(
     spec: KernelSpec, candidate: str, shapes: list[dict],
     *, backend: Backend,
@@ -727,13 +850,13 @@ def _verify(
         trial = dict(impls)  # type: ignore[arg-type]
         trial[spec.op] = candidate
         try:
-            res = build_and_run(
+            res = _cached_build_and_run(
                 trial, specs,  # type: ignore[arg-type]
                 backend=backend, model_dir=model_dir,  # type: ignore[arg-type]
                 build_dir=build_dir,  # type: ignore[arg-type]
                 repo_root=repo_root,  # type: ignore[arg-type]
                 harness_dir=harness_dir,  # type: ignore[arg-type]
-                pristine=False, io_path=io_path,
+                io_path=io_path,
                 timeout=_verify_timeout(),
                 atol=_atol, rtol=_rtol_override,
             )
@@ -1726,6 +1849,37 @@ def generate(
             log(f"  [curated] pre-seeded verify baseline with "
                 f"{len(curated_seed)} curated kernel(s): "
                 f"{sorted(curated_seed)}")
+
+        # Parallel verify prefetch (MB_VERIFY_JOBS, see _cached_build_and_run).
+        _vjobs = int(os.environ.get("MB_VERIFY_JOBS", "1") or 1)
+        if (_vjobs > 1 and curated_verify and os.environ.get("MB_VERIFY_CACHE_DIR")
+                and global_curated_dir):
+            import multiprocessing as _mp, time as _time
+            _jobs = []
+            for spec in specs:
+                if spec.op in pinned_to_reference:
+                    continue
+                for algorithm in spec.algorithms:
+                    cp = os.path.join(global_curated_dir, target.name,
+                                      f"{target.name}_{spec.op}_{algorithm.name}.c")
+                    if not os.path.exists(cp):
+                        continue
+                    if not act_layout_candidate_ok(ir, spec, algorithm, target):
+                        continue
+                    src = open(cp).read()
+                    cls = _parse_curated_accuracy_class(src) or algorithm.accuracy_class
+                    if max_accuracy_class is not None and cls > max_accuracy_class:
+                        continue
+                    _jobs.append((spec, algorithm.name, src, collect_shapes(ir, spec.op, spec),
+                                  dict(impls), target, specs, repo_root, out_dir,
+                                  harness_dir, io_path, os.path.dirname(os.path.abspath(build_dir))))
+            log(f"  [verify-prefetch] {len(_jobs)} curated candidate verify(s), "
+                f"{min(_vjobs, len(_jobs))} in parallel")
+            _t0 = _time.time()
+            with _mp.get_context("fork").Pool(min(_vjobs, max(1, len(_jobs)))) as _pool:
+                for _line in _pool.imap_unordered(_prefetch_verify_worker, _jobs):
+                    log(f"  [verify-prefetch] {_line}")
+            log(f"  [verify-prefetch] done in {_time.time() - _t0:.0f}s")
 
         # KernelBlaster RISC-V winners before everything else (k3-work
         # TASK-016, pipeline/kb_riscv.py): a cached source for this backend is
