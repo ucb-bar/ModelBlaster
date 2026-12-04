@@ -656,13 +656,24 @@ def _model_dir_digest(model_dir: str) -> str:
     return d
 
 
-def _verify_cache_key(trial, specs, backend, atol, rtol, io_path, model_dir) -> str:
+def _verify_cache_key(trial, specs, backend, atol, rtol, io_path, model_dir, repo_root=None, timeout=None) -> str:
     import hashlib
     h = hashlib.sha256()
     for op in sorted(trial):
         h.update(op.encode() + b"\0" + hashlib.sha256(trial[op].encode()).digest())
     h.update(("|".join(sp.op for sp in specs)).encode())
     h.update(f"|{backend.name}|{atol!r}|{rtol!r}|".encode())
+    # everything outside the sources that changes the binary or the simulator
+    _cf = ""
+    try:
+        if backend.kernel_cflags and repo_root:
+            _cf = ";".join(backend.resolved_kernel_cflags(repo_root))
+    except Exception as _e:  # noqa: BLE001
+        _cf = f"cflags-error:{_e}"
+    h.update(f"|{getattr(backend, 'spike_args', '')!r}|{_cf}|{timeout!r}|".encode())
+    for _v in ("MB_RVV_KERNEL_MARCH", "MODELBLASTER_EXTRA_CMAKE_ARGS", "MODELBLASTER_GEMMINI_SPIKE",
+               "MODELBLASTER_GEMMINI_LIB", "RISCV", "ZEPHYR_BASE", "ZEPHYR_SDK_INSTALL_DIR"):
+        h.update(f"|{_v}={os.environ.get(_v, '')}".encode())
     with open(io_path, "rb") as fh:
         h.update(hashlib.sha256(fh.read()).digest())
     h.update(_model_dir_digest(model_dir).encode())
@@ -677,7 +688,7 @@ def _cached_build_and_run(trial, specs, *, backend, model_dir, build_dir, repo_r
     key = path = None
     if cdir:
         import pickle
-        key = _verify_cache_key(trial, specs, backend, atol, rtol, io_path, model_dir)
+        key = _verify_cache_key(trial, specs, backend, atol, rtol, io_path, model_dir, repo_root, None)
         path = os.path.join(cdir, key[:2], key + ".pkl")
         if os.path.exists(path):
             with open(path, "rb") as fh:
