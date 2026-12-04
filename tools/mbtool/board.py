@@ -52,7 +52,7 @@ def _stage_htp(stage: Path) -> str | None:
         shutil.copy(Path(sdk) / f, inc)
     for f in list((hx / "src").glob("*.c")) + list((hx / "src").glob("*.h")) + [
             hx / "build/gen/mbhtp.h", hx / "build/gen/mbhtp_stub.c", hx / "build/libmbhtp_skel.so",
-            hx / "tools/board_build.sh", env.K3IR / "src/kern_ref.c", env.K3IR / "src/kern_s8_ref.c", env.K3IR / "src/k3ir.h"]:
+            hx / "tools/board_build.sh", env.K3IR / "src/kern_ref.c", env.K3IR / "src/kern_s8_ref.c", env.K3IR / "src/k3ir.h", env.K3IR / "src/mb_interp.h"]:
         shutil.copy(f, stage)
     return None
 
@@ -87,7 +87,7 @@ def write_job(backend: str, prefix: str, inp: str, out, flags: dict, name: str, 
         ao = stage / "harness_adreno"
         shutil.copytree(env.ROOT / "harness_adreno", ao, ignore=shutil.ignore_patterns("build"))
         (stage / "harness_k3ir" / "src").mkdir(parents=True)
-        for f in ("kern_ref.c", "kern_s8_ref.c", "k3ir.h"):
+        for f in ("kern_ref.c", "kern_s8_ref.c", "k3ir.h", "mb_interp.h"):
             shutil.copy(env.K3IR / "src" / f, stage / "harness_k3ir" / "src")
         build = "make -C harness_adreno > build.log 2>&1 && export OCL_ICD_VENDORS=/etc/OpenCL/vendors/adrenocl.icd"
         exe = "./harness_adreno/build/aocl run"

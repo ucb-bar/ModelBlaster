@@ -5,15 +5,17 @@
 MB      := $(abspath ../..)
 HX      := $(MB)/harness_hexagon/src
 K3      := $(MB)/harness_k3ir/src
+# consolidated (MERGE_LOG K3-CONSUMERS): K3 = the deprecated interp/src shim (old names); kern_q8.c added since kern_ref.c
+# calls the K1 line's q8 reference (k3_q8_ref).
 AO      := $(MB)/harness_adreno/src
 CFLAGS  := -O1 -g -ffp-contract=off -fno-strict-aliasing -w
 # htp_rt.c reads the aarch64 counter / issues barriers in its run-time paths (never reached by htp_prepare): the build
 # compiles a copy with those inline-asm statements replaced (counter reads -> 0, dmb -> __sync_synchronize) and
 # refuses to build if any other inline asm is left.
 HTPSRC  := build/htp_rt_x86.c $(addprefix $(HX)/,htp_kern.c htp_fuse16.c htp_tf.c htp_dav4.c htp_q8.c htp_fd.c htp_hexp.c \
-           htp_multi.c htp_cut.c htp_reuse.c htp_hoist.c) $(K3)/kern_ref.c $(K3)/kern_s8_ref.c
+           htp_multi.c htp_cut.c htp_reuse.c htp_hoist.c) $(K3)/kern_ref.c $(K3)/kern_s8_ref.c $(K3)/kern_q8.c
 
-AOSRC   := $(addprefix $(AO)/,aocl_rt.c aocl_kern.c aocl_cnn.c) $(K3)/kern_ref.c $(K3)/kern_s8_ref.c
+AOSRC   := $(addprefix $(AO)/,aocl_rt.c aocl_kern.c aocl_cnn.c) $(K3)/kern_ref.c $(K3)/kern_s8_ref.c $(K3)/kern_q8.c
 
 all: build/mb_htp_dry build/mb_aocl_dry
 

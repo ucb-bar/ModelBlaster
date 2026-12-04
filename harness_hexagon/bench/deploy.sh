@@ -14,7 +14,7 @@ S=build/stage; rm -rf $S; mkdir -p $S/sdkinc
 cp "$HEXAGON_SDK_ROOT"/ipc/fastrpc/rpcmem/inc/rpcmem.h $S/sdkinc/
 cp "$HEXAGON_SDK_ROOT"/incs/{remote.h,dspqueue.h,HAP_farf.h,HAP_debug.h} "$HEXAGON_SDK_ROOT"/incs/stddef/{AEEStdDef.h,AEEStdErr.h} $S/sdkinc/
 cp build/gen/mbhtp.h build/gen/mbhtp_stub.c src/*.c src/*.h build/libmbhtp_skel.so tools/*.sh q8/*.sh $S/
-cp ../harness_k3ir/src/kern_ref.c ../harness_k3ir/src/kern_s8_ref.c ../harness_k3ir/src/k3ir.h $S/
+cp ../harness_k3ir/src/kern_ref.c ../harness_k3ir/src/kern_s8_ref.c ../harness_k3ir/src/k3ir.h ../harness_k3ir/src/mb_interp.h $S/
 "$BENCH/sync.sh" $S/ "$VQ_STUDY/$BD/"
 "$BENCH/sync.sh" "$BENCH/board/" "$VQ_STUDY/board/"
 echo 'bash $D/board_build.sh' | "$BENCH/run_b.sh" build_$BD

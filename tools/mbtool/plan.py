@@ -20,8 +20,8 @@ def kind_names() -> list[str]:
     runtime that loads plans)"""
     import re  # noqa: PLC0415
     from .env import K3IR  # noqa: PLC0415
-    src = (K3IR / "src" / "k3ir.c").read_text()
-    body = src[src.index("k3_kind_names[K_NKINDS]"):]
+    src = (K3IR / "core" / "mb_interp.c").read_text()
+    body = src[src.index("mbpi_kind_names[K_NKINDS]"):]
     body = body[body.index("{") + 1:body.index("};")]
     return re.findall(r'"([a-z0-9_]+)"', body)
 
@@ -30,7 +30,7 @@ def enum_to_kind() -> dict:
     """K_* enum name (without K_) -> kind string, from the k3ir.h enum order zipped with k3_kind_names"""
     import re  # noqa: PLC0415
     from .env import K3IR  # noqa: PLC0415
-    h = (K3IR / "src" / "k3ir.h").read_text()
+    h = (K3IR / "core" / "mb_interp.h").read_text()   # consolidated: the enum is in core/mb_interp.h (src/k3ir.h = compat)
     body = h[h.index("K_VIEW,"):h.index("K_NKINDS")]
     body = re.sub(r"/\*.*?\*/", " ", body, flags=re.S)
     enums = re.findall(r"\bK_([A-Z0-9_]+)\b", body)
