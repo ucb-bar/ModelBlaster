@@ -1159,14 +1159,16 @@ static void walk(mm_table *T, mm_hart *me)
  * period < hyper_ms, or the nodes named in XW_SLIP_NODES) whose gate (base + start) has passed and whose preds are done may
  * run on a lane before the non-periodic items that precede it in that lane's list and have not started (decisions only at
  * item boundaries, no preemption). A lane's candidate is its first not-run periodic item P with only non-periodic,
- * not-started items before it. P commits (under one futex lock) when every other lane of P is idle at a boundary with
- * candidate P; a lane holds while each other lane of P is that or busy inside an item, and otherwise continues in order.
- * In-order starts mark the entry started under the same lock. Waits poll (XW_SLIP_POLL_US, 50 us) with the slip check in
+ * not-started items before it (P may be its next item). P commits (under one futex lock) when every other lane of P is idle
+ * at a boundary with candidate P, and every lane of P then runs it next; a lane holds while each other lane of P is that or
+ * busy inside an item, and otherwise continues in order. Items started in order are joined in list order; an in-order start
+ * waits while a lane of the item is committed to a slip placed after it (sa_may_start). Waits poll (XW_SLIP_POLL_US, 50 us) with the slip check in
  * between. XWSLIP / SLIPSUM lines after the RESULT line. Not with --shed. */
 typedef struct { int32_t ep, entry, skipped, nskip; int64_t t; } sa_slip;
 typedef struct {
     uint8_t *per;
-    _Atomic uint32_t *started;
+    _Atomic uint32_t *started;          /* epoch + 1 once started in order or committed */
+    _Atomic uint32_t *committed;        /* epoch + 1 once a slip committed it (every lane of it runs it next) */
     uint8_t *ran[MM_MAXW];
     sa_slip *slip[MM_MAXW];
     int nslip[MM_MAXW], capslip[MM_MAXW];
@@ -1179,6 +1181,7 @@ static const mm_table *g_sa_tab[MM_MAXW];
 static uint32_t g_sa_ev[MM_MAXW];
 static int g_sa_k[MM_MAXW];
 static int g_sa_busy[MM_MAXW];
+static int g_sa_cur[MM_MAXW];
 static __thread uint64_t t_sa_wk;
 
 static void sa_lock(void)
@@ -1243,9 +1246,9 @@ static int sa_eval(mm_table *T, sa_tab *S, mm_hart *me, int ep, int64_t base, in
     if (j < 0) return SA_NONE;
     const mm_item *it = &T->list[h][j];
     const mm_entry *e = &T->ent[it->entry];
-    if (atomic_load_explicit(&S->started[e->id], memory_order_acquire) == v) { *jout = j; return SA_RUN; }
+    if (atomic_load_explicit(&S->committed[e->id], memory_order_acquire) == v) { *jout = j; return SA_RUN; }
+    if (atomic_load_explicit(&S->started[e->id], memory_order_acquire) == v) return SA_NONE;   /* in order: joined in list order */
     if (!sa_preds_done(T, e, ep) || (e->root && T->hyper_ms > 0 && mm_now() < base + (int64_t)(e->start_ms * 1e6))) return SA_NONE;
-    if (j == k && it->role == 0) return SA_NONE;
     int all = 1, hold = 1;
     for (int c = 0; c < e->ncpu; c++) {
         const int s = sa_slot(T, e, c);
@@ -1258,6 +1261,7 @@ static int sa_eval(mm_table *T, sa_tab *S, mm_hart *me, int ep, int64_t base, in
         all = hold = 0;
     }
     if (all) {
+        atomic_store_explicit(&S->committed[e->id], v, memory_order_release);
         atomic_store_explicit(&S->started[e->id], v, memory_order_release);
         for (int c = 0; c < e->ncpu; c++) {
             const int s = sa_slot(T, e, c);
@@ -1267,6 +1271,26 @@ static int sa_eval(mm_table *T, sa_tab *S, mm_hart *me, int ep, int64_t base, in
         return SA_RUN;
     }
     return hold ? SA_HOLD : SA_NONE;
+}
+/* may `me` start its next item N in order now? Not while another lane of N is inside, or about to run, a committed slip placed
+ * after N in that lane's list (XPU-RT hw-suite-slip-k1 sa_may_start; K1 job b09861) */
+static int sa_may_start(const mm_table *T, const sa_tab *S, const mm_hart *me, const mm_entry *N, uint32_t v)
+{
+    for (int c = 0; c < N->ncpu; c++) {
+        const int s = sa_slot(T, N, c);
+        if (s == me->slot || g_sa_tab[s] != T || g_sa_ev[s] != v) continue;
+        int pos = -1;
+        for (int q = g_sa_k[s]; q < T->nlist[s] && pos < 0; q++)
+            if (T->list[s][q].entry == N->id) pos = q;
+        if (pos < 0) continue;
+        if (g_sa_busy[s]) {
+            if (g_sa_cur[s] > pos) return 0;
+            continue;
+        }
+        const int js = sa_cand(T, S, s, g_sa_k[s], S->ran[s], v);
+        if (js > pos && atomic_load_explicit(&S->committed[T->list[s][js].entry], memory_order_acquire) == v) return 0;
+    }
+    return 1;
 }
 static void sa_master(mm_table *T, mm_hart *me, int k, int ep, int64_t st)
 {
@@ -1339,7 +1363,8 @@ static void walk_epoch_sa(mm_table *T, sa_tab *S, mm_hart *me, int ep, int64_t b
             if (act == SA_NONE) {
                 const int64_t now = mm_now();
                 if (ik->role == 0) {
-                    if (sa_preds_done(T, ek, ep) && (!gate || now >= gate || atomic_load_explicit(&g_stop, memory_order_relaxed))) {
+                    if (sa_preds_done(T, ek, ep) && (!gate || now >= gate || atomic_load_explicit(&g_stop, memory_order_relaxed)) &&
+                        sa_may_start(T, S, me, ek, v)) {
                         atomic_store_explicit(&S->started[ek->id], v, memory_order_release);
                         for (int c = 1; c < ek->ncpu; c++) sa_wake(sa_slot(T, ek, c));
                         j = k;
@@ -1350,7 +1375,7 @@ static void walk_epoch_sa(mm_table *T, sa_tab *S, mm_hart *me, int ep, int64_t b
                     act = SA_RUN;
                 }
             }
-            if (act == SA_RUN) g_sa_busy[h] = 1;
+            if (act == SA_RUN) { g_sa_busy[h] = 1; g_sa_cur[h] = j; }
             sa_unlock_wake();
             if (act == SA_RUN) break;
             const int64_t now = mm_now();
@@ -1422,6 +1447,7 @@ static void sa_setup(void)
             }
         }
         S->started = calloc((size_t)T->nent + 1, sizeof(uint32_t));
+        S->committed = calloc((size_t)T->nent + 1, sizeof(uint32_t));
         for (int sl = 0; sl < MM_MAXW; sl++) {
             S->ran[sl] = calloc((size_t)T->nlist[sl] + 1, 1);
             S->capslip[sl] = T->nlist[sl] * (T->epochs > 0 ? T->epochs : 1);
