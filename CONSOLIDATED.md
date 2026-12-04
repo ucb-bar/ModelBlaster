@@ -3,9 +3,20 @@
 One branch with the ModelBlaster preview work for every target (K1, K3, VENTUNO Q, FireSim). Built with merges only.
 No source branch was rebased, and no force-push was used.
 
-**Status: regression and board validation pending.** The interpreter builds below link, and the host walker / dc-table
-tests pass. Byte-identity checks against each source branch's binaries (host / qemu / Spike) and one batched gate per
-board (K1, K3, VENTUNO, FireSim) have not run yet. Treat outputs as unvalidated until this file says otherwise.
+**Status (2026-12-04): validated on host, Spike, qemu and one batched gate per board.** Each output below is an
+`--out` md5 of a consolidated binary, equal to the source branch's binary on the same plan and input.
+
+| Where | What | Result |
+|---|---|---|
+| host | builds host / k3 / k3ort / k1noime / spike / spike_ime / arm / tools/dryrun; pytest; make check-flags / check-tools | all link; pytest 1220 passed, 0 failed; gates pass |
+| Spike + K3 IME | K1 ViPlanner q8 / lite (x100); K3 A100 yolo16 fp16 (IME default), forest vipl | e38aee92 / 2a50f9a1; 4cfe4725, 8f883d37 (= preview/k3) |
+| K3 board | forest vipl, yolo16, da2_16 (--attn 6), static-int8 YOLO (re-packed), X100 and A100, vs preview/k3 | 8 / 8 pairs identical; s8 YOLO = golden 61d9c758 |
+| K1 board | ViPlanner q8 / lite, DA-V2 154, CLIPSeg 160, support net, vs the K1 line's binary | 5 / 5 identical (q8 e38aee92 / lite 2a50f9a1) |
+| VENTUNO board | static NEON build: ViPlanner q8 / lite, yolo16, forest vipl, da2, vs preview/b1-a78c and preview/ventuno | identical to b1-a78c on all 5, and to ventuno on the 3 plans it supports (no q8 kinds there) |
+| FireSim | codegen with the production curated library (mlp_control_sa rvv, dronet gemmini_q31, fastdepth rvv) vs hw-yolo-firesim 523e3642; dronet gemmini_q31 on a U250 | generated code identical; U250 PASSED, VERIFY equal to Spike |
+
+Not gated: the VENTUNO native walker builds (`make ventuno` / `ventuno_a9`: QNN, htp, aocl) on the board, the htp DSP skel,
+`k3su` / `k3ort` on the board.
 
 ## Merged branches
 
