@@ -681,7 +681,9 @@ static void q8_conv_k1(k3_graph *g, k3_op *op)
  * chunk of kc slabs the A chunk of every row block is gathered (a - 128) into a shared packed buffer, each worker runs its
  * own n-blocks against all row blocks (the weight chunk stays in L1, every weight byte is read once) into int32 tiles
  * kept per (n-block, row block); after the last chunk the fp32 epilogue of q8_ref_dconv. */
-typedef struct { k3_graph *g; k3_op *op; q8k *d; int M, R, mblk, k0, kc; int8_t *ach; int32_t *part; const float *Gc; } q8d_ctx;
+typedef struct { k3_graph *g; k3_op *op; q8k *d; int M, R, mblk, k0, kc; int8_t *ach; int32_t *part; const float *Gc; int nw; } q8d_ctx;
+/* nw: the caller's k3_pool_size(), passed in because the range functions run on the team's worker threads, where
+ * k3_cur_team (thread-local) is not set inside a walker team (k3_pool_size() there returns the global pool size) */
 static void q8_dconv_row(const k3_op *op, const uint8_t *X, int m, int8_t *row, int kb0, int kb1)
 {
     const int IW = IP(3), C = IP(4), pin = IP(5), KW = IP(7), P = IP(8), OW = IP(10), IWp = IW + 2 * pin;
@@ -718,7 +720,7 @@ static void q8_dgemm_range(void *vc, int64_t u0, int64_t u1, int wid)
     (void)wid;
     q8d_ctx *x = vc;
     const q8k *d = x->d;
-    const int nw = k3_pool_size(), per = (d->nblk + nw - 1) / nw;
+    const int nw = x->nw, per = (d->nblk + nw - 1) / nw;
     for (int64_t u = u0; u < u1; u++) {
         const int nb0 = (int)u * per, nb1 = nb0 + per < d->nblk ? nb0 + per : d->nblk;
         int32_t *cb = q8_scratch(2, 512 + 64);
@@ -806,8 +808,9 @@ static void q8_dconv_k1(k3_graph *g, k3_op *op)
                 Gc[c * N + n] = v;
             }
     }
-    q8d_ctx x = {g, op, d, M, R, mblk, 0, 0, ach, part, Gc};
+    q8d_ctx x = {g, op, d, M, R, mblk, 0, 0, ach, part, Gc, 0};
     const int nw = k3_pool_size(), pf = q8_prof_on(), pi = in16 ? 1 : 0;
+    x.nw = nw;
     uint64_t t0 = pf ? q8_ns() : 0, t1;
     for (int k0 = 0; k0 < d->ks; k0 += kc) {
         x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
@@ -894,8 +897,9 @@ static int q8_conv_ko(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff,
     const size_t na = (size_t)mblk * kc * 64 + 64, np = sizeof(int32_t) * (size_t)d->nblk * mblk * 128 + 64;
     if (nach < na) { free(ach); ach = aligned_alloc(64, nach = (na + 4095) & ~(size_t)4095); }
     if (npart < np) { free(part); part = aligned_alloc(64, npart = (np + 4095) & ~(size_t)4095); }
-    q8d_ctx x = {g, op, d, M, M, mblk, 0, 0, ach, part, NULL};
+    q8d_ctx x = {g, op, d, M, M, mblk, 0, 0, ach, part, NULL, 0};
     const int nw = k3_pool_size(), pf = q8_prof_on();
+    x.nw = nw;
     uint64_t t0 = pf ? q8_ns() : 0, t1;
     for (int k0 = 0; k0 < d->ks; k0 += kc) {
         x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
