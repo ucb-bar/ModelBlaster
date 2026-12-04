@@ -276,6 +276,11 @@ if [[ -n "${MICROROS_EXTRA_CONF:-}" ]]; then
 fi
 WEST_BUILD_EXTRA+=(-DEXTRA_CONF_FILE="${EXTRA_CONF_LIST}")
 
+# hw-suite H22f (opt-in): an explicit ZEPHYR_MODULES list (needed when ZEPHYR_BASE points at a Zephyr worktree outside the
+# west workspace, e.g. fs-su's patched zephyr_fix; west module discovery fails there). Unset = unchanged.
+if [[ -n "${ZEPHYR_MODULES_OVR:-}" ]]; then
+    WEST_CMAKE_ARGS+=("-DZEPHYR_MODULES=${ZEPHYR_MODULES_OVR}")
+fi
 # 5) west build.
 echo "[microros_demo] west build (BACKENDS=${BACKENDS}, MODELS=${MODELS})"
 west build -p -b "${BOARD_TARGET}" harness_microros \
