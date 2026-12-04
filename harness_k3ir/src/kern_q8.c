@@ -576,6 +576,25 @@ static inline void q8_conv_out4(const k3_op *op, const q8k *d, const int32_t *cb
     const vuint8m2_t b8 = __riscv_vncvt_x_x_w_u8m2(__riscv_vncvt_x_x_w_u16m4(__riscv_vreinterpret_v_i32m8_u32m8(t), vl), vl);
     __riscv_vsuxei32_v_u32m2((uint32_t *)yp0, __riscv_vle32_v_u32m2(oi, 16), __riscv_vreinterpret_v_u8m2_u32m2(b8), 16);
 }
+/* (k1-vipl-2, --q8-dgat) slabs s0 .. s1 of an R-row A block (R <= 16) straight into the packed layout [s][R][8]: with C % 8 == 0
+ * slab s (k = 8 s .. 8 s + 7, k = (kh, kw, c)) of row r is 8 contiguous input bytes at X0 + offs[r] + (kh * IWp + kw) * C + c,
+ * so one indexed load of R 64-bit elements per slab (offs: per-row byte offset of the row's (kh, kw) = (0, 0) pixel; rows past
+ * the end point anywhere valid, their outputs are dropped). k >= KK: 0x80 (zero weights there). XOR 0x80 = a - 128. */
+int k3_q8_dgat = 0;
+static inline void q8_gat(const uint8_t *X0, const uint64_t *offs, int R, int C, int KW, int IWp, int KK, int s0, int s1, int8_t *dst)
+{
+    const size_t vl = __riscv_vsetvl_e64m4((size_t)R);
+    const vuint64m4_t vo = __riscv_vle64_v_u64m4(offs, vl);
+    const uint64_t x80 = 0x8080808080808080ull;
+    for (int s = s0; s < s1; s++) {
+        uint64_t *d = (uint64_t *)(dst + (size_t)(s - s0) * R * 8);
+        const int k = s * 8;
+        if (k >= KK) { __riscv_vse64_v_u64m4(d, __riscv_vmv_v_x_u64m4(x80, vl), vl); continue; }
+        const int kh = k / (KW * C), rem = k % (KW * C), kw = rem / C, c = rem % C;
+        const uint8_t *b = X0 + ((size_t)kh * IWp + kw) * C + c;
+        __riscv_vse64_v_u64m4(d, __riscv_vxor_vx_u64m4(__riscv_vluxei64_v_u64m4((const uint64_t *)b, vo, vl), x80, vl), vl);
+    }
+}
 /* (k1-vipl-2, --q8-sfast) one stem m-block (8 consecutive positions of output row oy from ox0) straight into the packed
  * layout [ks][2][4][8]: row r of slab s = 8 input bytes. sfast 1 (stem32 K, C * S == 8): slab (kh, s4) = the 64 contiguous
  * bytes from pixel ox0 * S - P of input row oy * S - P + kh, offset 8 * s4 (k >= KW * C of each 32-wide tile reads the
@@ -628,6 +647,8 @@ static void q8_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
         si[e] = (uint32_t)((e % 4) * spitch + (e / 4) * (swide ? 8 : 4));
     }
     const int pf = q8_prof_on();
+    const int gC = IP(4), gpin = IP(5), gKW = IP(7), gS = IP(8), gP = IP(9), gIWp = IP(3) + 2 * IP(5), gKK = IP(6) * IP(7) * IP(4);
+    const int dg = k3_q8_dgat && !d->sfast && !d->dense && !IP(22) && gC % 8 == 0 && R <= 16;
     uint64_t tg = 0, tm = 0, te = 0, t0 = 0, t1;
     for (int64_t u = u0; u < u1; u++) {
         const int grp = (int)(u / x->mu), mu = (int)(u % x->mu);
@@ -638,6 +659,15 @@ static void q8_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
             if (d->sfast && R == 8 && mb * 8 + 7 < M) {
                 const int m = mb * 8;
                 q8_stem_block(op, d, X, m / OW, m % OW, A + (size_t)(mb - mb0) * mbb);
+                continue;
+            }
+            if (dg) {
+                uint64_t offs[16];
+                for (int r = 0; r < R; r++) {
+                    const int m = mb * R + r < M ? mb * R + r : 0, oy = m / OW, ox = m % OW;
+                    offs[r] = ((uint64_t)(oy * gS - gP + gpin) * gIWp + (uint64_t)(ox * gS - gP + gpin)) * gC;
+                }
+                q8_gat(X, offs, R, gC, gKW, gIWp, gKK, 0, ks, A + (size_t)(mb - mb0) * mbb);
                 continue;
             }
             for (int r = 0; r < R; r++) {
@@ -891,6 +921,19 @@ static void q8_dprod_range(void *vc, int64_t b0, int64_t b1, int wid)
     const k3_op *op = x->op;
     const int kb0 = x->k0 * 8, kb1 = (x->k0 + x->kc) * 8, kb = kb1 - kb0;
     const int RB = x->RB;
+    if (k3_q8_dgat && IP(4) % 8 == 0) {            /* --q8-dgat: direct packed gather (rows of both planes, offsets from plane 0) */
+        const int IW = IP(3), C = IP(4), pin = IP(5), KW = IP(7), P = IP(8), OW = IP(10), IWp = IW + 2 * pin, KK = IP(6) * KW * C;
+        const uint8_t *X0 = TD(op->in[0]);
+        for (int64_t b = b0; b < b1; b++) {
+            uint64_t offs[16];
+            for (int r = 0; r < RB; r++) {
+                const int R = (int)b * RB + r < x->R ? (int)b * RB + r : 0, pl = R / x->M, m = R % x->M, oy = m / OW, ox = m % OW;
+                offs[r] = (uint64_t)((const uint8_t *)TD(op->in[pl]) - X0) + ((uint64_t)(oy - P + pin) * IWp + (uint64_t)(ox - P + pin)) * C;
+            }
+            q8_gat(X0, offs, RB, C, KW, IWp, KK, x->k0, x->k0 + x->kc, x->ach + (size_t)b * x->kc * RB * 8);
+        }
+        return;
+    }
     int8_t *rows = q8_scratch(0, (size_t)RB * kb + 64);
     for (int64_t b = b0; b < b1; b++) {
         for (int r = 0; r < RB; r++) {
@@ -1047,6 +1090,18 @@ static void q8_cprod_range(void *vc, int64_t b0, int64_t b1, int wid)
     const k3_op *op = x->op;
     const int kb0 = x->k0 * 8, kb1 = (x->k0 + x->kc) * 8, kb = kb1 - kb0;
     const int RB = x->RB;
+    if (k3_q8_dgat && !IP(22) && IP(4) % 8 == 0) {     /* --q8-dgat: direct packed gather of the chunk's slabs */
+        const int C = IP(4), pin = IP(5), KW = IP(7), S = IP(8), P = IP(9), IWp = IP(3) + 2 * pin, OW = IP(11), KK = IP(6) * KW * C;
+        for (int64_t b = b0; b < b1; b++) {
+            uint64_t offs[16];
+            for (int r = 0; r < RB; r++) {
+                const int m = (int)b * RB + r < x->M ? (int)b * RB + r : 0, oy = m / OW, ox = m % OW;
+                offs[r] = ((uint64_t)(oy * S - P + pin) * IWp + (uint64_t)(ox * S - P + pin)) * C;
+            }
+            q8_gat(TD(op->in[0]), offs, RB, C, KW, IWp, KK, x->k0, x->k0 + x->kc, x->ach + (size_t)b * x->kc * RB * 8);
+        }
+        return;
+    }
     int8_t *rows = q8_scratch(0, (size_t)RB * kb + 64);
     for (int64_t b = b0; b < b1; b++) {
         for (int r = 0; r < RB; r++) {
@@ -1270,7 +1325,7 @@ void k3_q8_prof_dump(void)
 /* ---------------------------------------------------------------- prepare / run */
 #ifndef Q8_IME
 int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
-int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0;
+int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0;
 #endif
 #ifdef Q8_IME
 static int q8_slide_ok(const k3_op *op);
