@@ -279,14 +279,14 @@ typedef struct {
     int opi;                                       /* op index (K3_Q8_PROF) */
     uint64_t ph[4], pcalls;                        /* K3_Q8_PROF thread-time ticks: gather / GEMM / output stage / pool+border */
 } q8k;
-int k3_q8_ng = 0;                                  /* --q8-ng KB: n-group blocking of the m-chunk convs (weight panel per group
+int k3_q8_ng = 256;                                /* (default 256: board j23b / j24, byte-identical) --q8-ng KB: n-group blocking of the m-chunk convs (weight panel per group
                                                       <= KB, groups outer, so a group's panel stays in L2), 0 off */
 int k3_q8_ngmax = 4;                               /* --q8-ngmax: at most this many groups (else K-outer / plain) */
-int k3_q8_epi4 = 0;                                /* --q8-epi4 1: output stage of 4 positions x 16 channels per vector op */
+int k3_q8_epi4 = 1;                                /* (default on: j23b / j24) --q8-epi4 1: output stage of 4 positions x 16 channels per vector op */
 extern int k3_q8_mb3, k3_q8_dpf;
 int k3_q8_depiv = 0;                               /* --q8-depiv 1: vector decoder epilogue */
 int k3_q8_eclip = 0;                               /* --q8-eclip 1: narrowing-clip U8 output stage in the epi4 path */
-int k3_q8_sfast = 0;                               /* --q8-sfast 1: direct stem A blocks (see q8k.sfast) */
+int k3_q8_sfast = 1;                               /* (default on: j23b / j24) --q8-sfast 1: direct stem A blocks (see q8k.sfast) */
 static inline uint64_t q8_rt(void) { uint64_t t; __asm__ volatile("rdtime %0" : "=r"(t)); return t; }
 static int q8_prof_on(void) { static int on = -1; if (on < 0) on = getenv("K3_Q8_PROF") != NULL; return on; }
 static q8k *q8_all[256];
@@ -453,7 +453,7 @@ static inline void q8_packr(const int8_t *rows, int K, int8_t *dst, int R)
         }
     }
 }
-int k3_q8_mb3 = 0;                                 /* --q8-mb3 1: 3 x 4 register blocking (12-row m-blocks) in the m-chunk convs */
+int k3_q8_mb3 = 1;                                 /* (default on: j22 / j24) --q8-mb3 1: 3 x 4 register blocking (12-row m-blocks) in the m-chunk convs */
 /* copy n bytes XOR 0x80 */
 static inline void q8_cpx(int8_t *d, const uint8_t *s, int n)
 {
@@ -909,9 +909,11 @@ static void q8_conv_k1(k3_graph *g, k3_op *op)
  * chunk of kc slabs the A chunk of every row block is gathered (a - 128) into a shared packed buffer, each worker runs its
  * own n-blocks against all row blocks (the weight chunk stays in L1, every weight byte is read once) into int32 tiles
  * kept per (n-block, row block); after the last chunk the fp32 epilogue of q8_ref_dconv. */
-typedef struct { k3_graph *g; k3_op *op; q8k *d; int M, R, mblk, k0, kc; int8_t *ach; int32_t *part; const float *Gc; int RB; } q8d_ctx;
+typedef struct { k3_graph *g; k3_op *op; q8k *d; int M, R, mblk, k0, kc; int8_t *ach; int32_t *part; const float *Gc; int RB, nw; } q8d_ctx;
+/* nw: the caller's k3_pool_size(), passed in because the range functions run on the team's worker threads, where
+ * k3_cur_team (thread-local) is not set inside a walker team (hw-suite H9f fix 3bb6b9a5, ported) */
 /* RB: rows per A block of the K-outer GEMMs (8: 2 x 4 kloop, 12: 3 x 4 kloop3, --q8-dmb3); tiles per (n-block, row block) RB * 16 int32 */
-int k3_q8_dmb3 = 0;
+int k3_q8_dmb3 = 1;                                /* default on: j24 */
 static void q8_dconv_row(const k3_op *op, const uint8_t *X, int m, int8_t *row, int kb0, int kb1)
 {
     const int IW = IP(3), C = IP(4), pin = IP(5), KW = IP(7), P = IP(8), OW = IP(10), IWp = IW + 2 * pin;
@@ -963,7 +965,7 @@ static void q8_dgemm_range(void *vc, int64_t u0, int64_t u1, int wid)
     (void)wid;
     q8d_ctx *x = vc;
     const q8k *d = x->d;
-    const int nw = k3_pool_size(), per = (d->nblk + nw - 1) / nw;
+    const int nw = x->nw, per = (d->nblk + nw - 1) / nw;
     for (int64_t u = u0; u < u1; u++) {
         const int nb0 = (int)u * per, nb1 = nb0 + per < d->nblk ? nb0 + per : d->nblk;
         const int RB = x->RB, TL = RB * 16;
@@ -1073,7 +1075,7 @@ static void q8_depi_range(void *vc, int64_t m0, int64_t m1, int wid)
     }
 }
 int k3_q8_dpf = 0;                                 /* --q8-dpf 1: prefetch.r of the next weight chunk in the K-outer GEMMs */
-int k3_q8_dkb = 160;                               /* --q8-dkb: shared A chunk (KB) of the decoder's K-outer GEMM */
+int k3_q8_dkb = 256;                               /* (default 256: j22 / j24) --q8-dkb: shared A chunk (KB) of the decoder's K-outer GEMM */
 static uint64_t q8_pt[3][3], q8_pn[3];             /* K3_Q8_PROF: [dconv1, dconv2, conv K-outer][gather, GEMM, epilogue] ns */
 static uint64_t q8_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void q8_dconv_k1(k3_graph *g, k3_op *op)
@@ -1103,8 +1105,9 @@ static void q8_dconv_k1(k3_graph *g, k3_op *op)
                 Gc[c * N + n] = v;
             }
     }
-    q8d_ctx x = {g, op, d, M, R, mblk, 0, 0, ach, part, Gc, RB};
+    q8d_ctx x = {g, op, d, M, R, mblk, 0, 0, ach, part, Gc, RB, 0};
     const int nw = k3_pool_size(), pf = q8_prof_on(), pi = in16 ? 1 : 0;
+    x.nw = nw;
     uint64_t t0 = pf ? q8_ns() : 0, t1;
     for (int k0 = 0; k0 < d->ks; k0 += kc) {
         x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
@@ -1208,8 +1211,9 @@ static int q8_conv_ko(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff,
     const size_t na = (size_t)mblkR * kc * RB * 8 + 64, np = sizeof(int32_t) * (size_t)d->nblk * mblkR * RB * 16 + 64;
     if (nach < na) { free(ach); ach = aligned_alloc(64, nach = (na + 4095) & ~(size_t)4095); }
     if (npart < np) { free(part); part = aligned_alloc(64, npart = (np + 4095) & ~(size_t)4095); }
-    q8d_ctx x = {g, op, d, M, M, mblkR, 0, 0, ach, part, NULL, RB};
+    q8d_ctx x = {g, op, d, M, M, mblkR, 0, 0, ach, part, NULL, RB, 0};
     const int nw = k3_pool_size(), pf = q8_prof_on();
+    x.nw = nw;
     uint64_t t0 = pf ? q8_ns() : 0, t1;
     for (int k0 = 0; k0 < d->ks; k0 += kc) {
         x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
