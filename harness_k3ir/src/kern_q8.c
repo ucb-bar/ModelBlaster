@@ -284,6 +284,7 @@ int k3_q8_ng = 0;                                  /* --q8-ng KB: n-group blocki
 int k3_q8_ngmax = 4;                               /* --q8-ngmax: at most this many groups (else K-outer / plain) */
 int k3_q8_epi4 = 0;                                /* --q8-epi4 1: output stage of 4 positions x 16 channels per vector op */
 extern int k3_q8_mb3, k3_q8_dpf;
+int k3_q8_depiv = 0;                               /* --q8-depiv 1: vector decoder epilogue */
 int k3_q8_eclip = 0;                               /* --q8-eclip 1: narrowing-clip U8 output stage in the epi4 path */
 int k3_q8_sfast = 0;                               /* --q8-sfast 1: direct stem A blocks (see q8k.sfast) */
 static inline uint64_t q8_rt(void) { uint64_t t; __asm__ volatile("rdtime %0" : "=r"(t)); return t; }
@@ -1010,6 +1011,45 @@ static void q8_depi_range(void *vc, int64_t m0, int64_t m1, int wid)
     const float *cs = (const float *)((const uint8_t *)op->wp[0] + op->ip[31]), *sA = cs, *b = cs + N;
     const float inv = (float)op->fp[0];
     uint8_t *Yl = TD(op->out[0]), *Yh = TD(op->out[1]);
+    if (k3_q8_depiv && N % 16 == 0) {             /* --q8-depiv: the same fp32 steps on 16 channels per vector op (no FMA) */
+        if (!q8_eidx[1]) for (int e = 0; e < 16; e++) q8_eidx[e] = (uint32_t)((e / 4) * 64 + (e % 4) * 4);
+        const size_t vl = __riscv_vsetvl_e32m2(16);
+        const vuint32m2_t ix = __riscv_vle32_v_u32m2(q8_eidx, vl);
+        const int RB = x->RB;
+        for (int64_t m = m0; m < m1; m++) {
+            const int oy = (int)m / OW, ox = (int)m % OW;
+            const int cls = (oy == 0 ? 0 : oy == OH - 1 ? 2 : 1) * 3 + (ox == 0 ? 0 : ox == OW - 1 ? 2 : 1);
+            const int bl = (int)m / RB, rl = (int)m % RB, bh = (x->M + (int)m) / RB, rh = (x->M + (int)m) % RB;
+            for (int n0 = 0; n0 < N; n0 += 16) {
+                const int nb = n0 / 16;
+                const vint32m2_t corr = __riscv_vle32_v_i32m2(d->corr + n0, vl);
+                const int32_t *tl = x->part + ((size_t)nb * x->mblk + bl) * RB * 16 + (rl / 4) * 64 + (rl % 4) * 4;
+                const vint32m2_t al = __riscv_vadd_vv_i32m2(__riscv_vluxei32_v_i32m2(tl, ix, vl), corr, vl);
+                vfloat32m2_t y;
+                if (in16) {
+                    const int32_t *th = x->part + ((size_t)nb * x->mblk + bh) * RB * 16 + (rh / 4) * 64 + (rh % 4) * 4;
+                    const vint32m2_t ah = __riscv_vadd_vv_i32m2(__riscv_vluxei32_v_i32m2(th, ix, vl), corr, vl);
+                    vfloat32m2_t t = __riscv_vfmul_vf_f32m2(__riscv_vfcvt_f_x_v_f32m2(ah, vl), 256.0f, vl);
+                    t = __riscv_vfadd_vv_f32m2(t, __riscv_vfcvt_f_x_v_f32m2(al, vl), vl);
+                    t = __riscv_vfmul_vv_f32m2(t, __riscv_vle32_v_f32m2(sA + n0, vl), vl);
+                    y = __riscv_vfadd_vv_f32m2(t, __riscv_vle32_v_f32m2(b + n0, vl), vl);
+                } else {
+                    y = __riscv_vfmul_vv_f32m2(__riscv_vfcvt_f_x_v_f32m2(al, vl), __riscv_vle32_v_f32m2(sA + n0, vl), vl);
+                    y = __riscv_vfadd_vv_f32m2(y, __riscv_vle32_v_f32m2(goal ? x->Gc + cls * N + n0 : b + n0, vl), vl);
+                }
+                /* rq16: !(y > 0) -> 0; u = y * inv + 0.5 (two roundings); u >= 65535 -> 65535; else trunc */
+                const vbool16_t pos = __riscv_vmfgt_vf_f32m2_b16(y, 0.0f, vl);
+                vfloat32m2_t u = __riscv_vfadd_vf_f32m2(__riscv_vfmul_vf_f32m2(y, inv, vl), 0.5f, vl);
+                u = __riscv_vfmin_vf_f32m2(u, 65535.0f, vl);
+                vuint32m2_t qv = __riscv_vfcvt_rtz_xu_f_v_u32m2(u, vl);
+                qv = __riscv_vmerge_vxm_u32m2(qv, 0, __riscv_vmnot_m_b16(pos, vl), vl);
+                const vuint16m1_t q16 = __riscv_vncvt_x_x_w_u16m1(qv, vl);
+                __riscv_vse8_v_u8mf2(Yl + m * N + n0, __riscv_vncvt_x_x_w_u8mf2(q16, vl), vl);
+                __riscv_vse8_v_u8mf2(Yh + m * N + n0, __riscv_vnsrl_wx_u8mf2(q16, 8, vl), vl);
+            }
+        }
+        return;
+    }
     for (int64_t m = m0; m < m1; m++) {
         const int oy = (int)m / OW, ox = (int)m % OW;
         const int cls = (oy == 0 ? 0 : oy == OH - 1 ? 2 : 1) * 3 + (ox == 0 ? 0 : ox == OW - 1 ? 2 : 1);
@@ -1336,7 +1376,7 @@ void k3_q8_prof_dump(void)
 /* ---------------------------------------------------------------- prepare / run */
 #ifndef Q8_IME
 int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
-int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0;
+int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0, k3_q8_depiv = 0;
 #endif
 #ifdef Q8_IME
 static int q8_slide_ok(const k3_op *op);
