@@ -38,7 +38,7 @@
 #include "mb_interp.h"
 
 typedef _Float16 h16;
-int k3_hime = 0;            /* --hime 0/1: fp16 GEMMs (linear, bmm_strided, matmul, conv2d) on the A100 IME */
+int k3_hime = 1;            /* --hime 0/1 (default 1 since k3-a100-ime-default): fp16 GEMMs (linear, bmm_strided, matmul, conv2d) on the A100 IME */
 int k3_hime_dbg = 0;        /* --hime-dbg: one line per IME GEMM call (first 200) */
 int k3_hime_tcm = 1;        /* --hime-tcm 0/1: activations packed into the worker's TCM block */
 int k3_hime_hg = 0;         /* --hime-hg H: force H m-parts (0: cost model) */

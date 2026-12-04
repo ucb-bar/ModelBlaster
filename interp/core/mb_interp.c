@@ -822,7 +822,7 @@ static void setup_flags(int argc, char **argv)
       k3_i2c1 = atoi(argval(argc, argv, "--i2c1", "2")); }
     { extern int k3_tseg; k3_tseg = atoi(argval(argc, argv, "--tseg", "-1")); }   /* every build (was IME-only) */
     { extern int k3_hgemm32; k3_hgemm32 = atoi(argval(argc, argv, "--hgemm32", "-1")); }   /* Q428 */
-    k3_hime = atoi(argval(argc, argv, "--hime", "0"));                    /* (k3_a100ime) fp16 GEMMs on the A100 IME */
+    k3_hime = atoi(argval(argc, argv, "--hime", "1"));   /* (k3_a100ime) fp16 GEMMs on the A100 IME: default on (Q616, golden checks C-row); --hime 0 = the byte-identical RVV path */
     k3_hime_dbg = argflag(argc, argv, "--hime-dbg");
     k3_hime_tcm = atoi(argval(argc, argv, "--hime-tcm", "1"));
     k3_hime_hg = atoi(argval(argc, argv, "--hime-hg", "0"));
