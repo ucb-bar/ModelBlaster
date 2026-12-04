@@ -53,3 +53,20 @@ build/mb-interp_spike: $(CORE) $(REF) backends/k3/kern_opt.c backends/k3/kern_at
 	  -o $@ $(CORE) backends/ref/kern_s8_ref.c backends/k3/kern_opt.c build/o_spike/*.o -lm -lpthread
 
 .PHONY: host k3 spike spike_ime
+# suite-ports (hw-suite H9 K3 walker): `make k3su CROSS=.. SU=<units dir>` -> build/mb-interp_k3su = the k3 build + MM_SU
+# (libsuite_units model type `su`: su units, Sam's emap / both gmpc builds, whisper.cpp speech; OpenMP regions on the
+# walker team through su_gomp.c, no libgomp), static C++ link for whisper.cpp / ggml.
+SU ?= /scratch2/dima/suite_ports/units
+SUSPEECH ?= /scratch2/dima/k3_lang/build/speech_rvv
+SULIBS = $(SU)/build/k3/libsu_k3_shim.a $(SUSPEECH)/libxs_speech.a $(SUSPEECH)/whisper/src/libwhisper.a \
+  $(SUSPEECH)/whisper/ggml/src/libggml.a $(SUSPEECH)/whisper/ggml/src/libggml-cpu.a $(SUSPEECH)/whisper/ggml/src/libggml-base.a
+k3su: build/mb-interp_k3su
+build/mb-interp_k3su: $(CORE) $(REF) $(K3BE) $(HDR) $(RT)/mb_hwdesc.h $(RT)/mb_blis.h $(SU)/build/k3/libsu_k3_shim.a
+	mkdir -p build/o_k3su && for f in ref/kern_ref k3/kern_f16 k3/kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
+	  -c backends/$$f.c -o build/o_k3su/$$(basename $$f).o || exit 1; done
+	for f in $(CORE) backends/ref/kern_s8_ref.c backends/k3/kern_s8.c backends/k3/kern_opt.c $(RT)/mb_placement.c; do \
+	  $(CROSS)gcc $(COMMON) -I $(SU)/include -march=rv64gcv_zicbop_zicboz -mabi=lp64d -DMODELBLASTER_PLATFORM_LINUX \
+	  -DMODELBLASTER_AI_CPUS=\"8-15\" -DMM_SU -c $$f -o build/o_k3su/$$(basename $$f .c).mo || exit 1; done
+	$(CROSS)g++ -static -o $@ build/o_k3su/*.mo build/o_k3su/*.o $(SULIBS) -lm -lpthread
+.PHONY: k3su
+

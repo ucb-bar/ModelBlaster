@@ -1783,7 +1783,8 @@ static void print_mem(void)
  * G group plans of N layers with an external KV cache + a head plan; the plan-interpreter form of the VENTUNO
  * harness_hexagon/src/htp_llm.c, same files and the same host loop):
  *   mb-interp llm DIR --groups G --prompts PROMPTS.bin --emb EMB16.bin --stop STOP.bin [--maxnew 20 --iters 1 --warm 0
- *                 --nutt K --out GEN.bin --head-dim 128 --kv-heads 2] [--cpus ... --backend ... --check --prof]
+ *                 --nutt K --out GEN.bin --head-dim 128 --kv-heads 2 --kv-out PREFIX] [--cpus ... --backend ... --check --prof]
+ * --kv-out (suite-ports): each group's KV cache input after the prefix -> PREFIX.g<i>.bin (the walker's llm model loads it).
  * DIR/g<i>.{plan,wblob,cblob}: x [1,T,d], kv [2N,S,kvd], cos, sin [T,1,D/2], bias [T,S+T] -> x' [1,T,d],
  * kv_new [2N,T,kvd]; DIR/head.{plan,wblob,cblob}: x [1,1,d] -> logits [1,V] (or column blocks, concatenated in order).
  * PROMPTS.bin int32: P, P prefix ids, then per utterance n, n ids. EMB16.bin binary16 [V,d]. STOP.bin uint8 [V].
@@ -1865,6 +1866,23 @@ static double llm_q(uint64_t *v, int n, double q)
     qsort(v, n, sizeof(uint64_t), cmp_u64);
     return v[(int)(q * (n - 1) + 0.5)] / 1e6;
 }
+/* (suite-ports) one command of the walker's llm model: the next utterance (cycling), NCALLS calls = its prefill + greedy
+ * decode steps without the stop check (fixed-length command, the VENTUNO form); tokens of the last job in gen */
+typedef struct { llm_t *L; const int **ustart; int nutt, P, ncalls; uint64_t jobs; int gen[64]; } llm_job_ctx;
+static void llm_job(void *c_)
+{
+    llm_job_ctx *c = c_;
+    const int k = (int)(c->jobs % (uint64_t)c->nutt), n = c->ustart[k][0];
+    int pos = c->P;
+    const float *lg = llm_step(c->L, c->ustart[k] + 1, n, pos);
+    pos += n;
+    for (int i = 0; i < c->ncalls && i < 64; i++) {
+        const int tok = llm_argmax(lg, c->L->V);
+        c->gen[i] = tok;
+        if (i + 1 < c->ncalls) lg = llm_step(c->L, &tok, 1, pos++);
+    }
+    c->jobs++;
+}
 static int cmd_llm(int argc, char **argv)
 {
     static llm_t L;
@@ -1932,6 +1950,20 @@ static int cmd_llm(int argc, char **argv)
         tp[rep] = (mbpi_now_ns() - t0) / 1e6;
     }
     printf("LLM_PREFIX P=%d calls=%d cold_ms=%.1f warm_ms=%.1f\n", P, (P + L.T - 1) / L.T, tp[0], tp[1]);
+    if (argval(argc, argv, "--kv-out", NULL)) {   /* (suite-ports) each group's kv input after the prefix: PREFIX.g<i>.bin */
+        for (int g = 0; g < L.ng; g++) {
+            char kp[1100];
+            snprintf(kp, sizeof kp, "%s.g%d.bin", argval(argc, argv, "--kv-out", NULL), g);
+            write_file(kp, llm_in(&L.G[g], 1), tbytes(&L.G[g], L.G[g].inputs[1]));
+        }
+        printf("LLM_KVOUT %s groups=%d\n", argval(argc, argv, "--kv-out", NULL), L.ng);
+    }
+    if (argval(argc, argv, "--period-ms", NULL)) {   /* (suite-ports) the ROS 2 / periodic form of the walker's llm model */
+        llm_job_ctx jc = {&L, ustart, nutt, P, atoi(argval(argc, argv, "--ncalls", "6")), 0, {0}};
+        const int r = periodic(argc, argv, llm_job, &jc, argval(argc, argv, "--name", "llm"));
+        if (argval(argc, argv, "--out", NULL)) write_file(argval(argc, argv, "--out", NULL), jc.gen, sizeof(int) * (size_t)jc.ncalls);
+        return r;
+    }
     int *gen = malloc(sizeof(int) * (size_t)nutt * (maxnew + 1));
     const int nrec = nutt * (iters + warm) + 1;
     uint64_t *tpre = calloc(nrec, 8), *tdec = calloc((size_t)nrec * maxnew, 8), *tparse = calloc(nrec, 8);
@@ -2000,10 +2032,56 @@ uint64_t mbpi_run_op_timed(mbpi_graph *g, int i)
     return mbpi_now_ns() - t0;
 }
 void mbpi_setup_flags(int argc, char **argv) { setup_flags(argc, argv); }
+/* (suite-ports) the walker's llm model: weight blobs mapped from their files and released after each prepare (--wmap) */
+void mbpi_set_wmap(int on) { g_wmap = on; }
+void mbpi_wblob_release(mbpi_graph *g) { wblob_release(g); }
+void *mbpi_map_file(const char *path, int64_t *size) { return map_file(path, size); }
 void *mbpi_read_file(const char *path, int64_t *size) { return read_file(path, size); }
 const char *mbpi_argval(int argc, char **argv, const char *k, const char *def) { return argval(argc, argv, k, def); }
 int mbpi_parse_cpus(const char *s, int *cpus) { return parse_cpus(s, cpus); }
 
+#ifdef MM_SU
+/* (suite-ports) mb-interp su --spec "KIND ARGS" [--cpus C --backend B] --period-ms P ... [--out DUMP] [--jobs N]: one suite
+ * unit (libsuite_units) per process, its parallel regions on this process's pool (--cpus); the ROS 2 arm's form of the
+ * walker's su model. A block's CPU list is also exported to the OpenMP units (EMAP_CPUS, SU_ASR_CPUS) so their threads
+ * stay on the block. Without --period-ms: --jobs N back to back, then RESULT su lines. */
+#include "su.h"
+typedef struct { void (*body)(void *, int, int); void *arg; } su_pjob;
+static void su_prange(void *ctx, int64_t i0, int64_t i1, int wid) { (void)wid; su_pjob *j = ctx; j->body(j->arg, (int)i0, (int)i1); }
+static void su_ppar(void *pctx, int n, void (*body)(void *, int, int), void *arg)
+{
+    (void)pctx;
+    su_pjob j = {body, arg};
+    mbpi_parallel(n, 1, su_prange, &j);
+}
+static void su_job(void *m_)
+{
+    su_model *m = m_;
+    for (int u = 0; u < su_nunits(m); u++)
+        if (su_run(m, u)) { fprintf(stderr, "mb-interp su: unit %d failed\n", u); exit(5); }
+}
+static int cmd_su(int argc, char **argv)
+{
+    const char *cl = argval(argc, argv, "--cpus", NULL);
+    if (cl) { setenv("EMAP_CPUS", cl, 0); setenv("SU_ASR_CPUS", cl, 0); }
+    setup(argc, argv);
+    su_set_par(su_ppar, NULL, mbpi_pool_size());
+    su_model *m = su_open(argval(argc, argv, "--spec", ""));
+    if (!m) return 2;
+    int r = 0;
+    if (argval(argc, argv, "--period-ms", NULL)) r = periodic(argc, argv, su_job, m, argval(argc, argv, "--name", su_kind(m)));
+    else {
+        const int n = atoi(argval(argc, argv, "--jobs", "10"));
+        uint64_t t0 = mbpi_now_ns();
+        for (int i = 0; i < n; i++) su_job(m);
+        printf("RESULT su kind=%s jobs=%d ms_per_job=%.4f hash=%08x\n", su_kind(m), n, (mbpi_now_ns() - t0) / 1e6 / (n ? n : 1), su_hash(m));
+        mbpi_pool_stop();
+    }
+    if (argval(argc, argv, "--out", NULL)) { FILE *f = fopen(argval(argc, argv, "--out", NULL), "wb"); if (f) { su_dump(m, f); fclose(f); } }
+    printf("SUHASH %s %08x\n", su_kind(m), su_hash(m));
+    return r;
+}
+#endif
 static int dispatch(int argc, char **argv) __attribute__((noinline));
 static int dispatch(int argc, char **argv)
 {
@@ -2013,6 +2091,9 @@ static int dispatch(int argc, char **argv)
     if (!strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
     if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
     if (!strcmp(argv[1], "llm")) return cmd_llm(argc, argv);
+#ifdef MM_SU
+    if (!strcmp(argv[1], "su")) return cmd_su(argc, argv);
+#endif
     if (!strcmp(argv[1], "mm")) return mbpi_mm_main(argc, argv);
     fprintf(stderr, "mb-interp: unknown command %s\n", argv[1]);
     return 2;

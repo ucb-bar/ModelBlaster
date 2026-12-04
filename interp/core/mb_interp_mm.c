@@ -53,6 +53,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -68,10 +69,14 @@
 
 #include "mb_interp.h"
 #include "mb_placement.h"
+#ifdef MM_SU
+#include "su.h"                      /* suite-ports: libsuite_units (vio_fe, imu_ekf, gmpc, emap, vad, asr, ...) */
+#endif
 
 #define MM_MAXH 16
 #define MM_MAXW 32     /* walker slots: 0-15 the hart's shared walker, 16-31 its S8 priority-lane walker (hart = slot - 16) */
-#define MM_MAXM 8
+#define MM_MAXM 32     /* hw-suite: 8 -> 32 (one prepared model copy per camera node; ModelBlaster hw-suite-k3-maxm 41480bd0) */
+#define MM_MAXG 8      /* graphs per model (suite-ports: llm = 4 layer groups + head) */
 #define MM_MAXPRED 6
 
 /* ---- time and futex ------------------------------------------------------------------------------- */
@@ -132,8 +137,8 @@ static inline void rt_breath(void)
 }
 
 /* ---- models --------------------------------------------------------------------------------------- */
-enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH };
-enum { U_OP, U_GLUE, U_SYNTH };
+enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH, MT_SU, MT_LLM };
+enum { U_OP, U_GLUE, U_SYNTH, U_SU, U_LLM };
 enum { GL_RUN_IN, GL_DD_INIT, GL_DD_PRE, GL_DD_POST, GL_CH_VIN, GL_CH_PIN, GL_CH_SINIT, GL_CH_SPRE, GL_CH_SPOST };
 typedef struct { uint8_t type, graph; int16_t arg; int32_t op; } mm_unit;
 typedef struct {
@@ -145,9 +150,9 @@ typedef struct {
     char *xargv[64];
     char dc_ops[512];               /* A43a: --dc-ops list for that copy ("" = every eligible chain) */
     int kinds_used;                 /* (k3_m5) bit k: some table entry runs this model on kind k (0 X100, 1 A100) */
-    mbpi_graph g[3][3];               /* [graph][copy]: 0 = X100, 1 = A100, 2 = A100 dc (--dc-mix only); all share [.][0]'s
+    mbpi_graph g[MM_MAXG][3];         /* [graph][copy]: 0 = X100, 1 = A100, 2 = A100 dc (--dc-mix only); all share [.][0]'s
                                        tensors */
-    mbpi_op *ops0[3];                 /* the unprepared op arrays (copied for the second kind) */
+    mbpi_op *ops0[MM_MAXG];           /* the unprepared op arrays (copied for the second kind) */
     int prepared[3];
     mbpi_rowinv *ri[3];               /* ddpm: loop-invariant rows per prepared kind (rowinv.c, --ddpm-hoist 1) */
     mm_unit *u;
@@ -164,6 +169,8 @@ typedef struct {
     int synth_work;                 /* synth: LCG steps per item; 64 items per unit, split over the team */
     uint64_t *synth_out;
     _Atomic long synth_bad;
+    void *su[3];                    /* (suite-ports) su model per copy (X, A); one handle shared unless the line has 'X | A' specs */
+    struct mm_llm *llm;             /* (suite-ports) llm model state */
 } mm_model;
 static mm_model g_models[MM_MAXM];
 static int g_dc_mix;                /* --dc-mix 1 (A43c): third copy per dc model, int8 / dc hand-offs allowed */
@@ -317,6 +324,202 @@ static void run_synth(mm_model *m, int u)
     if (bad) atomic_fetch_add(&m->synth_bad, bad);
 }
 
+
+/* ---- suite-ports (2026-12-04): su units and the llm model ---------------------------------------------------------
+ * model NAME su SPEC [| A_SPEC]  a libsuite_units unit (su.h: imu_ekf, vio_fe, gmpc, emap, vad, asr, ...); one job =
+ *     its su units 0..n-1 (unit ranges dispatch like IR-op units). With "SPEC | A_SPEC" the X100 copy runs SPEC and the
+ *     A100 copy A_SPEC (two handles: only for stateless units, e.g. gmpc k1gen on the X100 / samB on the A100); otherwise
+ *     one handle (state shared by both kinds). The unit's parallel regions run on the dispatch's team (mbpi_parallel);
+ *     OpenMP kernels through su_gomp.c (no libgomp in this build).
+ * model NAME llm ATTN ROWQ DIR PROMPTS.bin EMB16.bin STOP.bin KV_PREFIX NCALLS  the Qwen2.5-1.5B parser of `mb-interp llm`
+ *     (DIR/g<i>, DIR/head; same files and host loop) as a walker job: one job = one command of the next utterance
+ *     (cycling) = NCALLS calls (call 0 = the utterance prefill, then greedy decode steps; no stop: the fixed-length
+ *     command of the VENTUNO form, 6 calls = the parse p50), each call = G group units + 1 head unit (a unit = the whole
+ *     graph, its ops run one by one with the RT breath). The prefix KV cache is loaded from KV_PREFIX.g<i>.bin
+ *     (`mb-interp llm --kv-out` on the same kernels / kind). Weights are mapped and released after each prepare (wmap).
+ *     --dump: int32 utterance index, then the NCALLS greedy tokens of the last job. */
+static void mm_breath_hook(void) { rt_breath(); }
+#ifdef MM_SU
+typedef struct { void (*body)(void *, int, int); void *arg; } su_job;
+static void su_range(void *ctx, int64_t i0, int64_t i1, int wid) { (void)wid; su_job *j = ctx; j->body(j->arg, (int)i0, (int)i1); }
+static void su_par_mm(void *pctx, int n, void (*body)(void *, int, int), void *arg)
+{
+    (void)pctx;
+    su_job j = {body, arg};
+    rt_breath();
+    mbpi_parallel(n, 1, su_range, &j);
+}
+static void run_su(mm_model *m, int kind, int u)
+{
+    void *h = m->su[kind] ? m->su[kind] : m->su[0];
+    su_set_par(su_par_mm, NULL, mbpi_pool_size());
+    if (su_run(h, u)) { fprintf(stderr, "mb-interp mm: %s su unit %d failed\n", m->name, u); _exit(5); }
+}
+#endif
+
+typedef struct mm_llm {
+    int ng, T, S, N, d, kvd, half, V, ncalls, P, nutt, utt, pos, tok, n;
+    float *cos, *sin, *bias, *logits;
+    const uint16_t *emb;
+    int *pr;
+    const int **ustart;
+    int *gen;
+    uint64_t jobs;
+} mm_llm;
+static float llm_h2f_mm(uint16_t h) { _Float16 v; memcpy(&v, &h, 2); return (float)v; }
+static float *gin(mbpi_graph *g, int i) { return (float *)g->t[g->inputs[i]].data; }
+static float *gout(mbpi_graph *g, int i) { return (float *)g->t[g->outputs[i]].data; }
+/* host glue of one call (mb_interp.c llm_step): embeddings of the call's rows, rope cos / sin at pos, causal bias */
+static void llm_host(mm_model *m, const int *ids, int n, int pos)
+{
+    mm_llm *L = m->llm;
+    const int T = L->T, S = L->S, d = L->d, half = L->half;
+    float *x = gin(&m->g[0][0], 0);
+    for (int r = 0; r < T; r++) {
+        const uint16_t *e = L->emb + (size_t)ids[r < n ? r : n - 1] * d;
+        for (int c = 0; c < d; c++) x[(size_t)r * d + c] = llm_h2f_mm(e[c]);
+    }
+    for (int r = 0; r < T; r++)
+        for (int i = 0; i < half; i++) {
+            float inv = 1.0f / powf(1.0e6f, (float)(2 * i) / (float)(2 * half));
+            float a = (float)(pos + r) * inv;
+            L->cos[r * half + i] = cosf(a);
+            L->sin[r * half + i] = sinf(a);
+        }
+    for (int r = 0; r < T; r++) {
+        float *b = L->bias + (size_t)r * (S + T);
+        for (int j = 0; j < S; j++) b[j] = j < pos ? 0.0f : -INFINITY;
+        for (int j = 0; j < T; j++) b[S + j] = j <= r ? 0.0f : -INFINITY;
+    }
+}
+static void run_graph_breath(mbpi_graph *G)
+{
+    for (int i = 0; i < G->n_ops; i++) { mbpi_run_ops(G, i, i + 1); rt_breath(); }
+}
+/* unit u of a job: call c = u / (ng + 1), graph gi = u % (ng + 1) (gi == ng: the head) */
+static void run_llm(mm_model *m, int kind, int u)
+{
+    mm_llm *L = m->llm;
+    const int c = u / (L->ng + 1), gi = u % (L->ng + 1);
+    if (u == 0) {                                   /* a new command: the next utterance from position P */
+        L->utt = (int)(L->jobs % (uint64_t)L->nutt);
+        L->pos = L->P;
+    }
+    if (gi == 0) {
+        if (c == 0) {
+            const int n = L->ustart[L->utt][0];
+            L->n = n < L->T ? n : L->T;             /* utterances fit one T-row call (checked at load) */
+            llm_host(m, L->ustart[L->utt] + 1, L->n, L->pos);
+        } else {
+            L->n = 1;
+            llm_host(m, &L->tok, 1, L->pos);
+        }
+    }
+    const int T = L->T, half = L->half, S = L->S;
+    if (gi < L->ng) {
+        mbpi_graph *G = &m->g[gi][kind];
+        if (gi) memcpy(gin(G, 0), gout(&m->g[gi - 1][kind], 0), (size_t)T * L->d * 4);
+        memcpy(gin(G, 2), L->cos, (size_t)T * half * 4);
+        memcpy(gin(G, 3), L->sin, (size_t)T * half * 4);
+        memcpy(gin(G, 4), L->bias, (size_t)T * (S + T) * 4);
+        run_graph_breath(G);
+        float *kv = gin(G, 1);
+        const float *kn = gout(G, 1);
+        for (int l = 0; l < 2 * L->N; l++)
+            memcpy(kv + ((size_t)l * S + L->pos) * L->kvd, kn + (size_t)l * T * L->kvd, (size_t)L->n * L->kvd * 4);
+        return;
+    }
+    mbpi_graph *H = &m->g[L->ng][kind];
+    memcpy(gin(H, 0), gout(&m->g[L->ng - 1][kind], 0) + (size_t)(L->n - 1) * L->d, (size_t)L->d * 4);
+    run_graph_breath(H);
+    const float *lg;
+    if (H->n_out == 1) lg = gout(H, 0);
+    else {
+        size_t o = 0;
+        for (int i = 0; i < H->n_out; i++) {
+            const size_t nb = tb(H, H->outputs[i]);
+            memcpy((uint8_t *)L->logits + o, gout(H, i), nb);
+            o += nb;
+        }
+        lg = L->logits;
+    }
+    int b = 0;                                      /* first maximum, as llm_argmax */
+    for (int i = 1; i < L->V; i++) if (lg[i] > lg[b]) b = i;
+    L->tok = b;
+    L->gen[c] = b;
+    L->pos += L->n;
+    if (c == L->ncalls - 1) {
+        if (getenv("MM_LLM_TRACE")) {               /* gate runs only: the job's tokens on stdout */
+            printf("LLMJOB %s job=%llu utt=%d kind=%c tokens", m->name, (unsigned long long)L->jobs, L->utt, kind ? 'A' : 'X');
+            for (int i = 0; i < L->ncalls; i++) printf(" %d", L->gen[i]);
+            printf("\n");
+        }
+        L->jobs++;
+    }
+}
+static void load_llm(mm_model *m, const char *line)
+{
+    char dir[512], prm[512], emb[512], stp[512], kvp[512], ty[16];
+    int nc = 6;
+    if (sscanf(line, "model %31s %15s %d %d %511s %511s %511s %511s %511s %d", m->name, ty, &m->attn, &m->rowq, dir, prm, emb,
+               stp, kvp, &nc) < 9 || nc < 1) { fprintf(stderr, "mb-interp mm: bad llm line: %s\n", line); exit(2); }
+    mm_llm *L = m->llm = calloc(1, sizeof *L);
+    mbpi_set_wmap(1);
+    char a[600], b[600], c[600];
+    for (L->ng = 0; L->ng < MM_MAXG - 1; L->ng++) {
+        snprintf(a, sizeof a, "%s/g%d.plan", dir, L->ng);
+        FILE *f = fopen(a, "rb");
+        if (!f) break;
+        fclose(f);
+        snprintf(b, sizeof b, "%s/g%d.wblob", dir, L->ng); snprintf(c, sizeof c, "%s/g%d.cblob", dir, L->ng);
+        mbpi_load_graph(&m->g[L->ng][0], a, b, c);
+    }
+    if (!L->ng) { fprintf(stderr, "mb-interp mm: llm %s: no %s/g0.plan\n", m->name, dir); exit(2); }
+    snprintf(a, sizeof a, "%s/head.plan", dir); snprintf(b, sizeof b, "%s/head.wblob", dir); snprintf(c, sizeof c, "%s/head.cblob", dir);
+    mbpi_load_graph(&m->g[L->ng][0], a, b, c);
+    mbpi_set_wmap(0);
+    m->ng = L->ng + 1;
+    mbpi_graph *G0 = &m->g[0][0];
+    L->half = 64;                                   /* head dim 128, 2 kv heads (mb-interp llm defaults) */
+    L->T = (int)(tb(G0, G0->inputs[2]) / 4 / L->half);
+    L->d = (int)(tb(G0, G0->inputs[0]) / 4 / L->T);
+    L->kvd = 2 * 128;
+    L->N = (int)(tb(G0, G0->outputs[1]) / 4 / ((size_t)L->T * L->kvd) / 2);
+    L->S = (int)(tb(G0, G0->inputs[4]) / 4 / L->T) - L->T;
+    mbpi_graph *H = &m->g[L->ng][0];
+    for (int i = 0; i < H->n_out; i++) L->V += (int)(tb(H, H->outputs[i]) / 4);
+    int64_t nb, ne;
+    L->pr = mbpi_read_file(prm, &nb);
+    L->emb = mbpi_map_file(emb, &ne);
+    if (ne != (int64_t)L->V * L->d * 2) { fprintf(stderr, "mb-interp mm: llm %s: emb %lld bytes, V %d d %d\n", m->name, (long long)ne, L->V, L->d); exit(2); }
+    (void)stp;
+    L->P = L->pr[0];
+    const int *u = L->pr + 1 + L->P, *uend = (const int *)((const char *)L->pr + nb);
+    L->ustart = calloc(8192, sizeof(int *));
+    while (u < uend && L->nutt < 8192) {
+        if (u[0] > L->T) { fprintf(stderr, "mb-interp mm: llm %s: utterance of %d tokens > T %d\n", m->name, u[0], L->T); exit(2); }
+        L->ustart[L->nutt++] = u; u += 1 + u[0];
+    }
+    if (!L->nutt) { fprintf(stderr, "mb-interp mm: llm %s: no utterances\n", m->name); exit(2); }
+    for (int g = 0; g < L->ng; g++) {               /* the prefix cache (mb-interp llm --kv-out) */
+        int64_t kb;
+        snprintf(a, sizeof a, "%s.g%d.bin", kvp, g);
+        float *kv = mbpi_read_file(a, &kb);
+        if (!kv || kb != (int64_t)tb(&m->g[g][0], m->g[g][0].inputs[1])) { fprintf(stderr, "mb-interp mm: llm %s: bad %s\n", m->name, a); exit(2); }
+        memcpy(gin(&m->g[g][0], 1), kv, (size_t)kb);
+        free(kv);
+    }
+    L->ncalls = nc;
+    L->cos = malloc((size_t)L->T * L->half * 4); L->sin = malloc((size_t)L->T * L->half * 4);
+    L->bias = malloc((size_t)L->T * (L->S + L->T) * 4); L->logits = malloc((size_t)L->V * 4);
+    L->gen = calloc((size_t)nc, 4);
+    m->type = MT_LLM;
+    for (int c2 = 0; c2 < nc; c2++)
+        for (int g = 0; g <= L->ng; g++) add_unit(m, U_LLM, g, c2 * (L->ng + 1) + g, 0);
+    printf("LLMMODEL %s groups=%d T=%d S=%d N=%d d=%d V=%d P=%d utterances=%d calls=%d units=%d\n", m->name, L->ng, L->T, L->S, L->N,
+           L->d, L->V, L->P, L->nutt, nc, m->nu);
+}
+
 static int g_optime;
 static void run_units(mm_model *m, int kind, int u0, int u1)
 {
@@ -326,6 +529,10 @@ static void run_units(mm_model *m, int kind, int u0, int u1)
             const uint64_t t0 = mbpi_now_ns();
             if (x->type == U_OP) mbpi_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
             else if (x->type == U_SYNTH) run_synth(m, u);
+#ifdef MM_SU
+            else if (x->type == U_SU) run_su(m, kind, x->op);
+#endif
+            else if (x->type == U_LLM) run_llm(m, kind, x->op);
             else run_glue(m, x->arg, x->op);
             m->optime[kind][u] += mbpi_now_ns() - t0;
             m->opcount[kind][u]++;
@@ -333,6 +540,10 @@ static void run_units(mm_model *m, int kind, int u0, int u1)
         }
         if (x->type == U_OP) mbpi_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
         else if (x->type == U_SYNTH) run_synth(m, u);
+#ifdef MM_SU
+        else if (x->type == U_SU) run_su(m, kind, x->op);
+#endif
+        else if (x->type == U_LLM) run_llm(m, kind, x->op);
         else run_glue(m, x->arg, x->op);
         rt_breath();
     }
@@ -344,6 +555,33 @@ static void load_model(const char *line)
     char ty[16], a[6][512];
     int steps = 5;
     memset(a, 0, sizeof a);
+    if (sscanf(line, "model %31s %15s", m->name, ty) == 2 && !strcmp(ty, "su")) {
+#ifdef MM_SU
+        const char *sp = strstr(line, " su ") + 4;
+        char spec[2048];
+        snprintf(spec, sizeof spec, "%s", sp);
+        char *bar = strchr(spec, '|');
+        if (bar) *bar = 0;
+        m->su[0] = su_open(spec);
+        if (bar) m->su[1] = su_open(bar + 1);
+        if (!m->su[0] || (bar && !m->su[1])) { fprintf(stderr, "mb-interp mm: su model %s: open failed\n", m->name); exit(2); }
+        if (bar && su_nunits(m->su[1]) != su_nunits(m->su[0])) { fprintf(stderr, "mb-interp mm: su model %s: X / A unit counts differ\n", m->name); exit(2); }
+        m->type = MT_SU;
+        m->ng = 0;
+        for (int u = 0; u < su_nunits(m->su[0]); u++) add_unit(m, U_SU, 0, u, 0);
+        printf("SUMODEL %s kind=%s units=%d split=%d\n", m->name, su_kind(m->su[0]), m->nu, bar != NULL);
+        m->unsafe = calloc((size_t)m->nu + 1, 1);
+        for (int k = 0; k < 3; k++) { m->optime[k] = calloc((size_t)m->nu, 8); m->opcount[k] = calloc((size_t)m->nu, 4); }
+        g_nmodels++;
+        return;
+#else
+        fprintf(stderr, "mb-interp mm: su model %s needs a build with SU=<libsuite_units>\n", m->name); exit(2);
+#endif
+    }
+    if (!strcmp(ty, "llm")) {
+        load_llm(m, line);
+        goto copies;
+    }
     int n = sscanf(line, "model %31s %15s %d %d %511s %511s %511s %511s %511s %511s %d", m->name, ty, &m->attn,
                    &m->rowq, a[0], a[1], a[2], a[3], a[4], a[5], &steps);
     if (n < 6) { fprintf(stderr, "mb-interp mm: bad model line: %s\n", line); exit(2); }
@@ -392,6 +630,7 @@ static void load_model(const char *line)
         fprintf(stderr, "mb-interp mm: model type %s\n", ty);
         exit(2);
     }
+copies:
     for (int i = 0; i < m->ng; i++) {
         mbpi_graph *g = &m->g[i][0];
         m->ops0[i] = malloc(sizeof(mbpi_op) * (size_t)g->n_ops);
@@ -400,7 +639,7 @@ static void load_model(const char *line)
         m->g[i][1].ops = malloc(sizeof(mbpi_op) * (size_t)g->n_ops);
         memcpy(m->g[i][1].ops, m->ops0[i], sizeof(mbpi_op) * (size_t)g->n_ops);
     }
-    if (m->type != MT_SYNTH) build_program(m);
+    if (m->type != MT_SYNTH && m->type != MT_LLM) build_program(m);
     m->unsafe = calloc((size_t)m->nu + 1, 1);
     for (int k = 0; k < 3; k++) {
         m->optime[k] = calloc((size_t)m->nu, 8);
@@ -458,6 +697,7 @@ static void prepare_model(mm_model *m, int kind)   /* kind = the copy: 0 X100, 1
         char tag[96];
         snprintf(tag, sizeof tag, "%s_%s_g%d", m->name, kind == 2 ? "Adc" : kind ? "A" : "X", i);
         mbpi_prepare(&m->g[i][kind], tag);
+        if (m->type == MT_LLM) mbpi_wblob_release(&m->g[i][kind]);   /* (suite-ports) wmap: raw pages back to the file */
     }
     if (m->type == MT_DDPM && m->steps > 1 && g_ddpm_hoist) {
         mbpi_graph *G = &m->g[0][kind];
@@ -749,6 +989,7 @@ static void load_table(mm_table *T, const char *path)
         /* the prepared copy the entry runs: X100 0; A100 1 (without --dc-mix a dc model's copy 1 is its dc copy);
          * --dc-mix: impl 1 -> the dc copy 2 */
         e->copy = !e->kind ? 0 : (g_dc_mix && e->impl ? 2 : 1);
+        if (e->u1 == -1) e->u1 = m->nu;     /* (suite-ports) U1 -1 = to the end of the job (profile / gate tables) */
         if (e->u0 < 0 || e->u1 > m->nu || e->u0 >= e->u1) die("entry unit range", path);
         m->kinds_used |= 1 << e->kind;
     }
@@ -1018,6 +1259,9 @@ int mbpi_mm_main(int argc, char **argv)
     g_spin_ns = (int64_t)(atof(mbpi_argval(argc, argv, "--spin-us", "20")) * 1e3);
     g_team_spin_ns = (int64_t)(atof(mbpi_argval(argc, argv, "--team-spin-us", "200")) * 1e3);
     g_breath_ns = g_fifo > 0 ? (int64_t)(atof(mbpi_argval(argc, argv, "--breath-ms", "50")) * 1e6) : 0;
+#ifdef MM_SU
+    su_set_breath(mm_breath_hook);   /* (suite-ports) su units' barriers / fork points breathe too */
+#endif
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], "--optime")) g_optime = 1;
     int units = 0;
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], "--units")) units = 1;
@@ -1225,6 +1469,15 @@ int mbpi_mm_main(int argc, char **argv)
             if (!f) continue;
             if (m->type == MT_DDPM) fwrite(m->x, 4, m->n, f);
             else if (m->type == MT_CHUNK) fwrite(m->x, 1, m->noise, f);
+#ifdef MM_SU
+            else if (m->type == MT_SU) {
+                su_dump(m->su[0], f);
+                if (m->su[1]) su_dump(m->su[1], f);
+                printf("SUHASH %s %08x%s", m->name, su_hash(m->su[0]), m->su[1] ? "" : "\n");
+                if (m->su[1]) printf(" %08x\n", su_hash(m->su[1]));
+            }
+#endif
+            else if (m->type == MT_LLM) { int32_t ut = m->llm->utt; fwrite(&ut, 4, 1, f); fwrite(m->llm->gen, 4, (size_t)m->llm->ncalls, f); }
             else {
                 mbpi_graph *G = &m->g[0][0];
                 for (int o = 0; o < G->n_out; o++) fwrite(G->t[G->outputs[o]].data, 1, tb(G, G->outputs[o]), f);
@@ -1236,7 +1489,7 @@ int mbpi_mm_main(int argc, char **argv)
         for (int i = 0; i < g_nmodels; i++)
             for (int k = 0; k < 3; k++) {
                 mm_model *m = &g_models[i];
-                if (!m->prepared[k]) continue;
+                if (!m->prepared[k] && m->type != MT_SU) continue;
                 for (int u = 0; u < m->nu; u++)
                     if (m->opcount[k][u])
                         printf("OPTIME %s %c %d %.3f %u\n", m->name, k == 2 ? 'D' : k ? 'A' : 'X', u,
