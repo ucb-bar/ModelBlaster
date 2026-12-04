@@ -176,6 +176,12 @@ WEST_CMAKE_ARGS=(
     "-DMODEL_PERIODS_US=${PERIODS_US_LIST}"
     "-DMODELBLASTER_POOL_THREADS=${MODELBLASTER_POOL_THREADS}"
 )
+# hw-suite P4-fs (opt-in): extra whitespace-separated CMake args (e.g. -DEXTRA_DTC_OVERLAY_FILE=..., -DZEPHYR_EXTRA_MODULES=...);
+# unset = unchanged.
+if [[ -n "${MICROROS_EXTRA_CMAKE:-}" ]]; then
+    read -ra _mx_extra <<< "${MICROROS_EXTRA_CMAKE}"
+    WEST_CMAKE_ARGS+=("${_mx_extra[@]}")
+fi
 if [[ -n "${MICROROS_BROKER_HART:-}" ]]; then
     WEST_CMAKE_ARGS+=("-DMICROROS_BROKER_HART=${MICROROS_BROKER_HART}")
 fi
