@@ -1760,6 +1760,43 @@ def _add_compact_trace(src: str, upper: str, aper) -> str:
         return src.replace(full, code + "\n" + full)
     return src.replace(full, code)
 
+
+def _add_debug_watchdog(src: str, upper: str) -> str:
+    """vsros fig510 hang localisation, DEBUG ONLY (XPURT_DEBUG_WATCHDOG=1): workers stamp (in memory, no print) the entry they
+    wait on, the entry they run and a done count; main polls every 2 s (target time) instead of joining at once, and after 3
+    polls without progress prints each hart's state and the waited semaphore's count once."""
+    rep = [
+        ("static void xpurt_walk(struct xpurt_worker_arg *wa, int warm_)\n{\n",
+         "static volatile int xdbg_wait[8] = {-1,-1,-1,-1,-1,-1,-1,-1}, xdbg_cur[8] = {-1,-1,-1,-1,-1,-1,-1,-1}, xdbg_done[8], xdbg_fin[8], xdbg_waitk[8];\n"
+         "static void xpurt_walk(struct xpurt_worker_arg *wa, int warm_)\n{\n"),
+        ("            k_sem_take(&sems_[e_->deps[d]], K_FOREVER);\n",
+         "            xdbg_wait[wa->hart & 7] = e_->deps[d]; xdbg_waitk[wa->hart & 7] = 0; xdbg_cur[wa->hart & 7] = -2 - i_;\n"
+         "            k_sem_take(&sems_[e_->deps[d]], K_FOREVER);\n            xdbg_wait[wa->hart & 7] = -1;\n"),
+        ("            k_sem_take(&sems_[e_->time_dep_entry_id], K_FOREVER);\n",
+         "            xdbg_wait[wa->hart & 7] = e_->time_dep_entry_id; xdbg_waitk[wa->hart & 7] = 1;\n"
+         "            k_sem_take(&sems_[e_->time_dep_entry_id], K_FOREVER);\n            xdbg_wait[wa->hart & 7] = -1;\n"),
+        ("            uint64_t t_d0_ = (uint64_t)k_cycle_get_64();\n",
+         "            xdbg_cur[wa->hart & 7] = i_;\n            uint64_t t_d0_ = (uint64_t)k_cycle_get_64();\n"),
+        ("    /* Wait for every worker to drain. */\n",
+         "    { int last_ = -1, still_ = 0, shown_ = 0;\n"
+         "      for (;;) { int fin_ = 0, tot_ = 0; for (int h_ = 0; h_ < 8; h_++) { fin_ += xdbg_fin[h_]; tot_ += xdbg_done[h_]; }\n"
+         "        if (fin_ >= n_workers) break;\n"
+         "        if (tot_ == last_) still_++; else { still_ = 0; last_ = tot_; }\n"
+         "        if (still_ >= 3 && !shown_) { shown_ = 1; printf(\"XDBG STALL done_total=%d\\n\", tot_);\n"
+         "          for (int h_ = 0; h_ < 4; h_++) printf(\"XDBG hart %d cur=%d wait=%d waitkind=%d done=%d fin=%d semcount=%d\\n\", h_, xdbg_cur[h_], xdbg_wait[h_], xdbg_waitk[h_], xdbg_done[h_], xdbg_fin[h_],\n"
+         "              xdbg_wait[h_] >= 0 ? (int)k_sem_count_get(&completion_sems[xdbg_wait[h_]]) : -1); }\n"
+         "        k_msleep(2000); } }\n"
+         "    /* Wait for every worker to drain. */\n"),
+    ]
+    for a, b in rep:
+        if a not in src: raise SystemExit("debug watchdog: anchor not found: " + a[:50])
+        src = src.replace(a, b)
+    # done counter after every completion post, and the finished flag at the end of the walk
+    src = src.replace("k_sem_give(&sems_[i_]);", "k_sem_give(&sems_[i_]); xdbg_done[wa->hart & 7]++;")
+    if "    xpurt_walk(wa, 0);\n" not in src: raise SystemExit("debug watchdog: walk call not found")
+    src = src.replace("    xpurt_walk(wa, 0);\n", "    xpurt_walk(wa, 0);\n    xdbg_fin[wa->hart & 7] = 1;\n")
+    return src
+
 def _add_stamps(src: str) -> str:
     """Two more trace stamps per entry: `got_cores` and `kernel_end`.
 
@@ -2066,6 +2103,8 @@ def main() -> None:
     if os.environ.get("XPURT_DEBUG_PROGRESS") == "1":   # vsros fig510 hang localisation: DEBUG ONLY (prints in the run window)
         src = src.replace("            uint64_t t_d0_ = (uint64_t)k_cycle_get_64();\n",
                           "            printf(\"XD s %d h %d\\n\", (int)i_, (int)wa->hart);\n            uint64_t t_d0_ = (uint64_t)k_cycle_get_64();\n")
+    if os.environ.get("XPURT_DEBUG_WATCHDOG") == "1":   # vsros fig510 hang localisation, DEBUG ONLY
+        src = _add_debug_watchdog(src, re.search(r"static struct xpurt_trace_slot xpurt_trace\[(\w+)_N_ENTRIES\]", src).group(1))
     if os.environ.get("XPURT_COMPACT_TRACE") == "1":   # vsros fig510 compact trace (coordinator [D])
         src = _add_compact_trace(src, re.search(r"static struct xpurt_trace_slot xpurt_trace\[(\w+)_N_ENTRIES\]", src).group(1),
                                  [a for a in os.environ.get("XPURT_COMPACT_APER", "").split(",") if a])
