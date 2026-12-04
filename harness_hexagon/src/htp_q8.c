@@ -47,8 +47,41 @@ static int q8_probe_above(const char *out)
     return 0;
 }
 
+/* q8probe inplace OUT (vq-yolo-htp, probe 30d): HMX :deep:cm / :deep / :above:cm reading a k-tile at activation offset
+ * aoff = 0, 32, 64, 128, 256, 512, 1024, 2048 bytes past an aligned base; identity weight tile (lane k -> column k), so the
+ * output tile shows which activation byte lands at (m, k). Prints "mode aoff m k offset" (offset relative to A; -1 none) */
+static int q8_probe_inplace(const char *out)
+{
+    FILE *f = fopen(out, "w");
+    if (!f) return 2;
+    static uint8_t src[8192 + 20], lo[2048], hi[2048];
+    const uint32_t aos[8] = {0, 32, 64, 128, 256, 512, 1024, 2048}, mds[3] = {2, 3, 0};
+    for (int mi = 0; mi < 3; mi++)
+        for (int a = 0; a < 8; a++) {
+            uint32_t prm[5] = {mds[mi] == 0 ? 4095u : 2047u, 1, 0, mds[mi], aos[a]};
+            int64_t st[1];
+            memcpy(src + 8192, prm, 20);
+            for (int i = 0; i < 8192; i++) src[i] = (uint8_t)((i & 0x7f) + 1);
+            if (htp_probe(30, src, 8192 + 20, lo, 2048, st, 1)) { fclose(f); return 3; }
+            for (int i = 0; i < 8192; i++) src[i] = (uint8_t)(((i >> 7) & 0x3f) + 1);
+            if (htp_probe(30, src, 8192 + 20, hi, 2048, st, 1)) { fclose(f); return 3; }
+            int nat = 0;
+            for (int mm = 0; mm < 64; mm++)
+                for (int k = 0; k < 32; k++) {
+                    const int i = mm * 32 + k;
+                    const int p = lo[i] && hi[i] ? ((hi[i] - 1) << 7) + lo[i] - 1 : -1;
+                    nat += p == i;
+                    fprintf(f, "%u %u %d %d %d\n", mds[mi], aos[a], mm, k, p);
+                }
+            printf("Q8PROBE_INPLACE mode=%u aoff=%u natural_rowmajor=%d/2048\n", mds[mi], aos[a], nat);
+        }
+    fclose(f);
+    return 0;
+}
+
 int htp_q8_probe(int argc, char **argv)
 {
+    if (argc > 3 && !strcmp(argv[2], "inplace")) return q8_probe_inplace(argv[3]);
     if (argc > 3 && !strcmp(argv[2], "above")) return q8_probe_above(argv[3]);
     if (argc > 2 && !strcmp(argv[2], "atime")) {            /* q8probe atime: HMX instruction timing per mode */
         const char *mn[4] = {"above_cm", "deep_cm", "deep", "above"};
