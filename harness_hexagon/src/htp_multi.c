@@ -16,7 +16,10 @@
  * i.e. htp_cut bits 1 | 2 clear; graphs without dav4 / q8 arena ops have no other unsafe bit). Timed rounds then run the
  * graph range by range; the OUT pass interleaves at range granularity: range s of graph a, range s of graph b, ...
  * and an uncut graph runs whole at every step (filler: every range of a cut graph then follows a whole run of it), the
- * walker's interleave gate. */
+ * walker's interleave gate.
+ * vq-yolo-htp: --ranget 1 = timed rounds interleaved at range granularity with per-range medians (RESULT_RANGE; a cut
+ * range after another graph pays its VTCM restore); --seq 2 = per-range medians with each graph's ranges back to back
+ * (then the usual --seq 1 whole-graph rounds). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,7 +108,7 @@ static void mg_cuts(mg_t *m)
 int htp_cmd_multi(int argc, char **argv)
 {
     mg_t M[16];
-    int n = 0, rounds = 20, seq = 0;
+    int n = 0, rounds = 20, seq = 0, ranget = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--g") && i + 3 < argc && n < 16) {
             mg_t *m = &M[n++];
@@ -116,6 +119,7 @@ int htp_cmd_multi(int argc, char **argv)
         } else if (!strcmp(argv[i], "--cuts") && i + 1 < argc && n) M[n - 1].cuts = argv[++i];
         else if (!strcmp(argv[i], "--rounds") && i + 1 < argc) rounds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--seq") && i + 1 < argc) seq = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--ranget") && i + 1 < argc) ranget = atoi(argv[++i]);
     }
     if (!n) { fprintf(stderr, "htp multi --g TAG PREFIX INPUT.bin [OUT.bin] ... [--rounds R] [--seq 0|1]\n"); return 2; }
     double tot = 0;
@@ -143,6 +147,38 @@ int htp_cmd_multi(int argc, char **argv)
     for (int k = 0; k < n; k++) { mg_set(&M[k], 0); mg_run(&M[k]); }        /* first run of each: lazy setup */
     printf("HTP_MULTI_FIRST_RUNS ok graphs=%d\n", n);
     fflush(stdout);
+    if (ranget) {                                      /* vq-yolo-htp: timed rounds interleaved at range granularity, */
+        int maxr0 = 0;                                 /* per-range wall per graph (an uncut graph runs whole at every step) */
+        for (int k = 0; k < n; k++) if (M[k].nr > maxr0) maxr0 = M[k].nr;
+        double *rw = calloc((size_t)n * maxr0 * rounds, sizeof(double));
+        for (int r = 0; r < rounds; r++)
+            for (int s = 0; s < maxr0; s++)
+                for (int k = 0; k < n; k++) {
+                    if (M[k].nr > 1 && s >= M[k].nr) continue;
+                    if (s == 0 || M[k].nr > 1) mg_set(&M[k], 0);
+                    const double t0 = htp_now_ms();
+                    mg_range(&M[k], M[k].nr == 1 ? 0 : s);
+                    rw[((size_t)k * maxr0 + s) * rounds + r] = htp_now_ms() - t0;
+                }
+        for (int k = 0; k < n; k++)
+            for (int s = 0; s < (M[k].nr > 1 ? M[k].nr : maxr0); s++)
+                printf("RESULT_RANGE %s step %d ops %d-%d median_ms=%.4f p99=%.4f rounds=%d\n", M[k].tag, s,
+                       M[k].nr > 1 ? M[k].rb[s] : 0, M[k].nr > 1 ? M[k].rb[s + 1] : M[k].G->g.n_ops,
+                       mg_q(rw + ((size_t)k * maxr0 + s) * rounds, rounds, 0.5), mg_q(rw + ((size_t)k * maxr0 + s) * rounds, rounds, 0.99), rounds);
+        free(rw);
+    } else if (seq == 2) {                             /* vq-yolo-htp: each graph back to back, per-range wall */
+        for (int k = 0; k < n; k++) {
+            double *rw = calloc((size_t)M[k].nr * rounds, sizeof(double));
+            for (int r = 0; r < rounds; r++) {
+                mg_set(&M[k], 0);
+                for (int s = 0; s < M[k].nr; s++) { const double t0 = htp_now_ms(); mg_range(&M[k], s); rw[(size_t)s * rounds + r] = htp_now_ms() - t0; }
+            }
+            for (int s = 0; s < M[k].nr; s++)
+                printf("RESULT_RANGE %s seq step %d ops %d-%d median_ms=%.4f p99=%.4f rounds=%d\n", M[k].tag, s, M[k].rb[s], M[k].rb[s + 1],
+                       mg_q(rw + (size_t)s * rounds, rounds, 0.5), mg_q(rw + (size_t)s * rounds, rounds, 0.99), rounds);
+            free(rw);
+        }
+    }
     if (seq)
         for (int k = 0; k < n; k++)
             for (int r = 0; r < rounds; r++) { mg_set(&M[k], 0); const double t0 = htp_now_ms(); mg_run(&M[k]); M[k].wall[r] = htp_now_ms() - t0; }
