@@ -284,12 +284,25 @@ int k3_q8_ng = 256;                                /* (default 256: board j23b /
 int k3_q8_ngmax = 4;                               /* --q8-ngmax: at most this many groups (else K-outer / plain) */
 int k3_q8_epi4 = 1;                                /* (default on: j23b / j24) --q8-epi4 1: output stage of 4 positions x 16 channels per vector op */
 extern int k3_q8_mb3, k3_q8_dpf;
+int k3_q8_rr = 1;                                   /* --q8-rr 0: no round-robin unit order under contiguous-slice splits */
 int k3_q8_gfork = 1;                                /* --q8-gfork 0: one fork over (group, m-unit) units (gout / numbering) */
 int k3_q8_gout = 1;                                 /* --q8-gout 0: n-groups numbered group-outer even under a static split */
 int k3_pool_contig(void);
 int k3_q8_depiv = 1;                               /* --q8-depiv: vector decoder epilogue (default on: board j30, --check 0) */
 int k3_q8_eclip = 0;                               /* --q8-eclip 1: narrowing-clip U8 output stage in the epi4 path */
 int k3_q8_sfast = 1;                               /* (default on: j23b / j24) --q8-sfast 1: direct stem A blocks (see q8k.sfast) */
+/* (k1-vipl, --q8-rr) round-robin unit order for pools / teams that hand each worker a contiguous slice (static split, stealing
+ * slices): position u of n maps to unit k * nw + w (w = u's slice, k = its offset), so at any time the workers run neighbouring
+ * units (shared input rows / skip rows in L2) as under the dynamic pool. A bijection on 0 .. n-1; identity when rrw <= 1. */
+static inline int64_t q8_rr(int64_t u, int64_t n, int nw)
+{
+    if (nw <= 1 || n < nw) return u;
+    const int64_t q = n / nw, r = n % nw;
+    int64_t w, k;
+    if (u < r * (q + 1)) { w = u / (q + 1); k = u % (q + 1); }
+    else { const int64_t v = u - r * (q + 1); w = r + v / q; k = v % q; }
+    return k * nw + w;
+}
 static inline uint64_t q8_rt(void) { uint64_t t; __asm__ volatile("rdtime %0" : "=r"(t)); return t; }
 static int q8_prof_on(void) { static int on = -1; if (on < 0) on = getenv("K3_Q8_PROF") != NULL; return on; }
 static q8k *q8_all[256];
@@ -634,7 +647,7 @@ static inline void q8_stem_block(const k3_op *op, const q8k *d, const uint8_t *X
         }
     }
 }
-typedef struct { k3_graph *g; k3_op *op; q8k *d; uint8_t *Y; int opitch, ocoff, opad, M, R, mc, mu, gper, gout, gsel; } q8c_ctx;
+typedef struct { k3_graph *g; k3_op *op; q8k *d; uint8_t *Y; int opitch, ocoff, opad, M, R, mc, mu, gper, gout, gsel, rrw; int64_t rrn; } q8c_ctx;
 /* gsel (--q8-gfork, default): n-groups as one fork per group over the m-units (gsel = group + 1): every worker is in the same
  * group whatever the pool / team split (static, dynamic, stealing) */
 /* gout (n-groups under a static contiguous split, e.g. an XPU-RT walker team): units are m-units only and every worker runs
@@ -672,7 +685,7 @@ static void q8_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
     uint64_t tg = 0, tm = 0, te = 0, t0 = 0, t1;
     const int64_t nit = (u1 - u0) * (x->gout ? x->gout : 1);
     for (int64_t it = 0; it < nit; it++) {
-        const int64_t u = x->gout ? u0 + it % (u1 - u0) : u0 + it;
+        const int64_t u = x->gout ? u0 + it % (u1 - u0) : x->rrw > 1 ? q8_rr(u0 + it, x->rrn, x->rrw) : u0 + it;
         const int grp = x->gsel ? x->gsel - 1 : x->gout ? (int)(it / (u1 - u0)) : (int)(u / x->mu),
                   mu = x->gsel || x->gout ? (int)u : (int)(u % x->mu);
         const int nbA = grp * x->gper, nbB = nbA + x->gper < d->nblk ? nbA + x->gper : d->nblk;
@@ -911,6 +924,7 @@ static void q8_conv_k1(k3_graph *g, k3_op *op)
     int units = x.mu * ngr;
     if (ngr > 1 && k3_q8_gfork) {                  /* one fork per n-group */
         if (pf) { const uint64_t t = q8_rt(); d->ph[3] += t - tp0; tp0 = t; }
+        if (k3_q8_rr == 2 || (k3_q8_rr && k3_pool_size() > 1 && k3_pool_contig())) { x.rrw = k3_q8_rr == 2 ? 4 : k3_pool_size(); x.rrn = x.mu; }
         for (int gi = 0; gi < ngr; gi++) {
             x.gsel = gi + 1;
             if (k3_pool_size() == 1 || x.mu < 2) q8_conv_range(&x, 0, x.mu, 0); else k3_parallel(x.mu, 1, q8_conv_range, &x);
@@ -920,6 +934,7 @@ static void q8_conv_k1(k3_graph *g, k3_op *op)
     }
     if (ngr > 1 && (k3_q8_gout == 2 || (k3_q8_gout && k3_pool_size() > 1 && k3_pool_contig())))   /* 2: force (tests) */ { x.gout = ngr; units = x.mu; }
     if (pf) { const uint64_t t = q8_rt(); d->ph[3] += t - tp0; tp0 = t; }
+    if (!x.gout && (k3_q8_rr == 2 || (k3_q8_rr && k3_pool_size() > 1 && k3_pool_contig()))) { x.rrw = k3_q8_rr == 2 ? 4 : k3_pool_size(); x.rrn = units; }
     if (k3_pool_size() == 1 || units < 2) q8_conv_range(&x, 0, units, 0); else k3_parallel(units, 1, q8_conv_range, &x);
     if (pf) { const uint64_t t = q8_rt(); tp0 = t; }
     if (tmp) q8_pool_k1(tmp, TD(op->out[0]), OW, N, 1, OH / 2, OW / 2, 1);
@@ -930,7 +945,7 @@ static void q8_conv_k1(k3_graph *g, k3_op *op)
  * chunk of kc slabs the A chunk of every row block is gathered (a - 128) into a shared packed buffer, each worker runs its
  * own n-blocks against all row blocks (the weight chunk stays in L1, every weight byte is read once) into int32 tiles
  * kept per (n-block, row block); after the last chunk the fp32 epilogue of q8_ref_dconv. */
-typedef struct { k3_graph *g; k3_op *op; q8k *d; int M, R, mblk, k0, kc; int8_t *ach; int32_t *part; const float *Gc; int RB, nw; } q8d_ctx;
+typedef struct { k3_graph *g; k3_op *op; q8k *d; int M, R, mblk, k0, kc; int8_t *ach; int32_t *part; const float *Gc; int RB, nw, rrw; } q8d_ctx;
 /* nw: the caller's k3_pool_size(), passed in because the range functions run on the team's worker threads, where
  * k3_cur_team (thread-local) is not set inside a walker team (hw-suite H9f fix 3bb6b9a5, ported) */
 /* RB: rows per A block of the K-outer GEMMs (8: 2 x 4 kloop, 12: 3 x 4 kloop3, --q8-dmb3); tiles per (n-block, row block) RB * 16 int32 */
@@ -959,7 +974,8 @@ static void q8_dprod_range(void *vc, int64_t b0, int64_t b1, int wid)
     if (k3_q8_dgat && IP(4) % 8 == 0) {            /* --q8-dgat: direct packed gather (rows of both planes, offsets from plane 0) */
         const int IW = IP(3), C = IP(4), pin = IP(5), KW = IP(7), P = IP(8), OW = IP(10), IWp = IW + 2 * pin, KK = IP(6) * KW * C;
         const uint8_t *X0 = TD(op->in[0]);
-        for (int64_t b = b0; b < b1; b++) {
+        for (int64_t b_ = b0; b_ < b1; b_++) {
+            const int64_t b = x->rrw > 1 ? q8_rr(b_, x->mblk, x->rrw) : b_;
             uint64_t offs[16];
             for (int r = 0; r < RB; r++) {
                 const int R = (int)b * RB + r < x->R ? (int)b * RB + r : 0, pl = R / x->M, m = R % x->M, oy = m / OW, ox = m % OW;
@@ -970,7 +986,8 @@ static void q8_dprod_range(void *vc, int64_t b0, int64_t b1, int wid)
         return;
     }
     int8_t *rows = q8_scratch(0, (size_t)RB * kb + 64);
-    for (int64_t b = b0; b < b1; b++) {
+    for (int64_t b_ = b0; b_ < b1; b_++) {
+        const int64_t b = x->rrw > 1 ? q8_rr(b_, x->mblk, x->rrw) : b_;
         for (int r = 0; r < RB; r++) {
             const int R = (int)b * RB + r;         /* row = plane * M + position */
             if (R >= x->R) { memset(rows + (size_t)r * kb, 0x80, (size_t)kb); continue; }
@@ -1129,6 +1146,7 @@ static void q8_dconv_k1(k3_graph *g, k3_op *op)
     q8d_ctx x = {g, op, d, M, R, mblk, 0, 0, ach, part, Gc, RB, 0};
     const int nw = k3_pool_size(), pf = q8_prof_on(), pi = in16 ? 1 : 0;
     x.nw = nw;
+    if (k3_q8_rr == 2 || (k3_q8_rr && nw > 1 && k3_pool_contig())) x.rrw = k3_q8_rr == 2 ? 4 : nw;   /* 2: forced (tests) */
     uint64_t t0 = pf ? q8_ns() : 0, t1;
     for (int k0 = 0; k0 < d->ks; k0 += kc) {
         x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
@@ -1167,7 +1185,8 @@ static void q8_cprod_range(void *vc, int64_t b0, int64_t b1, int wid)
     const int RB = x->RB;
     if (k3_q8_dgat && !IP(22) && IP(4) % 8 == 0) {     /* --q8-dgat: direct packed gather of the chunk's slabs */
         const int C = IP(4), pin = IP(5), KW = IP(7), S = IP(8), P = IP(9), IWp = IP(3) + 2 * pin, OW = IP(11), KK = IP(6) * KW * C;
-        for (int64_t b = b0; b < b1; b++) {
+        for (int64_t b_ = b0; b_ < b1; b_++) {
+            const int64_t b = x->rrw > 1 ? q8_rr(b_, x->mblk, x->rrw) : b_;
             uint64_t offs[16];
             for (int r = 0; r < RB; r++) {
                 const int m = (int)b * RB + r < x->M ? (int)b * RB + r : 0, oy = m / OW, ox = m % OW;
@@ -1178,7 +1197,8 @@ static void q8_cprod_range(void *vc, int64_t b0, int64_t b1, int wid)
         return;
     }
     int8_t *rows = q8_scratch(0, (size_t)RB * kb + 64);
-    for (int64_t b = b0; b < b1; b++) {
+    for (int64_t b_ = b0; b_ < b1; b_++) {
+        const int64_t b = x->rrw > 1 ? q8_rr(b_, x->mblk, x->rrw) : b_;
         for (int r = 0; r < RB; r++) {
             const int m = (int)b * RB + r;
             if (m >= x->M) memset(rows + (size_t)r * kb, 0x80, (size_t)kb);
@@ -1199,7 +1219,8 @@ static void q8_cepi_range(void *vc, int64_t b0, int64_t b1, int wid)
     const q8k *d = x->d;
     const uint8_t *Sk = op->nin > 1 && op->in[1] >= 0 ? TD(op->in[1]) : NULL;
     const int OW = IP(11), N = d->N, OWp = OW + 2 * e->opad;
-    for (int64_t b = b0; b < b1; b++)
+    for (int64_t b_ = b0; b_ < b1; b_++) {
+        const int64_t b = x->rrw > 1 ? q8_rr(b_, x->mblk, x->rrw) : b_;
         for (int nb = 0; nb < d->nblk; nb++) {
             const int32_t *cb = x->part + ((size_t)nb * x->mblk + b) * x->RB * 16;
             const int n0 = nb * 16, nn = N - n0 < 16 ? N - n0 : 16;
@@ -1211,6 +1232,7 @@ static void q8_cepi_range(void *vc, int64_t b0, int64_t b1, int wid)
                 q8_conv_outv(op, d, cb, r / 4, r % 4, yp, Sk, oy, ox, n0, nn);
             }
         }
+    }
 }
 int k3_q8_ko = -1;                                 /* --q8-ko: K-outer convs (-1 auto by estimated traffic, 0 off, 1 all) */
 static int q8_conv_ko(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff, int opad)
@@ -1235,6 +1257,7 @@ static int q8_conv_ko(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff,
     q8d_ctx x = {g, op, d, M, M, mblkR, 0, 0, ach, part, NULL, RB, 0};
     const int nw = k3_pool_size(), pf = q8_prof_on();
     x.nw = nw;
+    if (k3_q8_rr == 2 || (k3_q8_rr && nw > 1 && k3_pool_contig())) x.rrw = k3_q8_rr == 2 ? 4 : nw;   /* 2: forced (tests) */
     uint64_t t0 = pf ? q8_ns() : 0, t1;
     for (int k0 = 0; k0 < d->ks; k0 += kc) {
         x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
@@ -1401,7 +1424,7 @@ void k3_q8_prof_dump(void)
 /* ---------------------------------------------------------------- prepare / run */
 #ifndef Q8_IME
 int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
-int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0, k3_q8_depiv = 0, k3_q8_gout = 1, k3_q8_gfork = 1;
+int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0, k3_q8_depiv = 0, k3_q8_gout = 1, k3_q8_gfork = 1, k3_q8_rr = 1;
 #endif
 #ifdef Q8_IME
 static int q8_slide_ok(const k3_op *op);

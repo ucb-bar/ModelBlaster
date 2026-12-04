@@ -949,6 +949,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_q8_depiv; k3_q8_depiv = atoi(argval(argc, argv, "--q8-depiv", "1")); }
     { extern int k3_q8_gout; k3_q8_gout = atoi(argval(argc, argv, "--q8-gout", "1")); }
     { extern int k3_q8_gfork; k3_q8_gfork = atoi(argval(argc, argv, "--q8-gfork", "1")); }
+    { extern int k3_q8_rr; k3_q8_rr = atoi(argval(argc, argv, "--q8-rr", "1")); }
     { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
       if (k3_epik1 < 0) k3_epik1 = k3_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
