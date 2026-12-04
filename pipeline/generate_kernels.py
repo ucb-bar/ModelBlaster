@@ -1873,12 +1873,25 @@ def generate(
                     _jobs.append((spec, algorithm.name, src, collect_shapes(ir, spec.op, spec),
                                   dict(impls), target, specs, repo_root, out_dir,
                                   harness_dir, io_path, os.path.dirname(os.path.abspath(build_dir))))
+            # The pre-seed already holds the curated kernel of most ops, so many
+            # candidates give the SAME trial (= the seed itself): run one job per
+            # distinct trial first, the duplicates after (they hit the cache
+            # unless their effective atol differs, in which case they run).
+            import hashlib as _hl
+            _seen, _first, _dups = set(), [], []
+            for _j in _jobs:
+                _tr = dict(_j[4]); _tr[_j[0].op] = _j[2]
+                _k = _hl.sha256("".join(o + "\0" + _tr[o] for o in sorted(_tr)).encode()).hexdigest()
+                (_dups if _k in _seen else _first).append(_j); _seen.add(_k)
             log(f"  [verify-prefetch] {len(_jobs)} curated candidate verify(s), "
-                f"{min(_vjobs, len(_jobs))} in parallel")
+                f"{len(_first)} distinct trial(s), {min(_vjobs, len(_first))} in parallel")
             _t0 = _time.time()
-            with _mp.get_context("fork").Pool(min(_vjobs, max(1, len(_jobs)))) as _pool:
-                for _line in _pool.imap_unordered(_prefetch_verify_worker, _jobs):
-                    log(f"  [verify-prefetch] {_line}")
+            for _phase in (_first, _dups):
+                if not _phase:
+                    continue
+                with _mp.get_context("fork").Pool(min(_vjobs, len(_phase))) as _pool:
+                    for _line in _pool.imap_unordered(_prefetch_verify_worker, _phase):
+                        log(f"  [verify-prefetch] {_line}")
             log(f"  [verify-prefetch] done in {_time.time() - _t0:.0f}s")
 
         # KernelBlaster RISC-V winners before everything else (k3-work
