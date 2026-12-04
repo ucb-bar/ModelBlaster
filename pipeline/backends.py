@@ -94,6 +94,13 @@ class Backend:
         for f in self.kernel_cflags:
             f = f.replace("<repo_root>", repo_root)
             f = f.replace("<gemmini_config>", gem_cfg)
+            # MB_RVV_KERNEL_MARCH (scheduled builds only): -march for the plain
+            # rvv backend's kernels.c. A mixed int8/fp16 network generated with
+            # TARGET=rvv (auto-promoted to rvv_f16 at codegen) is linked as the
+            # rvv backend; on a Saturn tile with Zvfh (quad hetero SoC harts 2-3)
+            # its fp16 kernels need e.g. rv64gcv_zfh_zvfh. Unset: unchanged.
+            if self.name == "rvv" and f.startswith("-march=") and os.environ.get("MB_RVV_KERNEL_MARCH"):
+                f = "-march=" + os.environ["MB_RVV_KERNEL_MARCH"]
             out.append(f)
         return tuple(out)
 
@@ -165,7 +172,12 @@ RVV_X60 = Backend(
         # compile at all, so the kernel silently falls back to scalar. Adding
         # extensions cannot change codegen for the int8/fp32 kernels that do not
         # mention _Float16.
-        "-march=rv64gcv_zvl256b_zfh_zvfh",
+        # zicbop: the X60 implements Zicbop (K1 board benches execute prefetch.r and
+        # gain from it). Without it GCC compiles __builtin_prefetch to nothing, which
+        # silently dropped every prefetch of the fp16 conv kernels in-model (a3816afe's
+        # board binary has 0 prefetch.r). prefetch.r is an ORI-x0 hint, and no other
+        # curated kernel calls __builtin_prefetch, so nothing else changes.
+        "-march=rv64gcv_zvl256b_zfh_zvfh_zicbop",
         "-mabi=lp64d",
         "-DMODELBLASTER_RVV_IHWOC_WEIGHTS=1",
         # Where mb_rvv_vxrm_compat.h lives. Same <repo_root> placeholder
@@ -220,7 +232,14 @@ RVV_K3 = Backend(
     description="SpaceMiT K3: rv64gcv zvl256b (X100 VLEN=256; the A100's "
                 "VLEN=1024 is covered by the zvl256b lower bound). Verified "
                 "on the board.",
-    kernel_cflags=RVV_X60.kernel_cflags,
+    # The X60's -march without zicbop (added for the K1 X60 only): the K3 keeps the
+    # -march it was built and verified with.
+    # MB_CORE_X100 (idle-opt, 2026-12-02): the X100 compiles with the X60's flags, so kernels that need a per-core shape
+    # rule (rvv_f16 IC-blocked 1x1 on large planes: K1 / A100 gain, X100 loses) tell the two apart by this define. No
+    # kernel reads it except those rules; every other kernel compiles to the same code. ime_k3_x100 inherits it.
+    kernel_cflags=tuple(
+        "-march=rv64gcv_zvl256b_zfh_zvfh" if f.startswith("-march=") else f
+        for f in RVV_X60.kernel_cflags) + ("-DMB_CORE_X100",),
     kernel_includes=RVV_X60.kernel_includes,
     prj_conf_overlay=RVV_X60.prj_conf_overlay,
     spike_args=RVV_X60.spike_args,
@@ -433,7 +452,10 @@ IME = Backend(
     # exactly as rvv_x60 reaches kernels/rvv/. "rvv_f16" last, as on rvv_x60:
     # the X60 has zvfh, so fp16 ops get vector kernels instead of the scalar
     # reference.
-    curated_aliases=("ime", "rvv", "rvv_f16"),
+    # k1_kernels (2026-12-01): "rvv_x60" after "ime", so the K1-only RVV kernels in kernels/rvv_x60/ (silu memo,
+    # separable SPPF maxpool, flat concat / upsample, pixel-vectorised conv2d_s8_pc, ...) serve every op the IME
+    # kernels do not, as they do on rvv_x60 itself; before, an ime_x60 build fell through to the generic rvv set.
+    curated_aliases=("ime", "rvv_x60", "rvv", "rvv_f16"),
     # Same reasoning as rvv_x60: the host is x86 and no simulator models
     # smt.vmadot, so generation cross-compiles and the board settles numerics.
     verify_method=VERIFY_CROSS_COMPILE,

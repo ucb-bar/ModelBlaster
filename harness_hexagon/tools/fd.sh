@@ -3,7 +3,7 @@
 # ./plans/$PL.*), opt-in fp16 HMX kinds (HTP_F16HMX=1). fd.sh lat|prof|check|acc|lstat [extra args]; env passes through.
 cd "$(dirname "$0")"; mkdir -p out
 PL=${PL:-fd16}; P="plans/$PL.plan plans/$PL.wblob plans/$PL.cblob"
-IN=/home/arduino/vq/vsros/a9/models/fastdepth/calib0.bin; V=/home/arduino/vq/vsros/a9/fd
+IN=${FD_IN:-/home/arduino/vq/vsros/a9/models/fastdepth/calib0.bin}; V=${FD_VAL_DIR:-/home/arduino/vq/vsros/a9/fd}
 mode=$1; shift
 export HTP_F16HMX=${HTP_F16HMX:-1} HTP_WPF=${HTP_WPF:-0}   # no cross-op weight prefetch ring: the fused kernels need the whole VTCM
 case $mode in

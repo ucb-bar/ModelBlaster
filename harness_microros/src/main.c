@@ -63,6 +63,52 @@
 #include "net_c_includes.h"
 #endif
 
+/* Per-model test-input binder macros, generated from the STAGED model.h of
+ * this build (see harness_microros/CMakeLists.txt). Supplies
+ * MB_BIND_TEST_INPUTS(<NAME_UP>, state) for models of ANY input arity --
+ * fused_full declares input0/input1/input2 at int8 and a single input at
+ * fp16, so `.input` alone does not compile. */
+#include "net_input_binders.h"
+
+/* ---- N-network (>3) support -----------------------------------------
+ *
+ * NET_A/NET_B/NET_C are compile-time identities: every per-network symbol in
+ * this file (state struct, output buffer, dispatch table, reset-profile hook,
+ * run_graph, timer callback) is a DISTINCT C type and symbol per model, so
+ * there is nothing to loop over in C. That -- not the trace buffer, not the
+ * hart count -- is what made 3 networks the ceiling
+ * (CMakeLists.txt "supports 2 or 3 networks", run.sh likewise).
+ *
+ * MICROROS_NET_TABLE lifts it by having CMake GENERATE the per-network glue
+ * (net_table_decls.h / net_table_bodies.h) from the same MODEL_NAMES list it
+ * already uses to write net_a_includes.h, and adding a per-HART executor:
+ * one Zephyr thread + one rclc_executor + one rmw session + one rcl node per
+ * hart, carrying one rcl_timer per network pinned to that hart.
+ *
+ * Grouping by hart rather than by network is deliberate, for two reasons:
+ *
+ *   1. It is the idiomatic ROS 2 structure. A single-threaded executor with
+ *      several timer callbacks is the commonest ROS deployment there is, and
+ *      it keeps the baseline's semantics: each network is STATICALLY assigned
+ *      to a hart at build time, callbacks run in registration (= spec) order,
+ *      and nothing reorders or migrates work. It is fixed pinning with more
+ *      than one model per core -- not a scheduler.
+ *   2. It keeps the session count equal to the number of HARTS USED (<= 4),
+ *      so it fits inside LOOPBACK_MAX_SESSIONS = 4
+ *      (lib/microros_local/include/microros_local/transport_loopback.h:32)
+ *      and CONFIG_MICROROS_NODES = 4 (prj.conf). One node+session PER NETWORK
+ *      would need both raised, and CONFIG_MICROROS_NODES is propagated into
+ *      libmicroros's STATIC rmw pools by configure_colcon_meta, i.e. a full
+ *      libmicroros rebuild. Exceeding either cap is exactly the failure
+ *      prj.conf:16-22 documents: the Nth rclc_node_init_default fails on a
+ *      full pool and that network silently never runs.
+ *
+ * The legacy <=3-network path below is untouched and still the one every
+ * existing cell builds, so published numbers cannot move. */
+#ifdef MICROROS_NET_TABLE
+#include "net_table_decls.h"
+#endif
+
 #define _STR_(x) #x
 #define STR(x) _STR_(x)
 
@@ -79,6 +125,116 @@
  * yolov8 (~150 entries) fit without dropping records. */
 #ifndef ROS_TRACE_MAX
 #define ROS_TRACE_MAX 4096
+#endif
+
+/* ---- per-network instance targets ----------------------------------
+ *
+ * NET_A_MAX_ITERS above is a single global cap that every periodic network
+ * shares. The wl_sweep specs do not work that way: each network declares its
+ * own `num_instances` (fastdepth 2, dronet_sf 2, mlp_control_sd 16,
+ * yolov8_nano_sc 1). NET_{A,B,C}_INSTANCES carries those per network; the
+ * build system leaves them undefined unless MODEL_INSTANCES was passed, in
+ * which case they fall back to NET_A_MAX_ITERS and behaviour is unchanged. */
+#ifndef NET_A_INSTANCES
+#define NET_A_INSTANCES NET_A_MAX_ITERS
+#endif
+#ifndef NET_B_INSTANCES
+#define NET_B_INSTANCES NET_A_MAX_ITERS
+#endif
+#ifndef NET_C_INSTANCES
+#define NET_C_INSTANCES NET_A_MAX_ITERS
+#endif
+
+/* ---- cross-network precedence edge ----------------------------------
+ *
+ * The three depth families (depth_chain / depth_nav / depth_contended) each
+ * declare `edges: [{from: fastdepth, to: dronet_sf}]`. On the XPU-RT side
+ * that edge is a pure ORDERING constraint: workload_factory.py makes the
+ * consumer instance's first ops depend on the producer instance's last ops,
+ * generate_xpurt_main.py realises it as `.time_dep_entry_id` ("cross-job
+ * ordering edges") waited on with a k_sem, and every network -- chained ones
+ * included -- still binds its OWN baked test input(s). There is no
+ * tensor handoff on that side and there must not be one here either: the two
+ * ends are not even shape-compatible (MODEL_FASTDEPTH_OUTPUT_SIZE = 16384 vs
+ * MODEL_DRONET_SF_INPUT_SIZE = 49152), so `s_b.input = out_a` would be a
+ * 32 KB out-of-bounds read per dispatch that still produced plausible
+ * numbers. What is missing is the per-instance happens-before edge.
+ *
+ *   MICROROS_EDGE_FROM / _TO  network indices (0=A, 1=B, 2=C), -1 = no edge
+ *   MICROROS_EDGE_MODE   0 = off (default, harness behaves exactly as before)
+ *                        1 = in-process counting semaphore (control arm)
+ *                        2 = real micro-ROS pub/sub on the producer's
+ *                            existing "/<net>/done" topic (idiomatic arm)
+ *
+ * In both arms the producer signals exactly once per COMPLETED instance and
+ * the consumer runs exactly once per signal, so tick i pairs with tick i by
+ * construction -- which is what workload_factory's equal-num_instances
+ * zip(from_instances, to_instances) means. The producer's instance index
+ * travels with the signal and is stamped into the trace's `instance` column
+ * (net_ctx.inst) so the pairing is checkable from the trace, not asserted. */
+#ifndef MICROROS_EDGE_FROM
+#define MICROROS_EDGE_FROM (-1)
+#endif
+#ifndef MICROROS_EDGE_TO
+#define MICROROS_EDGE_TO (-1)
+#endif
+#ifndef MICROROS_EDGE_MODE
+#define MICROROS_EDGE_MODE 0
+#endif
+#define MICROROS_HAS_EDGE (MICROROS_EDGE_MODE != 0)
+
+#if MICROROS_HAS_EDGE && (MICROROS_EDGE_FROM < 0 || MICROROS_EDGE_TO < 0)
+#error "MICROROS_EDGE_MODE set without MICROROS_EDGE_FROM / MICROROS_EDGE_TO"
+#endif
+#if MICROROS_EDGE_MODE == 2 && (defined(MICROROS_NO_BROKER) || defined(MICROROS_NO_MICROROS))
+#error "MICROROS_EDGE_MODE=2 (pub/sub edge) requires the in-target broker"
+#endif
+
+/* ---- run window -----------------------------------------------------
+ *
+ * Legacy rule (MICROROS_INSTANCE_WINDOW=0, the default): the FIRST network to
+ * finish closes the window for everyone -- the one-shot net after one
+ * iteration, or any periodic net that hits NET_A_MAX_ITERS. Combined with
+ * rclc's timers firing first at t_init+period (not at t_init), that makes a
+ * periodic network whose period exceeds the window fire ZERO times. That is
+ * why depth_chain measured `dronet_sf iters=0` against a 359.972 ms period
+ * and a 79.5 ms window, and why depth_contended degenerated to
+ * yolov8_nano_sc alone.
+ *
+ * MICROROS_INSTANCE_WINDOW=1 closes the window only when EVERY network has
+ * reached its own instance target, with MICROROS_WINDOW_DEADLINE_MS as a
+ * backstop so a lost edge signal cannot burn the whole FPGA job timeout. */
+#ifndef MICROROS_INSTANCE_WINDOW
+#define MICROROS_INSTANCE_WINDOW 0
+#endif
+#ifndef MICROROS_WINDOW_DEADLINE_MS
+#define MICROROS_WINDOW_DEADLINE_MS 120000
+#endif
+/* Consumer gives up if no producer signal arrives within this long. */
+#ifndef MICROROS_EDGE_WAIT_MS
+#define MICROROS_EDGE_WAIT_MS 30000
+#endif
+/* Executor spin budget for the pub/sub consumer. Kept short: with a real
+ * subscription rmw_wait takes its available_contexts != 0 branch and blocks
+ * inside uxr_run_session_until_data for this long, and session_memory is
+ * process-global. */
+#ifndef MICROROS_EDGE_SPIN_MS
+#define MICROROS_EDGE_SPIN_MS 2
+#endif
+
+/* An edge under the legacy window rule would let the CONSUMER's completion
+ * close the window and kill its own producer. Make the coupling a build
+ * error rather than a silent mis-measurement. */
+#if MICROROS_HAS_EDGE && !MICROROS_INSTANCE_WINDOW
+#error "MICROROS_EDGE_MODE requires MICROROS_INSTANCE_WINDOW=1"
+#endif
+
+#if defined(MICROROS_NET_TABLE)
+#define MICROROS_NET_COUNT MB_NET_COUNT
+#elif defined(MICROROS_3NET)
+#define MICROROS_NET_COUNT 3
+#else
+#define MICROROS_NET_COUNT 2
 #endif
 
 #define _DISPATCH_FNS(name_up, bs_up) MODEL_##name_up##_DISPATCH_FNS_##bs_up
@@ -115,8 +271,11 @@ void RESET_PROFILE(NET_C_NAME_C, NET_C_BACKEND)(void);
 #define _DISPATCH_FN_TYPE(name) model_##name##_dispatch_fn
 #define DISPATCH_FN_TYPE(name) _DISPATCH_FN_TYPE(name)
 
-#define _TEST_INPUT(name) model_##name##_test_input
-#define TEST_INPUT(name) _TEST_INPUT(name)
+/* No TEST_INPUT(name) macro here on purpose. It expanded to
+ * model_<name>_test_input, which compiles for every single-input model and
+ * fails only on a multi-input one -- precisely the trap that cost us the
+ * FusedSensorNet micro-ROS arm. Bind through MB_BIND_TEST_INPUTS instead
+ * (net_input_binders.h), which is generated from the staged model.h. */
 
 extern const DISPATCH_FN_TYPE(NET_A_NAME_C)
     DISPATCH_FNS(NET_A_NAME_UP, NET_A_BACKEND_UP)[OP_COUNT(NET_A_NAME_UP)];
@@ -162,16 +321,39 @@ struct net_ctx {
     uint64_t               period_us;   /* authoritative; 0 = one-shot */
     uint64_t               wall_cycles;
     uint64_t               iter;
+    /* Instance index stamped into the trace's `instance` column. For an
+     * ordinary network this is just `iter`. For the CONSUMER end of a
+     * cross-network edge it is the PRODUCER's instance index, carried across
+     * the edge -- so the emitted trace itself proves tick-i-to-tick-i
+     * pairing instead of the harness merely claiming it. */
+    uint64_t               inst;
+    uint64_t               target_iters;  /* this network's num_instances */
+    int                    idx;           /* 0 = A, 1 = B, 2 = C */
+    bool                   pub_live;      /* pub_done was actually created */
+    /* OP_COUNT of this network's graph. Used ONLY by the end-of-run
+     * integrity audit to turn `iter` into an expected row count, so a
+     * trace that is short for ANY reason (ROS_TRACE_MAX overflow, BSS
+     * clobber, a network whose rcl init failed and silently never ran)
+     * is arithmetic rather than something a reader has to notice. */
+    int                    op_count;
 };
 
 static struct net_ctx ctx_a, ctx_b;
 #ifdef MICROROS_3NET
 static struct net_ctx ctx_c;
 #endif
+#ifdef MICROROS_NET_TABLE
+/* The table path drives THESE, not ctx_a/b/c. mb_ctx[0..2] shadow
+ * ctx_a/ctx_b/ctx_c by index; the legacy contexts are left compiled (CMake
+ * still emits NET_A/NET_B/NET_C for the first three networks) but unused, so
+ * the <=3-network code below stays byte-for-byte what it was. */
+static struct net_ctx mb_ctx[MB_NET_COUNT];
+#endif
 
 /* 1 MB per executor — micro-ROS init goes deep + dronet's im2col_buf is
  * ~295 KB and yolov8's conv scratch needs similar headroom. */
 #define EXECUTOR_STACK_SIZE 1048576
+#ifndef MICROROS_NET_TABLE
 K_THREAD_STACK_DEFINE(stack_a, EXECUTOR_STACK_SIZE);
 K_THREAD_STACK_DEFINE(stack_b, EXECUTOR_STACK_SIZE);
 #ifdef MICROROS_3NET
@@ -180,6 +362,13 @@ K_THREAD_STACK_DEFINE(stack_c, EXECUTOR_STACK_SIZE);
 static struct k_thread thread_a, thread_b;
 #ifdef MICROROS_3NET
 static struct k_thread thread_c;
+#endif
+#else
+/* One executor thread per HART, not per network: at most as many as the
+ * machine has harts. 1 MB each, same as the legacy per-network stacks. */
+#define MB_MAX_HART_GROUPS CONFIG_MP_MAX_NUM_CPUS
+K_THREAD_STACK_ARRAY_DEFINE(mb_stacks, MB_MAX_HART_GROUPS, EXECUTOR_STACK_SIZE);
+static struct k_thread mb_threads[MB_MAX_HART_GROUPS];
 #endif
 
 /* ----- trace storage ------------------------------------------------- */
@@ -216,12 +405,118 @@ struct ros_trace_slot {
 static struct ros_trace_slot ros_trace[ROS_TRACE_MAX];
 static atomic_t              ros_trace_count = ATOMIC_INIT(0);
 static uint64_t              global_t0       = 0;
+#if defined(MICROROS_COMPACT_TRACE)
+#define CMPG_STR_(x) #x
+#define CMPG_STR(x) CMPG_STR_(x)
+#ifdef MICROROS_COMPACT_APER
+static const char cmp_aper_g[] = ":" CMPG_STR(MICROROS_COMPACT_APER) ":";
+#else
+static const char cmp_aper_g[] = "::";
+#endif
+#endif
 
 static atomic_t net_b_done = ATOMIC_INIT(0);
 static atomic_t net_b_ready = ATOMIC_INIT(0);
 #ifdef MICROROS_3NET
 static atomic_t net_a_ready = ATOMIC_INIT(0);
 #endif
+
+/* One bit per network, set when that network reaches its instance target.
+ * Under MICROROS_INSTANCE_WINDOW the run window is the UNION of all of them.
+ * With the flag off, net_mark_finished() below degenerates to the historical
+ * atomic_set(&net_b_done, 1) and nothing observable changes. */
+static atomic_t nets_done_mask = ATOMIC_INIT(0);
+#define MICROROS_ALL_NETS_MASK ((1 << MICROROS_NET_COUNT) - 1)
+
+/* Edge instrumentation. Emitted as MODELBLASTER_EDGE_AUDIT at the end of the
+ * run so a dropped signal is visible in the uartlog rather than showing up as
+ * a quietly short trace. */
+static atomic_t edge_signals = ATOMIC_INIT(0);  /* producer completions signalled */
+static atomic_t edge_runs    = ATOMIC_INIT(0);  /* consumer dispatches driven     */
+static atomic_t edge_lost    = ATOMIC_INIT(0);  /* waits that timed out           */
+
+/* ---- run-integrity counters ----------------------------------------
+ *
+ * Every way this harness can lose dispatch records used to be silent:
+ *
+ *   1. ROS_TRACE_MAX overflow. trace_record() atomic_inc's the counter
+ *      unconditionally and only then checks `idx < ROS_TRACE_MAX`, so the
+ *      write is dropped with nothing recorded; emit_trace_block() then
+ *      CLAMPED the count (`if (n > ROS_TRACE_MAX) n = ROS_TRACE_MAX`) before
+ *      printing the TRACE_MAGIC_AUDIT line. An overflowing run therefore
+ *      printed "0/4096 slots missing ROS_TRACE_MAGIC" -- indistinguishable
+ *      from a perfect run that happened to produce exactly 4096 rows.
+ *   2. An rcl/rclc init failure. node_thread_fn() printk'd one line and
+ *      `return`ed; main() joined the thread, emitted the trace, and the run
+ *      still reached "*** PASSED ***" with that whole network missing.
+ *   3. The BSS clobber (see ros_trace[] below) -- already audited by
+ *      ROS_TRACE_MAGIC, which is the model the other two now follow.
+ *
+ * net_init_failures counts (2); the capacity arithmetic in
+ * emit_integrity_audit() covers (1) and cross-checks (3) against each
+ * network's own iter x op_count. No counter is touched on the dispatch
+ * path, so a non-overflowing run measures exactly as it did before. */
+static atomic_t net_init_failures = ATOMIC_INIT(0);
+
+#define NET_INIT_FAIL(ctx, stage) do {                                        \
+	printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=%s -- this "    \
+	       "network contributes ZERO dispatches; run is INVALID !!!\n",    \
+	       (ctx)->node_name, (stage));                                     \
+	atomic_inc(&net_init_failures);                                        \
+} while (0)
+
+static const char *s_edge_topic;                /* producer's /<net>/done   */
+#if MICROROS_EDGE_MODE == 1
+/* Counting semaphore rendezvous: one give per completed producer instance,
+ * one take per consumer dispatch. The producer index rides in the ring so
+ * the consumer can stamp it into the trace. */
+#define EDGE_RING_LEN 64
+static struct k_sem edge_sem;
+static uint32_t     edge_inst_ring[EDGE_RING_LEN];
+static atomic_t     edge_give_idx = ATOMIC_INIT(0);
+static atomic_t     edge_take_idx = ATOMIC_INIT(0);
+
+static void edge_signal(uint64_t producer_inst)
+{
+    int g = atomic_inc(&edge_give_idx);
+    edge_inst_ring[g % EDGE_RING_LEN] = (uint32_t)producer_inst;
+    atomic_inc(&edge_signals);
+    k_sem_give(&edge_sem);
+}
+
+static bool edge_wait(uint64_t *producer_inst, k_timeout_t to)
+{
+    if (k_sem_take(&edge_sem, to) != 0) {
+        return false;
+    }
+    int t = atomic_inc(&edge_take_idx);
+    *producer_inst = (uint64_t)edge_inst_ring[t % EDGE_RING_LEN];
+    return true;
+}
+#endif /* MICROROS_EDGE_MODE == 1 */
+
+static inline bool window_closed(void)
+{
+    return atomic_get(&net_b_done) != 0;
+}
+
+/* Mark this network finished. Under MICROROS_INSTANCE_WINDOW the global
+ * window closes only once EVERY network has reached its own target, so a
+ * 359.972 ms period is no longer force-exited by a 2.384 ms peer or by a
+ * 59.8 ms one-shot. */
+static void net_mark_finished(struct net_ctx *ctx)
+{
+#if MICROROS_INSTANCE_WINDOW
+    atomic_or(&nets_done_mask, (atomic_val_t)(1 << ctx->idx));
+    if ((atomic_get(&nets_done_mask) & MICROROS_ALL_NETS_MASK)
+        == MICROROS_ALL_NETS_MASK) {
+        atomic_set(&net_b_done, 1);
+    }
+#else
+    ARG_UNUSED(ctx);
+    atomic_set(&net_b_done, 1);
+#endif
+}
 
 /* Per-dispatch progress marker for post-mortem inspection in the fatal
  * handler. Updated AT THE TOP of each model dispatch (before the call
@@ -334,7 +629,7 @@ static inline void trace_record(const char *net, int inst, int did, int hart,
 }
 
 static void run_graph_a(void) {
-    int iter = (int)ctx_a.iter;
+    int iter = (int)ctx_a.inst;
     RESET_PROFILE(NET_A_NAME_C, NET_A_BACKEND)();
     uint64_t t_run = (uint64_t)k_cycle_get_64();
     /* irq_lock is only needed when another thread (e.g. mlp_control)
@@ -374,7 +669,7 @@ static void run_graph_a(void) {
 
 #ifdef MICROROS_3NET
 static void run_graph_c(void) {
-    int iter = (int)ctx_c.iter;
+    int iter = (int)ctx_c.inst;
     RESET_PROFILE(NET_C_NAME_C, NET_C_BACKEND)();
     uint64_t t_run = (uint64_t)k_cycle_get_64();
     /* Match run_graph_b: mask only MSIE (M-mode IPI). Leaving MTIE
@@ -406,7 +701,7 @@ static void run_graph_c(void) {
 #endif
 
 static void run_graph_b(void) {
-    int iter = (int)ctx_b.iter;
+    int iter = (int)ctx_b.inst;
     RESET_PROFILE(NET_B_NAME_C, NET_B_BACKEND)();
     uint64_t t_run = (uint64_t)k_cycle_get_64();
     /* Debug: bisect which interrupt source on hart 1 is corrupting
@@ -467,7 +762,7 @@ static void run_graph_b(void) {
          * dispatch. The fatal handler dumps these so we can spot
          * input/output/pool corruption between dispatches. */
         last_dispatch_id_b      = (int)i;
-        last_dispatch_input_b   = (void *)s_b.input;
+        last_dispatch_input_b   = (void *)MB_STATE_INPUT0(NET_B_NAME_UP, s_b);
         last_dispatch_output_b  = (void *)s_b.output;
         last_dispatch_pool_b    = (void *)s_b.pool;
         uint64_t s = (uint64_t)k_cycle_get_64() - global_t0;
@@ -499,33 +794,78 @@ static void run_graph_b(void) {
 #  define MICROROS_SKIP_PUBLISH 1
 #endif
 
+/* Publish on "/<net>/done" if this context actually has a publisher.
+ *
+ * The gate used to be the file-scope MICROROS_SKIP_PUBLISH #ifdef, which is
+ * set by MICROROS_NO_PUBLISH=1 -- the default of every campaign build in
+ * experiments/microros/build_microros.sh. That compiled the publisher out of
+ * every measured ELF, so the "/<net>/done" scaffolding this file already had
+ * was dead code. It is a per-CONTEXT runtime flag now, so the PRODUCER end of
+ * a pub/sub edge keeps its publisher under NO_PUBLISH while every other
+ * network stays exactly as silent as before (see node_thread_fn). */
+static void net_publish_done(struct net_ctx *ctx)
+{
+    if (!ctx->pub_live) {
+        return;
+    }
+#if MICROROS_EDGE_MODE == 2
+    if (ctx->idx == MICROROS_EDGE_FROM) {
+        /* The edge payload is the producer's INSTANCE INDEX. That is what
+         * lets the consumer stamp the paired index into its own trace rows,
+         * making tick-i-to-tick-i checkable from the CSV. wall_cycles is
+         * still reported by the MODELBLASTER_WALL_CYCLES markers and by the
+         * trace's own start/end columns, so nothing is lost. */
+        ctx->done_msg.data = (int32_t)ctx->inst;
+    }
+#endif
+    (void)rcl_publish(&ctx->pub_done, &ctx->done_msg, NULL);
+}
+
+/* Producer side of the cross-network edge: called after the graph has
+ * COMPLETED instance ctx->inst. */
+static void net_edge_produced(struct net_ctx *ctx)
+{
+#if MICROROS_HAS_EDGE
+    if (ctx->idx != MICROROS_EDGE_FROM) {
+        return;
+    }
+#if MICROROS_EDGE_MODE == 1
+    edge_signal(ctx->inst);
+#else
+    atomic_inc(&edge_signals);   /* the publish itself carried the signal */
+#endif
+#else
+    ARG_UNUSED(ctx);
+#endif
+}
+
 static void timer_cb_a(rcl_timer_t *t, int64_t last_call_time) {
     ARG_UNUSED(t); ARG_UNUSED(last_call_time);
+    ctx_a.inst = ctx_a.iter;
     if (ctx_a.run_graph) ctx_a.run_graph();
     ctx_a.done_msg.data = (int32_t)(ctx_a.wall_cycles / 1000);
-#ifndef MICROROS_SKIP_PUBLISH
-    (void)rcl_publish(&ctx_a.pub_done, &ctx_a.done_msg, NULL);
-#endif
+    net_publish_done(&ctx_a);
     ctx_a.iter++;
+    net_edge_produced(&ctx_a);
 }
 static void timer_cb_b(rcl_timer_t *t, int64_t last_call_time) {
     ARG_UNUSED(t); ARG_UNUSED(last_call_time);
+    ctx_b.inst = ctx_b.iter;
     if (ctx_b.run_graph) ctx_b.run_graph();
     ctx_b.done_msg.data = (int32_t)(ctx_b.wall_cycles / 1000);
-#ifndef MICROROS_SKIP_PUBLISH
-    (void)rcl_publish(&ctx_b.pub_done, &ctx_b.done_msg, NULL);
-#endif
+    net_publish_done(&ctx_b);
     ctx_b.iter++;
+    net_edge_produced(&ctx_b);
 }
 #ifdef MICROROS_3NET
 static void timer_cb_c(rcl_timer_t *t, int64_t last_call_time) {
     ARG_UNUSED(t); ARG_UNUSED(last_call_time);
+    ctx_c.inst = ctx_c.iter;
     if (ctx_c.run_graph) ctx_c.run_graph();
     ctx_c.done_msg.data = (int32_t)(ctx_c.wall_cycles / 1000);
-#ifndef MICROROS_SKIP_PUBLISH
-    (void)rcl_publish(&ctx_c.pub_done, &ctx_c.done_msg, NULL);
-#endif
+    net_publish_done(&ctx_c);
     ctx_c.iter++;
+    net_edge_produced(&ctx_c);
 }
 
 #ifdef MICROROS_2EXEC_FUSE_BC
@@ -534,17 +874,580 @@ static void timer_cb_c(rcl_timer_t *t, int64_t last_call_time) {
  * the multi-timer setup itself is what triggers the hart-1 stall. */
 static void timer_cb_bc_fused(rcl_timer_t *t, int64_t last_call_time) {
     ARG_UNUSED(t); ARG_UNUSED(last_call_time);
+    ctx_b.inst = ctx_b.iter;
     if (ctx_b.run_graph) ctx_b.run_graph();
     ctx_b.iter++;
 #ifndef MICROROS_FUSE_BC_NO_C
+    ctx_c.inst = ctx_c.iter;
     if (ctx_c.run_graph) ctx_c.run_graph();
     ctx_c.iter++;
+    ctx_c.inst = ctx_c.iter;
     if (ctx_c.run_graph) ctx_c.run_graph();
     ctx_c.iter++;
 #endif
 }
 #endif
 #endif
+
+#ifdef MICROROS_NET_TABLE
+/* ---- generic per-network dispatch body -------------------------------
+ *
+ * One discipline for every network in the table: mask only mie.MSIE (M-mode
+ * IPI) around the graph, and take the per-dispatch MB_DISPATCH_GUARD around
+ * each kernel call. That is EXACTLY what run_graph_c does -- the variant
+ * validated for a network that shares a hart with another executor (fq job
+ * 847) -- and it is the right default here because under the table path any
+ * network may be co-resident.
+ *
+ * It is deliberately NOT run_graph_a's whole-loop irq_lock(): that variant
+ * exists only because net A is alone on its hart and is documented not to be
+ * free to change ("Do not 'clean this up' without a run", run_graph_a). A
+ * network that is alone on its hart under the table path therefore runs with
+ * a slightly weaker interrupt mask than legacy net A would. Stated here
+ * because it is a real, if small, semantic difference between the two paths,
+ * and it is why the <=3 path was left in place rather than retired. */
+#define MB_NET_RUN_GRAPH(i, name_str, NAME_UP, BS_UP, name_c, bs)              \
+	static void mb_run_graph_##i(void)                                     \
+	{                                                                      \
+		int iter = (int)mb_ctx[i].inst;                                \
+		model_##name_c##_reset_profile_##bs();                         \
+		uint64_t t_run = (uint64_t)k_cycle_get_64();                   \
+		unsigned long mask_bits = (1UL << 3); /* MSIE */               \
+		unsigned long saved_mie;                                       \
+		__asm__ volatile("csrrc %0, mie, %1"                           \
+				 : "=r"(saved_mie) : "r"(mask_bits) : "memory"); \
+		for (size_t _k = 0; _k < MODEL_##NAME_UP##_OP_COUNT; _k++) {   \
+			uint64_t _s = (uint64_t)k_cycle_get_64() - global_t0;   \
+			MB_DISPATCH_GUARD_ENTER();                             \
+			MODEL_##NAME_UP##_DISPATCH_FNS_##BS_UP[_k](&mb_s_##i);  \
+			MB_DISPATCH_GUARD_EXIT();                              \
+			uint64_t _e = (uint64_t)k_cycle_get_64() - global_t0;   \
+			trace_record(name_str, iter, (int)_k, mb_ctx[i].cpu,    \
+				     mb_ctx[i].kind_str, _s, _e);              \
+		}                                                              \
+		if (saved_mie & mask_bits) {                                   \
+			__asm__ volatile("csrs mie, %0"                        \
+					 :: "r"(saved_mie & mask_bits) : "memory"); \
+		}                                                              \
+		mb_ctx[i].wall_cycles = (uint64_t)k_cycle_get_64() - t_run;     \
+	}
+
+/* The target_iters guard is what makes a ONE-SHOT network safe to drive from
+ * a shared executor. A one-shot timer is armed with a 1 ns period (same as the
+ * legacy path) so it fires as soon as the executor spins; without this guard
+ * it would keep re-firing and a one-shot net would run many times. */
+#define MB_NET_TIMER_CB(i)                                                     \
+	static void mb_timer_cb_##i(rcl_timer_t *t, int64_t last_call_time)    \
+	{                                                                      \
+		ARG_UNUSED(t); ARG_UNUSED(last_call_time);                     \
+		struct net_ctx *c = &mb_ctx[i];                                \
+		if (c->iter >= c->target_iters) {                              \
+			return;                                                \
+		}                                                              \
+		c->inst = c->iter;                                             \
+		mb_run_graph_##i();                                            \
+		c->done_msg.data = (int32_t)(c->wall_cycles / 1000);           \
+		net_publish_done(c);                                           \
+		c->iter++;                                                     \
+	}
+
+#define MB_NET_INIT(i, name_str, name_c, NAME_UP, bs, hart, per_us, insts)     \
+	do {                                                                   \
+		MB_BIND_TEST_INPUTS(NAME_UP, mb_s_##i);                        \
+		mb_s_##i.output = mb_out_##i;                                  \
+		mb_s_##i.pool   = NULL;                                        \
+		mb_ctx[i].idx          = (i);                                  \
+		mb_ctx[i].session_idx  = -1; /* assigned per hart group */      \
+		mb_ctx[i].node_name    = name_str;                             \
+		mb_ctx[i].done_topic   = "/" name_str "/done";                 \
+		mb_ctx[i].kind_str     = #bs;                                  \
+		mb_ctx[i].cpu          = (hart);                               \
+		mb_ctx[i].period_us    = (uint64_t)(per_us);                   \
+		mb_ctx[i].period_ms    = (uint64_t)(per_us) / 1000ULL;         \
+		mb_ctx[i].op_count     = (int)MODEL_##NAME_UP##_OP_COUNT;      \
+		/* vsros_sweep: every declared instance runs, aperiodic (one-  \
+		 * shot) networks included: num_instances back to back. */    \
+		mb_ctx[i].target_iters = ((insts) > 0) ? (uint64_t)(insts)     \
+						       : 1ULL;                 \
+		mb_ctx[i].run_graph    = mb_run_graph_##i;                     \
+	} while (0)
+
+#include "net_table_bodies.h"
+
+/* ---- how many rcl timers a build may create --------------------------
+ *
+ * MEASURED ROOT CAUSE (spike, tag s6diag): with one rcl_timer per network, a
+ * 6-network build brings up all three sessions and all three nodes, arms four
+ * timers, and then the FIFTH and SIXTH rclc_timer_init_default2() calls fail.
+ * The harness ignored that return value, so the hart-3 executor spun on two
+ * zero-initialised timers for the whole run:
+ *
+ *   [mb_hart3] spin_some rc=800            <- RCL_RET_TIMER_INVALID
+ *   [mb_hart3]   timer dronet_sd ready=0 until_next_ns=0
+ *   [dronet_sd] done -- total iters=0
+ *
+ * against the working groups' rc=0 / until_next_ns=1.
+ *
+ * Why 4: rcl_timer_init2() creates one rcl GUARD CONDITION per timer
+ * (micro_ros_src/src/rcl/rcl/src/rcl/timer.c:174-176), and rmw-microxrcedds
+ * serves guard conditions from a STATIC pool
+ * (rmw_guard_condition.c:27 -> get_memory(&guard_condition_memory), which
+ * returns NULL when full) sized by
+ *   RMW_UXRCE_MAX_GUARD_CONDITION = 4
+ * in the generated
+ *   third-party/micro_ros_zephyr_module/modules/libmicroros/include/
+ *     rmw_microxrcedds_c/config.h:62
+ * whose default comes from rmw_microxrcedds_c/CMakeLists.txt:57. There is NO
+ * Kconfig or colcon.meta plumbing for it (libmicroros.mk:35-41 propagates
+ * NODES/PUBLISHERS/SUBSCRIBERS/CLIENTS/SERVERS/HISTORY and nothing else), so
+ * raising it means editing colcon.meta and rebuilding libmicroros -- shared
+ * state that every other harness in this tree links against.
+ *
+ * RMW_UXRCE_MAX_WAIT_SETS is also 4 (config.h:61), one per rclc_executor, and
+ * RMW_UXRCE_MAX_NODES / RMW_UXRCE_MAX_SESSIONS are 4 as well. Grouping by hart
+ * keeps nodes, sessions and wait sets at the number of HARTS used (<= 4); this
+ * cap is the only one that counts NETWORKS. */
+#ifndef MB_MAX_RCL_TIMERS
+#define MB_MAX_RCL_TIMERS 4
+#endif
+
+/* One timer per network is the more ROS-idiomatic shape and is kept as the
+ * default whenever it fits the pool. Past that the group gets ONE rcl_timer at
+ * the shortest period on its hart and releases each co-resident network on its
+ * own period from inside that callback.
+ *
+ * That is a declared deviation, so state exactly what it does and does not
+ * change. Same: every network is statically pinned, released at its own
+ * declared period, run to completion, in fixed registration order, with no
+ * migration and no global schedule -- which is what makes this a ROS-style
+ * fixed-deployment baseline. Different: the due-time arithmetic lives in the
+ * callback instead of in rcl_timer, and a release can be late by up to one
+ * tick of the group's shortest period. It is the same thing rclc's executor
+ * does internally (poll each timer's readiness, call the ready ones); it is
+ * also the shape harness_microros already ships as MICROROS_2EXEC_FUSE_BC,
+ * which the canonical 3-network campaign build uses. */
+#if defined(MICROROS_NET_TIMER_PER_NET)
+#define MB_TIMER_PER_NET 1
+#elif MB_NET_COUNT <= MB_MAX_RCL_TIMERS
+#define MB_TIMER_PER_NET 1
+#else
+#define MB_TIMER_PER_NET 0
+#endif
+
+/* ---- per-hart executor group ----------------------------------------- */
+struct mb_hart_group {
+	int hart;
+	int session_idx;
+	int n_nets;
+	int net[MB_NET_COUNT];
+	char node_name[20];
+};
+static struct mb_hart_group mb_groups[MB_MAX_HART_GROUPS];
+static int                  mb_n_groups;
+
+#if !MB_TIMER_PER_NET
+/* Next release time per network, in k_uptime_get() milliseconds-as-ticks. The
+ * group's single rcl_timer callback releases the networks that are due. */
+static int64_t mb_next_due_us[MB_NET_COUNT];
+static struct mb_hart_group *mb_cb_group[MB_MAX_HART_GROUPS];
+
+static void mb_group_release(struct mb_hart_group *g)
+{
+	int64_t now_us = (int64_t)k_uptime_ticks() * (1000000 /
+			  CONFIG_SYS_CLOCK_TICKS_PER_SEC);
+	for (int i = 0; i < g->n_nets; i++) {
+		int n = g->net[i];
+		struct net_ctx *c = &mb_ctx[n];
+		if (c->iter >= c->target_iters) {
+			continue;
+		}
+		if (c->period_us != 0 && now_us < mb_next_due_us[n]) {
+			continue;
+		}
+		c->inst = c->iter;
+		c->run_graph();
+		c->done_msg.data = (int32_t)(c->wall_cycles / 1000);
+		net_publish_done(c);
+		c->iter++;
+		if (c->period_us) {
+			/* Advance from the DUE time, not from now, so a late
+			 * release does not permanently slip the cadence -- same
+			 * rule rcl_timer uses. Catch up at most one period. */
+			mb_next_due_us[n] += (int64_t)c->period_us;
+			if (mb_next_due_us[n] < now_us) {
+				mb_next_due_us[n] = now_us + (int64_t)c->period_us;
+			}
+		}
+	}
+}
+
+#define MB_GROUP_TIMER_CB(gi)                                                  \
+	static void mb_group_timer_cb_##gi(rcl_timer_t *t, int64_t lct)        \
+	{                                                                      \
+		ARG_UNUSED(t); ARG_UNUSED(lct);                                \
+		if (mb_cb_group[gi]) {                                         \
+			mb_group_release(mb_cb_group[gi]);                     \
+		}                                                              \
+	}
+MB_GROUP_TIMER_CB(0)
+MB_GROUP_TIMER_CB(1)
+MB_GROUP_TIMER_CB(2)
+MB_GROUP_TIMER_CB(3)
+static const rcl_timer_callback_t mb_group_timer_cbs[4] = {
+	mb_group_timer_cb_0, mb_group_timer_cb_1,
+	mb_group_timer_cb_2, mb_group_timer_cb_3,
+};
+BUILD_ASSERT(MB_MAX_HART_GROUPS <= 4,
+	     "add more MB_GROUP_TIMER_CB instantiations");
+#endif /* !MB_TIMER_PER_NET */
+/* Session bring-up is strictly serialised, group by group: the legacy path
+ * does the same thing with net_b_ready/net_a_ready and documents why
+ * ("Simultaneous CREATE handshakes saturate the broker queue and the later
+ * one faults on a corrupted response"). A counter generalises the chain. */
+static atomic_t mb_groups_ready = ATOMIC_INIT(0);
+
+static bool mb_group_done(const struct mb_hart_group *g)
+{
+	for (int i = 0; i < g->n_nets; i++) {
+		if (mb_ctx[g->net[i]].iter < mb_ctx[g->net[i]].target_iters) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
+{
+	ARG_UNUSED(arg2); ARG_UNUSED(arg3);
+	struct mb_hart_group *g = (struct mb_hart_group *)arg1;
+
+	printk("[%s] starting on hart %d, session_idx=%d, %d network(s)\n",
+	       g->node_name, arch_proc_id(), g->session_idx, g->n_nets);
+
+	/* vsros_sweep fig510 (lazy-V gap): the Saturn-fork CONFIG_RISCV_V_DECOUPLED_LAZY trap handler enables VS only on an
+	 * illegal OP-V (0x57) instruction, so a thread whose first vector-unit access is a vector CSR read (csrr vlenb/vl/vtype,
+	 * SYSTEM opcode) takes a fatal illegal-instruction trap (mlp_control_sd's fp32 rvv kernels begin with csrr vlenb).
+	 * Execute one OP-V instruction here, before the start barrier and outside every measured window, so the lazy trap
+	 * enables VS for this thread. Timing-neutral for the run window. */
+#if defined(CONFIG_RISCV_ISA_EXT_V) || defined(CONFIG_RISCV_V_DECOUPLED_LAZY)
+	{	/* only on harts with the V extension (misa bit 21): the Gemmini tiles (harts 0-1) have no vector unit */
+		unsigned long misa_;
+		__asm__ volatile("csrr %0, misa" : "=r"(misa_));
+		if (misa_ & (1UL << ('V' - 'A'))) {
+			__asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 0, e8, m1, ta, ma\n.option pop" ::: "memory");
+		}
+	}
+#endif
+
+	/* Wait our turn in the bring-up chain. */
+	while (atomic_get(&mb_groups_ready) < g->session_idx) {
+		k_msleep(1);
+	}
+
+	rcl_allocator_t allocator = rcl_get_default_allocator();
+	rcl_init_options_t init_options = rcl_get_zero_initialized_init_options();
+	if (rcl_init_options_init(&init_options, allocator) != RCL_RET_OK) {
+		printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=init_options_init "
+		       "-- run is INVALID !!!\n", g->node_name);
+		atomic_inc(&net_init_failures);
+		return;
+	}
+	rmw_init_options_t *rmw_options =
+		rcl_init_options_get_rmw_init_options(&init_options);
+	if (!rmw_options ||
+	    rmw_uros_options_set_custom_transport(false,
+				(void *)(intptr_t)g->session_idx,
+				loopback_open, loopback_close,
+				loopback_write, loopback_read,
+				rmw_options) != RMW_RET_OK) {
+		printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=custom_transport "
+		       "-- run is INVALID !!!\n", g->node_name);
+		atomic_inc(&net_init_failures);
+		return;
+	}
+
+	rclc_support_t support;
+	if (rclc_support_init_with_options(&support, 0, NULL, &init_options,
+					   &allocator) != RCL_RET_OK) {
+		printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=support_init "
+		       "-- run is INVALID !!!\n", g->node_name);
+		atomic_inc(&net_init_failures);
+		return;
+	}
+
+	rcl_node_t node;
+	if (rclc_node_init_default(&node, g->node_name, "", &support)
+	    != RCL_RET_OK) {
+		/* Exactly the prj.conf:16-22 failure: a full static rmw node
+		 * pool. Loud, and counted, instead of a bare printk. */
+		printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=node_init "
+		       "-- CONFIG_MICROROS_NODES too small? run is INVALID !!!\n",
+		       g->node_name);
+		atomic_inc(&net_init_failures);
+		return;
+	}
+
+	/* One timer per network on this hart, added to ONE executor in spec
+	 * order. No publishers: every campaign build passes
+	 * MICROROS_NO_PUBLISH=1 and none of the >3-network families carries an
+	 * edge, so creating them would only consume the 4-deep static
+	 * CONFIG_MICROROS_PUBLISHERS pool. ctx->pub_live stays false and
+	 * net_publish_done() is a no-op. */
+	/* Indexed by NET in per-net mode and by hart GROUP otherwise, so size it
+	 * for whichever is larger. Function-scope static: one instance shared by
+	 * the group threads, which only ever touch disjoint slots. */
+	static rcl_timer_t mb_timers[(MB_NET_COUNT > MB_MAX_HART_GROUPS)
+					 ? MB_NET_COUNT : MB_MAX_HART_GROUPS];
+	rclc_executor_t executor;
+	(void)mb_timer_cbs;   /* unused in group-timer mode */
+	for (int i = 0; i < g->n_nets; i++) {
+		mb_ctx[g->net[i]].session_idx = g->session_idx;
+	}
+#if MB_TIMER_PER_NET
+	rclc_executor_init(&executor, &support.context, g->n_nets, &allocator);
+	for (int i = 0; i < g->n_nets; i++) {
+		struct net_ctx *c = &mb_ctx[g->net[i]];
+		uint64_t period_ns = (c->period_us == 0)
+					 ? 1ULL : (c->period_us * 1000ULL);
+		/* The return value this harness used to DROP. Dropping it is
+		 * what turned a full static guard-condition pool into two
+		 * networks that silently never ran. */
+		if (rclc_timer_init_default2(&mb_timers[g->net[i]], &support,
+					     period_ns, mb_timer_cbs[g->net[i]],
+					     true) != RCL_RET_OK) {
+			printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s "
+			       "stage=timer_init -- RMW_UXRCE_MAX_GUARD_CONDITION "
+			       "(%d) exhausted? run is INVALID !!!\n",
+			       c->node_name, (int)MB_MAX_RCL_TIMERS);
+			atomic_inc(&net_init_failures);
+			return;
+		}
+		if (rclc_executor_add_timer(&executor,
+					    &mb_timers[g->net[i]]) != RCL_RET_OK) {
+			printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s "
+			       "stage=add_timer -- run is INVALID !!!\n",
+			       c->node_name);
+			atomic_inc(&net_init_failures);
+			return;
+		}
+		printk("[%s] timer %s period_us=%llu target_iters=%llu\n",
+		       g->node_name, c->node_name,
+		       (unsigned long long)c->period_us,
+		       (unsigned long long)c->target_iters);
+	}
+#else
+	/* ONE rcl_timer for the whole group, at the shortest period on this
+	 * hart; mb_group_release() then releases each co-resident network on
+	 * its own period. Keeps guard-condition use at one per HART. */
+	{
+		uint64_t tick_us = 0;
+		int64_t now_us = (int64_t)k_uptime_ticks() *
+				 (1000000 / CONFIG_SYS_CLOCK_TICKS_PER_SEC);
+		for (int i = 0; i < g->n_nets; i++) {
+			struct net_ctx *c = &mb_ctx[g->net[i]];
+			mb_next_due_us[g->net[i]] = now_us;
+			if (c->period_us &&
+			    (tick_us == 0 || c->period_us < tick_us)) {
+				tick_us = c->period_us;
+			}
+			printk("[%s] net %s period_us=%llu target_iters=%llu\n",
+			       g->node_name, c->node_name,
+			       (unsigned long long)c->period_us,
+			       (unsigned long long)c->target_iters);
+		}
+		mb_cb_group[g->session_idx] = g;
+		rclc_executor_init(&executor, &support.context, 1, &allocator);
+		uint64_t period_ns = (tick_us == 0) ? 1ULL : (tick_us * 1000ULL);
+		if (rclc_timer_init_default2(&mb_timers[g->session_idx],
+					     &support, period_ns,
+					     mb_group_timer_cbs[g->session_idx],
+					     true) != RCL_RET_OK ||
+		    rclc_executor_add_timer(&executor,
+					    &mb_timers[g->session_idx])
+			!= RCL_RET_OK) {
+			printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s "
+			       "stage=group_timer_init -- run is INVALID !!!\n",
+			       g->node_name);
+			atomic_inc(&net_init_failures);
+			return;
+		}
+		printk("[%s] group timer period_us=%llu (%d net(s))\n",
+		       g->node_name, (unsigned long long)tick_us, g->n_nets);
+	}
+#endif
+
+	atomic_inc(&mb_groups_ready);
+
+	/* vsros_sweep start barrier (PREDECLARE F1, the K1 v2 ROS 2 semantics):
+	 * every hart group finishes its session/node/timer bring-up first, then
+	 * all groups start together. At the barrier each group resets its rcl
+	 * timer(s), so instance 1 of a periodic network is due one period after
+	 * the common start, and releases instance 0 of every network on this
+	 * hart INLINE, in spec order. Without it the groups started up to
+	 * ~290 ms apart (serialised session bring-up) and that skew landed in
+	 * metric A. */
+	while (atomic_get(&mb_groups_ready) < mb_n_groups) {
+		k_usleep(100);   /* yield: the broker may share this hart */
+	}
+#if MB_TIMER_PER_NET
+	for (int i = 0; i < g->n_nets; i++) {
+		(void)rcl_timer_reset(&mb_timers[g->net[i]]);
+	}
+	for (int i = 0; i < g->n_nets; i++) {
+		struct net_ctx *c = &mb_ctx[g->net[i]];
+		if (c->iter < c->target_iters) {
+			c->inst = c->iter;
+			c->run_graph();
+			c->done_msg.data = (int32_t)(c->wall_cycles / 1000);
+			net_publish_done(c);
+			c->iter++;
+		}
+	}
+#else
+	(void)rcl_timer_reset(&mb_timers[g->session_idx]);
+	{
+		int64_t t_start_us = (int64_t)k_uptime_ticks() *
+				     (1000000 / CONFIG_SYS_CLOCK_TICKS_PER_SEC);
+		for (int i = 0; i < g->n_nets; i++) {
+			mb_next_due_us[g->net[i]] = t_start_us;
+		}
+	}
+	mb_group_release(g);
+#endif
+
+	/* Spin until every network on this hart has met its own instance
+	 * target, or the shared deadline fires. The yield is the smallest
+	 * period on this hart / 4, floored at one 100 us tick -- the same rule
+	 * the legacy periodic path uses, and for the same reason (rclc never
+	 * sleeps on this path, so the cadence is set here and nowhere else). */
+	uint64_t min_period_us = 0;
+	for (int i = 0; i < g->n_nets; i++) {
+		uint64_t p = mb_ctx[g->net[i]].period_us;
+		if (p && (min_period_us == 0 || p < min_period_us)) {
+			min_period_us = p;
+		}
+	}
+	const int64_t deadline = k_uptime_get() + MICROROS_WINDOW_DEADLINE_MS;
+	int _diag = 0;
+	while (!mb_group_done(g)) {
+		rcl_ret_t _rc = rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
+		if (_diag < 3 && _rc != RCL_RET_OK) {
+			/* Only on error: a spinning executor whose timers are
+			 * invalid is the failure that used to be silent. */
+			printk("!!! [%s] spin_some rc=%d uptime=%lld !!!\n",
+			       g->node_name, (int)_rc, (long long)k_uptime_get());
+			_diag++;
+		}
+		/* vsros_sweep: a one-shot network with instances left is ready
+		 * again at once (its instances run back to back), so do not
+		 * sleep between them -- the 1 ms nap put a 1 ms gap between
+		 * consecutive aperiodic instances. */
+		bool oneshot_pending = false;
+		for (int i = 0; i < g->n_nets; i++) {
+			const struct net_ctx *c = &mb_ctx[g->net[i]];
+			if (c->period_us == 0 && c->iter < c->target_iters) {
+				oneshot_pending = true;
+			}
+		}
+		if (oneshot_pending) {
+			k_yield();
+		} else if (min_period_us && min_period_us < 4000ULL) {
+			uint64_t y = min_period_us / 4;
+			k_usleep(y < 100ULL ? 100ULL : (int32_t)y);
+		} else {
+			k_msleep(1);
+		}
+		if (k_uptime_get() > deadline) {
+			printk("[%s] window deadline %d ms hit -- force-closing\n",
+			       g->node_name, (int)MICROROS_WINDOW_DEADLINE_MS);
+			break;
+		}
+	}
+
+	for (int i = 0; i < g->n_nets; i++) {
+		const struct net_ctx *c = &mb_ctx[g->net[i]];
+		printk("[%s] done -- total iters=%llu, last wall_cycles=%llu\n",
+		       c->node_name, (unsigned long long)c->iter,
+		       (unsigned long long)c->wall_cycles);
+	}
+}
+
+/* Build the hart groups from the table's static pinning. Pure bookkeeping:
+ * it preserves spec order within a hart and never moves a network. */
+static bool mb_build_groups(void)
+{
+	mb_n_groups = 0;
+	for (int i = 0; i < MB_NET_COUNT; i++) {
+		int hart = mb_ctx[i].cpu;
+		int g = -1;
+		for (int k = 0; k < mb_n_groups; k++) {
+			if (mb_groups[k].hart == hart) {
+				g = k;
+				break;
+			}
+		}
+		if (g < 0) {
+			if (mb_n_groups >= MB_MAX_HART_GROUPS) {
+				printk("!!! MODELBLASTER_CONFIG_INVALID: more pinned "
+				       "harts than CONFIG_MP_MAX_NUM_CPUS=%d !!!\n",
+				       (int)MB_MAX_HART_GROUPS);
+				return false;
+			}
+			g = mb_n_groups++;
+			mb_groups[g].hart = hart;
+			mb_groups[g].session_idx = g;
+			mb_groups[g].n_nets = 0;
+			snprintf(mb_groups[g].node_name,
+				 sizeof(mb_groups[g].node_name), "mb_hart%d", hart);
+		}
+		mb_groups[g].net[mb_groups[g].n_nets++] = i;
+	}
+	/* The cap that would otherwise fail silently: a 5th rmw session has no
+	 * queue pair at all (transport_loopback.c loopback_open rejects it) and
+	 * a 5th rcl node exhausts the static pool. Refuse to run instead. */
+	if (mb_n_groups > LOOPBACK_MAX_SESSIONS) {
+		printk("!!! MODELBLASTER_CONFIG_INVALID: %d distinct harts needs %d "
+		       "rmw sessions but LOOPBACK_MAX_SESSIONS=%d (and "
+		       "CONFIG_MICROROS_NODES must be >= that) !!!\n",
+		       mb_n_groups, mb_n_groups, LOOPBACK_MAX_SESSIONS);
+		return false;
+	}
+	for (int g = 0; g < mb_n_groups; g++) {
+		printk("*** hart group %d: hart %d, session %d, %d net(s):",
+		       g, mb_groups[g].hart, mb_groups[g].session_idx,
+		       mb_groups[g].n_nets);
+		for (int i = 0; i < mb_groups[g].n_nets; i++) {
+			printk(" %s", mb_ctx[mb_groups[g].net[i]].node_name);
+		}
+		printk(" ***\n");
+	}
+	return true;
+}
+#endif /* MICROROS_NET_TABLE */
+
+#if MICROROS_EDGE_MODE == 2
+/* The consumer end of a pub/sub edge. rclc's subscription callback typedef
+ * (rclc_subscription_callback_t) carries no user context, and a build has at
+ * most one edge, so the consumer ctx is a file static. */
+static struct net_ctx *s_edge_consumer;
+static void edge_sub_cb(const void *msgin)
+{
+    const std_msgs__msg__Int32 *m = (const std_msgs__msg__Int32 *)msgin;
+    struct net_ctx *ctx = s_edge_consumer;
+
+    if (ctx == NULL || m == NULL) {
+        return;
+    }
+    /* The payload IS the producer's instance index -- so this dispatch is
+     * provably paired to that tick, and the trace says which. */
+    ctx->inst = (uint64_t)m->data;
+    if (ctx->run_graph) {
+        ctx->run_graph();
+    }
+    ctx->iter++;
+    atomic_inc(&edge_runs);
+}
+#endif /* MICROROS_EDGE_MODE == 2 */
 
 static void node_thread_fn(void *arg1, void *arg2, void *arg3) {
     ARG_UNUSED(arg2); ARG_UNUSED(arg3);
@@ -572,63 +1475,124 @@ static void node_thread_fn(void *arg1, void *arg2, void *arg3) {
     rcl_allocator_t allocator = rcl_get_default_allocator();
     rcl_init_options_t init_options = rcl_get_zero_initialized_init_options();
     if (rcl_init_options_init(&init_options, allocator) != RCL_RET_OK) {
-        printk("[%s] init_options_init failed\n", ctx->node_name);
+        NET_INIT_FAIL(ctx, "init_options_init");
         return;
     }
     rmw_init_options_t *rmw_options =
         rcl_init_options_get_rmw_init_options(&init_options);
-    if (!rmw_options) return;
+    if (!rmw_options) {
+        NET_INIT_FAIL(ctx, "get_rmw_init_options");
+        return;
+    }
     if (rmw_uros_options_set_custom_transport(false,
                           (void *)(intptr_t)ctx->session_idx,
                           loopback_open, loopback_close,
                           loopback_write, loopback_read,
                           rmw_options) != RMW_RET_OK) {
-        printk("[%s] custom_transport set failed\n", ctx->node_name);
+        NET_INIT_FAIL(ctx, "custom_transport");
         return;
     }
 
     rclc_support_t support;
     if (rclc_support_init_with_options(&support, 0, NULL, &init_options,
                                        &allocator) != RCL_RET_OK) {
-        printk("[%s] support_init failed\n", ctx->node_name);
+        NET_INIT_FAIL(ctx, "support_init");
         return;
     }
 
     rcl_node_t node;
     if (rclc_node_init_default(&node, ctx->node_name, "", &support)
         != RCL_RET_OK) {
-        printk("[%s] node_init failed\n", ctx->node_name);
+        NET_INIT_FAIL(ctx, "node_init");
         return;
     }
 
-#ifndef MICROROS_SKIP_PUBLISH
     /* Mode D (NO_BROKER) and Mode E (NO_PUBLISH) both skip publisher_init:
      * Mode D has no broker to handshake with anyway; Mode E keeps the
      * broker but wants the pure executor-spin/kernel path with zero
-     * RMW writes. rcl_publish in timer_cb_a/b is also #ifdef'd out via
-     * MICROROS_SKIP_PUBLISH. */
+     * RMW writes.
+     *
+     * The one exception is the PRODUCER end of a pub/sub edge. Every
+     * campaign build sets MICROROS_NO_PUBLISH=1, so leaving this as a
+     * file-scope #ifdef would compile the edge out of exactly the builds
+     * that need it. The gate is per-context now; net_publish_done() honours
+     * ctx->pub_live at run time. */
     const rosidl_message_type_support_t *int32_ts =
         ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32);
-    if (rclc_publisher_init_default(&ctx->pub_done, &node, int32_ts,
-                                    ctx->done_topic) != RCL_RET_OK) {
-        printk("[%s] pub_init failed\n", ctx->node_name);
-        return;
+    (void)int32_ts;
+    bool want_pub = true;
+#ifdef MICROROS_SKIP_PUBLISH
+    want_pub = false;
+#endif
+#if MICROROS_EDGE_MODE == 2
+    if (ctx->idx == MICROROS_EDGE_FROM) {
+        want_pub = true;
     }
-    std_msgs__msg__Int32__init(&ctx->done_msg);
+#endif
+    if (want_pub) {
+        if (rclc_publisher_init_default(&ctx->pub_done, &node, int32_ts,
+                                        ctx->done_topic) != RCL_RET_OK) {
+            NET_INIT_FAIL(ctx, "publisher_init");
+            return;
+        }
+        std_msgs__msg__Int32__init(&ctx->done_msg);
+        ctx->pub_live = true;
+    }
+
+    bool one_shot = (ctx->period_us == 0);
+    bool is_edge_consumer = false;
+#if MICROROS_HAS_EDGE
+    is_edge_consumer = (ctx->idx == MICROROS_EDGE_TO);
 #endif
 
     rcl_timer_t timer;
-    bool one_shot = (ctx->period_us == 0);
-    uint64_t period_ns = one_shot ? 1u : (ctx->period_us * 1000ULL);
-    rcl_timer_callback_t _tcb = (ctx == &ctx_a) ? timer_cb_a : timer_cb_b;
-#ifdef MICROROS_3NET
-    if (ctx == &ctx_c) _tcb = timer_cb_c;
-#endif
-    rclc_timer_init_default2(&timer, &support, period_ns, _tcb, true);
-
     rclc_executor_t executor;
-    rclc_executor_init(&executor, &support.context, 1, &allocator);
-    rclc_executor_add_timer(&executor, &timer);
+#if MICROROS_EDGE_MODE == 2
+    static rcl_subscription_t   edge_sub;
+    static std_msgs__msg__Int32 edge_sub_msg;
+#endif
+
+    if (is_edge_consumer) {
+        /* A chained network is driven by its PRODUCER, not by a timer of its
+         * own. Its declared period is still carried through the build (and
+         * printed above) but deliberately unused: the rate of the consumer
+         * end of an equal-num_instances edge IS the producer's rate, which is
+         * exactly what workload_factory's zip(from_instances, to_instances)
+         * means. Giving it its own timer as well is what would break the
+         * pairing. */
+#if MICROROS_EDGE_MODE == 2
+        if (rclc_subscription_init_default(&edge_sub, &node, int32_ts,
+                                           s_edge_topic) != RCL_RET_OK) {
+            printk("[%s] edge sub_init failed on %s\n", ctx->node_name,
+                   s_edge_topic);
+            NET_INIT_FAIL(ctx, "edge_subscription_init");
+            return;
+        }
+        std_msgs__msg__Int32__init(&edge_sub_msg);
+        s_edge_consumer = ctx;
+        rclc_executor_init(&executor, &support.context, 1, &allocator);
+        if (rclc_executor_add_subscription(&executor, &edge_sub, &edge_sub_msg,
+                                           &edge_sub_cb, ON_NEW_DATA)
+            != RCL_RET_OK) {
+            NET_INIT_FAIL(ctx, "edge_add_subscription");
+            return;
+        }
+        printk("[%s] edge consumer: subscribed to %s\n",
+               ctx->node_name, s_edge_topic);
+#elif MICROROS_EDGE_MODE == 1
+        printk("[%s] edge consumer: k_sem rendezvous on %s\n",
+               ctx->node_name, s_edge_topic);
+#endif
+    } else {
+        uint64_t period_ns = one_shot ? 1u : (ctx->period_us * 1000ULL);
+        rcl_timer_callback_t _tcb = (ctx == &ctx_a) ? timer_cb_a : timer_cb_b;
+#ifdef MICROROS_3NET
+        if (ctx == &ctx_c) _tcb = timer_cb_c;
+#endif
+        rclc_timer_init_default2(&timer, &support, period_ns, _tcb, true);
+        rclc_executor_init(&executor, &support.context, 1, &allocator);
+        rclc_executor_add_timer(&executor, &timer);
+    }
 
     if (ctx == &ctx_b) {
         atomic_set(&net_b_ready, 1);
@@ -639,17 +1603,71 @@ static void node_thread_fn(void *arg1, void *arg2, void *arg3) {
     }
 #endif
 
-    if (one_shot) {
+#if MICROROS_INSTANCE_WINDOW
+    const int64_t window_deadline = k_uptime_get() + MICROROS_WINDOW_DEADLINE_MS;
+#endif
+    const uint64_t periodic_max_iters = ctx->target_iters;
+
+    if (is_edge_consumer) {
+#if MICROROS_EDGE_MODE == 2
+        /* Driven entirely by edge_sub_cb, which the executor calls when the
+         * broker fans a /<producer>/done message into this session. Stall
+         * detector so a dropped message ends the run instead of idling to the
+         * job timeout. */
+        int64_t last_progress = k_uptime_get();
+        uint64_t seen = ctx->iter;
+        while (!window_closed() && ctx->iter < periodic_max_iters) {
+            rclc_executor_spin_some(&executor,
+                                    RCL_MS_TO_NS(MICROROS_EDGE_SPIN_MS));
+            k_msleep(1);
+            if (ctx->iter != seen) {
+                seen = ctx->iter;
+                last_progress = k_uptime_get();
+            } else if (k_uptime_get() - last_progress >
+                       (int64_t)MICROROS_EDGE_WAIT_MS) {
+                printk("[%s] edge: no message for %d ms at iter=%llu — "
+                       "giving up\n", ctx->node_name,
+                       (int)MICROROS_EDGE_WAIT_MS,
+                       (unsigned long long)ctx->iter);
+                atomic_inc(&edge_lost);
+                break;
+            }
+        }
+#elif MICROROS_EDGE_MODE == 1
+        while (!window_closed() && ctx->iter < periodic_max_iters) {
+            uint64_t producer_inst = 0;
+            if (!edge_wait(&producer_inst, K_MSEC(MICROROS_EDGE_WAIT_MS))) {
+                printk("[%s] edge: no producer signal in %d ms at iter=%llu — "
+                       "giving up\n", ctx->node_name,
+                       (int)MICROROS_EDGE_WAIT_MS,
+                       (unsigned long long)ctx->iter);
+                atomic_inc(&edge_lost);
+                break;
+            }
+            ctx->inst = producer_inst;
+            if (ctx->run_graph) {
+                ctx->run_graph();
+            }
+            ctx->iter++;
+            atomic_inc(&edge_runs);
+        }
+#endif
+        printk("[%s] edge: signals=%d runs=%d lost=%d\n", ctx->node_name,
+               (int)atomic_get(&edge_signals), (int)atomic_get(&edge_runs),
+               (int)atomic_get(&edge_lost));
+        net_mark_finished(ctx);
+    } else if (one_shot) {
         while (ctx->iter == 0) {
             rclc_executor_spin_some(&executor, RCL_MS_TO_NS(50));
             k_msleep(1);
         }
         /* Signal the periodic threads (dronet, mlp) to stop — the
-         * one-shot network is what defines the "run window". */
-        atomic_set(&net_b_done, 1);
+         * one-shot network is what defines the "run window".  Under
+         * MICROROS_INSTANCE_WINDOW it only marks ITSELF done; the window
+         * closes when every network has met its own instance target. */
+        net_mark_finished(ctx);
     } else {
-        const uint64_t periodic_max_iters = NET_A_MAX_ITERS;
-        while (!atomic_get(&net_b_done) && ctx->iter < periodic_max_iters) {
+        while (!window_closed() && ctx->iter < periodic_max_iters) {
             rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
             /* Yield proportional to the period, not a flat 1 ms. The flat
              * sleep was the entire ~1100 us executor floor: rclc never sleeps
@@ -672,17 +1690,36 @@ static void node_thread_fn(void *arg1, void *arg2, void *arg3) {
             printk("[%s] periodic-iter cap %llu hit before net_b done — "
                    "force-exiting\n", ctx->node_name,
                    (unsigned long long)periodic_max_iters);
-            atomic_set(&net_b_done, 1);
         }
+        net_mark_finished(ctx);
     }
+
+#if MICROROS_INSTANCE_WINDOW
+    /* The window is the UNION of every network's own instance target, so a
+     * network that finished early waits here rather than tearing the run
+     * down under a peer that is still owed instances. Bounded by
+     * MICROROS_WINDOW_DEADLINE_MS. */
+    while (!window_closed()) {
+        if (k_uptime_get() > window_deadline) {
+            printk("[%s] window deadline %d ms hit — force-closing "
+                   "(done_mask=0x%x of 0x%x)\n", ctx->node_name,
+                   (int)MICROROS_WINDOW_DEADLINE_MS,
+                   (unsigned)atomic_get(&nets_done_mask),
+                   (unsigned)MICROROS_ALL_NETS_MASK);
+            atomic_set(&net_b_done, 1);
+            break;
+        }
+        k_msleep(2);
+    }
+#endif
 
     printk("[%s] done — total iters=%llu, last wall_cycles=%llu\n",
            ctx->node_name, (unsigned long long)ctx->iter,
            (unsigned long long)ctx->wall_cycles);
 
-#ifndef MICROROS_SKIP_PUBLISH
-    (void)rcl_publisher_fini(&ctx->pub_done, &node);
-#endif
+    if (ctx->pub_live) {
+        (void)rcl_publisher_fini(&ctx->pub_done, &node);
+    }
     /* rcl_node_fini / rclc_support_fini both send DELETE messages to
      * the broker.  In NO_PUBLISH mode the broker is supposed to be idle
      * after init, but these fini messages still flood the loopback
@@ -749,6 +1786,8 @@ static void single_executor_thread_fn(void *a, void *b, void *c) {
     }
     std_msgs__msg__Int32__init(&ctx_a.done_msg);
     std_msgs__msg__Int32__init(&ctx_b.done_msg);
+    ctx_a.pub_live = true;
+    ctx_b.pub_live = true;
 
     rcl_timer_t timer_a, timer_b;
     bool a_one_shot = (ctx_a.period_us == 0);
@@ -960,12 +1999,15 @@ static void bc_norclc_thread_fn(void *a, void *b, void *c) {
     while (ctx_b.iter < b_max) {
         /* 1 dronet + 2 mlp per outer iteration. ctx_*.run_graph
          * already records each dispatch into ros_trace[]. */
+        ctx_b.inst = ctx_b.iter;
         if (ctx_b.run_graph) ctx_b.run_graph();
         ctx_b.iter++;
 
+        ctx_c.inst = ctx_c.iter;
         if (ctx_c.run_graph) ctx_c.run_graph();
         ctx_c.iter++;
 
+        ctx_c.inst = ctx_c.iter;
         if (ctx_c.run_graph) ctx_c.run_graph();
         ctx_c.iter++;
     }
@@ -995,12 +2037,14 @@ static void no_microros_thread_fn(void *arg1, void *arg2, void *arg3) {
      * before exiting; mirrors broker-mode handshake ordering. */
     bool one_shot = (ctx->period_us == 0);
     if (one_shot) {
+        ctx->inst = 0;
         if (ctx->run_graph) ctx->run_graph();
         ctx->iter = 1;
         atomic_set(&net_b_done, 1);
     } else {
-        const uint64_t periodic_max_iters = NET_A_MAX_ITERS;
+        const uint64_t periodic_max_iters = ctx->target_iters;
         while (!atomic_get(&net_b_done) && ctx->iter < periodic_max_iters) {
+            ctx->inst = ctx->iter;
             if (ctx->run_graph) ctx->run_graph();
             ctx->iter++;
             k_msleep((int)ctx->period_ms);
@@ -1156,7 +2200,7 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
 	direct_htif_putc('\n');
 
 	direct_htif_puts("net_b: s_b.input=");
-	direct_htif_put_hex((unsigned long)s_b.input);
+	direct_htif_put_hex((unsigned long)MB_STATE_INPUT0(NET_B_NAME_UP, s_b));
 	direct_htif_puts(" s_b.output=");
 	direct_htif_put_hex((unsigned long)s_b.output);
 	direct_htif_puts(" s_b.pool=");
@@ -1221,7 +2265,10 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
 	}
 
 	direct_htif_puts("=== HARNESS_FATAL_END ===\n");
-	/* Loop forever — firesim_runner's fault detector ends the workload. */
+	/* vsros_sweep fig510: end the run with a failing HTIF exit (code 3) instead of hanging to the runner timeout (as the
+	 * A28 walker FATAL path does); FireSim then reports FAILED. */
+	while (tohost != 0) { }
+	tohost = ((uint64_t)3 << 1) | 1;
 	for (;;) {
 		__asm__ volatile ("wfi");
 	}
@@ -1237,9 +2284,18 @@ static inline bool is_rodata_str(const char *p) {
     return a >= 0x80000000UL && a < 0x90000000UL;
 }
 
-static void emit_trace_block(void) {
-    int n = atomic_get(&ros_trace_count);
+/* Returns the number of CSV rows actually printed, so the integrity audit
+ * can compare it against what the networks say they dispatched. */
+static int emit_trace_block(void) {
+    /* atomic_inc() in trace_record() returns the PRE-increment value and
+     * always increments, so ros_trace_count is the number of records the run
+     * ATTEMPTED -- including the ones that were dropped for want of a slot.
+     * Read it before clamping: the difference is the overflow, and it was
+     * being thrown away here. */
+    const int attempted = atomic_get(&ros_trace_count);
+    int n = attempted;
     if (n > ROS_TRACE_MAX) n = ROS_TRACE_MAX;
+    const int dropped = attempted - n;
     /* Count entries that lack the magic — those were never written by
      * trace_record or were clobbered by some other code writing to the
      * same memory.  Reports separately from skipped-due-to-bad-strings. */
@@ -1249,9 +2305,69 @@ static void emit_trace_block(void) {
     }
     printk("=== TRACE_MAGIC_AUDIT: %d/%d slots missing ROS_TRACE_MAGIC ===\n",
            no_magic, n);
+    /* Printed BEFORE the CSV block on purpose: if the job times out mid-dump
+     * (which is how the cfg3xF/cfg3xG register dumps were lost) the capacity
+     * verdict is still in the uartlog. */
+    printk("=== MODELBLASTER_TRACE_CAPACITY: attempted=%d capacity=%d "
+           "slots_used=%d dropped=%d ===\n",
+           attempted, (int)ROS_TRACE_MAX, n, dropped);
+    if (dropped > 0) {
+        /* Unmissable, and deliberately phrased so no reader can mistake it
+         * for a warning. A truncated trace means the makespan read off it is
+         * a lower bound on a run that did more work than it recorded. */
+        printk("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
+        printk("!!! MODELBLASTER_ROS_TRACE_OVERFLOW: %d of %d dispatch "
+               "records LOST (ROS_TRACE_MAX=%d). THIS RUN IS INVALID -- "
+               "rebuild with a larger -DROS_TRACE_MAX. !!!\n",
+               dropped, attempted, (int)ROS_TRACE_MAX);
+        printk("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
+    }
+#if defined(MICROROS_COMPACT_TRACE)
+    /* vsros fig510 compact trace (coordinator [D]): the per-entry HTIF dump prints at ~1.7 lines/s wall on the FireSim U250,
+     * so a trace > ~15k rows outlasts the run timeout. One line per (network, instance) [n rows, first start, last end],
+     * then the aperiodic networks' rows in full (MICROROS_COMPACT_APER: colon list). Printed after the run; timing unchanged. */
+    {
+#define CMP_STR_(x) #x
+#define CMP_STR(x) CMP_STR_(x)
+#ifdef MICROROS_COMPACT_APER
+        static const char cmp_aper[] = ":" CMP_STR(MICROROS_COMPACT_APER) ":";
+#else
+        static const char cmp_aper[] = "::";
+#endif
+#define CMP_MAXNET 16
+        static const char *cnet[CMP_MAXNET]; static int cmaxi[CMP_MAXNET], cbase[CMP_MAXNET]; int nn_ = 0;
+        static uint64_t cfirst[ROS_TRACE_MAX], clast[ROS_TRACE_MAX]; static int ccnt[ROS_TRACE_MAX];
+        for (int i = 0; i < n; i++) {
+            struct ros_trace_slot *s = &ros_trace[i]; int k_;
+            if (s->magic != ROS_TRACE_MAGIC || !is_rodata_str(s->net)) continue;
+            for (k_ = 0; k_ < nn_; k_++) if (cnet[k_] == s->net || !strcmp(cnet[k_], s->net)) break;
+            if (k_ == nn_ && nn_ < CMP_MAXNET) { cnet[nn_] = s->net; cmaxi[nn_] = -1; nn_++; }
+            if (k_ < CMP_MAXNET && s->instance > cmaxi[k_]) cmaxi[k_] = s->instance;
+        }
+        int tot_ = 0; for (int k_ = 0; k_ < nn_; k_++) { cbase[k_] = tot_; tot_ += cmaxi[k_] + 1; }
+        for (int j = 0; j < tot_ && j < ROS_TRACE_MAX; j++) { cfirst[j] = UINT64_MAX; clast[j] = 0; ccnt[j] = 0; }
+        for (int i = 0; i < n; i++) {
+            struct ros_trace_slot *s = &ros_trace[i]; int k_;
+            if (s->magic != ROS_TRACE_MAGIC || !is_rodata_str(s->net)) continue;
+            for (k_ = 0; k_ < nn_; k_++) if (cnet[k_] == s->net || !strcmp(cnet[k_], s->net)) break;
+            if (k_ >= nn_) continue;
+            int j = cbase[k_] + s->instance; if (j >= ROS_TRACE_MAX) continue;
+            ccnt[j]++; if (s->start_cycles < cfirst[j]) cfirst[j] = s->start_cycles; if (s->end_cycles > clast[j]) clast[j] = s->end_cycles;
+        }
+        printk("=== MODELBLASTER_ROS_TRACE_COMPACT_BEGIN ===\n");
+        printk("inst,network,instance,n_rows,first_start_cycles,last_end_cycles\n");
+        for (int k_ = 0; k_ < nn_; k_++)
+            for (int q_ = 0; q_ <= cmaxi[k_]; q_++) {
+                int j = cbase[k_] + q_; if (j >= ROS_TRACE_MAX || !ccnt[j]) continue;
+                printk("inst,%s,%d,%d,%llu,%llu\n", cnet[k_], q_, ccnt[j], (unsigned long long)cfirst[j], (unsigned long long)clast[j]);
+            }
+        printk("=== MODELBLASTER_ROS_TRACE_COMPACT_END ===\n");
+    }
+#endif
     printk("=== MODELBLASTER_ROS_TRACE_BEGIN ===\n");
     printk("entry_id,network,instance,dispatch_id,op,name,kind,hart,start_cycles,end_cycles\n");
     int skipped = 0;
+    int emitted = 0;
     for (int i = 0; i < n; i++) {
         struct ros_trace_slot *s = &ros_trace[i];
         if (s->magic != ROS_TRACE_MAGIC ||
@@ -1259,13 +2375,90 @@ static void emit_trace_block(void) {
             skipped++;
             continue;
         }
+#if defined(MICROROS_COMPACT_TRACE) && !defined(MICROROS_COMPACT_KEEP_FULL)
+        {   /* compact mode: full rows only for the aperiodic networks */
+            char key_[72]; snprintk(key_, sizeof(key_), ":%s:", s->net);
+            if (!strstr(cmp_aper_g, key_)) { emitted++; continue; }
+        }
+#endif
         printk("%d,%s,%d,%d,,,%s,%d,%llu,%llu\n",
                i, s->net, s->instance, s->dispatch_id,
                s->kind, s->hart,
                (unsigned long long)s->start_cycles,
                (unsigned long long)s->end_cycles);
+        emitted++;
     }
-    printk("=== MODELBLASTER_ROS_TRACE_END (skipped=%d corrupted) ===\n", skipped);
+    /* The `skipped=%d corrupted` prefix is what collect.py:74 and
+     * gantt_microros.py:142 regex on -- extended, never reshaped. */
+    printk("=== MODELBLASTER_ROS_TRACE_END (skipped=%d corrupted, "
+           "dropped=%d overflow, emitted=%d) ===\n", skipped, dropped, emitted);
+    return emitted;
+}
+
+/* ---- end-of-run integrity audit -------------------------------------
+ *
+ * The one line that makes a short trace impossible to mistake for a good one:
+ * each network reports its own completed instance count, which times its
+ * OP_COUNT is exactly how many rows it must have contributed. Three failure
+ * modes that all used to read as success now each produce a distinct banner
+ * plus a single machine-readable verdict a collector can gate on.
+ *
+ * This runs AFTER the dispatch loops have finished, so it costs the
+ * measurement nothing. */
+static void emit_integrity_audit(struct net_ctx *const *nets, int n_nets,
+                                 int rows_emitted)
+{
+    const int attempted = atomic_get(&ros_trace_count);
+    const int dropped   = attempted > ROS_TRACE_MAX
+                              ? attempted - ROS_TRACE_MAX : 0;
+    const int initfail  = atomic_get(&net_init_failures);
+    uint64_t expected = 0;
+    int zero_iters = 0, short_nets = 0;
+
+    printk("=== MODELBLASTER_NET_AUDIT_BEGIN ===\n");
+    printk("net_audit,network,hart,iters,target_iters,op_count,expected_rows\n");
+    for (int i = 0; i < n_nets; i++) {
+        const struct net_ctx *c = nets[i];
+        if (c == NULL) {
+            continue;
+        }
+        uint64_t rows = c->iter * (uint64_t)c->op_count;
+        expected += rows;
+        printk("net_audit,%s,%d,%llu,%llu,%d,%llu\n",
+               c->node_name, c->cpu,
+               (unsigned long long)c->iter,
+               (unsigned long long)c->target_iters,
+               c->op_count, (unsigned long long)rows);
+        if (c->iter == 0) {
+            zero_iters++;
+            printk("!!! MODELBLASTER_NET_ZERO_ITERS: %s completed ZERO "
+                   "instances -- it is absent from the trace !!!\n",
+                   c->node_name);
+        } else if (c->iter < c->target_iters) {
+            short_nets++;
+        }
+    }
+    printk("=== MODELBLASTER_NET_AUDIT_END ===\n");
+
+    /* expected counts only COMPLETED instances, so rows_emitted should match
+     * it exactly in a healthy run; a partially-executed final instance can
+     * leave rows_emitted slightly HIGHER, which is benign. Lower is not. */
+    const bool rows_lost = (uint64_t)rows_emitted < expected;
+    const bool ok = (dropped == 0) && (initfail == 0) && (zero_iters == 0)
+                    && !rows_lost;
+
+    printk("=== MODELBLASTER_TRACE_VERDICT: %s expected_rows=%llu "
+           "attempted=%d emitted=%d dropped=%d init_failures=%d "
+           "zero_iter_nets=%d short_nets=%d ===\n",
+           ok ? "OK" : "INVALID",
+           (unsigned long long)expected, attempted, rows_emitted,
+           dropped, initfail, zero_iters, short_nets);
+    if (!ok) {
+        printk("!!! MODELBLASTER_RUN_INVALID: do not use this trace as a "
+               "baseline (overflow=%d init_failures=%d zero_iter_nets=%d "
+               "rows_lost=%d) !!!\n",
+               dropped, initfail, zero_iters, rows_lost ? 1 : 0);
+    }
 }
 
 int main(void) {
@@ -1282,14 +2475,14 @@ int main(void) {
 #endif
            );
 
-    s_a.input  = TEST_INPUT(NET_A_NAME_C);
+    MB_BIND_TEST_INPUTS(NET_A_NAME_UP, s_a);
     s_a.output = out_a;
     s_a.pool   = NULL;
-    s_b.input  = TEST_INPUT(NET_B_NAME_C);
+    MB_BIND_TEST_INPUTS(NET_B_NAME_UP, s_b);
     s_b.output = out_b;
     s_b.pool   = NULL;
 #ifdef MICROROS_3NET
-    s_c.input  = TEST_INPUT(NET_C_NAME_C);
+    MB_BIND_TEST_INPUTS(NET_C_NAME_UP, s_c);
     s_c.output = out_c;
     s_c.pool   = NULL;
 #endif
@@ -1302,6 +2495,9 @@ int main(void) {
     ctx_a.run_graph   = run_graph_a;
     ctx_a.period_ms   = NET_A_PERIOD_MS;
     ctx_a.period_us   = NET_A_PERIOD_US;
+    ctx_a.idx         = 0;
+    ctx_a.target_iters = (NET_A_INSTANCES > 0) ? (uint64_t)NET_A_INSTANCES : 1ULL;
+    ctx_a.op_count    = (int)OP_COUNT(NET_A_NAME_UP);
 
     ctx_b.session_idx = 1;
     ctx_b.cpu         = NET_B_HART;
@@ -1311,6 +2507,9 @@ int main(void) {
     ctx_b.run_graph   = run_graph_b;
     ctx_b.period_ms   = NET_B_PERIOD_MS;
     ctx_b.period_us   = NET_B_PERIOD_US;
+    ctx_b.idx         = 1;
+    ctx_b.target_iters = (NET_B_INSTANCES > 0) ? (uint64_t)NET_B_INSTANCES : 1ULL;
+    ctx_b.op_count    = (int)OP_COUNT(NET_B_NAME_UP);
 
 #ifdef MICROROS_3NET
     ctx_c.session_idx = 2;
@@ -1321,6 +2520,45 @@ int main(void) {
     ctx_c.run_graph   = run_graph_c;
     ctx_c.period_ms   = NET_C_PERIOD_MS;
     ctx_c.period_us   = NET_C_PERIOD_US;
+    ctx_c.idx         = 2;
+    ctx_c.target_iters = (NET_C_INSTANCES > 0) ? (uint64_t)NET_C_INSTANCES : 1ULL;
+    ctx_c.op_count    = (int)OP_COUNT(NET_C_NAME_UP);
+#endif
+
+#ifdef MICROROS_NET_TABLE
+    MB_NET_TABLE_INIT;
+    printk("*** microros_demo: %d networks (NET_TABLE path, "
+           "ROS_TRACE_MAX=%d) ***\n", (int)MB_NET_COUNT, (int)ROS_TRACE_MAX);
+    if (!mb_build_groups()) {
+        printk("*** microros_demo ABORT: inexpressible configuration ***\n");
+        sys_reboot(SYS_REBOOT_COLD);
+        return 0;
+    }
+#endif
+
+#if MICROROS_HAS_EDGE
+    {
+        struct net_ctx *nets[3];
+        nets[0] = &ctx_a;
+        nets[1] = &ctx_b;
+#ifdef MICROROS_3NET
+        nets[2] = &ctx_c;
+#else
+        nets[2] = NULL;
+#endif
+        s_edge_topic = nets[MICROROS_EDGE_FROM]->done_topic;
+        /* A chained consumer runs once per producer instance, never more. */
+        nets[MICROROS_EDGE_TO]->target_iters =
+            nets[MICROROS_EDGE_FROM]->target_iters;
+#if MICROROS_EDGE_MODE == 1
+        k_sem_init(&edge_sem, 0, EDGE_RING_LEN);
+#endif
+        printk("*** edge: %s -> %s (mode %d, topic %s, %llu instances) ***\n",
+               nets[MICROROS_EDGE_FROM]->node_name,
+               nets[MICROROS_EDGE_TO]->node_name,
+               (int)MICROROS_EDGE_MODE, s_edge_topic,
+               (unsigned long long)nets[MICROROS_EDGE_TO]->target_iters);
+    }
 #endif
 
     global_t0 = (uint64_t)k_cycle_get_64();
@@ -1334,7 +2572,21 @@ int main(void) {
      * inside the model kernels writes to base + stale-vstart * elem,
      * faulting with mcause=6 misaligned-store as soon as the second
      * thread runs. */
-#ifdef MICROROS_SINGLE_EXECUTOR
+#if defined(MICROROS_NET_TABLE)
+    /* One thread per hart group, pinned, started in bring-up order. */
+    for (int g = 0; g < mb_n_groups; g++) {
+        k_tid_t tid = k_thread_create(
+            &mb_threads[g], mb_stacks[g], K_THREAD_STACK_SIZEOF(mb_stacks[g]),
+            mb_hart_thread_fn, &mb_groups[g], NULL, NULL,
+            K_PRIO_PREEMPT(1), K_FP_REGS, K_FOREVER);
+        k_thread_name_set(tid, mb_groups[g].node_name);
+        k_thread_cpu_pin(tid, mb_groups[g].hart);
+        k_thread_start(tid);
+    }
+    for (int g = 0; g < mb_n_groups; g++) {
+        k_thread_join(&mb_threads[g], K_FOREVER);
+    }
+#elif defined(MICROROS_SINGLE_EXECUTOR)
     k_tid_t tid_se = k_thread_create(
         &thread_a, stack_a, K_THREAD_STACK_SIZEOF(stack_a),
         single_executor_thread_fn, NULL, NULL, NULL,
@@ -1473,8 +2725,35 @@ int main(void) {
     broker_quiesce();
 #endif
 #ifndef MICROROS_SKIP_TRACE
-    emit_trace_block();
+    {
+        int rows = emit_trace_block();
+        struct net_ctx *const audit_nets[] = {
+#ifdef MICROROS_NET_TABLE
+            MB_NET_AUDIT_LIST
+#else
+            &ctx_a, &ctx_b,
+#ifdef MICROROS_3NET
+            &ctx_c,
 #endif
+#endif
+        };
+        emit_integrity_audit(audit_nets,
+                             (int)(sizeof(audit_nets) / sizeof(audit_nets[0])),
+                             rows);
+    }
+#endif
+#if MICROROS_HAS_EDGE
+    printk("=== MODELBLASTER_EDGE_AUDIT: mode=%d signals=%d runs=%d lost=%d ===\n",
+           (int)MICROROS_EDGE_MODE, (int)atomic_get(&edge_signals),
+           (int)atomic_get(&edge_runs), (int)atomic_get(&edge_lost));
+#endif
+#ifdef MICROROS_NET_TABLE
+    for (int i = 0; i < MB_NET_COUNT; i++) {
+        printk("=== MODELBLASTER_WALL_CYCLES [%s] === %llu\n",
+               mb_ctx[i].node_name,
+               (unsigned long long)mb_ctx[i].wall_cycles);
+    }
+#else
     printk("=== MODELBLASTER_WALL_CYCLES [" NET_A_NAME "] === %llu\n",
            (unsigned long long)ctx_a.wall_cycles);
     printk("=== MODELBLASTER_WALL_CYCLES [" NET_B_NAME "] === %llu\n",
@@ -1483,6 +2762,7 @@ int main(void) {
     printk("=== MODELBLASTER_WALL_CYCLES [" NET_C_NAME "] === %llu\n",
            (unsigned long long)ctx_c.wall_cycles);
 #endif
+#endif /* MICROROS_NET_TABLE */
     sys_reboot(SYS_REBOOT_COLD);
     return 0;
 }

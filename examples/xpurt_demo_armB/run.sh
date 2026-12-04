@@ -206,15 +206,16 @@ for i in "${!MODEL_LIST[@]}"; do
     MODEL_GEN_DIR_ARGS+=("--model-gen-dir" "${_n}=${REPO_ROOT}/examples/${_d}/${_q}/generated/${BACKEND_LIST[0]}")
 done
 
+# vsros-firesim: this pin's generate_xpurt_main has no --model-gen-dir (dropped by the
+# 735f114d revert); every model here has one input, so the arity lookup is not needed.
 python -m modelblaster.pipeline.generate_xpurt_main \
-    "${MODEL_GEN_DIR_ARGS[@]}" \
     --schedule "${SCHEDULE_JSON}" \
     --out "${MAIN_C}" \
     --name "${SCHED_NAME}" \
     --dispatch-table-header "$(basename "${SCHED_H}")" \
     --core-kinds "${CPU_P_KIND},${CPU_E_KIND}" \
     --backends "${BACKENDS}" \
-    --registry "${REGISTRY}"
+    --registry "${REGISTRY}" ${XPURT_WALKER_ARGS:-}
 
 # 3) west build harness_xpurt with the generated sources + all backends.
 _mb_stage_end generate_kernels

@@ -548,8 +548,8 @@ static int glue_ok(htp_graph *G, k3_op *op, size_t *bytes)
         return 1;
     }
     if (op->kind == K_ROPE_HALF)
-        return op->ip[2] == 32 && is16(g, op->in[0]) && is16(g, op->in[1]) && is16(g, op->in[2]) && is16(g, op->out[0]) &&
-               op->ip[0] * op->ip[1] * 64 * 2 * 2 < (6 << 20);
+        return (op->ip[2] == 32 || op->ip[2] == 64) && is16(g, op->in[0]) && is16(g, op->in[1]) && is16(g, op->in[2]) &&
+               is16(g, op->out[0]) && op->ip[0] * op->ip[1] * op->ip[2] * 2 * 2 * 2 < (6 << 20);   /* vq-lang: half 64 */
     if (op->kind == K_SOFTMAX) return isf(g, op->in[0]) && isf(g, op->out[0]) && op->ip[1] <= 32768;   /* vq-lang-gd: 16384 -> 32768 */
     if (op->kind == K_ROW_GATHER) {                         /* vq-lang-gd: constant index -> UDMA list */
         if (g->t[op->in[1]].kind != TK_CONST || g->t[op->in[1]].dtype != DT_I32) return 0;

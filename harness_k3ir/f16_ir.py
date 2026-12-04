@@ -119,6 +119,12 @@ def lower_cnn(fp32_dir: str, out: str) -> dict:
         nxt = g["ops"][i + 1] if i + 1 < len(g["ops"]) else None
         if k == "conv2d_grouped" and sh.get("G", 1) == 1:      # ViNT's EfficientNet: plain convs
             op["op"] = k = "conv2d"
+        if k == "conv2d_dw":                                   # FastDepth's MobileNet: depthwise = grouped, G = C
+            C = sh["C"]
+            op["op"] = k = "conv2d_grouped"
+            op["shape"] = sh = {"N": sh.get("N", 1), "IC": C, "IH": sh["IH"], "IW": sh["IW"], "OC": C, "OH": sh["OH"],
+                                "OW": sh["OW"], "KH": sh["KH"], "KW": sh["KW"], "SH": sh["SH"], "SW": sh["SW"],
+                                "PH": sh["PH"], "PW": sh["PW"], "DH": sh.get("DH", 1), "DW": sh.get("DW", 1), "G": C}
         if (k in ("conv2d", "conv2d_grouped") and nxt is not None and nxt["op"] == "batchnorm2d"
                 and nxt["inputs"] == op["outputs"] and readers.get(op["outputs"][0], 0) == 1):
             sc = np.asarray(W[nxt["weight"]], np.float64).reshape(-1)
@@ -132,6 +138,28 @@ def lower_cnn(fp32_dir: str, out: str) -> dict:
             ops.append(op)
             skip.add(i + 1)
             nfold += 1
+            continue
+        if k == "batchnorm2d":                                 # a BN no conv precedes (pre-activation ResNets,
+            C = sh["C"]                                        # DroNet): per-channel affine = depthwise 1 x 1 conv
+            wk = op["weight"] + ".dw1x1"
+            W[wk] = np.asarray(W[op["weight"]], np.float32).reshape(C, 1, 1, 1)
+            op = {"name": op["name"], "op": "conv2d_grouped", "inputs": list(op["inputs"]),
+                  "outputs": list(op["outputs"]), "weight": wk, "bias": op["bias"],
+                  "shape": {"N": sh.get("N", 1), "IC": C, "IH": sh["H"], "IW": sh["W"], "OC": C, "OH": sh["H"],
+                            "OW": sh["W"], "KH": 1, "KW": 1, "SH": 1, "SW": 1, "PH": 0, "PW": 0, "DH": 1, "DW": 1,
+                            "G": C}}
+            ops.append(op)
+            continue
+        if k == "elu":                                         # mlp_control: ELU = ewise1 opcode 20 (p0 = alpha)
+            op = {"name": op["name"], "op": "ewise1", "inputs": list(op["inputs"]), "outputs": list(op["outputs"]),
+                  "opc": 20, "p0": float(op.get("alpha", 1.0)), "p1": 0.0, "shape": {"n": sh["n"]}}
+            ops.append(op)
+            continue
+        if k == "relu6":                                       # FastDepth's MobileNet: clamp(0, 6) = ewise1 opcode 15
+            op = {"name": op["name"], "op": "ewise1", "inputs": list(op["inputs"]), "outputs": list(op["outputs"]),
+                  "opc": 15, "p0": 0.0, "p1": 6.0, "shape": {"n": sh.get("n", int(np.prod(
+                      g["tensors"][op["outputs"][0]]["shape"])))}}
+            ops.append(op)
             continue
         if k == "chunk2_c1":
             assert sh["N"] == 1, op["name"]

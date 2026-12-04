@@ -1,0 +1,686 @@
+{
+ "mlp_control": {
+  "groups": [
+   [
+    0,
+    8
+   ]
+  ],
+  "t8_ms_X": 0.2072,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "mlp_control_sa": {
+  "groups": [
+   [
+    0,
+    13
+   ]
+  ],
+  "t8_ms_X": 0.0087,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "mlp_control_sd": {
+  "groups": [
+   [
+    0,
+    8
+   ]
+  ],
+  "t8_ms_X": 0.0185,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "mlp_control_sf": {
+  "groups": [
+   [
+    0,
+    13
+   ]
+  ],
+  "t8_ms_X": 0.0405,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "dronet": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.7435,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "dronet_sb": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.2795,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "dronet_sc": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.8325,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "dronet_sd": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.5204,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "dronet_se": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.5777,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "dronet_sf": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.7329,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "dronet_sg": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.7552,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "yolov8_nano": {
+  "groups": [
+   [
+    0,
+    17
+   ],
+   [
+    17,
+    41
+   ],
+   [
+    41,
+    101
+   ],
+   [
+    101,
+    175
+   ],
+   [
+    175,
+    238
+   ],
+   [
+    238,
+    298
+   ]
+  ],
+  "t8_ms_X": 6.4887,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "yolov8_nano_sc": {
+  "groups": [
+   [
+    0,
+    13
+   ],
+   [
+    13,
+    50
+   ],
+   [
+    50,
+    145
+   ],
+   [
+    145,
+    227
+   ],
+   [
+    227,
+    298
+   ]
+  ],
+  "t8_ms_X": 4.7052,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "yolov8_nano_se": {
+  "groups": [
+   [
+    0,
+    9
+   ],
+   [
+    9,
+    30
+   ],
+   [
+    30,
+    67
+   ],
+   [
+    67,
+    138
+   ],
+   [
+    138,
+    184
+   ],
+   [
+    184,
+    241
+   ],
+   [
+    241,
+    298
+   ]
+  ],
+  "t8_ms_X": 7.0641,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "yolov8_nano_sf": {
+  "groups": [
+   [
+    0,
+    6
+   ],
+   [
+    6,
+    24
+   ],
+   [
+    24,
+    45
+   ],
+   [
+    45,
+    72
+   ],
+   [
+    72,
+    132
+   ],
+   [
+    132,
+    170
+   ],
+   [
+    170,
+    213
+   ],
+   [
+    213,
+    247
+   ],
+   [
+    247,
+    298
+   ]
+  ],
+  "t8_ms_X": 9.2674,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "yolov8_nano_sh": {
+  "groups": [
+   [
+    0,
+    3
+   ],
+   [
+    3,
+    6
+   ],
+   [
+    6,
+    11
+   ],
+   [
+    11,
+    23
+   ],
+   [
+    23,
+    27
+   ],
+   [
+    27,
+    48
+   ],
+   [
+    48,
+    72
+   ],
+   [
+    72,
+    101
+   ],
+   [
+    101,
+    143
+   ],
+   [
+    143,
+    168
+   ],
+   [
+    168,
+    190
+   ],
+   [
+    190,
+    225
+   ],
+   [
+    225,
+    242
+   ],
+   [
+    242,
+    261
+   ],
+   [
+    261,
+    298
+   ]
+  ],
+  "t8_ms_X": 14.6014,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "fastdepth": {
+  "groups": [
+   [
+    0,
+    12
+   ],
+   [
+    12,
+    23
+   ],
+   [
+    23,
+    48
+   ],
+   [
+    48,
+    115
+   ],
+   [
+    115,
+    170
+   ],
+   [
+    170,
+    191
+   ],
+   [
+    191,
+    202
+   ],
+   [
+    202,
+    214
+   ],
+   [
+    214,
+    225
+   ],
+   [
+    225,
+    226
+   ],
+   [
+    226,
+    236
+   ],
+   [
+    236,
+    237
+   ],
+   [
+    237,
+    238
+   ],
+   [
+    238,
+    240
+   ],
+   [
+    240,
+    242
+   ],
+   [
+    242,
+    248
+   ]
+  ],
+  "t8_ms_X": 31.3337,
+  "rule": "round(t8 / 1 ms) in [1, 16]"
+ },
+ "yolov8_nano_s8": {
+  "groups": [
+   [
+    0,
+    48
+   ],
+   [
+    48,
+    88
+   ]
+  ],
+  "t8_ms_X": 1.6822,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "k3_m5 s5 --prof X8 (static int8 plan)"
+ },
+ "yolov8_nano_sc_s8": {
+  "groups": [
+   [
+    0,
+    88
+   ]
+  ],
+  "t8_ms_X": 1.2045,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "k3_m5 s5 --prof X8 (static int8 plan)"
+ },
+ "yolov8_nano_dc16": {
+  "groups": [
+   [
+    0,
+    17
+   ],
+   [
+    17,
+    41
+   ],
+   [
+    41,
+    101
+   ],
+   [
+    101,
+    175
+   ],
+   [
+    175,
+    238
+   ],
+   [
+    238,
+    298
+   ]
+  ],
+  "t8_ms_X": 6.4887,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "yolov8_nano_sc_dc16": {
+  "groups": [
+   [
+    0,
+    13
+   ],
+   [
+    13,
+    50
+   ],
+   [
+    50,
+    145
+   ],
+   [
+    145,
+    227
+   ],
+   [
+    227,
+    298
+   ]
+  ],
+  "t8_ms_X": 4.7052,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "yolov8_nano_se_dc16": {
+  "groups": [
+   [
+    0,
+    9
+   ],
+   [
+    9,
+    30
+   ],
+   [
+    30,
+    67
+   ],
+   [
+    67,
+    138
+   ],
+   [
+    138,
+    184
+   ],
+   [
+    184,
+    241
+   ],
+   [
+    241,
+    298
+   ]
+  ],
+  "t8_ms_X": 7.0641,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "yolov8_nano_sf_dc16": {
+  "groups": [
+   [
+    0,
+    6
+   ],
+   [
+    6,
+    24
+   ],
+   [
+    24,
+    45
+   ],
+   [
+    45,
+    72
+   ],
+   [
+    72,
+    132
+   ],
+   [
+    132,
+    170
+   ],
+   [
+    170,
+    213
+   ],
+   [
+    213,
+    247
+   ],
+   [
+    247,
+    298
+   ]
+  ],
+  "t8_ms_X": 9.2674,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "yolov8_nano_sh_dc16": {
+  "groups": [
+   [
+    0,
+    3
+   ],
+   [
+    3,
+    6
+   ],
+   [
+    6,
+    11
+   ],
+   [
+    11,
+    23
+   ],
+   [
+    23,
+    27
+   ],
+   [
+    27,
+    48
+   ],
+   [
+    48,
+    72
+   ],
+   [
+    72,
+    101
+   ],
+   [
+    101,
+    143
+   ],
+   [
+    143,
+    168
+   ],
+   [
+    168,
+    190
+   ],
+   [
+    190,
+    225
+   ],
+   [
+    225,
+    242
+   ],
+   [
+    242,
+    261
+   ],
+   [
+    261,
+    298
+   ]
+  ],
+  "t8_ms_X": 14.6014,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "dronet_dc16": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.7435,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "dronet_sb_dc16": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.2795,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "dronet_sc_dc16": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.8325,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "dronet_sd_dc16": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.5204,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "dronet_se_dc16": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.5777,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "dronet_sf_dc16": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.7329,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ },
+ "dronet_sg_dc16": {
+  "groups": [
+   [
+    0,
+    61
+   ]
+  ],
+  "t8_ms_X": 0.7552,
+  "rule": "round(t8 / 1 ms) in [1, 16]",
+  "source": "the network's work/groups.json cuts (every cut is safe in the dc16 copy)"
+ }
+}

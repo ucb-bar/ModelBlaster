@@ -58,6 +58,10 @@
 # configured to do.
 
 set -euo pipefail
+# K1 builds: weights and intermediate buffers on 64 KB boundaries by default (MB_DATA_ALIGN64K, Q408; idle-opt
+# penalty check 2026-12-02, dissertation tracker C707 / C708: 10 networks, no penalty beyond the run spread, FastDepth
+# -12.6 % at w1 and -27 % at w4; footprint +0.1-0.2 MB per binary). MB_DATA_ALIGN64K=0 restores the old layout.
+export MB_DATA_ALIGN64K="${MB_DATA_ALIGN64K:-1}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Board defaults. board_config.py is stdlib-only so it runs before PYTHONPATH
@@ -223,6 +227,9 @@ echo "=== 3/5 generate kernels (${TARGET}) ==="
 KEEPREF_ARGS=()
 [[ -n "${KEEP_REFERENCE_OPS:-}" ]] && \
     KEEPREF_ARGS+=(--keep-reference-ops "${KEEP_REFERENCE_OPS}")
+# PIN_ALGORITHMS="op=alg[,op=alg]" pins generate_kernels algorithms (e.g. conv2d_s8=ime_vmadot_tiled for the A31
+# ime variant on ime_x60).
+if [[ -n "${PIN_ALGORITHMS:-}" ]]; then IFS=, read -ra _pins <<< "${PIN_ALGORITHMS}"; for _p in "${_pins[@]}"; do KEEPREF_ARGS+=(--pin-algorithm "${_p}"); done; fi
 
 "${PY}" -m modelblaster.pipeline.generate_kernels \
     --ir "${GEN}/graph.json" --out-dir "${GEN}/generated" \
@@ -246,6 +253,8 @@ b = backends.get(sys.argv[1])
 print(" ".join(b.resolved_kernel_cflags(sys.argv[2])))
 PYEOF
 )" || KERNEL_CFLAGS=""
+# MB_EXTRA_KERNEL_CFLAGS (idle-opt): extra kernel defines for opt-in kernel variants (e.g. -DMB_CF16_OCVEC); empty by default.
+KERNEL_CFLAGS="${KERNEL_CFLAGS}${MB_EXTRA_KERNEL_CFLAGS:+ ${MB_EXTRA_KERNEL_CFLAGS}}"
 # Registry-declared A100 harts that must self-register with the kernel; the
 # runtime does the registering, the build only has to know which CPUs. Passed
 # only when non-empty so K1 build lines are unchanged.

@@ -69,6 +69,10 @@ void *aocl_map(aocl_graph *G, int tid, int write);      /* host pointer to a ten
 void aocl_unmap(aocl_graph *G, int tid);
 void aocl_enqueue_ops(aocl_graph *G, int i0, int i1);
 void aocl_finish(void);
+void aocl_finish_graph(void);                            /* wait for a graph: AOCL_WAIT 0 clFinish / 1 event spin / 3 host flag */
+int aocl_wait_mode(void);
+extern long aocl_flag_fallbacks;
+void aocl_warm(double us, int blocking);                /* GPU spin kernel of `us` on a second queue (warm primitive) */
 size_t aocl_tbytes(aocl_graph *G, int tid);
 
 /* kernel table (aocl_kern.c) ----------------------------------------------------------------------------------- */

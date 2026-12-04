@@ -2,7 +2,7 @@
 # board (under scripts/vq_lock.sh): CLIPSeg fp16 plan with the opt-in fp16 HMX variant (HTP_F16HMX=1).
 # clip.sh lat|prof|acc|check|def [extra args]; env passes through (HTP_* flags).
 cd "$(dirname "$0")"; mkdir -p out
-M=/home/arduino/vq/aocl/models/clip; P="$M/f16/pk.plan $M/f16/pk.wblob $M/f16/pk.cblob"
+M=${VQ_MODELS:-/home/arduino/vq/aocl/models}/clip; P="$M/f16/pk.plan $M/f16/pk.wblob $M/f16/pk.cblob"
 mode=$1; shift
 export HTP_F16HMX=${HTP_F16HMX:-1}
 case $mode in

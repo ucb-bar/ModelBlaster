@@ -23,6 +23,9 @@ enum {
     K_SOFTPLUS, K_TANH, K_MUL, K_SDPA, K_CONV_T2D, K_SIGMOID, K_IM2COL,
     K_CAST, K_MAXPOOL2D, K_UPSAMPLE_NEAREST, K_GATHER, K_CONV2D_GROUPED, K_CUMSUM, K_STRIDED_SCATTER, K_REDUCE,
     K_TOPK, K_ROW_GATHER, K_MSDA, K_WATTN,     /* vq-lang-gd */
+    K_CONV_S8, K_MAP_S8, K_CAT_S8, K_ADD_S8, K_MAXPOOL_S8, K_UPS_S8, K_QIN_S8, K_DQ_S8,   /* (k3_m5) static per-tensor int8 path (s8_pack.py, kern_s8.c) */
+    /* merge note (ventuno-scenarios): the k3_m5 kinds follow the vq-lang-gd kinds; s8_pack.py appends to pack_ir.KINDS,
+     * so both orders agree. Plans packed by idle-opt-k3-hgemm before this merge carry s8 kind ids 4 lower: re-pack. */
     K_NKINDS
 };
 extern const char *k3_kind_names[K_NKINDS];
@@ -64,6 +67,11 @@ typedef struct k3_op {
     void *dconv;                  /* --dconv (opt-in numerics): this int8 GEMM runs as a direct conv (kern_opt.c dconv_d), its
                                      im2col (+ quantize) skipped */
     int nfused;                   /* kern_neon.c: computed inside a later op (the int8 GEMM's pack phase); impl 2 */
+    void *dc;                     /* (k3_dconv) --dc 8 / 16 (opt-in numerics): this int8 GEMM runs as a direct conv (kern_dconv.c),
+                                     its im2col + quantize skipped */
+    void *s8;                     /* (k3_m5) kern_s8.c descriptor of a static int8 conv */
+    int dcskip;                   /* (k3_m5) impl 2 set by the direct-conv plan (kern_dconv.c): the op's work is done by a
+                                     direct conv or its producer; a walker cut before / after it is safe */
     int fuse3;                    /* fp16 x * sigmoid(c x) chain: > 0 on the mul_scalar (index of the final mul), -1 on
                                      the sigmoid and the mul (computed by the mul_scalar) */
 } k3_op;
@@ -71,6 +79,7 @@ typedef struct k3_op {
  * bit j of ip[K3_IP_WF16] set when weight j is stored as binary16 */
 #define K3_IP_WN 32
 #define K3_IP_WF16 39
+#define K3_IP_CATSKIP 31   /* (k3_dconv) catn: bit j set = input j written in place by its producer (kern_dconv.c) */
 
 typedef struct {
     int n_tensors, n_ops, n_in, n_out;
@@ -113,7 +122,11 @@ enum { BK_REF = 0, BK_A100 = 1, BK_X100 = 2, BK_NEON = 3 };   /* BK_NEON: kern_n
 extern int k3_backend;              /* which optimised kernels to use */
 extern int k3_opt_mask;             /* bit per kind: 1 = use optimised kernel when available */
 
-void k3_ref_run(k3_graph *g, k3_op *op);                 /* reference (scalar C) kernels */
+void k3_ref_run(k3_graph *g, k3_op *op);
+void k3_s8_ref(k3_graph *g, k3_op *op);                  /* (k3_m5) reference kernels of the static int8 kinds */
+int k3_s8_prepare(k3_graph *g, k3_op *op);              /* 1 if kern_s8.c's optimised kernel takes the op */
+void k3_s8_run(k3_graph *g, k3_op *op);
+void k3_s8_plan(k3_graph *g);                           /* (k3_m5) producer-side plane writes between s8 convs */                 /* reference (scalar C) kernels */
 int k3_opt_prepare(k3_graph *g, k3_op *op);              /* 1 if an optimised kernel takes the op */
 void k3_opt_run(k3_graph *g, k3_op *op);
 int k3_op_is_f16(k3_graph *g, k3_op *op);                /* any float operand or weight in binary16 */
@@ -132,6 +145,8 @@ typedef struct {
     int add16;
     int M, N, N0, N1, N2, tm, tn, nbt;
     int relu;                     /* max(y, 0) before the rounding (= relu of the rounded value: rounding is monotonic) */
+    int silu;                     /* (k3_dconv) the next op's silu applied to the stored binary16 values, in place, right
+                                     after each block store: the separate silu op's arithmetic on the same values */
 } k3_epi16;
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0);
 
@@ -153,6 +168,8 @@ extern int k3_layout_mode;
 int k3_layout_plan(k3_graph *g);
 int8_t *k3_lay_row(const k3_op *q, int8_t *out, int64_t K, int64_t m);
 void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M);
+void k3_lay_put_block(const k3_op *q, int8_t *out, int64_t K, const int8_t *rows, int64_t mb, int nrows);
+void k3_lay_par_rows(int64_t M, int rows, int64_t work, k3_range_fn fn, void *ctx);
 void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx);
 void k3_lay_unpack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk);
 void k3_lay_pack(const int8_t *src, int8_t *dst, int64_t M, int64_t K, int tm, int tk);

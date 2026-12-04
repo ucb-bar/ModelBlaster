@@ -56,11 +56,15 @@ def test_cli_prints_compact_string():
 def test_rvv_k3_backend_matches_x60():
     from modelblaster.pipeline.backends import BACKENDS
     k3, x60 = BACKENDS["rvv_k3"], BACKENDS["rvv_x60"]
-    assert k3.kernel_cflags == x60.kernel_cflags
+    # Same flags except zicbop, which only the K1 X60 build declares (70d95932); the K3
+    # keeps the -march it was verified with (test_ime_k3_x100). Plus the core define that
+    # per-core shape rules key on (rvv_f16 IC-blocked 1x1, idle-opt).
+    assert k3.kernel_cflags == tuple(f.replace("_zicbop", "") for f in x60.kernel_cflags) + ("-DMB_CORE_X100",)
     # Both cores have zvfh, so both inherit kernels/rvv then kernels/rvv_f16.
     assert k3.curated_aliases == x60.curated_aliases == ("rvv", "rvv_f16")
-    # The K1 IME backend keeps IME first, then the same two RVV sets.
-    assert BACKENDS["ime_x60"].curated_aliases == ("ime", "rvv", "rvv_f16")
+    # The K1 IME backend keeps IME first, then the K1 rvv_x60 set (d249d451: "ime_x60 lineage gains rvv_x60
+    # (after ime)"), then the same two RVV sets.
+    assert BACKENDS["ime_x60"].curated_aliases == ("ime", "rvv_x60", "rvv", "rvv_f16")
     assert k3.verify_method == x60.verify_method
 
 
@@ -69,9 +73,10 @@ def test_rvv_k3_a100_backend():
     a100, k3 = BACKENDS["rvv_k3_a100"], BACKENDS["rvv_k3"]
     assert "-march=rv64gcv_zvl1024b_zfh_zvfh" in a100.kernel_cflags
     assert not any("zvl256b" in f for f in a100.kernel_cflags)
-    # every other flag identical to rvv_k3
-    rest = lambda b: [f for f in b.kernel_cflags if not f.startswith("-march=")]
+    # every other flag identical to rvv_k3, except the X100 core define (the A100 is not an X100)
+    rest = lambda b: [f for f in b.kernel_cflags if not f.startswith("-march=") and f != "-DMB_CORE_X100"]
     assert rest(a100) == rest(k3)
+    assert "-DMB_CORE_X100" not in a100.kernel_cflags
     assert a100.curated_aliases == ("rvv",)
     assert a100.verify_method == k3.verify_method
 

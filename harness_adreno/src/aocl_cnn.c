@@ -119,77 +119,149 @@ static void add2(aocl_op *o, cl_kernel k, size_t g0, size_t g1, size_t LW)
     aocl_add(o, k, 2, g, l);
 }
 
-/* conv2d (+ SiLU + residual) as one cconv launch. Environment: AOCL_CNN_HM 0 (default: fp32 products and sums) /
- * 1 (half mad and sums) / 2 (half mad in chunks of AOCL_CNN_HCH blocks, fp32 sums); AOCL_CNN_TP (pixels per
- * work-item, default 2), AOCL_CNN_OCFAST (default 1), AOCL_CNN_LWS (work-group size, default 64) */
-static int prep_cconv(cnn_t *c, int i, int out, int res, int act)
+/* weight texels of conv op into t (image width OCBT, column offset oc0): texel (oc0 + ocb, ((kh * KW + kw) * ICB + icb) * 8
+ * + j) = w[ocb * 8 .. + 7][icb * 8 + j][kh][kw] */
+static void packw(aocl_graph *G, k3_op *op, uint16_t *t, int OCBT, int oc0)
 {
-    aocl_graph *G = c->G;
-    k3_op *op = &G->g.ops[i];
-    aocl_op *o = &G->ao[i];
-    const int IC = (int)P(1), IH = (int)P(2), IW = (int)P(3), OC = (int)P(4), OH = (int)P(5), OW = (int)P(6), KH = (int)P(7),
-              KW = (int)P(8), ICB = cb8(IC), OCB = cb8(OC), KR = KH * KW * ICB * 8;
-    if (KR > 16384 || OCB > 16384) return 0;
-    /* weights: texel (ocb, ((kh * KW + kw) * ICB + icb) * 8 + j) = w[ocb * 8 .. + 7][icb * 8 + j][kh][kw] */
+    const int IC = (int)P(1), OC = (int)P(4), KH = (int)P(7), KW = (int)P(8), ICB = cb8(IC);
     const uint16_t *w = (const uint16_t *)(G->wh + op->w[0]);
-    uint16_t *t = calloc((size_t)KR * OCB * 8, 2);
     for (int oc = 0; oc < OC; oc++)
         for (int ic = 0; ic < IC; ic++)
             for (int kh = 0; kh < KH; kh++)
                 for (int kw = 0; kw < KW; kw++) {
                     const size_t k = (size_t)((kh * KW + kw) * ICB + ic / 8) * 8 + ic % 8;
-                    t[(k * OCB + oc / 8) * 8 + oc % 8] = w[((size_t)(oc * IC + ic) * KH + kh) * KW + kw];
+                    t[(k * OCBT + oc0 + oc / 8) * 8 + oc % 8] = w[((size_t)(oc * IC + ic) * KH + kh) * KW + kw];
                 }
+}
+static void packb(aocl_graph *G, k3_op *op, float *b)
+{
+    if (op->w[1] < 0) return;
+    const uint8_t *bh = G->wh + op->w[1];
+    const int h16 = (int)((op->ip[K3_IP_WF16] >> 1) & 1);
+    for (int j = 0; j < (int)P(4); j++) b[j] = h16 ? (float)((const _Float16 *)bh)[j] : ((const float *)bh)[j];
+}
+
+/* per-launch tile choice: AOCL_CNN_TUNE=1 times TP 1 / 2 x work-group 32 / 64 / 128 on the device at prepare and keeps
+ * the fastest (every choice computes each output identically: byte-identical); AOCL_CNN_TUNED="op:tp:lws,..." applies
+ * a recorded choice without timing */
+static int tuned(int i, int *tp, int *lw)
+{
+    const char *s = getenv("AOCL_CNN_TUNED");
+    char key[32];
+    snprintf(key, sizeof key, "%d:", i);
+    for (const char *p = s; p && *p; ) {
+        if (!strncmp(p, key, strlen(key))) { if (sscanf(p + strlen(key), "%d:%d", tp, lw) == 2) return 1; }
+        p = strchr(p, ',');
+        if (p) p++;
+    }
+    return 0;
+}
+
+/* conv2d (+ SiLU + residual) as one cconv launch; j >= 0: conv j (same geometry, no residual) rides in the same launch
+ * (G2); stem: the conv reads the fp32 graph input x32 directly (its import is fused away). Environment: AOCL_CNN_HM 0
+ * (default: fp32 products and sums) / 1 (half mad and sums) / 2 (half mad in chunks of AOCL_CNN_HCH blocks, fp32 sums);
+ * AOCL_CNN_TP (pixels per work-item, default 2), AOCL_CNN_OCFAST (default 1), AOCL_CNN_LWS (work-group size, 64) */
+static int prep_cconv(cnn_t *c, int i, int out, int res, int act, int j, int outj, const void *x32)
+{
+    aocl_graph *G = c->G;
+    k3_op *op = &G->g.ops[i], *opj = j >= 0 ? &G->g.ops[j] : NULL;
+    aocl_op *o = &G->ao[i];
+    const int IC = (int)P(1), IH = (int)P(2), IW = (int)P(3), OC = (int)P(4), OH = (int)P(5), OW = (int)P(6), KH = (int)P(7),
+              KW = (int)P(8), ICB = cb8(IC), OCB = cb8(OC), KR = KH * KW * ICB * 8;
+    const int ICBj = opj ? cb8((int)opj->ip[1]) : 0, OCBj = opj ? cb8((int)opj->ip[4]) : 0, KRj = KH * KW * ICBj * 8;
+    const int OCBT = OCB + OCBj, KRT = KR > KRj ? KR : KRj;
+    if (KRT > 16384 || OCBT > 16384) return 0;
+    uint16_t *t = calloc((size_t)KRT * OCBT * 8, 2);
+    packw(G, op, t, OCBT, 0);
+    if (opj) packw(G, opj, t, OCBT, OCB);
     cl_image_format fm = {CL_RGBA, CL_UNSIGNED_INT32};
     cl_image_desc ds;
     memset(&ds, 0, sizeof ds);
     ds.image_type = CL_MEM_OBJECT_IMAGE2D;
-    ds.image_width = (size_t)OCB;
-    ds.image_height = (size_t)KR;
+    ds.image_width = (size_t)OCBT;
+    ds.image_height = (size_t)KRT;
     cl_int e;
     cl_mem wimg = clCreateImage(aocl_ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fm, &ds, t, &e);
     free(t);
-    if (e != CL_SUCCESS) { fprintf(stderr, "aocl_cnn: weight image %dx%d: %d\n", OCB, KR, e); return 0; }
+    if (e != CL_SUCCESS) { fprintf(stderr, "aocl_cnn: weight image %dx%d: %d\n", OCBT, KRT, e); return 0; }
     o->img[0] = wimg;
-    float *b = calloc((size_t)OCB * 8 + 8, sizeof(float));
-    if (op->w[1] >= 0) {
-        const uint8_t *bh = G->wh + op->w[1];
-        const int h16 = (int)((op->ip[K3_IP_WF16] >> 1) & 1);
-        for (int j = 0; j < OC; j++) b[j] = h16 ? (float)((const _Float16 *)bh)[j] : ((const float *)bh)[j];
-    }
-    float *bias = aocl_svm(((size_t)OCB * 8 + 8) * sizeof(float));
-    aocl_svm_write(bias, b, ((size_t)OCB * 8 + 8) * sizeof(float));
+    const size_t nb = (size_t)OCBT * 8 + 8;
+    float *b = calloc(nb, sizeof(float));
+    packb(G, op, b);
+    if (opj) packb(G, opj, b + OCB * 8);
+    float *bias = aocl_svm(nb * sizeof(float));
+    aocl_svm_write(bias, b, nb * sizeof(float));
     free(b);
     o->own[0] = bias;
-    const int TP = envi("AOCL_CNN_TP", 2), HM = envi("AOCL_CNN_HM", 0), LW = envi("AOCL_CNN_LWS", 64),
-              ocf = envi("AOCL_CNN_OCFAST", 1);
-    char d[512];
-    snprintf(d, sizeof d, "-DKH=%d -DKW=%d -DSH=%d -DSW=%d -DPH=%d -DPW=%d -DTP=%d -DHM=%d -DHCH=%d -DACT=%d -DRES=%d -DRDIMG=%d -DOCFAST=%d",
-             KH, KW, (int)P(9), (int)P(10), (int)P(11), (int)P(12), TP, HM, envi("AOCL_CNN_HCH", 4), act, res >= 0, c->rdimg, ocf);
-    cl_kernel k = aocl_kernel("cnn", "cconv", d);
-    const chome hx = hof(c, op->in[0]), hy = hof(c, out), hr = res >= 0 ? hof(c, res) : hx;
-    int a = 0;
-    aocl_arg_mem(k, a++, rd(c, hx.ar));
-    aocl_arg_i(k, a++, hx.row);
-    aocl_arg_i(k, a++, IH);
-    aocl_arg_i(k, a++, IW);
-    aocl_arg_i(k, a++, c->ar[hx.ar].Wp);
-    aocl_arg_i(k, a++, ICB);
-    aocl_arg_mem(k, a++, wimg);
-    aocl_arg_ptr(k, a++, bias);
-    aocl_arg_mem(k, a++, rd(c, hr.ar));
-    aocl_arg_i(k, a++, hr.row);
-    aocl_arg_i(k, a++, c->ar[hr.ar].Wp);
-    aocl_arg_mem(k, a++, c->ar[hy.ar].buf);
-    aocl_arg_i(k, a++, hy.row);
-    aocl_arg_i(k, a++, OH);
-    aocl_arg_i(k, a++, OW);
-    aocl_arg_i(k, a++, c->ar[hy.ar].Wp);
-    const size_t tiles = (size_t)(OH * OW + TP - 1) / TP;
-    if (ocf) add2(o, k, (size_t)OCB, tiles, (size_t)LW);
-    else add2(o, k, tiles, (size_t)OCB, (size_t)LW);
-    o->impl = "cconv";
-    o->flops = 2.0 * OC * OH * OW * (double)IC * KH * KW;
+    int TP = envi("AOCL_CNN_TP", 2), LW = envi("AOCL_CNN_LWS", 64);
+    const int HM = envi("AOCL_CNN_HM", 0), ocf = envi("AOCL_CNN_OCFAST", 1);
+    const int ob2 = envi("AOCL_CNN_OB2", 0) && !opj && !x32 && HM != 2 && OCB > 1;
+    int tune = envi("AOCL_CNN_TUNE", 0);
+    const int fixed = tuned(i, &TP, &LW);
+    const chome hy = hof(c, out), hj = opj ? hof(c, outj) : hy;
+    const chome hx = x32 ? hy : hof(c, op->in[0]), hr = res >= 0 ? hof(c, res) : hx, hxj = opj ? hof(c, opj->in[0]) : hx;
+    const int tps[2] = {1, 2}, lws[3] = {32, 64, 128};
+    double best = 1e30;
+    int bt = TP, bl = LW;
+    for (int v = 0; v < ((tune && !fixed) ? 6 : 1); v++) {
+        const int tp = (tune && !fixed) ? tps[v / 3] : TP, lw = (tune && !fixed) ? lws[v % 3] : LW;
+        char d[512];
+        snprintf(d, sizeof d, "-DKH=%d -DKW=%d -DSH=%d -DSW=%d -DPH=%d -DPW=%d -DTP=%d -DHM=%d -DHCH=%d -DACT=%d -DRES=%d -DRDIMG=%d -DOCFAST=%d -DG2=%d -DSTEM=%d -DSC=%d -DOB2=%d -DROLL=%d",
+                 KH, KW, (int)P(9), (int)P(10), (int)P(11), (int)P(12), tp, HM, envi("AOCL_CNN_HCH", 4), act, res >= 0, c->rdimg, ocf,
+                 opj != NULL, x32 != NULL, IC, ob2, !x32 && envi("AOCL_CNN_ROLL", 0));
+        cl_kernel k = aocl_kernel("cnn", "cconv", d);
+        int a = 0;
+        if (x32) aocl_arg_ptr(k, a++, x32);
+        else aocl_arg_mem(k, a++, rd(c, hx.ar));
+        aocl_arg_i(k, a++, x32 ? 0 : hx.row);
+        aocl_arg_i(k, a++, IH);
+        aocl_arg_i(k, a++, IW);
+        aocl_arg_i(k, a++, c->ar[hx.ar].Wp);
+        aocl_arg_i(k, a++, ICB);
+        aocl_arg_mem(k, a++, wimg);
+        aocl_arg_ptr(k, a++, bias);
+        aocl_arg_mem(k, a++, rd(c, hr.ar));
+        aocl_arg_i(k, a++, hr.row);
+        aocl_arg_i(k, a++, c->ar[hr.ar].Wp);
+        aocl_arg_mem(k, a++, c->ar[hy.ar].buf);
+        aocl_arg_i(k, a++, hy.row);
+        aocl_arg_i(k, a++, OH);
+        aocl_arg_i(k, a++, OW);
+        aocl_arg_i(k, a++, c->ar[hy.ar].Wp);
+        if (opj) {
+            aocl_arg_i(k, a++, OCB);
+            aocl_arg_i(k, a++, hxj.row);
+            aocl_arg_i(k, a++, ICBj);
+            aocl_arg_i(k, a++, hj.row);
+        }
+        const size_t tiles = (size_t)(OH * OW + tp - 1) / tp;
+        aocl_op tmp;
+        memset(&tmp, 0, sizeof tmp);
+        aocl_op *oo = (tune && !fixed) ? &tmp : o;
+        const size_t gx = ob2 ? (size_t)(OCBT + 1) / 2 : (size_t)OCBT;
+        if (ocf) add2(oo, k, gx, tiles, (size_t)lw);
+        else add2(oo, k, tiles, gx, (size_t)lw);
+        if (tune && !fixed) {
+            const size_t *gw = tmp.gws[0], *lwz = tmp.lws[0];
+            for (int r = 0; r < 2; r++) clEnqueueNDRangeKernel(aocl_q, k, 2, NULL, gw, lwz, 0, NULL, NULL);
+            clFinish(aocl_q);
+            double tb = 1e30;
+            for (int rep = 0; rep < 3; rep++) {
+                const double t0 = aocl_now_ms();
+                for (int r = 0; r < 8; r++) clEnqueueNDRangeKernel(aocl_q, k, 2, NULL, gw, lwz, 0, NULL, NULL);
+                clFinish(aocl_q);
+                const double dt = (aocl_now_ms() - t0) / 8;
+                if (dt < tb) tb = dt;
+            }
+            if (tb < best) { best = tb; bt = tp; bl = lw; }
+            clReleaseKernel(k);
+            if (v == 5) { TP = bt; LW = bl; tune = 0; v = -1; }   /* rebuild the winner for real below */
+            continue;
+        }
+    }
+    if (envi("AOCL_CNN_TUNE", 0) && !fixed) printf("CNNTUNE %d %d:%d %.1f us%s\n", i, TP, LW, best * 1e3, opj ? " (G2)" : "");
+    o->impl = opj ? "cconv2" : x32 ? "cstem" : "cconv";
+    o->flops = 2.0 * OC * OH * OW * (double)IC * KH * KW + (opj ? 2.0 * (double)opj->ip[4] * OH * OW * (double)opj->ip[1] * KH * KW : 0);
     o->bytes = (double)IC * IH * IW * 2 + (double)OC * OH * OW * 2 * (res >= 0 ? 2 : 1) + (double)OC * IC * KH * KW * 2;
     return 1;
 }
@@ -377,6 +449,19 @@ int aocl_cnn_prepare(aocl_graph *G)
             }
         }
     }
+    /* stem (idle-opt, AOCL_CNN_STEM default 1): an import whose only consumer is a conv with <= 8 input channels reading
+     * it directly is fused into that conv (cconv STEM reads the fp32 input and rounds it as cimport does) */
+    int *stem = calloc(g->n_ops, sizeof(int));
+    if (envi("AOCL_CNN_STEM", 1))
+        for (int i = 0; i < g->n_ops; i++) {
+            k3_op *op = &g->ops[i];
+            if (op->kind != K_CAST || !is_import(g, op)) continue;
+            const int y = op->out[0], k = c->cons1[y];
+            if (c->ncons[y] != 1 || c->aliased[y] || k < 0 || g->ops[k].kind != K_CONV2D || g->ops[k].in[0] != y || g->ops[k].ip[1] > 8)
+                continue;
+            nop[i] = 1;
+            stem[k] = i + 1;
+        }
     /* materialised tensors: written by some kernel (or a catn output) */
     for (int i = 0; i < g->n_ops; i++) {
         k3_op *op = &g->ops[i];
@@ -434,6 +519,43 @@ int aocl_cnn_prepare(aocl_graph *G)
             if (e != CL_SUCCESS) FAIL("arena image view", e);
         }
     }
+    /* 5b. (idle-opt, AOCL_CNN_MERGE default 1) independent conv pairs with the same geometry in one launch (G2): conv j
+     * joins the earliest conv i < j (j - i <= 12) such that no kernel launched in [i, j) writes j's input storage, both
+     * read one arena and write one arena, neither has a residual, both have the same activation; j becomes a no-op */
+    int *mate = calloc(g->n_ops, sizeof(int)), *wb = calloc(g->n_ops, sizeof(int)), *wb2 = calloc(g->n_ops, sizeof(int));
+    for (int i = 0; i < g->n_ops; i++) {
+        k3_op *op = &g->ops[i];
+        mate[i] = -1;
+        wb[i] = wb2[i] = -1;
+        if (nop[i]) continue;
+        if (op->kind == K_CONV2D) wb[i] = rbase(g, wr[i], NULL);
+        else if (op->kind != K_CAST || is_import(g, op)) wb[i] = op->nout ? rbase(g, op->out[0], NULL) : -1;
+    }
+    int nmerge = 0;
+    if (envi("AOCL_CNN_MERGE", 1))
+        for (int j = 0; j < g->n_ops; j++) {
+            k3_op *oj = &g->ops[j];
+            if (oj->kind != K_CONV2D || nop[j] || res[j] >= 0 || stem[j]) continue;
+            const int bin = rbase(g, oj->in[0], NULL);
+            for (int i = j - 12 < 0 ? 0 : j - 12; i < j; i++) {
+                k3_op *oi = &g->ops[i];
+                if (oi->kind != K_CONV2D || nop[i] || mate[i] >= 0 || res[i] >= 0 || stem[i] || act[i] != act[j]) continue;
+                int same = 1;
+                for (int q = 2; q <= 12; q++) if (q != 4 && oi->ip[q] != oj->ip[q]) same = 0;
+                if (oi->ip[5] * oi->ip[6] > envi("AOCL_CNN_MERGE_MAXP", 240)) continue;
+                if (!same || hof(c, oi->in[0]).ar != hof(c, oj->in[0]).ar || hof(c, wr[i]).ar != hof(c, wr[j]).ar) continue;
+                int dep = 0;
+                for (int k = i; k < j; k++) dep |= wb[k] == bin || wb2[k] == bin;
+                if (dep) continue;
+                mate[i] = j;
+                nop[j] = 1;
+                wb2[i] = wb[j];
+                wb[j] = -1;
+                nmerge++;
+                if (aocl_verbose || getenv("AOCL_CNN_VERBOSE")) printf("CNNMERGE %d + %d\n", i, j);
+                break;
+            }
+        }
     /* 6. kernels, op by op */
     for (int i = 0; i < g->n_ops && ok; i++) {
         k3_op *op = &g->ops[i];
@@ -479,7 +601,8 @@ int aocl_cnn_prepare(aocl_graph *G)
             break;
         }
         case K_CONV2D:
-            if (!prep_cconv(c, i, wr[i], res[i], act[i])) FAIL("conv kernel", i);
+            if (!prep_cconv(c, i, wr[i], res[i], act[i], mate[i], mate[i] >= 0 ? wr[mate[i]] : -1,
+                            stem[i] ? g->t[g->ops[stem[i] - 1].in[0]].data : NULL)) FAIL("conv kernel", i);
             break;
         case K_SILU:
             prep_cew(c, o, 14, op->in[0], -1, op->out[0]);
@@ -559,11 +682,12 @@ int aocl_cnn_prepare(aocl_graph *G)
         for (int a = 0; a < c->nar; a++) { rows += c->ar[a].rows; mem += (size_t)c->ar[a].rows * c->ar[a].Wp * 16; }
         int ncp = 0, nf = 0;
         for (int i = 0; i < g->n_ops; i++) { nf += nop[i]; for (int j = 0; j < K3_NIN; j++) ncp += cp[i * K3_NIN + j]; }
-        printf("AOCL_CNN %s arenas=%d rows=%d mem_kb=%zu fused_ops=%d concat_copies=%d rdimg=%d pitch_px=%d tp=%d hm=%d ocfast=%d\n",
+        printf("AOCL_CNN %s arenas=%d rows=%d mem_kb=%zu fused_ops=%d concat_copies=%d rdimg=%d pitch_px=%d tp=%d hm=%d ocfast=%d merged=%d stem=%d tune=%d\n",
                G->tag, c->nar, rows, mem >> 10, nf, ncp, c->rdimg, c->pitch_px, envi("AOCL_CNN_TP", 2), envi("AOCL_CNN_HM", 0),
-               envi("AOCL_CNN_OCFAST", 1));
+               envi("AOCL_CNN_OCFAST", 1), nmerge, envi("AOCL_CNN_STEM", 1), envi("AOCL_CNN_TUNE", 0));
     }
-    free(wr); free(res); free(act); free(nop); free(cp);
+    free(mate); free(wb); free(wb2);
+    free(wr); free(res); free(act); free(nop); free(cp); free(stem);
 done:
     for (size_t q = 0; q < sizeof arrs / sizeof *arrs; q++) free(*arrs[q]);
     free(c->home);

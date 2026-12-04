@@ -1,0 +1,2 @@
+VLEN 256: RESULT bench bil cases=4 check_mismatches=0
+VLEN 1024: RESULT bench bil cases=4 check_mismatches=0

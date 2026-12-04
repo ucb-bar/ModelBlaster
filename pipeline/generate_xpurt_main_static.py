@@ -138,10 +138,16 @@ static pthread_barrier_t g_warm_b1, g_warm_b2;
 static int g_warm_order[@UPPER@_N_ENTRIES];
 static int g_n_warm;
 static int g_warm_cursor;
+/* k1a27 (C588 follow-up + start-lag fix): warm-pass and release audits, printed and gated. */
+static int g_warm_ran;              /* entries actually executed by the warm pass */
+static int g_rel_n, g_rel_before;   /* workers released / released before run_t0 */
+#define XPURT_HAVE_RELEASE_AUDIT 1        /* the release audit below exists only in warm-up builds */
 
 static void xpurt_warm_entry(const xpurt_sched_entry_t *e_)
 {
+    __atomic_fetch_add(&g_warm_ran, 1, __ATOMIC_RELAXED);
 @BRANCHES@
+    __atomic_fetch_sub(&g_warm_ran, 1, __ATOMIC_RELAXED);
     printf("xpurt: WARN warmup: unknown network %s in entry %d\n",
            e_->network, e_->entry_id);
 }
@@ -151,6 +157,12 @@ static int warm_claims(const struct xpurt_worker_arg *wa,
                        const xpurt_sched_entry_t *e_)
 {
     if (strcmp(e_->core_kind, wa->kind) != 0) return 0;
+#ifdef XS_N_WORKERS
+    /* static walker: the program worker that owns the entry warms it. With
+     * S8 lanes two workers share a (kind, hart), and both would claim it. */
+    if (e_->hart >= 0 && wa->worker_idx >= 0 && g_xs_of_worker[wa->worker_idx] >= 0)
+        return g_xs_owner[e_ - @UPPER@_TABLE] == g_xs_of_worker[wa->worker_idx];
+#endif
     if (e_->hart >= 0) return e_->hart == wa->hart;
     return wa->claims_unbound;
 }
@@ -179,8 +191,18 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
         xpurt_warm_entry(we_);
         __atomic_store_n(&g_warm_cursor, k_ + 1, __ATOMIC_RELEASE);
     }
+    {   /* start-lag fix (K1 diag 2026-11-30): the worker's first malloc after t0 created its glibc thread arena
+         * (mmap + page faults, serialised across threads): 0.27-0.83 ms per worker. Create it here, before t0. */
+        void *arena_ = malloc(4096); if (arena_) { memset(arena_, 0, 4096); free(arena_); }
+    }
     pthread_barrier_wait(&g_warm_b1);   /* everyone warmed */
     pthread_barrier_wait(&g_warm_b2);   /* main restored state + set run_t0 */
+    {   /* start-lag fix: run_t0 is a release tick in the future; spin to it so every worker starts at t0 */
+        const uint64_t now_ = (uint64_t)k_cycle_get_64();
+        __atomic_fetch_add(&g_rel_n, 1, __ATOMIC_RELAXED);
+        if (now_ < run_t0) __atomic_fetch_add(&g_rel_before, 1, __ATOMIC_RELAXED);
+        while ((uint64_t)k_cycle_get_64() < run_t0) { sched_yield(); }   /* yield: a co-located S8 lane thread must reach t0 too */
+    }
 '''.replace("@UPPER@", upper)
 
     pre = r'''
@@ -212,7 +234,12 @@ static int warm_same_entry(const xpurt_sched_entry_t *a,
         __asm__ volatile("fence rw, rw" ::: "memory");
         printf("xpurt: warmup done %d entries in %.3f ms\n", g_n_warm,
                (double)(warm_t1 - warm_t0) * 1000.0 / (double)XPURT_TICKS_PER_SEC);
-        run_t0 = (uint64_t)k_cycle_get_64();   /* the REAL t=0 */
+        printf("xpurt: warmed before t0: %d of %d entries\n", g_warm_ran, g_n_warm);
+        {   /* release tick: XPURT_RELEASE_US (default 2000) after now, so every worker is awake and spinning at t0 */
+            const char *r_ = getenv("XPURT_RELEASE_US");
+            const long rus_ = (r_ && *r_) ? atol(r_) : 2000L;
+            run_t0 = (uint64_t)k_cycle_get_64() + (uint64_t)rus_ * (uint64_t)XPURT_TICKS_PER_SEC / 1000000ULL;   /* the REAL t=0 */
+        }
         pthread_barrier_wait(&g_warm_b2);
     }
 '''.replace("@RESTORE@", restore)
@@ -766,7 +793,8 @@ def _static_blocks(upper: str, dispatch_branch: str, program: dict,
                 it["gated"], it["slice"], it["gang"], len(it["wait"]), len(it["full"]),
                 len(it["alts"]), wref, fref, aref))
         tabs.append(f"static const xs_item_t xs_items_{w}[] = {{\n" + "\n".join(rows) + "\n};")
-        wrows.append('    { "%s", %d, %d, xs_items_%d },' % (wk["kind"], wk["hart"], len(items), w))
+        wrows.append('    { "%s", %d, %d, xs_items_%d, %d },' % (wk["kind"], wk["hart"], len(items), w,
+                                                         int(wk.get("lane", 0))))
     # A (doorbell): per producer, the workers that can ever wait on it (a wait
     # edge, or a cross-worker `full` dependency checked by run-ahead).
     waiters: list[set] = [set() for _ in workers]
@@ -823,7 +851,8 @@ typedef struct {
     const xs_dep_t *full;     /* every direct dependency; flag = same worker */
     const uint16_t *alts;     /* later positions independent of this item */
 } xs_item_t;
-typedef struct { const char *kind; int hart; int n; const xs_item_t *items; } xs_worker_t;
+/* lane > 0 (S8): a priority lane, run lane SCHED_FIFO levels above the shared worker of its hart */
+typedef struct { const char *kind; int hart; int n; const xs_item_t *items; int lane; } xs_worker_t;
 typedef struct { int n; int harts[XPURT_MAX_POOL_WIDTH]; } xs_gang_t;
 @TABS@
 static const xs_worker_t XS_WORKERS[XS_N_WORKERS] = {
@@ -872,6 +901,9 @@ static int g_xs_db;                      /* XPURT_WAKE=doorbell_sem (1) | doorbe
 _Static_assert(XS_N_WORKERS <= 64, "S7a wake mask is 64 bits");
 static uint64_t g_xs_gate_spin_ticks, g_xs_spin_ticks, g_xs_stall_ticks;
 static int g_rt_prio = XS_RT_PRIO_DEFAULT, g_rt_active;
+static int g_xs_lane_prio[XS_N_WORKERS];     /* S8: priority a lane worker obtained (0 = none / refused) */
+static int g_xs_lanes_on = 1;                /* XPURT_LANES=0: lane workers keep the shared priority */
+static int16_t g_xs_owner[@N@];              /* program worker that runs each entry (master item) */
 static uint64_t g_xs_gate_ticks[@N@];
 /* G1 gang-aware run-ahead (2026-11-26): an alternative may run ahead of a
  * blocked head only if its planned duration ends before the planned start of
@@ -1218,6 +1250,12 @@ static int xs_init_locks_only(void)
 #endif
     const int xw_ = g_xs_of_worker[my_acc_idx];
     const xs_worker_t *const pw_ = &XS_WORKERS[xw_];
+#ifdef MODELBLASTER_PLATFORM_LINUX
+    /* S8 priority lane: this thread only, above the shared worker of the hart
+     * (sched_setscheduler(0) applies to the calling thread on Linux). */
+    if (pw_->lane > 0 && g_rt_active && g_xs_lanes_on && g_xs_lane_prio[xw_] == 0)
+        g_xs_lane_prio[xw_] = xs_os_set_rt_prio(g_rt_prio + pw_->lane) == 0 ? g_rt_prio + pw_->lane : -1;
+#endif
     struct xs_wstate *const me_ = &g_xs[xw_];
     const int n_ = pw_->n;
     struct xpurt_hart_acc acc_ = { 0 };
@@ -1434,16 +1472,24 @@ static int xs_init_locks_only(void)
         printf("xpurt: static ra_gang=%d\n", g_xs_ra_gang);
         /* Map the program's workers onto the discovered ones; a worker that is
          * only ever a gang helper has no table entry of its own and is added. */
+        g_xs_lanes_on = (int)xs_env_long("XPURT_LANES", 1) != 0;
+        for (int x = 0; x < XS_N_WORKERS; x++)
+            for (int p = 0; p < XS_WORKERS[x].n; p++)
+                if (XS_WORKERS[x].items[p].kind != 2) g_xs_owner[XS_WORKERS[x].items[p].entry] = (int16_t)x;
         for (int w = 0; w < XPURT_MAX_WORKERS; w++) g_xs_of_worker[w] = -1;
+        /* shared workers (lane 0) claim the discovered workers first; a lane
+         * worker (S8) is a second thread on its hart and is always added */
+        for (int pass_ = 0; pass_ < 2; pass_++)
         for (int x = 0; x < XS_N_WORKERS; x++) {
+            if ((XS_WORKERS[x].lane > 0) != (pass_ == 1)) continue;
             int found = -1;
-            for (int w = 0; w < g_n_workers; w++) {
-                if (g_workers[w].hart == XS_WORKERS[x].hart &&
+            for (int w = 0; w < g_n_workers; w++) {   /* pass 1: a hart only a lane uses */
+                if (g_xs_of_worker[w] < 0 && g_workers[w].hart == XS_WORKERS[x].hart &&
                     strcmp(g_workers[w].kind, XS_WORKERS[x].kind) == 0) { found = w; break; }
             }
             if (found < 0) {
                 if (g_n_workers >= XPURT_MAX_WORKERS) {
-                    printf("FATAL: XPURT_MAX_WORKERS exhausted by gang helpers\n");
+                    printf("FATAL: XPURT_MAX_WORKERS exhausted by gang helpers / lanes\n");
                     sys_reboot(SYS_REBOOT_COLD);
                     return -1;
                 }
@@ -1491,6 +1537,9 @@ static int xs_init_locks_only(void)
 
     main_post = r'''    {
         uint64_t t_end_ = (uint64_t)k_cycle_get_64() - run_t0;
+#ifdef XPURT_HAVE_RELEASE_AUDIT
+        printf("xpurt: workers released before t0: %d of %d\n", g_rel_before, g_rel_n);
+#endif
         printf("xpurt: static run_ticks=%llu ticks_per_sec=%llu\n",
                (unsigned long long)t_end_, (unsigned long long)XPURT_TICKS_PER_SEC);
         for (int w = 0; w < g_n_workers; w++) {
@@ -1505,6 +1554,10 @@ static int xs_init_locks_only(void)
                    (unsigned long long)s_->ev_timeouts);
         }
         printf("xpurt: static ra_gang_refused=%llu\n", (unsigned long long)g_xs_ra_gang_refused);
+        for (int x = 0; x < XS_N_WORKERS; x++)
+            if (XS_WORKERS[x].lane > 0)
+                printf("xpurt: static lane worker %s/%d lane=%d items=%d prio=%d\n", XS_WORKERS[x].kind,
+                       XS_WORKERS[x].hart, XS_WORKERS[x].lane, XS_WORKERS[x].n, g_xs_lane_prio[x]);
 #ifdef MODELBLASTER_XPURT_TRACE
         for (int x = 0; x < XS_N_WORKERS; x++)
             for (int p = 0; p < XS_WORKERS[x].n; p++)

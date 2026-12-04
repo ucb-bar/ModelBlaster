@@ -28,6 +28,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mm_tools as mt  # noqa: E402
 
 HW = {"B": "ref_a78", "L": "ref_a55", "H": "qnn_htp_v75", "G": "qnn_gpu_a623"}
+if os.environ.get("VQ_A9"):     # vsros A9: our own kernels on every kind (neon, htp, aocl), not QNN / reference kernels
+    HW = {"B": "neon_a78", "L": "neon_a55", "H": "mb_htp_v75", "G": "mb_aocl_a623"}
 MACH = {"B": "cpu_p", "L": "cpu_e", "H": "htp", "G": "gpu"}
 BASE = {"B": 0, "L": 4, "H": 16, "G": 18}
 TARGET = "qcs8275"
@@ -37,8 +39,15 @@ def hart_kind(h):
     return "G" if h == 18 else "H" if h >= 16 else ("L" if h >= 4 else "B")   # HTP lanes 16, 17, 19-23
 
 
+# A12 (vsros): the solver's CPU cores per kind when proxies take cores away, e.g. VQ_A9_CORES="B=0,1,3;L=4,5,6,7"
+CORES = {k: [int(c) for c in v.split(",") if c] for k, v in (x.split("=") for x in os.environ.get("VQ_A9_CORES", "").split(";") if x)}
+
+
 def machine_hart(m):
     k, i = re.match(r"(CPU_P|CPU_E|HTP|GPU)#(\d+)", m).groups()
+    kk = {"CPU_P": "B", "CPU_E": "L"}.get(k)
+    if kk in CORES:
+        return CORES[kk][int(i)]
     if k == "HTP" and int(i) >= 2:
         return 17 + int(i)          # HTP#2.. -> 19..
     return {"CPU_P": 0, "CPU_E": 4, "HTP": 16, "GPU": 18}[k] + int(i)
@@ -83,7 +92,7 @@ def proftables(groups, nodes, widths, epochs, warm, outdir):
                 continue
             gr = groups[mk]["groups"]
             for w in ws:
-                cpus = list(range(BASE[kind], BASE[kind] + w))
+                cpus = CORES[kind][:w] if kind in CORES else list(range(BASE[kind], BASE[kind] + w))
                 ents = mt.chain_entries(node, gr, cpus, root_gate=False)
                 ents[0].preds = [(len(gr) - 1, 1)]
                 name = f"prof_{node}_{kind}{w}"
@@ -107,7 +116,7 @@ def profparse(tables, prefix):
 SENTINEL_MS = 1e6   # XPU-RT profile_loader: "unsupported on this hw/topology"
 
 
-def write_gen(P, out, widths=(1, 2, 4)):
+def write_gen(P, out, widths=(1, 2, 3, 4)):
     """Every (hw, topology) XPU-RT may ask for gets a CSV: the measured group times where the (node, kind, width)
     was profiled, the nearest profiled width of the same kind for CPU kinds (the reference kernels are single
     threaded), and the unsupported sentinel where a kind has no implementation of the node (or an accelerator lane
@@ -123,7 +132,7 @@ def write_gen(P, out, widths=(1, 2, 4)):
             byw = byk.get(kind, {})
             for w in widths:
                 ms = byw.get(str(w))
-                if ms is None and byw and kind in "BL":
+                if ms is None and byw and kind in "BL" and not os.environ.get("VQ_A9"):   # A9: unmeasured width = unsupported
                     near = min(byw, key=lambda x: abs(int(x) - w))
                     ms = byw[near]
                 if ms is None:
@@ -188,7 +197,8 @@ def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment=""):
     eid = 0
     for node, inst in sorted(rows, key=lambda x: (known.index(x[0]), x[1])):
         gs = rows[(node, inst)]
-        T, Dl = nets[node]["period"], nets[node]["window_duration"]
+        T = nets[node].get("period") or 0.0          # aperiodic: released at 0, window = the hyperperiod
+        Dl = nets[node].get("window_duration") or (T if T else H)
         jobs[(node, inst)] = len(jobs)
         durs = [float(gs[g]["duration"]) for g in range(len(gs))]
         for g in range(len(gs)):
@@ -206,9 +216,10 @@ def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment=""):
         last[(node, inst)] = eid - 1
     for e in ents:
         if e.group == 0:
-            n = nets[e.node]["num_instances"]
+            n = nets[e.node].get("num_instances") or 1
             e.preds.append((last[(e.node, e.inst - 1)], 0) if e.inst > 0 else (last[(e.node, n - 1)], 1))
-    nl = [(n, nodes[n], nets[n]["period"], nets[n]["window_duration"]) for n in known]
+    nl = [(n, nodes[n], nets[n].get("period") or 0.0, nets[n].get("window_duration") or nets[n].get("period") or H)
+          for n in known]
     mt.write_table(out, H, epochs, warm, 0.0, nl, len(jobs), ents, comment=comment)
     return ents
 

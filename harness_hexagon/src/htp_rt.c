@@ -246,6 +246,40 @@ int htp_probe(int which, const void *src, int n, void *dst, int m, int64_t *st, 
 }
 
 size_t htp_tbytes(htp_graph *G, int id) { return (size_t)G->g.t[id].nelem * k3_esz(G->g.t[id].dtype); }
+/* vq-lang: a fused attention's additive mask that is not a constant but the binary16 cast of an fp32 graph input
+ * (per-call cache / causal masks): -> that input's tensor id, else -1. Its P tiles are rebuilt by the host before
+ * each run (htp_attn_masks_refresh). */
+static int rt_mask_src(const k3_graph *g, int m)
+{
+    for (int q = 0; q < g->n_ops; q++)
+        if (g->ops[q].kind == K_CAST && g->ops[q].out[0] == m) {
+            const int src = g->ops[q].in[0];
+            for (int i = 0; i < g->n_in; i++)
+                if (g->inputs[i] == src && g->t[src].dtype == DT_F32) return src;
+            return -1;
+        }
+    return -1;
+}
+void htp_attn_masks_refresh(htp_graph *G)
+{
+    for (int r = 0; r < G->nrm; r++) {
+        const int Sq = G->rm[r].Sq, Sk = G->rm[r].Sk, mrows = G->rm[r].mrows;
+        const int Sqp = (Sq + 63) & ~63, Skp = (Sk + 63) & ~63, nkt = Skp / 32;
+        uint16_t *Mt = (uint16_t *)(G->arena + G->rm[r].moff);
+        const float *Ms = (const float *)G->g.t[G->rm[r].src].data;
+        if (r == 0 || G->rm[r].src != G->rm[r - 1].src || Sq != G->rm[r - 1].Sq || Sk != G->rm[r - 1].Sk) {
+            memset(Mt, 0, (size_t)Sqp * Skp * 2);
+            for (int qq = 0; qq < Sq; qq++)
+                for (int kk = 0; kk < Sk; kk++) {
+                    const int cq = qq / 32, ql = qq % 32, pp = kk / 2;
+                    _Float16 h = (_Float16)Ms[(qq % mrows) * Sk + kk];
+                    memcpy(&Mt[((size_t)cq * nkt * 16 + pp) * 64 + ql * 2 + (kk & 1)], &h, 2);
+                }
+        } else                                         /* same mask as the previous fused attention: copy its tiles */
+            memcpy(Mt, G->arena + G->rm[r - 1].moff, (size_t)Sqp * Skp * 2);
+    }
+}
+
 uint32_t htp_off(htp_graph *G, int tid) { return (uint32_t)((uint8_t *)G->g.t[tid].data - G->arena); }
 
 /* per-graph override of an HTP_* variable (idle-opt, 2026-12-02): NAME_<tag> (tag with non-alphanumerics as '_'), then
@@ -575,7 +609,8 @@ static void prepare_impl(htp_graph *G)
                     const int64_t *e2 = R->ip, *d = e2 + 1, *sa = e2 + 7, *sb = e2 + 13;
                     const int m = R->in[1];
                     if (e2[0] != 0 || R->fp[0] != 1.0 || d[0] * d[1] * d[2] * d[3] != 1 || d[4] * d[5] != H * Sq * Sk || d[5] % Sk ||
-                        sa[5] != 1 || (d[4] > 1 && sa[4] != d[5]) || sb[5] != 1 || (d[4] > 1 && sb[4] != 0) || g->t[m].kind != TK_CONST ||
+                        sa[5] != 1 || (d[4] > 1 && sa[4] != d[5]) || sb[5] != 1 || (d[4] > 1 && sb[4] != 0) ||
+                        (g->t[m].kind != TK_CONST && rt_mask_src(g, m) < 0) ||
                         g->t[m].dtype != DT_F16 || g->t[m].nelem != d[5] || (Sq * Sk) % d[5]) { ok = 0; break; }
                     mask = m; mrows = d[5] / Sk; chain[nch++] = rdr; T = R->out[0];
                     continue;
@@ -612,7 +647,14 @@ static void prepare_impl(htp_graph *G)
             t->ip[12] = 1;                                       /* pipelined general kernel (mbh_attn16) */
             t->ip[13] = getenv("HTP_SDPA_SFEXP") ? 1 : 0;
             t->ip[23] = 0;
-            if (mask >= 0) {                                     /* mask -> P tile layout [nqt][nkt][16][64 halves] */
+            if (mask >= 0 && g->t[mask].kind != TK_CONST) {     /* vq-lang: runtime mask (cast of an fp32 graph input) */
+                if (G->nrm >= HTP_MAX_RTMASK) continue;
+                G->rm[G->nrm].moff = moff; G->rm[G->nrm].src = rt_mask_src(g, mask);
+                G->rm[G->nrm].Sq = (int)Sq; G->rm[G->nrm].Sk = (int)Sk; G->rm[G->nrm].mrows = (int)mrows;
+                G->nrm++;
+                t->ip[15] = 1;
+                t->cs = moff;
+            } else if (mask >= 0) {                              /* mask -> P tile layout [nqt][nkt][16][64 halves] */
                 const int Sqp = (int)((Sq + 63) & ~63), Skp = (int)((Sk + 63) & ~63), nkt = Skp / 32;
                 uint16_t *Mt = (uint16_t *)(G->arena + moff);
                 const uint16_t *Ms = (const uint16_t *)g->t[mask].data;
@@ -875,6 +917,21 @@ static void prepare_impl(htp_graph *G)
         if (att && big) {
             G->wpf_kb |= 0x80000000u;
             if (getenv("HTP_VERBOSE")) printf("HTP_WPF_GUARD %s handoff off (fused HMX attention + M > 32 linears)\n", G->tag);
+        }
+    }
+    /* vq-stairs-port guard (2026-12-02): the opt-in HVX elu / relu6 glue (HTP_ELU=1, ewise1 opcodes 20 / 15) reading a
+     * WPF linear's output while output handoff is on gave stale activations (stairs teacher MLP: every 2nd record = the
+     * previous record's action, nondeterministic on some graphs; byte-identical to HTP_ELU=0 with HTP_HANDOFF=0 or
+     * HTP_WPF=0): such graphs run without handoff. Without HTP_ELU=1 these ops are never on the NPU, so every other
+     * graph is unchanged. HTP_HANDOFF_FORCE=1 skips the guard (repro only). */
+    if (nwpf && !(G->wpf_kb & 0x80000000u) && !(getenv("HTP_HANDOFF_FORCE") && atoi(getenv("HTP_HANDOFF_FORCE")))) {
+        for (int i = 0; i < g->n_ops; i++) {
+            const k3_op *op = &g->ops[i];
+            if (G->oi[i].npu == 1 && op->kind == K_EWISE1 && (op->ip[0] == 20 || op->ip[0] == 15)) {
+                G->wpf_kb |= 0x80000000u;
+                if (getenv("HTP_VERBOSE")) printf("HTP_WPF_GUARD %s handoff off (HVX elu / relu6 glue, HTP_ELU)\n", G->tag);
+                break;
+            }
         }
     }
     if (nwpf) G->wpf_kb |= htp_tf_wpf_bits(G);                  /* src/htp_tf.c: prefetch start offset (bits 16-23) */

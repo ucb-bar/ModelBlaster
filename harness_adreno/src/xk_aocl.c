@@ -19,8 +19,8 @@ size_t xk_aocl_io_bytes(const xk_aocl_graph *g, int out, int i) { return aocl_tb
 int xk_aocl_io_is_f32(const xk_aocl_graph *g, int out, int i) { return g->g.t[tid(g, out, i)].dtype == DT_F32; }
 void xk_aocl_set_input(xk_aocl_graph *g, int i, const void *src) { aocl_set_input(g, i, src); }
 void xk_aocl_get_output(xk_aocl_graph *g, int i, void *dst) { aocl_get_output(g, i, dst); }
-int xk_aocl_exec(xk_aocl_graph *g) { aocl_enqueue_ops(g, 0, g->g.n_ops); aocl_finish(); return 0; }
-int xk_aocl_exec_ops(xk_aocl_graph *g, int i0, int i1) { aocl_enqueue_ops(g, i0, i1); aocl_finish(); return 0; }
+int xk_aocl_exec(xk_aocl_graph *g) { aocl_enqueue_ops(g, 0, g->g.n_ops); aocl_finish_graph(); return 0; }
+int xk_aocl_exec_ops(xk_aocl_graph *g, int i0, int i1) { aocl_enqueue_ops(g, i0, i1); aocl_finish_graph(); return 0; }
 int xk_aocl_cpu_ops(const xk_aocl_graph *g) { return g->nfallback; }
 void *xk_aocl_k3graph(xk_aocl_graph *g) { return &g->g; }
 void *xk_aocl_map(xk_aocl_graph *g, int tid, int write) { return aocl_map(g, tid, write); }

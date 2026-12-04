@@ -97,5 +97,51 @@ class ScheduleShardTests(unittest.TestCase):
             apply_schedule_shards(ir, _schedule([4]), "dronet", ("rvv_x60",))
 
 
+    def test_k1_per_channel_conv_gets_its_scheduled_width(self):
+        # C611: the K1 walker build must reach parallel_conv2d_s8_pc_sharded (the code the
+        # width-2/4 profiles measure); a K3 build is left as it was.
+        ir = _ir()
+        ir["ops"][0]["op"] = "conv2d_s8_pc"
+        out, applied = apply_schedule_shards(ir, _schedule([4]), "dronet", ("rvv_x60",))
+        self.assertEqual(out["ops"][0]["shard_factor"], 4)
+        self.assertEqual(applied, [{"dispatch_id": 0, "op": "conv2d_s8_pc", "oc": 32, "n_shards": 4}])
+        with self.assertRaisesRegex(ValueError, "different widths"):
+            apply_schedule_shards(ir, _schedule([2, 4]), "dronet", ("rvv_x60",))
+        out, applied = apply_schedule_shards(ir, _schedule([4]), "dronet", ("rvv_k3",))
+        self.assertNotIn("shard_factor", out["ops"][0])
+        self.assertEqual(applied, [])
+
+    def test_runtime_sliceable_and_unpooled_ops_may_vary_per_instance(self):
+        # k1a27 shard mode: the contract lets these take a different width in every instance
+        # (runtime_sliceable_ops; uniform_width only for packed convs and, on a K3, the simple layers).
+        ir = {"name": "dronet", "ops": [
+            {"dispatch_id": 0, "op": "linear_s8", "shape": {"N": 64}},
+            {"dispatch_id": 1, "op": "conv2d_f16", "shape": {"OC": 32}},
+            {"dispatch_id": 2, "op": "depthwise_conv2d_f16", "shape": {"OC": 32}},
+            {"dispatch_id": 3, "op": "maxpool2d_s8", "shape": {}},
+            {"dispatch_id": 4, "op": "linear", "shape": {"N": 16}},
+            {"dispatch_id": 5, "op": "elu", "shape": {}},
+        ]}
+        sched = {"dispatches": {}}
+        for instance, width in enumerate((1, 2, 4)):
+            for did in range(6):
+                sched["dispatches"][f"dronet{instance}_dispatch_{did}"] = {
+                    "job_name": f"dronet{instance}", "id": did,
+                    "hardware_target": "+".join(f"CPU_P#{i}" for i in range(width))}
+        for backends in ((), ("rvv_x60",), ("rvv_x60", "ime_x60")):
+            out, applied = apply_schedule_shards(ir, sched, "dronet", backends)
+            self.assertEqual(applied, [], backends)
+            self.assertTrue(all("shard_factor" not in op for op in out["ops"]), backends)
+
+    def test_k3_simple_layer_width_must_still_be_uniform(self):
+        ir = {"name": "dronet", "ops": [{"dispatch_id": 0, "op": "add_s8", "shape": {"n": 64}},
+                                        {"dispatch_id": 1, "op": "relu_s8", "shape": {"n": 64}}]}
+        with self.assertRaisesRegex(ValueError, "different widths"):
+            apply_schedule_shards(ir, _schedule([2, 4]), "dronet", ("rvv_k3",))
+        # on a K1 build the same schedule is accepted (no pool path: first core)
+        out, applied = apply_schedule_shards(ir, _schedule([2, 4]), "dronet", ("rvv_x60",))
+        self.assertEqual(applied, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,9 +10,19 @@ int k3_blis_grid[1];
 int k3_blis_pf;
 int k3_attn_mode;
 int k3_t2_parts, k3_t2_ovl, k3_t2_dma, k3_dconv, k3_dconv_wkb;
+int k3_copyfast, k3_dc_1x1, k3_silu_fast, k3_dc_nchw, k3_dc_nbmaj, k3_dc_cat, k3_dc_pw, k3_dc_vst;
+int g_silu_fast_cache[2] = {-1, -1};
+int k3_silufuse, k3_hew_w, k3_silu_blk, k3_dc, k3_dc_check, k3_dc_sl;
+const char *k3_dc_ops;
+long k3_dc_bad;
+int k3_dc_plan(k3_graph *g) { (void)g; return 0; }
+int k3_dc_span(const k3_graph *g, int i, int *lo, int *hi) { (void)g; (void)i; (void)lo; (void)hi; return 0; }
+void k3_dc_report(k3_graph *g, const char *t) { (void)g; (void)t; }
+void k3_dc_prof_dump(k3_graph *g) { (void)g; }
+void k3_f16_silu_par(void *y, long n) { (void)y; (void)n; }
 int k3_dconv_plan(k3_graph *g) { (void)g; return 0; }
 void k3_t2_dma_summary(void) {}
-int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
+int k3_attn_h16, k3_attn_grp, k3_attn_qkf, k3_attn_pvst, k3_attn_smf, k3_attn_xpp, k3_attn_xpd, k3_attn_x26, k3_attn_np, k3_attn_xpb, k3_attn_xpa, k3_attn_xq, k3_attn_m1lm, k3_attn_m1rb, k3_attn_m1f;
 int k3_attn_fuse(k3_graph *g) { (void)g; return 0; }
 void k3_attn_run(k3_graph *g, k3_op *op) { (void)g; (void)op; }
 void k3_attn_report(k3_graph *g, const char *tag) { (void)g; (void)tag; }
@@ -34,6 +44,10 @@ void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int
 { (void)e; (void)yb; (void)ni; (void)mt0; (void)nt0; }
 int k3_i2cq_enable;
 int k3_i2cq_px = 1;
+int k3_i2px_b = -1;
+int k3_i2px_g = 1;
+int k3_i2px_nc = 1;
+int k3_i2px_il = 1;
 int k3_i2gemm = 0;
 int k3_qgelu = 1;
 int k3_hlut = 0, k3_hlut_dbg;
@@ -54,6 +68,7 @@ int k3_fstore16;
 int k3_kc_kb;
 int k3_xg, k3_xg_kb, k3_ntl;
 int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin;
+int k3_x26, k3_x26_kc, k3_x26_split, k3_x26_ord, k3_x26_l1;
 
 int k3_vpack, k3_gload;
 int k3_layout_mode;
@@ -61,3 +76,16 @@ int k3_layout_plan(k3_graph *g) { (void)g; return 0; }
 int8_t *k3_lay_row(const k3_op *q, int8_t *out, int64_t K, int64_t m) { (void)q; return out + (size_t)m * K; }
 void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M) { (void)q; (void)out; (void)K; (void)m; (void)M; }
 void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx) { (void)q; (void)work; fn(ctx, 0, M, 0); }
+int k3_hsmm;
+int k3_i2gemm_r;
+int k3_i2cq_batch;
+long k3_attn_xq_test(int nrow, unsigned seed) { (void)nrow; (void)seed; return -1; }
+long k3_attn_xpb_test(int nk, unsigned seed) { (void)nk; (void)seed; return -1; }
+int k3_bil;
+int k3_bil_plan(k3_graph *g) { (void)g; return 0; }
+long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed) { (void)H; (void)W; (void)C; (void)H2; (void)W2; (void)seed; return -1; }
+int k3_dw_s2, k3_i2c1;
+int k3_hgemm32;
+/* idle-opt --hime (kern_f16.c, K3 only): flags k3ir.c sets from its arguments (ventuno-scenarios merge: host build links) */
+int k3_hime, k3_hime_check, k3_hime_sc, k3_hime_tm, k3_hime_tcm, k3_hime_own, k3_hime_bt, k3_hime_pkv, k3_hime_dbg;
+long k3_hime_bad, k3_hime_nchk;

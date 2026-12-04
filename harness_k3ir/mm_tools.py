@@ -37,7 +37,7 @@ WIDTHS = (1, 2, 4, 8)
 # ------------------------------------------------------------------------------------------------ tables
 class Entry:
     __slots__ = ("id", "node", "inst", "group", "job", "u0", "u1", "start", "dur", "rem", "rel", "dl", "root",
-                 "cpus", "preds", "key")
+                 "cpus", "preds", "key", "lane")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -84,28 +84,42 @@ def order_entries(ents):
                 raise SystemExit(f"order key violates edge {p}->{e.id}")
 
 
-def write_table(path, hyper_ms, epochs, warm, dur_s, nodes, njobs, ents, comment=""):
-    """nodes: list of (name, model, period_ms, deadline_ms); ents: Entry list with ids 0..M-1."""
+def write_table(path, hyper_ms, epochs, warm, dur_s, nodes, njobs, ents, comment="", lanes=None, dc_nodes=None):
+    """nodes: list of (name, model, period_ms, deadline_ms); ents: Entry list with ids 0..M-1.
+    lanes: {node: boost} (A16a S8 / S8c): MMTABLE 2, those nodes' entries (width 1, CPU harts 0-15) go to the lane
+    list 32 + cpu (k3mm reads the A16a tables' 16 + cpu labels too; 16-23 are the VENTUNO proxy harts).
+    dc_nodes: nodes whose model runs its dc copy (A43a): MMTABLE 3, IMPL 1 on every entry of those nodes (A100 only)."""
     order_entries(ents)
+    lanes = lanes or {}
+    dc_nodes = set(dc_nodes or ())
+    for e in ents:
+        if e.node in dc_nodes:
+            assert min(e.cpus) >= 8, f"dc node {e.node} entry {e.id} on the X100 (A43a: dc models are pinned to the A100)"
+    ver = 3 if dc_nodes else (2 if lanes else 1)
     lists = collections.defaultdict(list)
     for e in sorted(ents, key=lambda x: x.key):
+        if e.node in lanes:
+            assert len(e.cpus) == 1, f"lane entry {e.id} of {e.node} has width {len(e.cpus)} (S8c: single hart)"
+            assert e.cpus[0] < 16, f"lane entry {e.id} of {e.node} on proxy hart {e.cpus[0]} (lanes: CPU harts only)"
+            lists[32 + e.cpus[0]].append(e.id)
+            continue
         for c in e.cpus:
             lists[c].append(e.id)
     nidx = {n[0]: i for i, n in enumerate(nodes)}
     with open(path, "w") as f:
-        f.write("MMTABLE 1\n")
+        f.write(f"MMTABLE {ver}\n")
         for line in comment.splitlines():
             f.write(f"# {line}\n")
         f.write(f"hyper_ms {hyper_ms:.6f} epochs {epochs} warm {warm} dur_s {dur_s:.3f}\n")
         f.write(f"nodes {len(nodes)}\n")
         for n in nodes:
-            f.write(f"node {n[0]} {n[1]} {n[2]:.6f} {n[3]:.6f}\n")
+            f.write(f"node {n[0]} {n[1]} {n[2]:.6f} {n[3]:.6f}" + (f" {int(lanes.get(n[0], 0))}" if ver >= 2 else "") + "\n")
         f.write(f"jobs {njobs} entries {len(ents)}\n")
         for e in ents:
             preds = " ".join(f"{p} {o}" for p, o in e.preds)
             f.write(f"e {e.id} {nidx[e.node]} {e.inst} {e.group} {e.job} {e.u0} {e.u1} {e.start:.6f} {e.dur:.6f} "
                     f"{e.rem:.6f} {e.rel:.6f} {e.dl:.6f} {int(e.root)} {len(e.cpus)} {' '.join(map(str, e.cpus))} "
-                    f"{len(e.preds)} {preds}\n")
+                    f"{len(e.preds)} {preds}" + (f" {int(e.node in dc_nodes)}" if ver >= 3 else "") + "\n")
         f.write(f"lists {len(lists)}\n")
         for h in sorted(lists):
             f.write(f"l {h} {len(lists[h])} {' '.join(map(str, lists[h]))}\n")
@@ -121,12 +135,17 @@ def read_table(path):
             toks += line.split()
     it = iter(toks)
     nx = lambda: next(it)
-    assert nx() == "MMTABLE" and nx() == "1"
+    assert nx() == "MMTABLE"
+    ver = int(nx())
+    assert ver in (1, 2, 3)
+    T["version"] = ver
     nx(); T["hyper_ms"] = float(nx()); nx(); T["epochs"] = int(nx()); nx(); T["warm"] = int(nx()); nx()
     T["dur_s"] = float(nx())
     nx(); nn = int(nx())
     for _ in range(nn):
         nx(); T["nodes"].append((nx(), nx(), float(nx()), float(nx())))
+        if ver >= 2:
+            T.setdefault("lanes", {})[T["nodes"][-1][0]] = int(nx())
     nx(); T["njobs"] = int(nx()); nx(); ne = int(nx())
     for _ in range(ne):
         nx()
@@ -137,6 +156,7 @@ def read_table(path):
         e["cpus"] = [int(nx()) for _ in range(nc)]
         npr = int(nx())
         e["preds"] = [(int(nx()), int(nx())) for _ in range(npr)]
+        e["impl"] = int(nx()) if ver >= 3 else 0        # A43a: 1 = the model's dc copy
         T["ents"].append(e)
     return T
 
@@ -333,11 +353,11 @@ def group_spec(nodespec, out, rates=None, hyper=None):
 def split_job(name, known):
     best = None
     for k in known:
-        if name.startswith(k) and name[len(k):].isdigit() and (best is None or len(k) > len(best)):
+        if name.startswith(k) and (name[len(k):].isdigit() or name == k) and (best is None or len(k) > len(best)):
             best = k
     if best is None:
         raise SystemExit(f"job {name}: unknown node")
-    return best, int(name[len(best):])
+    return best, int(name[len(best):] or 0)      # an aperiodic network's job has no instance suffix
 
 
 def hw_cpus(hw):
@@ -348,7 +368,7 @@ def hw_cpus(hw):
     return sorted(out)
 
 
-def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment=""):
+def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment="", dc_nodes=None):
     """sched: XPU-RT scheduled JSON (group-level); nodes: {node: model}"""
     S = json.load(open(spec))
     nets = S["networks"]
@@ -396,7 +416,7 @@ def sched_to_table(sched, spec, groups, nodes, out, epochs, warm, comment=""):
         else:
             ents[fid].preds.append((last[(node, n - 1)], 1))
     nl = [(n, nodes[n], nets[n]["period"], nets[n]["window_duration"]) for n in known]
-    write_table(out, H, epochs, warm, 0.0, nl, len(jobs), ents, comment=comment)
+    write_table(out, H, epochs, warm, 0.0, nl, len(jobs), ents, comment=comment, dc_nodes=dc_nodes)
     return ents
 
 

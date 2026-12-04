@@ -1234,6 +1234,15 @@ __kernel void ups(__global const ET *x, __global ET *y, int IH, int IW, int OH, 
     if (ow >= OW || oh >= OH) return;
     y[((long)c * OH + oh) * OW + ow] = x[((long)c * IH + oh * IH / OH) * IW + ow * IW / OW];
 }
+//@@ util
+// completion flag (AOCL_WAIT=3) and the warm spin kernel (aocl_warm)
+__kernel void uflag(__global volatile int *f, int v) { f[0] = v; }
+__kernel void uspin(__global int *o, int n)
+{
+    int x = (int)get_global_id(0);
+    for (int i = 0; i < n; i++) x = x * 1103515245 + 12345;
+    if (x == 7) o[0] = x;
+}
 //@@ cnn
 // Fused CNN path (pass 3, aocl_cnn.c, AOCL_CNN=1). Activations live in "arenas": one buffer per activation width W
 // holding 8-channel blocks as 16-byte texels, texel (x = w, y = row0 + (c / 8) * H + h) = channels c..c+7 of pixel
@@ -1307,6 +1316,15 @@ __constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK
 #define WCV(h) (h)
 #define AS(j, c) ((half8)(a##j.s##c))
 #endif
+#ifndef ROLL
+#define ROLL 0
+#endif
+#define LSEL(v, c) ((c) & 4 ? ((c) & 2 ? ((c) & 1 ? v.s7 : v.s6) : ((c) & 1 ? v.s5 : v.s4)) : ((c) & 2 ? ((c) & 1 ? v.s3 : v.s2) : ((c) & 1 ? v.s1 : v.s0)))
+#if HM == 0
+#define MJR(j) acc##j = mad((float8)((float)LSEL(a##j, c)), wv, acc##j);
+#else
+#define MJR(j) acc##j = mad((half8)(LSEL(a##j, c)), wv, acc##j);
+#endif
 #define MJ0(j) acc##j = mad(AS(j, 0), wv, acc##j);
 #define MJ1(j) acc##j = mad(AS(j, 1), wv, acc##j);
 #define MJ2(j) acc##j = mad(AS(j, 2), wv, acc##j);
@@ -1315,12 +1333,41 @@ __constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK
 #define MJ5(j) acc##j = mad(AS(j, 5), wv, acc##j);
 #define MJ6(j) acc##j = mad(AS(j, 6), wv, acc##j);
 #define MJ7(j) acc##j = mad(AS(j, 7), wv, acc##j);
+#ifndef OB2
+#define OB2 0
+#endif
+#if OB2
+/* OB2 (idle-opt): two output-channel blocks per work-item (ocb, ocb + 1) share each activation texel */
+#define MJB0(j) accB##j = mad(AS(j, 0), wvB, accB##j);
+#define MJB1(j) accB##j = mad(AS(j, 1), wvB, accB##j);
+#define MJB2(j) accB##j = mad(AS(j, 2), wvB, accB##j);
+#define MJB3(j) accB##j = mad(AS(j, 3), wvB, accB##j);
+#define MJB4(j) accB##j = mad(AS(j, 4), wvB, accB##j);
+#define MJB5(j) accB##j = mad(AS(j, 5), wvB, accB##j);
+#define MJB6(j) accB##j = mad(AS(j, 6), wvB, accB##j);
+#define MJB7(j) accB##j = mad(AS(j, 7), wvB, accB##j);
+#define STEP(c) wv = WCV(RW8(Wt, ocb, kr + c)); wvB = WCV(RW8(Wt, ocb + 1, kr + c)); REP(MJ##c) REP(MJB##c)
+#define DECLB(j) ACC8 accB##j = (ACC8)(0);
+#define SWB(j) acc##j = accB##j;
+#else
 #define STEP(c) wv = WCV(RW8(Wt, ocb, kr + c)); REP(MJ##c)
+#endif
 #define DECL(j) int oy##j, ox##j; { int p = min(p0 + j * T, P - 1), oh = p / OW; oy##j = oh * SH - PH; ox##j = (p - oh * OW) * SW - PW; } \
     ACC8 acc##j = (ACC8)(0);
 #define FDECL(j) float8 fa##j = (float8)(0.0f);
-#define XY(j) int x##j = ox##j + kw, y##j = oy##j + kh; x##j = (y##j >= 0 && y##j < IH) ? x##j : -1; y##j += xrow;
+#if STEM
+#define XY(j) int x##j = ox##j + kw, y##j = oy##j + kh; x##j = (y##j >= 0 && y##j < IH) ? x##j : -1;
+#else
+#define XY(j) int x##j = ox##j + kw, y##j = oy##j + kh; x##j = (y##j >= 0 && y##j < IH) ? x##j : -1; y##j += xr;
+#endif
+#if STEM
+/* stem (idle-opt): the conv reads the fp32 NCHW graph input itself (SC <= 8 channels), each value rounded to binary16
+ * as cimport does; lanes >= SC are zero and their STEPs are skipped (exact: acc never holds -0, so acc + (+-0) = acc) */
+#define SLD(j, c) (c < SC && x##j >= 0 && x##j < IW && y##j >= 0 ? rnh(X[(long)(c) * IH * IW + (long)y##j * IW + x##j]) : (half)0)
+#define LA(j) half8 a##j = (half8)(SLD(j, 0), SLD(j, 1), SLD(j, 2), SLD(j, 3), SLD(j, 4), SLD(j, 5), SLD(j, 6), SLD(j, 7));
+#else
 #define LA(j) half8 a##j = LD8(X, IW, XWp, x##j, y##j); y##j += IH;
+#endif
 #define FACC(j) fa##j += convert_float8(acc##j); acc##j = (ACC8)(0);
 #if HM == 2
 #define FIN(j) float8 v##j = fa##j + bv;
@@ -1338,26 +1385,57 @@ __constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK
 #define RESF(j)
 #endif
 #define OUT(j) if (p0 + j * T < P) { int oh##j = (p0 + j * T) / OW, ow##j = p0 + j * T - oh##j * OW; FIN(j) ACTF(j) RESF(j) \
-        ST8(Y, YWp, ow##j, yrow + ocb * OH + oh##j, rnh8(v##j)); }
+        ST8(Y, YWp, ow##j, yr + ob * OH + oh##j, rnh8(v##j)); }
 /* conv2d (+ bias, + SiLU if ACT, + residual R if RES) on arenas, taps outer, input-channel blocks inner. Work-item =
  * TP output pixels T = ceil(P / TP) apart (flattened oh * OW + ow: narrow maps waste no lanes) x 8 output channels
  * (block ocb). OCFAST = 1 (default): ocb along global id 0, the pixel tile along id 1. Measured on the A623 (YOLOv8n,
  * board sweeps ys2-ys15, pass-3 commit 8b8cf914): TP 2 with OC-fast work-items is the fastest of every variant tried;
  * TP >= 3, weights in local memory / buffers / sub-group broadcasts, software pipelining, split K and channel-outer
  * loops were all slower; texture fetches, mostly the 8 weight texels per block, bound the kernel. */
-__kernel void cconv(XARG X, int xrow, int IH, int IW, int XWp, int ICB,
+#ifndef G2
+#define G2 0
+#endif
+#ifndef STEM
+#define STEM 0
+#endif
+#if STEM
+#define CXARG __global const float *
+#else
+#define CXARG XARG
+#endif
+/* G2 (idle-opt): two independent convs with the same geometry in one launch (YOLOv8 head box / class branches): block
+ * columns [0, OCB0) are conv 0 (args xrow, ICB, yrow), [OCB0, ..) conv 1 (xrow1, ICB1, yrow1); the weight image holds
+ * both side by side and the bias both concatenated, so every output is computed exactly as by its own launch */
+__kernel void cconv(CXARG X, int xrow, int IH, int IW, int XWp, int ICB,
                     __read_only image2d_t Wt, __global const float *bias,
                     XARG R, int rrow, int RWp,
-                    __global half *Y, int yrow, int OH, int OW, int YWp)
+                    __global half *Y, int yrow, int OH, int OW, int YWp
+#if G2
+                    , int OCB0, int xrow1, int ICB1, int yrow1
+#endif
+                    )
 {
 #if OCFAST
-    const int t = (int)get_global_id(1), ocb = (int)get_global_id(0), P = OH * OW;
+    const int t = (int)get_global_id(1), P = OH * OW;
+    int ocb = (int)get_global_id(0) * (1 + OB2);
 #else
-    const int t = (int)get_global_id(0), ocb = (int)get_global_id(1), P = OH * OW;
+    const int t = (int)get_global_id(0), P = OH * OW;
+    int ocb = (int)get_global_id(1) * (1 + OB2);
 #endif
     const int T = (P + TP - 1) / TP, p0 = t;
     if (p0 >= P || ocb >= get_image_width(Wt)) return;
+#if G2
+    const int g1 = ocb >= OCB0, xr = g1 ? xrow1 : xrow, icbn = g1 ? ICB1 : ICB, yr = g1 ? yrow1 : yrow;
+    int ob = g1 ? ocb - OCB0 : ocb;
+#else
+    const int xr = xrow, icbn = ICB, yr = yrow;
+    int ob = ocb;
+#endif
     REP(DECL)
+#if OB2
+    REP(DECLB)
+    WV8 wvB;
+#endif
 #if HM == 2
     REP(FDECL)
 #endif
@@ -1365,10 +1443,42 @@ __kernel void cconv(XARG X, int xrow, int IH, int IW, int XWp, int ICB,
     for (int kh = 0; kh < KH; kh++)
         for (int kw = 0; kw < KW; kw++) {
             REP(XY)
-            int kr = (kh * KW + kw) * ICB * 8;
-            for (int icb = 0; icb < ICB; icb++, kr += 8) {
+            int kr = (kh * KW + kw) * icbn * 8;
+            for (int icb = 0; icb < icbn; icb++, kr += 8) {
                 REP(LA)
+#if STEM
+                STEP(0)
+#if SC > 1
+                STEP(1)
+#endif
+#if SC > 2
+                STEP(2)
+#endif
+#if SC > 3
+                STEP(3)
+#endif
+#if SC > 4
+                STEP(4)
+#endif
+#if SC > 5
+                STEP(5)
+#endif
+#if SC > 6
+                STEP(6)
+#endif
+#if SC > 7
+                STEP(7)
+#endif
+#elif ROLL
+                /* ROLL (idle-opt probe of the TP >= 3 cliff): the 8 lanes as a rolled loop (small code, lane by selects) */
+#pragma unroll 1
+                for (int c = 0; c < 8; c++) {
+                    wv = WCV(RW8(Wt, ocb, kr + c));
+                    REP(MJR)
+                }
+#else
                 STEP(0) STEP(1) STEP(2) STEP(3) STEP(4) STEP(5) STEP(6) STEP(7)
+#endif
 #if HM == 2
                 if (icb % HCH == HCH - 1) { REP(FACC) }
 #endif
@@ -1377,8 +1487,15 @@ __kernel void cconv(XARG X, int xrow, int IH, int IW, int XWp, int ICB,
             REP(FACC)
 #endif
         }
-    const float8 bv = vload8(0, bias + ocb * 8);
+    float8 bv = vload8(0, bias + ocb * 8);
     REP(OUT)
+#if OB2
+    if (ocb + 1 >= get_image_width(Wt)) return;
+    ocb++; ob++;
+    bv = vload8(0, bias + ocb * 8);
+    REP(SWB)
+    REP(OUT)
+#endif
 }
 /* NCHW buffer (T0 = float / half, C channels) -> arena (channels padded to 8 with zeros); work-item = pixel x 8 channels */
 __kernel void cimport(__global const T0 *x, int C, int H, int W, __global half *Y, int yrow, int YWp)

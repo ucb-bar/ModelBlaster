@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "k3ir.h"
+#include <pthread.h>
 
 typedef _Float16 h16;
 #define IN(i) k3_ptr(g, op->in[i])
@@ -211,12 +212,248 @@ static void hgemm_m4(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void 
     }
 }
 
+/* (Q428) --hgemm32 1: the same GEMMs through fp32 FMA (vfmacc) on operands converted exactly to fp32. Every
+ * fp16 value is exact in fp32 and so is the product of two, so fma32(a32, b32, acc) = the widening vfwmacc's
+ * single-rounded acc + a*b: byte-identical. The A100 runs fp32 FMA at 26.0 GMAC/s against 13.6 for vfwmacc
+ * (K3 fp16 peak probe, A9 job 3915a7); the X100 runs both at 17.6. */
+int k3_hgemm32 = -1;   /* -1 auto: on for the A100 (fp32 FMA 26.0 vs vfwmacc 13.6 GMAC/s), off on the X100 */
+static inline int hg32_on(void) { return k3_hgemm32 > 0 || (k3_hgemm32 < 0 && __riscv_vlenb() != 32); }
+static void hgemm_m2f(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                     int K, int N, const h16 *bias, int bias_first, int out16)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m2(N - n0);
+        vfloat32m2_t z = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        vfloat32m2_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(bias + n0, vl), vl) : z;
+        vfloat32m2_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        int m = m0;
+        for (; m + 8 <= m1; m += 8) {
+            vfloat32m2_t c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init, c7 = init;
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda,
+                      *a5 = a4 + lda, *a6 = a5 + lda, *a7 = a6 + lda;
+            const h16 *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m2_t v = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(b, vl), vl);
+                c0 = __riscv_vfmacc_vf_f32m2(c0, (float)a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m2(c1, (float)a1[k], v, vl);
+                c2 = __riscv_vfmacc_vf_f32m2(c2, (float)a2[k], v, vl);
+                c3 = __riscv_vfmacc_vf_f32m2(c3, (float)a3[k], v, vl);
+                c4 = __riscv_vfmacc_vf_f32m2(c4, (float)a4[k], v, vl);
+                c5 = __riscv_vfmacc_vf_f32m2(c5, (float)a5[k], v, vl);
+                c6 = __riscv_vfmacc_vf_f32m2(c6, (float)a6[k], v, vl);
+                c7 = __riscv_vfmacc_vf_f32m2(c7, (float)a7[k], v, vl);
+            }
+            if (addb) {
+                c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m2(c1, bv, vl);
+                c2 = __riscv_vfadd_vv_f32m2(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m2(c3, bv, vl);
+                c4 = __riscv_vfadd_vv_f32m2(c4, bv, vl); c5 = __riscv_vfadd_vv_f32m2(c5, bv, vl);
+                c6 = __riscv_vfadd_vv_f32m2(c6, bv, vl); c7 = __riscv_vfadd_vv_f32m2(c7, bv, vl);
+            }
+            ST2(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST2(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+            ST2(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST2(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+            ST2(C, (size_t)(m + 4) * ldc + n0, c4, vl); ST2(C, (size_t)(m + 5) * ldc + n0, c5, vl);
+            ST2(C, (size_t)(m + 6) * ldc + n0, c6, vl); ST2(C, (size_t)(m + 7) * ldc + n0, c7, vl);
+        }
+        for (; m + 2 <= m1; m += 2) {
+            vfloat32m2_t c0 = init, c1 = init;
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m2_t v = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(b, vl), vl);
+                c0 = __riscv_vfmacc_vf_f32m2(c0, (float)a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m2(c1, (float)a1[k], v, vl);
+            }
+            if (addb) { c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m2(c1, bv, vl); }
+            ST2(C, (size_t)m * ldc + n0, c0, vl);
+            ST2(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m2_t c0 = init;
+            const h16 *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m2(c0, (float)a0[k], __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(b, vl), vl), vl);
+            if (addb) c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl);
+            ST2(C, (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
+static void hgemm_m4f(const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                     int K, int N, const h16 *bias, int bias_first, int out16)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        vfloat32m4_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + n0, vl), vl) : z;
+        vfloat32m4_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        int m = m0;
+        for (; m + 4 <= m1; m += 4) {
+            vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init;
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+            const h16 *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(b, vl), vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, (float)a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, (float)a1[k], v, vl);
+                c2 = __riscv_vfmacc_vf_f32m4(c2, (float)a2[k], v, vl);
+                c3 = __riscv_vfmacc_vf_f32m4(c3, (float)a3[k], v, vl);
+            }
+            if (addb) {
+                c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl);
+                c2 = __riscv_vfadd_vv_f32m4(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m4(c3, bv, vl);
+            }
+            ST4(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+            ST4(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST4(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+        }
+        for (; m + 2 <= m1; m += 2) {
+            vfloat32m4_t c0 = init, c1 = init;
+            const h16 *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(b, vl), vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, (float)a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, (float)a1[k], v, vl);
+            }
+            if (addb) { c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl); }
+            ST4(C, (size_t)m * ldc + n0, c0, vl);
+            ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m4_t c0 = init;
+            const h16 *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m4(c0, (float)a0[k], __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(b, vl), vl), vl);
+            if (addb) c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl);
+            ST4(C, (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
+/* (Q428) --hgemm32 2: the fp32-FMA GEMMs on operands already in fp32 (weights converted once at prepare,
+ * activation rows once per tile): no per-k widening convert of the weight row and no per-k scalar fcvt.s.h.
+ * Same values, same k order, same single-rounded fp32 FMA: byte-identical to vfwmacc (and to --hgemm32 1). */
+static void hgemm_m2g(const float *A, int64_t lda, const float *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                     int K, int N, const h16 *bias, int bias_first, int out16)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m2(N - n0);
+        vfloat32m2_t z = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        vfloat32m2_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(bias + n0, vl), vl) : z;
+        vfloat32m2_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        int m = m0;
+        for (; m + 8 <= m1; m += 8) {
+            vfloat32m2_t c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init, c7 = init;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda, *a4 = a3 + lda,
+                      *a5 = a4 + lda, *a6 = a5 + lda, *a7 = a6 + lda;
+            const float *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m2_t v = __riscv_vle32_v_f32m2(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m2(c0, a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m2(c1, a1[k], v, vl);
+                c2 = __riscv_vfmacc_vf_f32m2(c2, a2[k], v, vl);
+                c3 = __riscv_vfmacc_vf_f32m2(c3, a3[k], v, vl);
+                c4 = __riscv_vfmacc_vf_f32m2(c4, a4[k], v, vl);
+                c5 = __riscv_vfmacc_vf_f32m2(c5, a5[k], v, vl);
+                c6 = __riscv_vfmacc_vf_f32m2(c6, a6[k], v, vl);
+                c7 = __riscv_vfmacc_vf_f32m2(c7, a7[k], v, vl);
+            }
+            if (addb) {
+                c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m2(c1, bv, vl);
+                c2 = __riscv_vfadd_vv_f32m2(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m2(c3, bv, vl);
+                c4 = __riscv_vfadd_vv_f32m2(c4, bv, vl); c5 = __riscv_vfadd_vv_f32m2(c5, bv, vl);
+                c6 = __riscv_vfadd_vv_f32m2(c6, bv, vl); c7 = __riscv_vfadd_vv_f32m2(c7, bv, vl);
+            }
+            ST2(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST2(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+            ST2(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST2(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+            ST2(C, (size_t)(m + 4) * ldc + n0, c4, vl); ST2(C, (size_t)(m + 5) * ldc + n0, c5, vl);
+            ST2(C, (size_t)(m + 6) * ldc + n0, c6, vl); ST2(C, (size_t)(m + 7) * ldc + n0, c7, vl);
+        }
+        for (; m + 2 <= m1; m += 2) {
+            vfloat32m2_t c0 = init, c1 = init;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m2_t v = __riscv_vle32_v_f32m2(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m2(c0, a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m2(c1, a1[k], v, vl);
+            }
+            if (addb) { c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m2(c1, bv, vl); }
+            ST2(C, (size_t)m * ldc + n0, c0, vl);
+            ST2(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m2_t c0 = init;
+            const float *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m2(c0, a0[k], __riscv_vle32_v_f32m2(b, vl), vl);
+            if (addb) c0 = __riscv_vfadd_vv_f32m2(c0, bv, vl);
+            ST2(C, (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
+static void hgemm_m4g(const float *A, int64_t lda, const float *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
+                     int K, int N, const h16 *bias, int bias_first, int out16)
+{
+    for (int n0 = 0; n0 < N;) {
+        size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        vfloat32m4_t bv = bias ? __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(bias + n0, vl), vl) : z;
+        vfloat32m4_t init = bias_first ? bv : z;
+        const int addb = bias && !bias_first;
+        int m = m0;
+        for (; m + 4 <= m1; m += 4) {
+            vfloat32m4_t c0 = init, c1 = init, c2 = init, c3 = init;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *a2 = a1 + lda, *a3 = a2 + lda;
+            const float *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t v = __riscv_vle32_v_f32m4(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, a1[k], v, vl);
+                c2 = __riscv_vfmacc_vf_f32m4(c2, a2[k], v, vl);
+                c3 = __riscv_vfmacc_vf_f32m4(c3, a3[k], v, vl);
+            }
+            if (addb) {
+                c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl);
+                c2 = __riscv_vfadd_vv_f32m4(c2, bv, vl); c3 = __riscv_vfadd_vv_f32m4(c3, bv, vl);
+            }
+            ST4(C, (size_t)(m + 0) * ldc + n0, c0, vl); ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+            ST4(C, (size_t)(m + 2) * ldc + n0, c2, vl); ST4(C, (size_t)(m + 3) * ldc + n0, c3, vl);
+        }
+        for (; m + 2 <= m1; m += 2) {
+            vfloat32m4_t c0 = init, c1 = init;
+            const float *a0 = A + (size_t)m * lda, *a1 = a0 + lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) {
+                vfloat32m4_t v = __riscv_vle32_v_f32m4(b, vl);
+                c0 = __riscv_vfmacc_vf_f32m4(c0, a0[k], v, vl);
+                c1 = __riscv_vfmacc_vf_f32m4(c1, a1[k], v, vl);
+            }
+            if (addb) { c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl); c1 = __riscv_vfadd_vv_f32m4(c1, bv, vl); }
+            ST4(C, (size_t)m * ldc + n0, c0, vl);
+            ST4(C, (size_t)(m + 1) * ldc + n0, c1, vl);
+        }
+        for (; m < m1; m++) {
+            vfloat32m4_t c0 = init;
+            const float *a0 = A + (size_t)m * lda, *b = B + n0;
+            for (int k = 0; k < K; k++, b += ldb) c0 = __riscv_vfmacc_vf_f32m4(c0, a0[k], __riscv_vle32_v_f32m4(b, vl), vl);
+            if (addb) c0 = __riscv_vfadd_vv_f32m4(c0, bv, vl);
+            ST4(C, (size_t)m * ldc + n0, c0, vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
 static inline int hg_rows(int c) { return c == 2 ? 4 : 8; }
 static inline int hg_nb(int c) { return c == 2 ? (int)__riscv_vsetvlmax_e32m4() : (int)__riscv_vsetvlmax_e32m2(); }
 
 static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb, void *C, int64_t ldc, int m0, int m1,
                     int K, int N, const h16 *bias, int bias_first, int out16)
 {
+    if (hg32_on()) {
+        if (c == 2) hgemm_m4f(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
+        else hgemm_m2f(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
+        return;
+    }
     if (c == 2) hgemm_m4(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
     else hgemm_m2(A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bias_first, out16);
 }
@@ -225,7 +462,528 @@ static void hgemm_c(int c, const h16 *A, int64_t lda, const h16 *B, int64_t ldb,
     hgemm_c(cfg_m((m1) - (m0)), A, lda, B, ldb, C, ldc, m0, m1, K, N, bias, bf, o16)
 
 /* ---- linear: W [N, K] packed at load into [n-block][K][NB] (NB = the GEMM's vector length) */
-typedef struct { h16 *wt; h16 *bias; int NB, nblk, N, K, cfg; } hlin_w;
+typedef struct { h16 *wt; h16 *bias; float *wt32; int NB, nblk, N, K, cfg; void *hime; } hlin_w;
+
+/* ---- (idle-opt) --hime 1: linear on the A100 fp16 IME (vfwmadot, f7 0x4f f3 4; k3_dconv C610: tile 8 x 8 x 8 binary16,
+ * C[i][j] = round_f32(C[i][j] + exact sum_k A[i][k] B[j][k]) per instruction, binary16 subnormal A and B read as 0
+ * (B: idle-opt microbench mb1 / fwprobe3 on the board; the Spike IME model flushes A only),
+ * 0.743 ns per instruction = 689 MAC/ns per core). OPT-IN NUMERICS CANDIDATE, A100 only: the reference (hgemm) rounds
+ * the fp32 accumulator after every product in k order; here 8 products are summed exactly and rounded once, and
+ * binary16 subnormal activations are flushed. Epilogue as the reference: y = fp16(acc + fp32(bias)).
+ * A = activations [M, K] packed per call into [m-pair][k-slab][2 m-tiles][8 rows][8 k]; B = weights [N, K] packed at
+ * load into [n-block of 32][k-slab][4 n-tiles][8 cols][8 k]; K padded to 8 with zeros, M / N tails padded. One unit =
+ * one n-block x a range of m-pairs; per k-slab 2 A loads + 1 B load (whole-register, vtype stays e16 m1) + 8
+ * vfwmadots into the 8 accumulator pairs v8..v23 ((mt, nt) -> v8 + 2 (4 mt + nt)). */
+int k3_hime = 0;            /* --hime bits: 1 linear, 2 bmm_strided */
+int k3_hime_check = 0;      /* --hime-check 1: the first m-pair of every hime linear recomputed by the scalar model */
+long k3_hime_bad = 0, k3_hime_nchk = 0;
+#ifndef K3_NO_IME
+#define HWD(f7, f3, vd, vs1, vs2) ".word " #f7 "<<25 | " #vs2 "<<20 | " #vs1 "<<15 | " #f3 "<<12 | " #vd "<<7 | 0x2b\n\t"
+/* Operand scaling (--hime-sc bits 1 linear, 2 bmm; default 3): every A row (m) and every B row (n) is multiplied by
+ * 2^s, s = 15 - e for the row's absmax in [2^(e-1), 2^e), capped to [0, 15], while packing (exact: a binary16
+ * subnormal or normal times a power of two that stays below 2^15 is exact), and the fp32 tile is multiplied by
+ * 2^-(s_m + s_n) in the epilogue (exact while the result is a normal fp32). The flush then only removes values below
+ * 2^(-14 - s): the IME result equals the no-flush model round_f32(C + exact sum of 8) per instruction. */
+int k3_hime_sc = 3;
+int k3_hime_dbg = 0;        /* K3_HIME_DBG (timing decomposition only, outputs wrong): 1 no epilogue, 2 no MAC loop, 4 no A pack, 8 no bmm B pack */
+int k3_hime_tm = 0;         /* --hime-tm 2 / 3: m-tiles (8 rows each) per register tile (x 4 n-tiles of 8 columns); 0 auto */
+/* auto: the 3 x 4 tile moves 896 B of operands per 12 vfwmadots (2 x 4: 768 B per 8); board h8: MAC loop 0.80x of 2 x 4 at
+ * one A100 core, 0.87x at 8; padding rows count fully */
+static inline int hime_tm(int M)
+{
+    if (k3_hime_tm == 2 || k3_hime_tm == 3) return k3_hime_tm;
+    const double c2 = (double)((M + 15) / 16) * 16, c3 = (double)((M + 23) / 24) * 24 * 0.85;
+    return c3 < c2 ? 3 : 2;
+}
+int k3_hime_tcm = 0;        /* --hime-tcm 1: own-mode units pack A into the worker's A100 TCM block and copy each B n-block behind it */
+int k3_hime_pkv = 0;        /* --hime-pkv 1: vector segment packing of full groups */
+int k3_hime_bt = 0;         /* --hime-bt 1: bmm [K, N] B operands transposed by scalar code instead of segment stores */
+int k3_hime_own = 1;        /* --hime-own 1: linear units = m-groups, each worker packs the A it consumes; used when there
+                             * are at least as many m-groups as workers (h9: within 2 % of shared packing) */
+/* Packed layouts. A: [group of TM m-tiles][k-slab][TM][8 rows][8 k] (TM x 128 B per slab). B: [32-column n-block][k-slab]
+ * [4 n-tiles][8 columns][8 k] (512 B per slab). */
+typedef struct { uint16_t *bp; float *cs, *cp, *bq; int nsl, nblk, N, K, anyc; } hime_w;  /* cs 2^-s per column; cp / bq column patterns [nblk][4][64] */
+static __thread uint16_t *hime_ap;    /* packed activations of the running linear (pool master thread) */
+static __thread size_t hime_an;
+static __thread float *hime_as;       /* per row 2^-s, then the row patterns [m-tile][64] */
+static __thread size_t hime_asn;
+
+static inline int hsc_shift(float amax)
+{
+    if (!(amax > 0.0f)) return 0;
+    int e;
+    frexpf(amax, &e);
+    const int s = 15 - e;
+    return s < 0 ? 0 : s > 15 ? 15 : s;
+}
+
+static float hrow_amax(const h16 *x, int K)
+{
+    float am = 0.0f;
+    for (int k = 0; k < K;) {
+        const size_t vl = __riscv_vsetvl_e16m8(K - k);
+        vfloat16m8_t v = __riscv_vfabs_v_f16m8(__riscv_vle16_v_f16m8(x + k, vl), vl);
+        const float r = (float)__riscv_vfmv_f_s_f16m1_f16(__riscv_vfredmax_vs_f16m8_f16m1(v, __riscv_vfmv_v_f_f16m1((h16)0, 1), vl));
+        if (r > am) am = r;
+        k += (int)vl;
+    }
+    return am;
+}
+/* the row times 2^s into dst (contiguous, K values; vector) */
+static void hrow_scale(const h16 *src, h16 *dst, int K, int s)
+{
+    const h16 f = (h16)ldexpf(1.0f, s);
+    for (int k = 0; k < K;) {
+        const size_t vl = __riscv_vsetvl_e16m8(K - k);
+        __riscv_vse16_v_f16m8(dst + k, __riscv_vfmul_vf_f16m8(__riscv_vle16_v_f16m8(src + k, vl), f, vl), vl);
+        k += (int)vl;
+    }
+}
+static inline void hcopy16(uint16_t *d, const h16 *s)
+{
+    uint64_t a, b;
+    memcpy(&a, s, 8); memcpy(&b, s + 4, 8);
+    memcpy(d, &a, 8); memcpy(d + 4, &b, 8);
+}
+
+/* R rows (row r at x + r * lda, K values; rows >= nr zero) into slab-major chunks: dst + sl * dslab + r * 8 (8 halves
+ * per chunk), written in order (slab, row), so the destination is filled sequentially (h7: the row-major fill wrote
+ * each line in several visits, ~1 GB/s). Per-row scales into rs[r] (2^-s; 1 when sc = 0). */
+/* R rows (row r at x + r * lda, K values; rows >= nr zero) into the chunks dst + sl * dslab + r * 8 (8 halves per chunk;
+ * dslab = R * 8, so the rows' packed slabs are contiguous). Row-major copy (each row read sequentially, its chunks
+ * written dslab apart; h9: faster than the slab-major order). Scaling: per-row shift from the row's absmax, applied
+ * afterwards in place on the packed slabs with one vector multiply per slab (pattern of the R factors x 8). */
+static void hpack_rows(const h16 *x, int64_t lda, int nr, int R, int K, int nsl, uint16_t *dst, long dslab, int sc, float *rs)
+{
+    const int nfull = K / 8;
+    h16 pat[256] __attribute__((aligned(64)));
+    int anys = 0;
+    /* --hime-pkv 1: full groups with 8-byte aligned rows: per slab one strided 2-field segment load of the R rows' chunks
+     * and one unit-stride segment store of the R x 16 contiguous bytes (h12: the A100's scalar stores ran ~0.45 GB/s) */
+    const int vec = k3_hime_pkv && nr == R && R <= 32 && ((uintptr_t)x & 7) == 0 && ((lda * 2) & 7) == 0;
+    if (vec)
+        for (int sl = 0; sl < nfull; sl++)
+            __asm__ volatile("vsetvli zero, %[r], e64, m2, ta, ma\n\t vlsseg2e64.v v0, (%[s]), %[ld]\n\t vsseg2e64.v v0, (%[d])\n\t"
+                             : : [r] "r"((long)R), [s] "r"(x + (size_t)sl * 8), [ld] "r"((long)lda * 2), [d] "r"(dst + (size_t)sl * dslab)
+                             : "memory", "v0", "v1", "v2", "v3");
+    for (int r = 0; r < R; r++) {
+        uint16_t *d = dst + (size_t)r * 8;
+        int s = 0;
+        if (r >= nr) { for (int sl = 0; sl < nsl; sl++) memset(d + (size_t)sl * dslab, 0, 16); }
+        else {
+            const h16 *sr = x + (size_t)r * lda;
+            if (sc) s = hsc_shift(hrow_amax(sr, K));
+            if (!vec) for (int sl = 0; sl < nfull; sl++) hcopy16(d + (size_t)sl * dslab, sr + (size_t)sl * 8);
+            if (nfull < nsl) { h16 t[8] = {0}; memcpy(t, sr + (size_t)nfull * 8, sizeof(h16) * (K - nfull * 8)); memcpy(d + (size_t)nfull * dslab, t, 16); }
+        }
+        rs[r] = ldexpf(1.0f, -s);
+        anys |= s;
+        const h16 f = (h16)ldexpf(1.0f, s);
+        for (int j = 0; j < 8; j++) pat[r * 8 + j] = f;
+    }
+    if (!anys) return;
+    const size_t vl = __riscv_vsetvl_e16m4((size_t)R * 8);
+    const vfloat16m4_t pv = __riscv_vle16_v_f16m4(pat, vl);
+    for (int sl = 0; sl < nsl; sl++) {
+        h16 *d = (h16 *)(dst + (size_t)sl * dslab);
+        __riscv_vse16_v_f16m4(d, __riscv_vfmul_vv_f16m4(__riscv_vle16_v_f16m4(d, vl), pv, vl), vl);
+    }
+}
+
+static int hime_cpat(const float *cs, const h16 *bias, int N, int nb, float *cp, float *bq);
+static hime_w *hime_prepare(const h16 *W, const h16 *bias, int N, int K)
+{
+    hime_w *h = calloc(1, sizeof(hime_w));
+    h->N = N; h->K = K; h->nsl = (K + 7) / 8; h->nblk = (N + 31) / 32;
+    h->bp = xalloc(sizeof(uint16_t) * (size_t)h->nblk * h->nsl * 256);
+    h->cs = xalloc(sizeof(float) * (size_t)h->nblk * 32);
+    for (int nb = 0; nb < h->nblk; nb++)
+        hpack_rows(W + (size_t)nb * 32 * K, K, N - nb * 32 < 32 ? N - nb * 32 : 32, 32, K, h->nsl, h->bp + (size_t)nb * h->nsl * 256,
+                   256, k3_hime_sc & 1, h->cs + (size_t)nb * 32);
+    h->cp = xalloc(sizeof(float) * (size_t)h->nblk * 256);
+    if (bias) h->bq = xalloc(sizeof(float) * (size_t)h->nblk * 256);
+    for (int nb = 0; nb < h->nblk; nb++) h->anyc |= hime_cpat(h->cs, bias, N, nb, h->cp + (size_t)nb * 256, h->bq ? h->bq + (size_t)nb * 256 : NULL);
+    return h;
+}
+
+/* row pattern of m-tile mt: rp [64] = as over 8 columns */
+static void hime_rpat(const float *as, int M, int mt, float *rp)
+{
+    for (int r = 0; r < 8; r++) {
+        const int m = mt * 8 + r;
+        const float a = m < M ? as[m] : 1.0f;
+        for (int j = 0; j < 8; j++) rp[r * 8 + j] = a;
+    }
+}
+/* A rows of groups [g0, g1) (TM m-tiles each) of a [M, K] matrix (row stride lda); as[m] per-row scales, rpat [mt][64] */
+static void hpack_a(const h16 *x, int64_t lda, int M, int K, int nsl, int TM, int g0, int g1, uint16_t *ap, float *as,
+                    int sc, float *rpat)
+{
+    for (int g = g0; g < g1; g++) {
+        const int m0 = g * TM * 8;
+        if (k3_hime_dbg & 4) { for (int r = 0; r < TM * 8; r++) as[m0 + r] = 1.0f; continue; }
+        hpack_rows(x + (size_t)m0 * lda, lda, M - m0 < TM * 8 ? M - m0 : TM * 8, TM * 8, K, nsl, ap + (size_t)g * nsl * TM * 64,
+                   (long)TM * 64, sc, as + m0);
+        if (sc) for (int t = 0; t < TM; t++) hime_rpat(as, M, g * TM + t, rpat + (size_t)(g * TM + t) * 64);
+    }
+}
+typedef struct { const h16 *x; uint16_t *ap; float *as, *rpat; int M, K, nsl, TM, sc; } hime_pk;
+static void hime_pack_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    const hime_pk *c = vc;
+    hpack_a(c->x, c->K, c->M, c->K, c->nsl, c->TM, (int)u0, (int)u1, c->ap, c->as, c->sc, c->rpat);
+}
+
+/* register tiles: TM x 4 (8 x 8 fp32 accumulator pairs), fb [TM][4][64] */
+static inline __attribute__((always_inline)) void hime_tile2(const uint16_t *a, const uint16_t *b, long n_, float *fb)
+{
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m8, ta, ma\n\t vmv.v.i v8, 0\n\t vmv.v.i v16, 0\n\t vsetvli t0, zero, e16, m1, ta, ma\n\t"
+        "1:\n\t vl1re8.v v24, (%[a])\n\t addi t1, %[a], 128\n\t vl1re8.v v26, (t1)\n\t vl4re8.v v4, (%[b])\n\t"
+        HWD(0x4f, 4, 8, 24, 4) HWD(0x4f, 4, 10, 24, 5) HWD(0x4f, 4, 12, 24, 6) HWD(0x4f, 4, 14, 24, 7)
+        HWD(0x4f, 4, 16, 26, 4) HWD(0x4f, 4, 18, 26, 5) HWD(0x4f, 4, 20, 26, 6) HWD(0x4f, 4, 22, 26, 7)
+        "addi %[a], %[a], 256\n\t addi %[b], %[b], 512\n\t addi %[n], %[n], -1\n\t bnez %[n], 1b\n\t"
+        "vsetvli t0, zero, e32, m8, ta, ma\n\t vse32.v v8, (%[f0])\n\t vse32.v v16, (%[f1])\n\t"
+        : [a] "+r"(a), [b] "+r"(b), [n] "+r"(n_)
+        : [f0] "r"(fb), [f1] "r"(fb + 256)
+        : "t0", "t1", "memory", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16",
+          "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27");
+}
+/* 3 x 4: A m-tiles in v24 / v25 / v26 (slide 0 reads vs1 only), B v4..v7, accumulators m-tile 0 v8..v15, 1 v16..v23,
+ * 2 v0 v2 v28 v30; 896 B of operands per 12 vfwmadots (2 x 4: 768 B per 8) */
+static inline __attribute__((always_inline)) void hime_tile3(const uint16_t *a, const uint16_t *b, long n_, float *fb)
+{
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m8, ta, ma\n\t vmv.v.i v8, 0\n\t vmv.v.i v16, 0\n\t"
+        "vsetvli t0, zero, e32, m4, ta, ma\n\t vmv.v.i v0, 0\n\t vmv.v.i v28, 0\n\t vsetvli t0, zero, e16, m1, ta, ma\n\t"
+        "1:\n\t vl1re8.v v24, (%[a])\n\t addi t1, %[a], 128\n\t vl1re8.v v25, (t1)\n\t addi t1, %[a], 256\n\t vl1re8.v v26, (t1)\n\t"
+        "vl4re8.v v4, (%[b])\n\t"
+        HWD(0x4f, 4, 8, 24, 4) HWD(0x4f, 4, 10, 24, 5) HWD(0x4f, 4, 12, 24, 6) HWD(0x4f, 4, 14, 24, 7)
+        HWD(0x4f, 4, 16, 25, 4) HWD(0x4f, 4, 18, 25, 5) HWD(0x4f, 4, 20, 25, 6) HWD(0x4f, 4, 22, 25, 7)
+        HWD(0x4f, 4, 0, 26, 4) HWD(0x4f, 4, 2, 26, 5) HWD(0x4f, 4, 28, 26, 6) HWD(0x4f, 4, 30, 26, 7)
+        "addi %[a], %[a], 384\n\t addi %[b], %[b], 512\n\t addi %[n], %[n], -1\n\t bnez %[n], 1b\n\t"
+        "vsetvli t0, zero, e32, m8, ta, ma\n\t vse32.v v8, (%[f0])\n\t vse32.v v16, (%[f1])\n\t"
+        "vsetvli t0, zero, e32, m4, ta, ma\n\t vse32.v v0, (%[f2])\n\t vse32.v v28, (%[f3])\n\t"
+        : [a] "+r"(a), [b] "+r"(b), [n] "+r"(n_)
+        : [f0] "r"(fb), [f1] "r"(fb + 256), [f2] "r"(fb + 512), [f3] "r"(fb + 640)
+        : "t0", "t1", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+          "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v28", "v29", "v30", "v31");
+}
+
+/* epilogue of one m-tile (rows m0 .. m0 + 7) x one n-block: fb [4][64]; rp [64] or NULL; cp / bq [4][64] or NULL.
+ * 64-lane vector ops (e32 m2 at VLEN 1024), then 8 rows of 16 bytes by scalar copies (the A100 pays ~8 cycles per vector
+ * op whatever vl). y[m * ldc + n] = fp16(acc * as[m] * cs[n] + fp32(bias[n])). */
+static inline void hime_epi(const float *fb, h16 *y, int64_t ldc, int M, int N, int m0, int nb, const float *rp,
+                            const float *cp, const float *bq)
+{
+    if ((k3_hime_dbg & 1) || m0 >= M) return;
+    const int n0 = nb * 32, nn = N - n0 < 32 ? N - n0 : 32, mr = M - m0 < 8 ? M - m0 : 8;
+    h16 o[64] __attribute__((aligned(128)));
+    const size_t vl = __riscv_vsetvl_e32m2(64);
+    vfloat32m2_t rv;
+    if (rp) rv = __riscv_vle32_v_f32m2(rp, vl);
+    for (int t = 0; t * 8 < nn; t++) {
+        vfloat32m2_t v = __riscv_vle32_v_f32m2(fb + t * 64, vl);
+        if (rp) v = __riscv_vfmul_vv_f32m2(v, rv, vl);
+        if (cp) v = __riscv_vfmul_vv_f32m2(v, __riscv_vle32_v_f32m2(cp + t * 64, vl), vl);
+        if (bq) v = __riscv_vfadd_vv_f32m2(v, __riscv_vle32_v_f32m2(bq + t * 64, vl), vl);
+        __riscv_vse16_v_f16m1(o, __riscv_vfncvt_f_f_w_f16m1(v, vl), vl);
+        const int nc = nn - t * 8 < 8 ? nn - t * 8 : 8;
+        h16 *yr = y + (size_t)m0 * ldc + n0 + t * 8;
+        if (nc == 8) for (int i = 0; i < mr; i++) hcopy16((uint16_t *)(yr + (size_t)i * ldc), o + i * 8);
+        else for (int i = 0; i < mr; i++) memcpy(yr + (size_t)i * ldc, o + i * 8, sizeof(h16) * nc);
+    }
+}
+/* column patterns of n-block nb: cp [4][64] = cs over 8 rows (returns 0 when every cs is 1), bq [4][64] = bias */
+static int hime_cpat(const float *cs, const h16 *bias, int N, int nb, float *cp, float *bq)
+{
+    int any = 0;
+    for (int t = 0; t < 4; t++)
+        for (int j = 0; j < 8; j++) {
+            const int n = nb * 32 + t * 8 + j;
+            const float c = n < N ? cs[n] : 1.0f, b = bias && n < N ? (float)bias[n] : 0.0f;
+            any |= c != 1.0f;
+            for (int i = 0; i < 8; i++) { cp[t * 64 + i * 8 + j] = c; if (bq) bq[t * 64 + i * 8 + j] = b; }
+        }
+    return any;
+}
+
+/* one n-block (B panel b0) x groups [g0, g1) of TM m-tiles */
+/* (ag: the packed A of group g0; rpat: the row patterns of group g0's first m-tile, or NULL) */
+static void hime_block(const uint16_t *ag, const uint16_t *b0, int nsl, int TM, int g0, int g1, h16 *y, int64_t ldc,
+                       int M, int N, int nb, const float *rpat, const float *cp, const float *bq)
+{
+    float fb[768] __attribute__((aligned(128)));
+    for (int g = g0; g < g1; g++) {
+        const uint16_t *a = ag + (size_t)(g - g0) * nsl * TM * 64;
+        if (!(k3_hime_dbg & 2)) { if (TM == 3) hime_tile3(a, b0, nsl, fb); else hime_tile2(a, b0, nsl, fb); }
+        for (int t = 0; t < TM; t++) {
+            const int mt = g * TM + t;
+            hime_epi(fb + t * 256, y, ldc, M, N, mt * 8, nb, rpat ? rpat + (size_t)(mt - g0 * TM) * 64 : NULL, cp, bq);
+        }
+    }
+}
+
+typedef struct { const hime_w *h; const uint16_t *ap; const float *rpat; h16 *y; int M, TM, ng, mper, mgroups; } hime_ctx;
+static void hime_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    const hime_ctx *c = vc;
+    const hime_w *h = c->h;
+    for (int64_t u = u0; u < u1; u++) {
+        const int nb = (int)(u / c->mgroups), mg = (int)(u % c->mgroups);
+        const int g0 = mg * c->mper, g1 = g0 + c->mper < c->ng ? g0 + c->mper : c->ng;
+        hime_block(c->ap + (size_t)g0 * h->nsl * c->TM * 64, h->bp + (size_t)nb * h->nsl * 256, h->nsl, c->TM, g0, g1, c->y, h->N,
+                   c->M, h->N, nb, c->rpat ? c->rpat + (size_t)g0 * c->TM * 64 : NULL,
+                   h->anyc ? h->cp + (size_t)nb * 256 : NULL, h->bq ? h->bq + (size_t)nb * 256 : NULL);
+    }
+}
+
+/* ---- bmm_strided on the IME (--hime bit 2): per batch, A [M, K] (row stride p8) and B (either [K, N] with row stride
+ * p13, or [N, K] read through column stride p14) packed into the tile layouts with per-row / per-column scales,
+ * C [M, N] (row stride p18), no bias. */
+typedef struct { k3_graph *g; k3_op *op; uint16_t *ap, *bp; float *as, *cs, *rpat, *cpat; int nsl, ng, nblk, TM, mper, mgroups, sc; } hbmi_ctx;
+static void hbmi_pack(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    hbmi_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t *p = op->ip;
+    const int64_t B1 = p[1];
+    const int M = (int)p[2], K = (int)p[3], N = (int)p[4], nsl = c->nsl, TM = c->TM;
+    const h16 *a = IN(0), *b = IN(1);
+    for (int64_t bt = u0; bt < u1; bt++) {
+        const int64_t x = bt / B1, yy = bt % B1;
+        const h16 *A = a + p[5] + x * p[6] + yy * p[7], *Bm = b + p[10] + x * p[11] + yy * p[12];
+        uint16_t *ap = c->ap + (size_t)bt * c->ng * nsl * TM * 64, *bp = c->bp + (size_t)bt * c->nblk * nsl * 256;
+        float *as = c->as + (size_t)bt * c->ng * TM * 8, *cs = c->cs + (size_t)bt * c->nblk * 32;
+        hpack_a(A, p[8], M, K, nsl, TM, 0, c->ng, ap, as, c->sc, c->rpat + (size_t)bt * c->ng * TM * 64);
+        if (k3_hime_dbg & 8) { for (int n = 0; n < c->nblk * 32; n++) cs[n] = 1.0f; }
+        else if (p[14] == 1 && k3_hime_bt) {    /* B (k, n) at k * p13 + n: scalar transpose (--hime-bt 1) */
+            for (int nb = 0; nb < c->nblk; nb++) {
+                const int n0 = nb * 32, nn = N - n0 < 32 ? N - n0 : 32;
+                float am[32] = {0};
+                for (int k = 0; k < K; k++) { const h16 *r = Bm + (size_t)k * p[13] + n0; for (int j = 0; j < nn; j++) { const float v = fabsf((float)r[j]); if (v > am[j]) am[j] = v; } }
+                float f[32];
+                for (int j = 0; j < 32; j++) { const int sh = j < nn && c->sc ? hsc_shift(am[j]) : 0; f[j] = ldexpf(1.0f, sh); cs[n0 + j] = ldexpf(1.0f, -sh); }
+                uint16_t *d0 = bp + (size_t)nb * nsl * 256;
+                for (int sl = 0; sl < nsl; sl++) {
+                    h16 *d = (h16 *)(d0 + (size_t)sl * 256);
+                    for (int j = 0; j < 32; j++)
+                        for (int k = 0; k < 8; k++) {
+                            const int kk = sl * 8 + k;
+                            d[j * 8 + k] = j < nn && kk < K ? (h16)((float)Bm[(size_t)kk * p[13] + n0 + j] * f[j]) : (h16)0.0f;
+                        }
+                }
+            }
+        }
+        else if (p[14] != 1) {                       /* B (k, n) at n * p14 + k: rows n contiguous in k */
+            for (int nb = 0; nb < c->nblk; nb++)
+                hpack_rows(Bm + (size_t)nb * 32 * p[14], p[14], N - nb * 32 < 32 ? N - nb * 32 : 32, 32, K, nsl,
+                           bp + (size_t)nb * nsl * 256, 256, c->sc, cs + (size_t)nb * 32);
+        } else {                                /* B (k, n) at k * p13 + n: 8 x 32 transposes by segment stores */
+            for (int nb = 0; nb < c->nblk; nb++) {
+                const int n0 = nb * 32, nn = N - n0 < 32 ? N - n0 : 32;
+                const size_t vl = __riscv_vsetvl_e16m1(nn);
+                vfloat16m1_t am = __riscv_vfmv_v_f_f16m1((h16)0, vl);
+                for (int k = 0; k < K; k++) am = __riscv_vfmax_vv_f16m1(am, __riscv_vfabs_v_f16m1(__riscv_vle16_v_f16m1(Bm + (size_t)k * p[13] + n0, vl), vl), vl);
+                h16 amx[64], scv[64];
+                __riscv_vse16_v_f16m1(amx, am, vl);
+                for (int j = 0; j < 32; j++) {
+                    const int s = j < nn && c->sc ? hsc_shift((float)amx[j]) : 0;
+                    scv[j] = (h16)ldexpf(1.0f, s);
+                    cs[n0 + j] = ldexpf(1.0f, -s);
+                }
+                const vfloat16m1_t sv = __riscv_vle16_v_f16m1(scv, vl);
+                uint16_t *d0 = bp + (size_t)nb * nsl * 256;
+                if (nn < 32) memset(d0, 0, sizeof(uint16_t) * (size_t)nsl * 256);
+                for (int sl = 0; sl < nsl; sl++) {
+                    const h16 *r0 = Bm + (size_t)sl * 8 * p[13] + n0;
+                    const long ld = (long)p[13] * 2, kr = K - sl * 8 < 8 ? K - sl * 8 : 8;
+                    __asm__ volatile("vsetvli zero, %[vl], e16, m1, ta, ma\n\t"
+                                     "vmv.v.i v0, 0\n\t vmv.v.i v1, 0\n\t vmv.v.i v2, 0\n\t vmv.v.i v3, 0\n\t"
+                                     "vmv.v.i v4, 0\n\t vmv.v.i v5, 0\n\t vmv.v.i v6, 0\n\t vmv.v.i v7, 0\n\t"
+                                     "mv t1, %[r]\n\t li t2, 0\n\t"
+                                     "1:\n\t bge t2, %[kr], 2f\n\t vle16.v v0, (t1)\n\t vfmul.vv v0, v0, %[sv]\n\t add t1, t1, %[ld]\n\t addi t2, t2, 1\n\t"
+                                     "bge t2, %[kr], 2f\n\t vle16.v v1, (t1)\n\t vfmul.vv v1, v1, %[sv]\n\t add t1, t1, %[ld]\n\t addi t2, t2, 1\n\t"
+                                     "bge t2, %[kr], 2f\n\t vle16.v v2, (t1)\n\t vfmul.vv v2, v2, %[sv]\n\t add t1, t1, %[ld]\n\t addi t2, t2, 1\n\t"
+                                     "bge t2, %[kr], 2f\n\t vle16.v v3, (t1)\n\t vfmul.vv v3, v3, %[sv]\n\t add t1, t1, %[ld]\n\t addi t2, t2, 1\n\t"
+                                     "bge t2, %[kr], 2f\n\t vle16.v v4, (t1)\n\t vfmul.vv v4, v4, %[sv]\n\t add t1, t1, %[ld]\n\t addi t2, t2, 1\n\t"
+                                     "bge t2, %[kr], 2f\n\t vle16.v v5, (t1)\n\t vfmul.vv v5, v5, %[sv]\n\t add t1, t1, %[ld]\n\t addi t2, t2, 1\n\t"
+                                     "bge t2, %[kr], 2f\n\t vle16.v v6, (t1)\n\t vfmul.vv v6, v6, %[sv]\n\t add t1, t1, %[ld]\n\t addi t2, t2, 1\n\t"
+                                     "bge t2, %[kr], 2f\n\t vle16.v v7, (t1)\n\t vfmul.vv v7, v7, %[sv]\n\t"
+                                     "2:\n\t vsseg8e16.v v0, (%[d])\n\t"
+                                     :
+                                     : [vl] "r"(vl), [r] "r"(r0), [ld] "r"(ld), [kr] "r"(kr), [sv] "vr"(sv), [d] "r"(d0 + (size_t)sl * 256)
+                                     : "t1", "t2", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
+                }
+            }
+        }
+        if (c->sc) for (int nb = 0; nb < c->nblk; nb++) hime_cpat(cs, NULL, N, nb, c->cpat + ((size_t)bt * c->nblk + nb) * 256, NULL);
+    }
+}
+static void hbmi_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    hbmi_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t *p = op->ip;
+    const int64_t B1 = p[1];
+    const int M = (int)p[2], N = (int)p[4], TM = c->TM;
+    h16 *cc = OUT(0);
+    const int64_t per = (int64_t)c->nblk * c->mgroups;
+    for (int64_t u = u0; u < u1; u++) {
+        const int64_t bt = u / per, r = u % per;
+        const int nb = (int)(r / c->mgroups), mg = (int)(r % c->mgroups);
+        const int64_t x = bt / B1, yy = bt % B1;
+        h16 *C = cc + p[15] + x * p[16] + yy * p[17];
+        const uint16_t *ap = c->ap + (size_t)bt * c->ng * c->nsl * TM * 64, *bp = c->bp + ((size_t)bt * c->nblk + nb) * c->nsl * 256;
+        const int g0 = mg * c->mper, g1 = g0 + c->mper < c->ng ? g0 + c->mper : c->ng;
+        hime_block(ap + (size_t)g0 * c->nsl * TM * 64, bp, c->nsl, TM, g0, g1, C, p[18], M, N, nb,
+                   c->sc ? c->rpat + ((size_t)bt * c->ng + g0) * TM * 64 : NULL,
+                   c->sc ? c->cpat + ((size_t)bt * c->nblk + nb) * 256 : NULL, NULL);
+    }
+}
+
+/* the scalar model (no flush below 2^(-14 - s): applied to the scaled operands as the kernel sees them) */
+static float hmodel(const h16 *A, int64_t sa, const h16 *B, int64_t sb, int K, float ra, float rb)
+{
+    const float fa = 1.0f / ra, fb = 1.0f / rb;
+    float f = 0.0f;
+    for (int s0 = 0; s0 < K; s0 += 8) {
+        double q = (double)f;
+        for (int kk = s0; kk < s0 + 8 && kk < K; kk++) {
+            float av = (float)(h16)((float)A[kk * sa] * fa), bv = (float)(h16)((float)B[kk * sb] * fb);
+            if (fabsf(av) < 0x1p-14f) av = 0.0f;
+            if (fabsf(bv) < 0x1p-14f) bv = 0.0f;
+            q += (double)av * (double)bv;
+        }
+        f = (float)q;
+    }
+    return f * ra * rb;
+}
+static void hcheck_one(h16 got, float want, long m, long n)
+{
+    const h16 r = (h16)want;
+    k3_hime_nchk++;
+    if (memcmp(&r, &got, 2)) {
+        if (k3_hime_bad < 8) fprintf(stderr, "HIME_CHECK mismatch m %ld n %ld got %g want %g\n", m, n, (float)got, (float)r);
+        k3_hime_bad++;
+    }
+}
+
+static void hgroups(int ng, int nn, int nw, int *mper, int *mgroups)
+{
+    int mg = 1;
+    while (mg < ng && nn * mg < 3 * nw) mg++;
+    *mper = (ng + mg - 1) / mg;
+    *mgroups = (ng + *mper - 1) / *mper;
+}
+
+static void hbmi_run(k3_graph *g, k3_op *op)
+{
+    const int64_t *p = op->ip;
+    const int64_t nbt = p[0] * p[1];
+    const int TM = hime_tm((int)p[2]);
+    hbmi_ctx c = {g, op, NULL, NULL, NULL, NULL, NULL, NULL, (int)((p[3] + 7) / 8), (int)((p[2] + TM * 8 - 1) / (TM * 8)),
+                  (int)((p[4] + 31) / 32), TM, 1, 1, (k3_hime_sc >> 1) & 1};
+    c.ap = shared_scratch(2, sizeof(uint16_t) * (size_t)nbt * c.ng * c.nsl * TM * 64);
+    c.bp = shared_scratch(3, sizeof(uint16_t) * (size_t)nbt * c.nblk * c.nsl * 256);
+    c.as = shared_scratch(1, sizeof(float) * (size_t)nbt * (c.ng * TM * 72 + c.nblk * 288));
+    c.cs = c.as + (size_t)nbt * c.ng * TM * 8;
+    c.rpat = c.cs + (size_t)nbt * c.nblk * 32;
+    c.cpat = c.rpat + (size_t)nbt * c.ng * TM * 64;
+    const int nw = k3_pool_size();
+    if (nw == 1 || nbt < 2) hbmi_pack(&c, 0, nbt, 0); else k3_parallel(nbt, 1, hbmi_pack, &c);
+    hgroups(c.ng, (int)(nbt * c.nblk), nw, &c.mper, &c.mgroups);
+    const int64_t nu = nbt * c.nblk * c.mgroups;
+    if (nw == 1 || nu < 2) hbmi_range(&c, 0, nu, 0); else k3_parallel(nu, 1, hbmi_range, &c);
+    if (k3_hime_check) {        /* batch 0, the first 16 rows */
+        const int64_t M = p[2], K = p[3], N = p[4];
+        const h16 *A = (const h16 *)IN(0) + p[5], *Bm = (const h16 *)IN(1) + p[10];
+        const h16 *C = (const h16 *)OUT(0) + p[15];
+        for (int64_t m = 0; m < (M < 16 ? M : 16); m++)
+            for (int64_t n = 0; n < N; n++) {
+                const h16 *bcol = p[14] == 1 ? Bm + n : Bm + n * p[14];
+                hcheck_one(C[m * p[18] + n], hmodel(A + m * p[8], 1, bcol, p[14] == 1 ? p[13] : 1, (int)K, c.as[m], c.cs[n]), (long)m, (long)n);
+            }
+    }
+}
+
+/* --hime-own: one unit = one m-group; the worker packs that group's A into its own buffer and sweeps every n-block */
+typedef struct { const hime_w *h; const hime_pk *pk; h16 *y; } hime_own_ctx;
+static __thread uint16_t *hown_p;
+static __thread size_t hown_n;
+static void hime_own_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    const hime_own_ctx *c = vc;
+    const hime_w *h = c->h;
+    const hime_pk *pk = c->pk;
+    const size_t gsz = (size_t)h->nsl * pk->TM * 64;
+    if (hown_n < gsz) { free(hown_p); hown_n = gsz; hown_p = aligned_alloc(128, gsz * sizeof(uint16_t)); }
+    const size_t bsz = (size_t)h->nsl * 256;    /* halves per B n-block */
+    uint16_t *tcm = NULL;
+    if (k3_hime_tcm && (gsz + 2 * bsz) * sizeof(uint16_t) <= (size_t)0x60000) {
+        extern int8_t *k3_tcm_get(void);
+        tcm = (uint16_t *)k3_tcm_get();
+    }
+    for (int64_t g = u0; g < u1; g++) {
+        /* as / rpat go to the shared arrays (each group owns its rows), A to the worker's buffer (or its TCM block, with
+         * each B n-block copied behind it: both K-loop operands from the A100 pair's TCM, --hime-tcm 1) */
+        uint16_t *ag = tcm ? tcm : hown_p;
+        hpack_a(pk->x, pk->K, pk->M, pk->K, pk->nsl, pk->TM, (int)g, (int)g + 1, ag - (size_t)g * gsz, pk->as, pk->sc, pk->rpat);
+        for (int nb = 0; nb < h->nblk; nb++) {
+            const uint16_t *b0 = h->bp + (size_t)nb * bsz;
+            if (tcm) {                          /* double buffer: n-block nb into slot nb % 2 */
+                uint16_t *d = tcm + gsz + (size_t)(nb & 1) * bsz;
+                const uint8_t *src = (const uint8_t *)b0;
+                for (size_t i = 0, nby = bsz * 2; i < nby;) {
+                    const size_t vl = __riscv_vsetvl_e8m8(nby - i);
+                    __riscv_vse8_v_u8m8((uint8_t *)d + i, __riscv_vle8_v_u8m8(src + i, vl), vl);
+                    i += vl;
+                }
+                b0 = d;
+            }
+            hime_block(ag, b0, h->nsl, pk->TM, (int)g, (int)g + 1, c->y, h->N, pk->M, h->N, nb,
+                       pk->sc ? pk->rpat + (size_t)g * pk->TM * 64 : NULL, h->anyc ? h->cp + (size_t)nb * 256 : NULL,
+                       h->bq ? h->bq + (size_t)nb * 256 : NULL);
+        }
+    }
+}
+
+static void hime_run(k3_graph *g, k3_op *op, const hime_w *h, const h16 *bias)
+{
+    const int M = (int)P(0), nw = k3_pool_size(), TM = hime_tm(M), ng = (M + TM * 8 - 1) / (TM * 8);
+    const size_t need = (size_t)ng * h->nsl * TM * 64;
+    if (hime_an < need) { free(hime_ap); hime_an = (need + 4095) & ~(size_t)4095; hime_ap = aligned_alloc(128, hime_an * sizeof(uint16_t)); }
+    if (hime_asn < (size_t)ng * TM * 72) { free(hime_as); hime_asn = (size_t)ng * TM * 72; hime_as = aligned_alloc(128, hime_asn * sizeof(float)); }
+    const int sc = k3_hime_sc & 1;
+    float *rpat = hime_as + (size_t)ng * TM * 8;
+    hime_pk pk = {IN(0), hime_ap, hime_as, rpat, M, h->K, h->nsl, TM, sc};
+    if (k3_hime_own && nw > 1 && ng >= nw) {
+        hime_own_ctx oc = {h, &pk, OUT(0)};
+        k3_parallel(ng, 1, hime_own_range, &oc);
+    } else {
+    if (nw == 1 || ng < 2) hime_pack_range(&pk, 0, ng, 0);
+    else k3_parallel(ng, 1, hime_pack_range, &pk);
+    hime_ctx c = {h, hime_ap, sc ? rpat : NULL, OUT(0), M, TM, ng, 1, 1};
+    hgroups(ng, h->nblk, nw, &c.mper, &c.mgroups);
+    const int64_t nu = (int64_t)h->nblk * c.mgroups;
+    if (nw == 1 || nu < 2) hime_range(&c, 0, nu, 0);
+    else k3_parallel(nu, 1, hime_range, &c);
+    }
+    if (k3_hime_check) {        /* the first 16 rows; W rows unpacked from op->wp[0] */
+        const h16 *x = IN(0), *W = op->wp[0], *y = OUT(0);
+        for (int m = 0; m < (M < 16 ? M : 16); m++)
+            for (int n = 0; n < h->N; n++)
+                hcheck_one(y[(size_t)m * h->N + n], hmodel(x + (size_t)m * h->K, 1, W + (size_t)n * h->K, 1, h->K, hime_as[m], h->cs[n]) + (bias ? (float)bias[n] : 0.0f), m, n);
+    }
+}
+#endif
 
 static int hlinear_prepare(k3_op *op)
 {
@@ -249,12 +1007,26 @@ static int hlinear_prepare(k3_op *op)
         w->bias = xalloc(sizeof(h16) * (size_t)w->nblk * w->NB);
         memcpy(w->bias, op->wp[1], sizeof(h16) * N);
     }
+    if (k3_hgemm32 == 2) {                   /* (Q428) fp32 copy of the packed weights for hgemm_m*g */
+        const size_t nwt = (size_t)w->nblk * w->NB * K;
+        w->wt32 = xalloc(sizeof(float) * nwt);
+        for (size_t i = 0; i < nwt;) {
+            size_t vl = __riscv_vsetvl_e16m4(nwt - i);
+            __riscv_vse32_v_f32m8(w->wt32 + i, __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(w->wt + i, vl), vl), vl);
+            i += vl;
+        }
+    }
+#ifndef K3_NO_IME
+    if ((k3_hime & 1) && __riscv_vlenb() == 128) w->hime = hime_prepare(op->wp[0], op->wp[1], N, K);
+#endif
     op->prep.wpack = w;
     return 1;
 }
 
-typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; } hlin_ctx;
+typedef struct { k3_graph *g; k3_op *op; int mper, mgroups; const float *x32; } hlin_ctx;
 
+static __thread float *hl32_p;   /* (Q428) fp32 activations of the running linear, owned by the calling (pool master) thread; workers get the pointer via hlin_ctx */
+static __thread size_t hl32_n;
 static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     (void)wid;
@@ -271,6 +1043,12 @@ static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
         const int n0 = nb * w->NB, nn = N - n0 < w->NB ? N - n0 : w->NB;
         const h16 *bt = w->wt + (size_t)nb * K * w->NB;
         if (m0 >= m1) continue;
+        if (w->wt32 && c->x32) {                /* (Q428) --hgemm32 2: shared fp32 activations (hlinear_run) */
+            const float *bt32 = w->wt32 + (size_t)nb * K * w->NB;
+            if (w->cfg == 2) hgemm_m4g(c->x32, K, bt32, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+            else hgemm_m2g(c->x32, K, bt32, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
+            continue;
+        }
         hgemm_c(w->cfg, x, K, bt, w->NB, y + n0, N, m0, m1, K, nn, w->bias ? w->bias + n0 : NULL, 0, 1);
     }
 }
@@ -278,8 +1056,24 @@ static void hlinear_range(void *vc, int64_t u0, int64_t u1, int wid)
 static void hlinear_run(k3_graph *g, k3_op *op)
 {
     hlin_w *w = op->prep.wpack;
+#ifndef K3_NO_IME
+    if (w->hime && __riscv_vlenb() == 128) { hime_run(g, op, w->hime, w->bias); return; }
+#endif
     const int M = (int)P(0), nw = k3_pool_size(), R = hg_rows(w->cfg);
-    hlin_ctx c = {g, op, M, 1};
+    hlin_ctx c = {g, op, M, 1, NULL};
+    if (w->wt32) {                              /* (Q428) --hgemm32 2: activations to fp32 once per op */
+        const size_t need = (size_t)M * w->K;
+        if (hl32_n < need) { free(hl32_p); hl32_n = need; hl32_p = malloc(need * sizeof(float)); if (!hl32_p) hl32_n = 0; }
+        if (hl32_p) {
+            const h16 *x = IN(0);
+            for (size_t i = 0; i < need;) {
+                size_t vl = __riscv_vsetvl_e16m4(need - i);
+                __riscv_vse32_v_f32m8(hl32_p + i, __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(x + i, vl), vl), vl);
+                i += vl;
+            }
+            c.x32 = hl32_p;
+        }
+    }
     while (c.mgroups < (M + R - 1) / R && w->nblk * c.mgroups < 3 * nw) c.mgroups++;
     c.mper = ((M + c.mgroups - 1) / c.mgroups + R - 1) / R * R;
     c.mgroups = (M + c.mper - 1) / c.mper;
@@ -300,6 +1094,276 @@ static void hmatmul_range(void *vc, int64_t u0, int64_t u1, int wid)
     const int M = (int)P(0), K = (int)P(1), N = (int)P(2);
     const int m0 = (int)u0 * 16, m1 = (int)u1 * 16 < M ? (int)u1 * 16 : M;
     hgemm(IN(0), K, IN(1), N, OUT(0), N, m0, m1, K, N, NULL, 0, 1);
+}
+
+
+/* ---- matmul with a constant B of <= 2 nonzeros per column (k3_kernopt8, --hsmm; the bilinear interpolations of DA-V2's
+ * DPT head run as A x B with B [K, N] holding the two tap weights of each output column: 8960 x 216 x 378 in 7.0 ms on
+ * 8 X100). hgemm's accumulator per element is acc = +0, then acc = acc + a_k b_k (vfwmacc: exact binary16 product, one
+ * fp32 rounding) for k = 0 .. K-1. A zero b_k leaves acc unchanged (acc is never -0: it starts at +0 and an exact-zero
+ * sum rounds to +0 in RNE), so the same vfwmacc sequence over the nonzero taps in k order gives the same fp32 acc and
+ * the same binary16 output. Not identical only when a skipped a_k is inf / NaN (the dense product 0 x inf is NaN). */
+int k3_hsmm = -1;   /* --hsmm 0 off, 1 indexed loads, 2 window load + register gathers (-1 auto: 2 where every column chunk fits the window, else 1) */
+typedef struct { int K, N, nch; uint16_t *o0, *o1; h16 *w0, *w1; int *cn0, *cvl, *ckb; uint16_t *l0, *l1; } hsmm_w;
+static hsmm_w *hsmm_prepare(k3_graph *g, k3_op *op)
+{
+    if (k3_hsmm == 0 || g->t[op->in[1]].kind != TK_CONST) return NULL;
+    const int K = (int)P(1), N = (int)P(2);
+    if ((int64_t)K * 2 > 65535) return NULL;
+    const h16 *B = g->t[op->in[1]].data;
+    hsmm_w *w = calloc(1, sizeof(hsmm_w));
+    w->K = K; w->N = N;
+    w->o0 = xalloc(sizeof(uint16_t) * N); w->o1 = xalloc(sizeof(uint16_t) * N);
+    w->w0 = xalloc(sizeof(h16) * N); w->w1 = xalloc(sizeof(h16) * N);
+    for (int n = 0; n < N; n++) {
+        int t = 0;
+        for (int k = 0; k < K; k++) {
+            const h16 b = B[(size_t)k * N + n];
+            if ((float)b == 0.0f) continue;
+            if (t == 2) { free(w->o0); free(w->o1); free(w->w0); free(w->w1); free(w); return NULL; }
+            if (t == 0) { w->o0[n] = (uint16_t)(2 * k); w->w0[n] = b; } else { w->o1[n] = (uint16_t)(2 * k); w->w1[n] = b; }
+            t++;
+        }
+        if (t < 2) { w->o1[n] = w->o0[n]; w->w1[n] = (h16)0; }   /* +0 tap: acc + (+-0) = acc */
+        if (t < 1) w->w0[n] = (h16)0;
+    }
+    /* --hsmm 2: column chunks whose taps lie in a window of <= VLMAX(e16 m2) consecutive A elements (one load + register
+     * gathers with window-local indices) */
+    const int vm = (int)__riscv_vsetvlmax_e16m2();
+    w->cn0 = xalloc(sizeof(int) * (N + 1)); w->cvl = xalloc(sizeof(int) * (N + 1)); w->ckb = xalloc(sizeof(int) * (N + 1));
+    w->l0 = xalloc(sizeof(uint16_t) * N); w->l1 = xalloc(sizeof(uint16_t) * N);
+    for (int n0 = 0; n0 < N;) {
+        int lo = w->o0[n0] / 2, hi = lo, n = n0;
+        while (n < N && n - n0 < vm) {
+            const int a0 = w->o0[n] / 2, a1 = w->o1[n] / 2, l2 = a0 < lo ? a0 : lo, h2 = a1 > hi ? a1 : hi;
+            if (h2 - l2 >= vm || (a1 < a0 ? a1 : a0) < l2) break;
+            lo = l2; hi = h2 > a0 ? h2 : a0; n++;
+        }
+        if (n == n0) { w->nch = -1; break; }               /* a column alone spans more than the window */
+        for (int j = n0; j < n; j++) { w->l0[j] = (uint16_t)(w->o0[j] / 2 - lo); w->l1[j] = (uint16_t)(w->o1[j] / 2 - lo); }
+        w->cn0[w->nch] = n0; w->cvl[w->nch] = n - n0; w->ckb[w->nch] = lo; w->nch++;
+        n0 = n;
+    }
+    if (getenv("K3_HSMM_DBG")) {
+        int mx = 0; for (int ch = 0; ch < w->nch; ch++) if (w->cvl[ch] > mx) mx = w->cvl[ch];
+        fprintf(stderr, "HSMM M=%d K=%d N=%d nch=%d maxvl=%d taps n0 %d,%d n1 %d,%d nlast %d,%d\n", (int)P(0), K, N, w->nch, mx,
+                w->o0[0] / 2, w->o1[0] / 2, w->o0[1] / 2, w->o1[1] / 2, w->o0[N - 1] / 2, w->o1[N - 1] / 2);
+    }
+    return w;
+}
+static void hsmm_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const hsmm_w *w = op->prep.wpack;
+    const int M = (int)P(0), K = w->K, N = w->N;
+    const h16 *A = IN(0);
+    h16 *C = OUT(0);
+    const int m0 = (int)u0 * 16, m1 = (int)u1 * 16 < M ? (int)u1 * 16 : M;
+    if (k3_hsmm != 1 && w->nch > 0) {           /* auto (board kernopt8 hs4: 397 1.52-2.06 -> 1.29-1.33 ms) */
+        for (int ch = 0; ch < w->nch; ch++) {
+            const int n0 = w->cn0[ch], kb = w->ckb[ch];
+            const size_t vl = (size_t)w->cvl[ch], wl = __riscv_vsetvl_e16m2(K - kb);
+            const vuint16m2_t i0 = __riscv_vle16_v_u16m2(w->l0 + n0, vl), i1 = __riscv_vle16_v_u16m2(w->l1 + n0, vl);
+            const vfloat16m2_t b0 = __riscv_vle16_v_f16m2(w->w0 + n0, vl), b1 = __riscv_vle16_v_f16m2(w->w1 + n0, vl);
+            const vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            for (int m = m0; m < m1; m++) {
+                const vfloat16m2_t win = __riscv_vle16_v_f16m2(A + (size_t)m * K + kb, wl);
+                vfloat32m4_t acc = __riscv_vfwmacc_vv_f32m4(z, __riscv_vrgatherei16_vv_f16m2(win, i0, vl), b0, vl);
+                acc = __riscv_vfwmacc_vv_f32m4(acc, __riscv_vrgatherei16_vv_f16m2(win, i1, vl), b1, vl);
+                __riscv_vse16_v_f16m2(C + (size_t)m * N + n0, __riscv_vfncvt_f_f_w_f16m2(acc, vl), vl);
+            }
+        }
+        return;
+    }
+    for (int n0 = 0; n0 < N;) {
+        const size_t vl = __riscv_vsetvl_e32m4(N - n0);
+        const vuint16m2_t i0 = __riscv_vle16_v_u16m2(w->o0 + n0, vl), i1 = __riscv_vle16_v_u16m2(w->o1 + n0, vl);
+        const vfloat16m2_t b0 = __riscv_vle16_v_f16m2(w->w0 + n0, vl), b1 = __riscv_vle16_v_f16m2(w->w1 + n0, vl);
+        const vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        for (int m = m0; m < m1; m++) {
+            const h16 *a = A + (size_t)m * K;
+            vfloat32m4_t acc = __riscv_vfwmacc_vv_f32m4(z, __riscv_vluxei16_v_f16m2(a, i0, vl), b0, vl);
+            acc = __riscv_vfwmacc_vv_f32m4(acc, __riscv_vluxei16_v_f16m2(a, i1, vl), b1, vl);
+            __riscv_vse16_v_f16m2(C + (size_t)m * N + n0, __riscv_vfncvt_f_f_w_f16m2(acc, vl), vl);
+        }
+        n0 += (int)vl;
+    }
+}
+
+
+/* ---- --bil (k3_kernopt9): DA-V2's DPT upsampling chain, run as one NHWC separable bilinear. The graph does
+ *   S1 strided_copy X [H W][C] -> [C][H W], S2 [C][H][W] -> [C][W][H], M1 matmul [C W][H] x B1 [H][H'] (hsmm),
+ *   S3 [C][W][H'] -> [C][H'][W], M2 matmul [C H'][W] x B2 [W][W'] (hsmm), S4 [C][H' W'] -> [H' W'][C].
+ * Per element M1 / M2 are hsmm's acc = +0, acc += a_k0 b_k0, acc += a_k1 b_k1 (vfwmacc, exact binary16 products, one
+ * fp32 rounding each), one RNE narrowing to binary16; the transposes only move elements. The fused op computes, per
+ * output row h': T[w][c] = M1's value for (c, w, h') (taps h0 h1 of column h'), stored as binary16 in an L1 row, then
+ * Y[h'][w'][c] = M2's value for (c, h', w') from T (taps w0 w1 of column w'): the same two vfwmaccs from +0 and the same
+ * narrowing per element, channel-contiguous vectors, no transposes: byte-identical (hsmm's caveat: a skipped tap on an
+ * inf / NaN activation). Planned after preparation (S1 .. M2 get impl 2, S4 runs the fused kernel), not under --check
+ * (its per-op reference reruns read the skipped intermediates). */
+int k3_bil = -1;          /* --bil 0/1 (-1 auto: on) */
+extern int k3_check_on;
+#define BIL_MARK (-7178)
+typedef struct { int H, W, C, H2, W2, xt; const hsmm_w *wh, *ww; } bil_d;
+static void bil_rows(const bil_d *b, const h16 *X, h16 *Y, int r0, int r1)
+{
+    const int W = b->W, C = b->C, W2 = b->W2, WC = W * C;
+    h16 *T = scratch(7, sizeof(h16) * (size_t)WC + 64);
+    for (int h2 = r0; h2 < r1; h2++) {
+        const int h0 = b->wh->o0[h2] / 2, h1 = b->wh->o1[h2] / 2;
+        const h16 a0 = b->wh->w0[h2], a1 = b->wh->w1[h2];
+        const h16 *x0 = X + (size_t)h0 * WC, *x1 = X + (size_t)h1 * WC;
+        for (int e = 0; e < WC;) {
+            const size_t vl = __riscv_vsetvl_e16m4(WC - e);
+            vfloat32m8_t acc = __riscv_vfwmacc_vf_f32m8(__riscv_vfmv_v_f_f32m8(0.0f, vl), a0, __riscv_vle16_v_f16m4(x0 + e, vl), vl);
+            acc = __riscv_vfwmacc_vf_f32m8(acc, a1, __riscv_vle16_v_f16m4(x1 + e, vl), vl);
+            __riscv_vse16_v_f16m4(T + e, __riscv_vfncvt_f_f_w_f16m4(acc, vl), vl);
+            e += (int)vl;
+        }
+        h16 *y = Y + (size_t)h2 * W2 * C;
+        for (int w2 = 0; w2 < W2; w2++) {
+            const h16 *t0 = T + (size_t)(b->ww->o0[w2] / 2) * C, *t1 = T + (size_t)(b->ww->o1[w2] / 2) * C;
+            const h16 c0 = b->ww->w0[w2], c1 = b->ww->w1[w2];
+            for (int e = 0; e < C;) {
+                const size_t vl = __riscv_vsetvl_e16m4(C - e);
+                vfloat32m8_t acc = __riscv_vfwmacc_vf_f32m8(__riscv_vfmv_v_f_f32m8(0.0f, vl), c0, __riscv_vle16_v_f16m4(t0 + e, vl), vl);
+                acc = __riscv_vfwmacc_vf_f32m8(acc, c1, __riscv_vle16_v_f16m4(t1 + e, vl), vl);
+                __riscv_vse16_v_f16m4(y + (size_t)w2 * C + e, __riscv_vfncvt_f_f_w_f16m4(acc, vl), vl);
+                e += (int)vl;
+            }
+        }
+    }
+}
+static void bil_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const bil_d *b = op->prep.wpack;
+    bil_rows(b, k3_ptr(g, b->xt), OUT(0), (int)u0, (int)u1);
+}
+static int sc_is(const k3_op *o, int64_t d3, int64_t d4, int64_t d5, int64_t s3, int64_t s4, int64_t s5)
+{
+    const int64_t *p = o->ip;
+    return o->kind == K_STRIDED_COPY && o->impl == 5 && p[0] == 0 && p[1] == 1 && p[2] == 1 && p[3] == 1 && p[4] == d3 &&
+           p[5] == d4 && p[6] == d5 && p[7] == 0 && p[8] == 0 && p[9] == 0 && p[10] == s3 && p[11] == s4 && p[12] == s5 &&
+           p[13] == 0 && p[14] == 0 && p[15] == 0;
+}
+static int alias_base(k3_graph *g, int t)        /* a whole-tensor view (offset 0, same size) -> its base */
+{
+    while (g->t[t].kind == TK_ALIAS && g->t[t].b == 0 && g->t[g->t[t].a].nelem == g->t[t].nelem) t = (int)g->t[t].a;
+    return t;
+}
+static int producer(k3_graph *g, int t, int before)
+{
+    t = alias_base(g, t);
+    for (int i = before - 1; i >= 0; i--)
+        for (int j = 0; j < g->ops[i].nout; j++) if (g->ops[i].out[j] == t) return i;
+    return -1;
+}
+static int sole_reader(k3_graph *g, int t, int r)    /* t (or a view of it) read by op r only, not a graph output */
+{
+    for (int x = 0; x < g->n_tensors; x++) {
+        if (alias_base(g, x) != t) continue;
+        if (x != t && (g->t[x].kind != TK_ALIAS || g->t[x].b != 0)) return 0;
+        for (int j = 0; j < g->n_out; j++) if (g->outputs[j] == x) return 0;
+        for (int i = 0; i < g->n_ops; i++) {
+            if (i == r) continue;
+            for (int j = 0; j < g->ops[i].nin; j++) if (g->ops[i].in[j] == x) return 0;
+        }
+    }
+    for (int x = 0; x < g->n_tensors; x++)            /* partial views of t: not handled */
+        if (g->t[x].kind == TK_ALIAS && g->t[x].a == t && alias_base(g, x) != t) return 0;
+    return 1;
+}
+int k3_bil_plan(k3_graph *g)
+{
+    if (!k3_bil || k3_check_on) return 0;
+    int n = 0;
+    for (int i4 = 0; i4 < g->n_ops; i4++) {
+        k3_op *s4 = &g->ops[i4];
+        int64_t Pn, C;
+        const int64_t *q = s4->ip;
+        if (s4->kind == K_STRIDED_COPY && s4->impl == 5) {
+            Pn = q[5]; C = q[6];
+            if (!sc_is(s4, 1, Pn, C, 0, 1, Pn)) continue;
+        } else if (s4->kind == K_IM2COL && s4->impl == 5 && q[13] == 0 && q[1] == q[3] && q[2] == q[4] && q[5] == 1 && q[6] == 1 &&
+                   q[7] == 1 && q[8] == 1 && q[9] == 0 && q[10] == 0 && q[11] == 1 && q[12] == 1) {
+            C = q[0]; Pn = q[1] * q[2];         /* 1 x 1 im2col of an NCHW tensor: rows [H' W'][C], the transpose S4 does */
+        } else continue;
+        const int im2 = producer(g, s4->in[0], i4);
+        if (im2 < 0) continue;
+        k3_op *m2 = &g->ops[im2];
+        if (m2->kind != K_MATMUL || m2->impl != 5 || !m2->prep.wpack || m2->ip[0] % C) continue;
+        const int64_t H2 = m2->ip[0] / C, W = m2->ip[1], W2 = m2->ip[2];
+        if (H2 * W2 != Pn) continue;
+        const int is3 = producer(g, m2->in[0], im2);
+        if (is3 < 0 || !sc_is(&g->ops[is3], C, H2, W, W * H2, 1, H2)) continue;
+        const int im1 = producer(g, g->ops[is3].in[0], is3);
+        if (im1 < 0) continue;
+        k3_op *m1 = &g->ops[im1];
+        if (m1->kind != K_MATMUL || m1->impl != 5 || !m1->prep.wpack || m1->ip[0] != C * W || m1->ip[2] != H2) continue;
+        const int64_t H = m1->ip[1];
+        const int is2 = producer(g, m1->in[0], im1);
+        if (is2 < 0 || !sc_is(&g->ops[is2], C, W, H, H * W, 1, W)) continue;
+        const int is1 = producer(g, g->ops[is2].in[0], is2);
+        if (is1 < 0 || !sc_is(&g->ops[is1], 1, C, H * W, 0, 1, C)) continue;
+        const int ts[5] = {alias_base(g, g->ops[is1].out[0]), alias_base(g, g->ops[is2].out[0]), alias_base(g, m1->out[0]),
+                           alias_base(g, g->ops[is3].out[0]), alias_base(g, m2->out[0])};
+        const int rd[5] = {is2, im1, is3, im2, i4};
+        int ok = 1;
+        for (int k = 0; k < 5 && ok; k++) ok = sole_reader(g, ts[k], rd[k]);
+        if (!ok) continue;
+        const hsmm_w *wh = m1->prep.wpack, *ww = m2->prep.wpack;
+        if (wh->K != H || wh->N != H2 || ww->K != W || ww->N != W2) continue;
+        bil_d *b = calloc(1, sizeof(bil_d));
+        b->H = (int)H; b->W = (int)W; b->C = (int)C; b->H2 = (int)H2; b->W2 = (int)W2; b->xt = g->ops[is1].in[0]; b->wh = wh; b->ww = ww;
+        if (getenv("K3_BIL_DBG")) fprintf(stderr, "BIL ops %d %d %d %d %d %d: H %d W %d C %d -> %d x %d\n", is1, is2, im1, is3, im2, i4, b->H, b->W, b->C, b->H2, b->W2);
+        g->ops[is1].impl = 2; g->ops[is2].impl = 2; m1->impl = 2; g->ops[is3].impl = 2; m2->impl = 2;
+        s4->prep.wpack = b; s4->prep.kpad = BIL_MARK;
+        n++;
+    }
+    return n;
+}
+/* bench --kind bil (k3_kernopt9; pure vector, runs on Spike): bil_rows against a scalar model of the unfused chain
+ * (transposes by index, the two fp32 fmas from +0 per element with the same taps, binary16 rounding of M1 / M2) on a
+ * random 2-tap align-corners-like geometry: mismatching output elements */
+long k3_bil_test(int H, int W, int C, int H2, int W2, unsigned seed)
+{
+    hsmm_w wh = {0}, ww = {0};
+    wh.K = H; wh.N = H2; ww.K = W; ww.N = W2;
+    wh.o0 = calloc(H2, 2); wh.o1 = calloc(H2, 2); wh.w0 = calloc(H2, 2); wh.w1 = calloc(H2, 2);
+    ww.o0 = calloc(W2, 2); ww.o1 = calloc(W2, 2); ww.w0 = calloc(W2, 2); ww.w1 = calloc(W2, 2);
+    for (int n = 0; n < H2; n++) { const float f = (float)n * (H - 1) / (H2 - 1); const int k0 = (int)f, k1 = k0 + 1 < H ? k0 + 1 : k0;
+        wh.o0[n] = (uint16_t)(2 * k0); wh.o1[n] = (uint16_t)(2 * k1); wh.w0[n] = (h16)(1.0f - (f - k0)); wh.w1[n] = (h16)(k1 == k0 ? 0.0f : f - k0); }
+    for (int n = 0; n < W2; n++) { const float f = (float)n * (W - 1) / (W2 - 1); const int k0 = (int)f, k1 = k0 + 1 < W ? k0 + 1 : k0;
+        ww.o0[n] = (uint16_t)(2 * k0); ww.o1[n] = (uint16_t)(2 * k1); ww.w0[n] = (h16)(1.0f - (f - k0)); ww.w1[n] = (h16)(k1 == k0 ? 0.0f : f - k0); }
+    bil_d b = {H, W, C, H2, W2, 0, &wh, &ww};
+    h16 *X = calloc((size_t)H * W * C, 2), *Y = calloc((size_t)H2 * W2 * C, 2), *T = calloc((size_t)C * W * H2, 2);
+    for (size_t i = 0; i < (size_t)H * W * C; i++) { seed = seed * 1103515245u + 12345u; X[i] = (h16)(((int)(seed >> 9 & 0xffff) - 32768) / 1024.0f); }
+    bil_rows(&b, X, Y, 0, H2);
+    long bad = 0;
+    for (int c = 0; c < C; c++)                       /* M1 on [C][W][H] (= X transposed): T[c][w][h2] */
+        for (int w = 0; w < W; w++)
+            for (int h2 = 0; h2 < H2; h2++) {
+                float acc = fmaf((float)X[((size_t)(wh.o0[h2] / 2) * W + w) * C + c], (float)wh.w0[h2], 0.0f);
+                acc = fmaf((float)X[((size_t)(wh.o1[h2] / 2) * W + w) * C + c], (float)wh.w1[h2], acc);
+                T[((size_t)c * W + w) * H2 + h2] = (h16)acc;
+            }
+    for (int c = 0; c < C; c++)                       /* M2 on [C][H2][W]: out[c][h2][w2], compared in NHWC */
+        for (int h2 = 0; h2 < H2; h2++)
+            for (int w2 = 0; w2 < W2; w2++) {
+                float acc = fmaf((float)T[((size_t)c * W + ww.o0[w2] / 2) * H2 + h2], (float)ww.w0[w2], 0.0f);
+                acc = fmaf((float)T[((size_t)c * W + ww.o1[w2] / 2) * H2 + h2], (float)ww.w1[w2], acc);
+                const h16 r = (h16)acc, y = Y[((size_t)h2 * W2 + w2) * C + c];
+                bad += memcmp(&r, &y, 2) != 0;
+            }
+    free(X); free(Y); free(T);
+    return bad;
 }
 
 /* ---- bmm_strided: unit k-stride A, unit n-stride C, B with unit n- or k-stride (the latter transposed) */
@@ -354,6 +1418,9 @@ static int hbmm_ok(k3_op *op)
 
 static void hbmm_run(k3_graph *g, k3_op *op)
 {
+#ifndef K3_NO_IME
+    if ((k3_hime & 2) && __riscv_vlenb() == 128) { hbmi_run(g, op); return; }
+#endif
     const int64_t *p = op->ip;
     const int64_t nb = p[0] * p[1], M = p[2], K = p[3], N = p[4];
     const int nw = k3_pool_size(), R = hg_rows(cfg_m(M));
@@ -524,7 +1591,7 @@ static inline vfloat32m4_t vexp(vfloat32m4_t x, size_t vl)
 {
     x = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(x, -87.3f, vl), 88.3f, vl);
     vfloat32m4_t t = __riscv_vfmul_vf_f32m4(x, 1.44269504088896341f, vl);
-    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl));
+    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4(t, vl));
     vfloat32m4_t nf = __riscv_vfcvt_f_x_v_f32m4(n, vl);
     vfloat32m4_t r = __riscv_vfnmsac_vf_f32m4(x, 0.693359375f, nf, vl);
     r = __riscv_vfnmsac_vf_f32m4(r, -2.12194440e-4f, nf, vl);
@@ -589,6 +1656,8 @@ extern int k3_check_on, k3_f16_epi;
 static int all_f16(k3_graph *g, k3_op *op);
 /* ======================================================================== elementwise */
 static inline __attribute__((always_inline)) vfloat32m4_t hew_vec(int kind, vfloat32m4_t x, const h16 *b, float sc, size_t vl);
+static inline vfloat32m4_t silu_fast_vec(vfloat32m4_t x, size_t vl);
+static int silu_fast_ok(void);
 static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
 {
     (void)wid;
@@ -614,7 +1683,30 @@ static void hew_range(void *vc, int64_t i0, int64_t i1, int wid)
             i += (int64_t)vl;
         }
         return;
+    case K_EWISE1:
+        if (P(0) == 15) {   /* (A9) clamp(p0, p1) (relu6): the reference's x < p0 ? p0 : x > p1 ? p1 : x on the binary16
+                             * values (NaN passes through, as in the reference); p0, p1 binary16-exact: byte-exact */
+            const h16 lo = (h16)(float)op->fp[0], hi = (h16)(float)op->fp[1];
+            for (int64_t i = i0; i < i1;) {
+                size_t vl = __riscv_vsetvl_e16m8(i1 - i);
+                vfloat16m8_t x = __riscv_vle16_v_f16m8(a + i, vl);
+                x = __riscv_vfmerge_vfm_f16m8(x, hi, __riscv_vmfgt_vf_f16m8_b2(x, hi, vl), vl);
+                x = __riscv_vfmerge_vfm_f16m8(x, lo, __riscv_vmflt_vf_f16m8_b2(x, lo, vl), vl);
+                __riscv_vse16_v_f16m8(y + i, x, vl);
+                i += (int64_t)vl;
+            }
+            return;
+        }
+        break;
     default: break;
+    }
+    if (op->kind == K_SILU && silu_fast_ok()) {
+        for (int64_t i = i0; i < i1;) {
+            size_t vl = __riscv_vsetvl_e32m4(i1 - i);
+            st16(y + i, silu_fast_vec(ld16(a + i, vl), vl), vl);
+            i += (int64_t)vl;
+        }
+        return;
     }
     for (int64_t i = i0; i < i1;) {
         size_t vl = __riscv_vsetvl_e32m4(i1 - i);
@@ -661,6 +1753,68 @@ static inline __attribute__((always_inline)) vfloat32m4_t hew_vec(int kind, vflo
     return r;
 }
 
+/* (k3_dconv) the silu of hew_vec with the division replaced by a reciprocal estimate (vfrec7), two Newton steps and
+ * one residual correction (q = q0 + (x - q0 d) r), x's sign, x itself for +-inf: the same fp32 x and d = 1 + exp(-x);
+ * the quotient is not guaranteed correctly rounded in fp32 (Spike, microbench/silutest.c: the fp32 values equal the
+ * vfdiv form's for all 65536 binary16 inputs but one NaN payload), so it is used only after silu_fast_ok() has compared
+ * the binary16 results
+ * of both forms for all 65536 binary16 inputs on this core kind (identical outputs by exhaustion; else the vfdiv form).
+ * board sbench: the vfdiv is ~2.6 of the ~3.8 ns per element of the A100 silu (latency-bound in the chain). */
+static inline vfloat32m4_t silu_fast_vec(vfloat32m4_t x, size_t vl)
+{
+    const vfloat32m4_t d = __riscv_vfadd_vf_f32m4(vexp(__riscv_vfneg_v_f32m4(x, vl), vl), 1.0f, vl);
+    const vfloat32m4_t two = __riscv_vfmv_v_f_f32m4(2.0f, vl);
+    vfloat32m4_t r = __riscv_vfrec7_v_f32m4(d, vl);
+    r = __riscv_vfmul_vv_f32m4(r, __riscv_vfnmsac_vv_f32m4(two, d, r, vl), vl);          /* r (2 - d r) */
+    r = __riscv_vfmul_vv_f32m4(r, __riscv_vfnmsac_vv_f32m4(two, d, r, vl), vl);
+    vfloat32m4_t q = __riscv_vfmul_vv_f32m4(x, r, vl);
+    const vfloat32m4_t e = __riscv_vfnmsac_vv_f32m4(x, q, d, vl);                          /* x - q d (fused) */
+    q = __riscv_vfmacc_vv_f32m4(q, e, r, vl);                                               /* q + e r */
+    q = __riscv_vfsgnj_vv_f32m4(q, x, vl);                  /* x / d keeps x's sign (x = -0: the correction gives +0) */
+    /* x = +-inf: x / d = x (the correction would give inf - inf) */
+    return __riscv_vmerge_vvm_f32m4(q, x, __riscv_vmfeq_vf_f32m4_b8(__riscv_vfabs_v_f32m4(x, vl), INFINITY, vl), vl);
+}
+static __thread int g_silu_fast_vb = -1;   /* per thread: vlenb the check ran for */
+static __thread int g_silu_fast_res;
+int k3_silu_fast = 1;                       /* --silu-fast 0/1 */
+int g_silu_fast_cache[2] = {-1, -1};        /* exhaustive check per core kind: -1 not run, 0 mismatch (vfdiv form), 1 identical */
+static int silu_fast_ok(void)
+{
+    if (!k3_silu_fast) return 0;
+    const int vb = (int)__riscv_vlenb();
+    if (g_silu_fast_vb == vb) return g_silu_fast_res;
+    int *cache = g_silu_fast_cache;          /* per core kind (0: vlenb 32, 1: other) */
+    static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mx);
+    int *cr = &cache[vb != 32];
+    if (*cr < 0) {
+        int bad = 0;
+        uint16_t in[256] __attribute__((aligned(64)));
+        uint16_t a[256] __attribute__((aligned(64))), b[256] __attribute__((aligned(64)));
+        for (int base = 0; base < 65536; base += 256) {
+            for (int i = 0; i < 256; i++) in[i] = (uint16_t)(base + i);
+            for (int i = 0; i < 256;) {
+                size_t vl = __riscv_vsetvl_e32m4(256 - i);
+                vfloat32m4_t x = ld16((const h16 *)in + i, vl);
+                st16((h16 *)a + i, hew_vec(K_SILU, x, NULL, 0.0f, vl), vl);
+                st16((h16 *)b + i, silu_fast_vec(x, vl), vl);
+                i += (int)vl;
+            }
+            for (int i = 0; i < 256; i++) bad += a[i] != b[i];
+        }
+        *cr = bad == 0;
+        if (getenv("K3_SILU_FAST_DBG")) fprintf(stderr, "SILU_FAST vlenb=%d mismatches=%d -> %s\n", vb, bad, bad ? "vfdiv" : "fast");
+    }
+    g_silu_fast_res = *cr;
+    pthread_mutex_unlock(&mx);
+    g_silu_fast_vb = vb;
+    return g_silu_fast_res;
+}
+static inline vfloat32m4_t silu_vec(vfloat32m4_t x, int fast, size_t vl)
+{
+    return fast ? silu_fast_vec(x, vl) : hew_vec(K_SILU, x, NULL, 0.0f, vl);
+}
+
 /* x * sigmoid(c x) (QuickGELU) as one pass: mul_scalar -> sigmoid -> mul, each step with the separate ops' operations
  * and binary16 roundings (t16 = f16(x c); s16 = f16(1 / (1 + exp(-t16))); y = x16 * s16 in binary16), so the output
  * is byte-identical; the two intermediates are written only under --check (their ops' checks read them). */
@@ -699,6 +1853,7 @@ static void hqgelu_range(void *vc, int64_t i0, int64_t i1, int wid)
  * (hew_vec / hqgelu_vec) on the same core kind, and the op becomes a table lookup per element: byte-identical by
  * construction. Tables are cached per (kind, constant, core kind). X100 QuickGELU / GELU: ~10 cycles per element of
  * vector math (vfrdiv 48 cycles per m4, exp polynomial) against one table load. */
+extern int k3_rowop_w;
 int k3_hlut = -1;                  /* --hlut 0/1/2 (1: scalar lookups, 2: vector gathers; -1 auto: 1 on the X100, off on the
                                       A100: board kernopt7 lut1, CLIPSeg 8 A100 75.6 -> 79.6 / 85.3 ms with 1 / 2) */
 int k3_hlut_dbg = 0;               /* --hlut-dbg: one stderr line per table built */
@@ -816,6 +1971,24 @@ static void relu_try(k3_graph *g, k3_op *op)
     } else if (p->kind == K_LINEAR_DQ_S8 || p->kind == K_LINEAR_DQ_ADD_S8) {
         if (!k3_f16_epi || g->t[p->out[0]].dtype != DT_F16 || p->ip[0] * p->ip[2] != P(0)) return;
     } else return;
+    p->relu_to = i;
+    op->relu_to = -1;
+}
+
+/* (k3_dconv) silu after an int8 GEMM with a binary16 output: the GEMM's block store writes the rounded values into the
+ * silu's output and applies the silu op's arithmetic (hew_vec K_SILU on the binary16 values, one rounding) to them in
+ * place while they are in L1: the same values as the separate op, without its pass (which ran on one thread below
+ * k3_par_min: YOLOv8n 57 silus, 2.6-2.7 ms of 6-7.3 ms on 8 X100 / 8 A100). Off under --check. --silufuse 0/1 */
+int k3_silufuse = 1;
+static void silu_try(k3_graph *g, k3_op *op)
+{
+    const int i = (int)(op - g->ops);
+    if (!k3_silufuse || k3_check_on || i < 1 || op->relu_to) return;
+    k3_op *p = &g->ops[i - 1];
+    if (p->impl != 5 || p->relu_to || p->nout != 1 || p->out[0] != op->in[0] || !only_reader(g, p->out[0], i)) return;
+    if (g->t[op->out[0]].kind != TK_BUF) return;
+    if (p->kind != K_LINEAR_DQ_S8 && p->kind != K_LINEAR_DQ_ADD_S8) return;
+    if (!k3_f16_epi || g->t[p->out[0]].dtype != DT_F16 || p->ip[0] * p->ip[2] != P(0)) return;
     p->relu_to = i;
     op->relu_to = -1;
 }
@@ -1042,6 +2215,34 @@ static void hrope_range(void *vc, int64_t r0, int64_t r1, int wid)
 }
 
 /* ---- quantize_rows_s8 from a binary16 input: the fp32 kernel's arithmetic on the exact widened values */
+/* static-RMM fallbacks (--frm-once 0) in their own functions: a _rm intrinsic makes GCC switch frm around every call
+ * in the function that contains it (an fsrm, i.e. a vector pipeline drain, before each call; k3_kernopt10) */
+static __attribute__((noinline)) void q8_rmm_hc(int8_t *orow, const h16 *x, const float *ci, int K, float inv)
+{
+        for (int k = 0; k < K;) {
+            size_t vl = __riscv_vsetvl_e32m4(K - k);
+            vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
+            v = __riscv_vfmul_vf_f32m4(v, inv, vl);
+            vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
+            q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
+            vint16m2_t q16 = __riscv_vnsra_wx_i16m2(q, 0, vl);
+            __riscv_vse8_v_i8m1(orow + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
+            k += (int)vl;
+        }
+}
+/* o[k] = q8(src[k] * inv): RMM conversion narrowing to int16 (saturating; NaN -> 32767), max(q, -127), saturating
+ * narrow to int8 (shift 0): for every input the reference's clamp(RMM(v) as int32, -127, 127) */
+static __attribute__((noinline)) void q8_rmm_s16(int8_t *o, const float *src, int64_t n, float inv)
+{
+    for (int64_t k = 0; k < n;) {
+        size_t vl = __riscv_vsetvl_e32m4(n - k);
+        vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(src + k, vl), inv, vl);
+        vint16m2_t q16 = __riscv_vfncvt_x_f_w_i16m2_rm(v, __RISCV_FRM_RMM, vl);
+        q16 = __riscv_vmax_vx_i16m2(q16, -127, vl);
+        __riscv_vse8_v_i8m1(o + k, __riscv_vnclip_wx_i8m1(q16, 0, __RISCV_VXRM_RNU, vl), vl);
+        k += (int64_t)vl;
+    }
+}
 static void hqrows_range(void *vc, int64_t m0, int64_t m1, int wid)
 {
     (void)wid;
@@ -1079,16 +2280,7 @@ static void hqrows_range(void *vc, int64_t m0, int64_t m1, int wid)
             }
             k3_q8_i32(orow, sb, K);
         } else
-        for (int k = 0; k < K;) {
-            size_t vl = __riscv_vsetvl_e32m4(K - k);
-            vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
-            v = __riscv_vfmul_vf_f32m4(v, inv, vl);
-            vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
-            q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
-            vint16m2_t q16 = __riscv_vnsra_wx_i16m2(q, 0, vl);
-            __riscv_vse8_v_i8m1(orow + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
-            k += (int)vl;
-        }
+        q8_rmm_hc(orow, x, ci, K, inv);
         k3_lay_done(op, out, K, m, P(0));
     }
 }
@@ -1168,17 +2360,122 @@ static void i2cq_range1(void *vc, int64_t R0, int64_t R1, int wid)
             k3_scale_f32(prod, prod, KK, inv);
             k3_q8_i16(o, prod, KK);
         } else
-        for (int64_t k = 0; k < KK;) {
-            size_t vl = __riscv_vsetvl_e32m4(KK - k);
-            vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(prod + k, vl), inv, vl);
-            /* RMM conversion narrowing to int16 (saturating; NaN -> 32767), max(q, -127), saturating narrow to
-             * int8 (shift 0): for every input the reference's clamp(RMM(v) as int32, -127, 127) */
-            vint16m2_t q16 = __riscv_vfncvt_x_f_w_i16m2_rm(v, __RISCV_FRM_RMM, vl);
-            q16 = __riscv_vmax_vx_i16m2(q16, -127, vl);
-            __riscv_vse8_v_i8m1(o + k, __riscv_vnclip_wx_i8m1(q16, 0, __RISCV_VXRM_RNU, vl), vl);
-            k += (int64_t)vl;
-        }
+        q8_rmm_s16(o, prod, KK, inv);
         k3_lay_done(q, out, KK, r, P(3) * P(4));
+    }
+}
+
+
+/* --i2cq-batch (k3_kernopt8, X100 auto): i2cq_range1 over batches of rows: each row's gather, x * c products and absmax as
+ * there, then the batch's scales s = amax / 127 (1 when amax is not > 0) and 1 / s by vector divisions (the same IEEE
+ * operations as the scalar ones), each row scaled in RNE, and one RMM window (k3_q8_rmm) over the batch's contiguous
+ * rows instead of one per row: byte-identical. Board (DA-V2 head 1x1 conv, 32-element rows): ~366 cycles per row, mostly
+ * the per-row frm pair, vector -> scalar move and two scalar divisions. */
+int k3_i2cq_batch = -1;   /* --i2cq-batch 0/1 (-1 auto: X100) */
+/* --layout 2 (k3_kernopt9, X100: TM 4, TK 8, MBT 2): k3_q8_rmm over nr rows of K (a multiple of 8) floats, each row's
+ * int8 bytes stored as the 8-byte slab pieces of its place in a packed m-block (slab s, row j at 64 s + 8 j: one strided
+ * store per conversion chunk), inside one RMM window; the same conversion, max and saturating narrow as k3_q8_rmm */
+static inline void q8_rmm_pk(int8_t *pk, const float *v, int64_t K, int nr)
+{
+    unsigned long t;
+    __asm__ volatile("frrm %0\n\tfsrmi 4" : "=r"(t) : : "memory");
+    for (int j = 0; j < nr; j++) {
+        const float *vj = v + (size_t)j * K;
+        int8_t *o = pk + 8 * j;
+        int64_t n = K;
+        unsigned long vl, sh, v8;
+        __asm__ volatile("1:\n\tvsetvli %[vl],%[n],e32,m8,ta,ma\n\tvle32.v v8,(%[v])\n\t"
+                         "vsetvli zero,%[vl],e16,m4,ta,ma\n\tvfncvt.x.f.w v24,v8\n\tvmax.vx v24,v24,%[m]\n\t"
+                         "vsetvli zero,%[vl],e8,m2,ta,ma\n\tvnclip.wi v0,v24,0\n\t"
+                         "srli %[v8],%[vl],3\n\tvsetvli zero,%[v8],e64,m2,ta,ma\n\tvsse64.v v0,(%[o]),%[st]\n\t"
+                         "sub %[n],%[n],%[vl]\n\tslli %[sh],%[vl],2\n\tadd %[v],%[v],%[sh]\n\tslli %[sh],%[v8],6\n\tadd %[o],%[o],%[sh]\n\t"
+                         "bnez %[n],1b"
+                         : [vl] "=&r"(vl), [sh] "=&r"(sh), [v8] "=&r"(v8), [n] "+r"(n), [v] "+r"(vj), [o] "+r"(o)
+                         : [m] "r"(-127L), [st] "r"(64L)
+                         : "memory", "v0", "v1", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v24", "v25", "v26", "v27");
+    }
+    __asm__ volatile("fsrm %0" : : "r"(t) : "memory");
+}
+static void i2cq_rangeB(void *vc, int64_t R0, int64_t R1, int wid)
+{
+    (void)wid;
+    i2cq_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op, *q = c->q;
+    const int64_t IH = P(1), IW = P(2), OW = P(4), KH = P(5), KW = P(6), SH = P(7), SW = P(8),
+                  PH = P(9), PW = P(10), DH = P(11), DW = P(12), IC = P(0), KK = IC * KH * KW;
+    const h16 *x = IN(0);
+    const float *ci = k3_ptr(g, q->in[1]);
+    int8_t *out = k3_ptr(g, q->out[0]);
+    float *rs = k3_ptr(g, q->out[1]);
+    h16 *y = k3_check_on ? OUT(0) : NULL;
+    const int RBm = KK <= 64 ? 32 : KK <= 512 || (q->lay && KK <= 1024) ? 8 : 4;
+    h16 *row = scratch(4, sizeof(h16) * (size_t)KK + 64);
+    float *prod = scratch(5, sizeof(float) * (size_t)KK * RBm);
+    float amx[32];
+    const int64_t kwic = KW * IC;
+    for (int64_t rb = R0; rb < R1; rb += RBm) {
+        const int nb = R1 - rb < RBm ? (int)(R1 - rb) : RBm;
+        for (int j = 0; j < nb; j++) {
+            const int64_t r = rb + j, oh = r / OW, ow = r % OW, iw0 = ow * SW - PW;
+            h16 *d = row;
+            for (int64_t kh = 0; kh < KH; kh++, d += kwic) {
+                const int64_t ih = oh * SH - PH + kh * DH;
+                if (ih < 0 || ih >= IH) { vcopy16(d, NULL, kwic); continue; }
+                if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { vcopy16(d, x + (ih * IW + iw0) * IC, kwic); continue; }
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    const int64_t iw = iw0 + kw * DW;
+                    vcopy16(d + kw * IC, iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC);
+                }
+            }
+            if (y) memcpy(y + r * KK, row, (size_t)KK * 2);
+            float *pj = prod + (size_t)j * KK;
+            size_t vlm = __riscv_vsetvlmax_e32m4();
+            vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(0.0f, vlm);
+            for (int64_t k = 0; k < KK;) {
+                size_t vl = __riscv_vsetvl_e32m4(KK - k);
+                vfloat32m4_t v = __riscv_vfmul_vv_f32m4(ld16(row + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
+                __riscv_vse32_v_f32m4(pj + k, v, vl);
+                vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, __riscv_vfabs_v_f32m4(v, vl), vl);
+                k += (int64_t)vl;
+            }
+            amx[j] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vmax, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+        }
+        for (int j = 0; j < nb;) {                         /* s, 1 / s: the scalar code's divisions, vectorised */
+            const size_t vl = __riscv_vsetvl_e32m4(nb - j);
+            const vfloat32m4_t a = __riscv_vle32_v_f32m4(amx + j, vl);
+            const vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(a, 0.0f, vl);
+            const vfloat32m4_t sv = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), __riscv_vfdiv_vf_f32m4(a, 127.0f, vl), pos, vl);
+            __riscv_vse32_v_f32m4(rs + rb + j, sv, vl);
+            __riscv_vse32_v_f32m4(amx + j, __riscv_vfrdiv_vf_f32m4(sv, 1.0f, vl), vl);
+            j += (int)vl;
+        }
+        for (int j = 0; j < nb; j++) k3_scale_f32(prod + (size_t)j * KK, prod + (size_t)j * KK, KK, amx[j]);
+        if (q->lay) {                                      /* --layout 2: the batch's rows (whole m-tiles: tile-aligned
+                                                              ranges, RBm a multiple of the tile) straight into the
+                                                              GEMM's packed A tiles */
+            const int mbr = 2 * q->lay_tm;                 /* rows per m-block (MBT 2) */
+            if (q->lay_tm == 4 && q->lay_tk == 8 && !(KK & 7)) {   /* X100: bytes straight into the packed m-block (L1), one copy out */
+                const size_t mbb = (size_t)KK * 8;
+                int8_t *pk = scratch(6, mbb + 64);
+                for (int t = 0; t < nb; t += 8) {
+                    const int nr = nb - t < 8 ? nb - t : 8;
+                    if (nr < 8) memset(pk, 0, mbb);
+                    q8_rmm_pk(pk, prod + (size_t)t * KK, KK, nr);
+                    int8_t *d = out + (size_t)((rb + t) / 8) * mbb;
+                    for (size_t o = 0; o < mbb;) {
+                        const size_t vl = __riscv_vsetvl_e8m8(mbb - o);
+                        __riscv_vse8_v_i8m8(d + o, __riscv_vle8_v_i8m8(pk + o, vl), vl);
+                        o += vl;
+                    }
+                }
+            } else {
+            int8_t *qb = scratch(6, (size_t)RBm * KK + 64);
+            k3_q8_i16(qb, prod, (int64_t)nb * KK);
+            for (int t = 0; t < nb; t += mbr) k3_lay_put_block(q, out, KK, qb + (size_t)t * KK, (rb + t) / mbr, nb - t < mbr ? nb - t : mbr);
+            }
+        } else
+        k3_q8_i16(out + rb * KK, prod, (int64_t)nb * KK);
     }
 }
 
@@ -1188,6 +2485,9 @@ static void i2cq_range1(void *vc, int64_t R0, int64_t R1, int wid)
  * (padding taps are zeros: 0) and quantises the stored products. Same fp32 values and the same max => byte-identical
  * q8 and row scales; per im2col element 6 vector ops instead of 12 plus the tap gather. */
 int k3_i2cq_px = 1;                  /* --i2cq-px 0/1 */
+int k3_i2px_g = 1;                   /* --i2px-g 0/1 (k3_kernopt10) */
+int k3_i2px_b = -1;                  /* --i2px-b -1 auto (A100 TCM ring path) / 0 / 1 (k3_kernopt10) */
+static inline int k3_i2px_bat(int ring) { return k3_i2px_b > 0 || (k3_i2px_b < 0 && ring); }
 typedef struct { k3_graph *g; k3_op *op, *q; float *pp; float *pm; int64_t nu; } i2px_ctx;
 static __thread void *i2px_p; static __thread size_t i2px_n;
 /* pixels [p0, p1) -> products at dpp[(p - p0) IC], maxima at dpm[p - p0] */
@@ -1198,7 +2498,28 @@ static void i2px_pix_to(i2px_ctx *c, int64_t p0, int64_t p1, float *dpp, float *
     const int64_t IC = P(0);
     const h16 *x = IN(0);
     const float *ci = k3_ptr(g, c->q->in[1]);
-    for (int64_t p = p0; p < p1; p++) {
+    int64_t p = p0;
+    if (k3_i2px_g && IC * 4 == (int64_t)__riscv_vsetvlmax_e32m8() && p1 - p0 >= 4) {
+        /* --i2px-g (k3_kernopt10): four pixels per e32 m8 group when a pixel is one m2 slice (IC 64 on the A100):
+         * one multiply / store / abs over 4 IC values, then each pixel's absmax by a reduction over its m2 slice,
+         * stored from the vector register (no vector -> scalar move); same products and maxima: byte-identical */
+        static __thread float ci4[1024];
+        const size_t vm = (size_t)IC * 4;
+        for (int j = 0; j < 4; j++) memcpy(ci4 + j * IC, ci, sizeof(float) * (size_t)IC);
+        const vfloat32m8_t vc = __riscv_vle32_v_f32m8(ci4, vm);
+        const vfloat32m1_t z = __riscv_vfmv_s_f_f32m1(0.0f, 1);
+        for (; p + 4 <= p1; p += 4) {
+            vfloat32m8_t v = __riscv_vfmul_vv_f32m8(__riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4((const _Float16 *)(x + p * IC), vm), vm), vc, vm);
+            __riscv_vse32_v_f32m8(dpp + (p - p0) * IC, v, vm);
+            v = __riscv_vfabs_v_f32m8(v, vm);
+            float *dm = dpm + (p - p0);
+            __riscv_vse32_v_f32m1(dm + 0, __riscv_vfredmax_vs_f32m2_f32m1(__riscv_vget_v_f32m8_f32m2(v, 0), z, (size_t)IC), 1);
+            __riscv_vse32_v_f32m1(dm + 1, __riscv_vfredmax_vs_f32m2_f32m1(__riscv_vget_v_f32m8_f32m2(v, 1), z, (size_t)IC), 1);
+            __riscv_vse32_v_f32m1(dm + 2, __riscv_vfredmax_vs_f32m2_f32m1(__riscv_vget_v_f32m8_f32m2(v, 2), z, (size_t)IC), 1);
+            __riscv_vse32_v_f32m1(dm + 3, __riscv_vfredmax_vs_f32m2_f32m1(__riscv_vget_v_f32m8_f32m2(v, 3), z, (size_t)IC), 1);
+        }
+    }
+    for (; p < p1; p++) {
         const h16 *xp = x + p * IC;
         float *d = dpp + (p - p0) * IC;
         size_t vlm = __riscv_vsetvlmax_e32m4();
@@ -1225,13 +2546,10 @@ static void i2px_pix(void *vc, int64_t p0, int64_t p1, int wid)
 typedef struct { int64_t ih[I2PX_RING]; float *pp[I2PX_RING], *pm[I2PX_RING]; int n; } i2px_ring;
 static inline void i2px_q(int8_t *o, const float *src, int64_t n, float inv)
 {
+    if (src) { q8_rmm_s16(o, src, n, inv); return; }
     for (int64_t k = 0; k < n;) {
-        size_t vl = __riscv_vsetvl_e32m4(n - k);
-        if (!src) { __riscv_vse8_v_i8m1(o + k, __riscv_vmv_v_x_i8m1(0, vl), vl); k += (int64_t)vl; continue; }
-        vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(src + k, vl), inv, vl);
-        vint16m2_t q16 = __riscv_vfncvt_x_f_w_i16m2_rm(v, __RISCV_FRM_RMM, vl);
-        q16 = __riscv_vmax_vx_i16m2(q16, -127, vl);
-        __riscv_vse8_v_i8m1(o + k, __riscv_vnclip_wx_i8m1(q16, 0, __RISCV_VXRM_RNU, vl), vl);
+        size_t vl = __riscv_vsetvl_e8m1(n - k);
+        __riscv_vse8_v_i8m1(o + k, __riscv_vmv_v_x_i8m1(0, vl), vl);
         k += (int64_t)vl;
     }
 }
@@ -1246,6 +2564,50 @@ static inline void i2px_s(float *d, const float *src, int64_t n, float inv)
     }
 }
 static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring *rg);
+/* K3_I2PX_PH (timing only, wrong outputs): bit 0 no quantize of the rows, bit 1 interior rows without the frm switch,
+ * bit 2 no phase 1 in the TCM ring (stale products) */
+static int k3_i2px_ph = 0;
+static inline void k3_q8r_tri_nf(int8_t *o0, const float *s0, size_t a, int8_t *o1, const float *s1, size_t b,
+                                 int8_t *o2, const float *s2, size_t d, float inv)
+{
+    __asm__ volatile("vsetvli zero,%[a],e32,m8,ta,ma\n\tvle32.v v8,(%[s0])\n\tvfmul.vf v8,v8,%[inv]\n\t"
+                     "vsetvli zero,%[b],e32,m8,ta,ma\n\tvle32.v v16,(%[s1])\n\tvfmul.vf v16,v16,%[inv]\n\t"
+                     "vsetvli zero,%[d],e32,m8,ta,ma\n\tvle32.v v24,(%[s2])\n\tvfmul.vf v24,v24,%[inv]\n\t"
+                     "vsetvli zero,%[a],e16,m4,ta,ma\n\tvfncvt.x.f.w v0,v8\n\tvmax.vx v0,v0,%[m]\n\t"
+                     "vsetvli zero,%[a],e8,m2,ta,ma\n\tvnclip.wi v4,v0,0\n\tvse8.v v4,(%[o0])\n\t"
+                     "vsetvli zero,%[b],e16,m4,ta,ma\n\tvfncvt.x.f.w v0,v16\n\tvmax.vx v0,v0,%[m]\n\t"
+                     "vsetvli zero,%[b],e8,m2,ta,ma\n\tvnclip.wi v4,v0,0\n\tvse8.v v4,(%[o1])\n\t"
+                     "vsetvli zero,%[d],e16,m4,ta,ma\n\tvfncvt.x.f.w v0,v24\n\tvmax.vx v0,v0,%[m]\n\t"
+                     "vsetvli zero,%[d],e8,m2,ta,ma\n\tvnclip.wi v4,v0,0\n\tvse8.v v4,(%[o2])"
+                     :
+                     : [a] "r"(a), [b] "r"(b), [d] "r"(d), [s0] "r"(s0), [s1] "r"(s1), [s2] "r"(s2), [inv] "f"(inv),
+                       [m] "r"(-127L), [o0] "r"(o0), [o1] "r"(o1), [o2] "r"(o2)
+                     : K3_Q8R_CLOB);
+}
+/* k3_q8r_tri with the clamp to -127 after the saturating narrow to int8 (e8 vmax: half the i16 vmax's bytes):
+ * max(-127, sat8(v)) = sat8(max(-127, v)) for every int16 v, so the same bytes. --i2px-nc 0/1 (k3_kernopt10) */
+int k3_i2px_nc = 1;
+int k3_i2px_il = 1;                  /* --i2px-il 0/1 (k3_kernopt10): tight loop over an image row's interior rows */
+static inline void k3_q8r_tri2(int8_t *o0, const float *s0, size_t a, int8_t *o1, const float *s1, size_t b,
+                               int8_t *o2, const float *s2, size_t d, float inv)
+{
+    unsigned long t;
+    __asm__ volatile("vsetvli zero,%[a],e32,m8,ta,ma\n\tvle32.v v8,(%[s0])\n\tvfmul.vf v8,v8,%[inv]\n\t"
+                     "vsetvli zero,%[b],e32,m8,ta,ma\n\tvle32.v v16,(%[s1])\n\tvfmul.vf v16,v16,%[inv]\n\t"
+                     "vsetvli zero,%[d],e32,m8,ta,ma\n\tvle32.v v24,(%[s2])\n\tvfmul.vf v24,v24,%[inv]\n\t"
+                     "frrm %[t]\n\tfsrmi 4\n\t"
+                     "vsetvli zero,%[a],e16,m4,ta,ma\n\tvfncvt.x.f.w v0,v8\n\t"
+                     "vsetvli zero,%[b],e16,m4,ta,ma\n\tvfncvt.x.f.w v4,v16\n\t"
+                     "vsetvli zero,%[d],e16,m4,ta,ma\n\tvfncvt.x.f.w v8,v24\n\t"
+                     "fsrm %[t]\n\t"
+                     "vsetvli zero,%[a],e8,m2,ta,ma\n\tvnclip.wi v16,v0,0\n\tvmax.vx v16,v16,%[m]\n\tvse8.v v16,(%[o0])\n\t"
+                     "vsetvli zero,%[b],e8,m2,ta,ma\n\tvnclip.wi v18,v4,0\n\tvmax.vx v18,v18,%[m]\n\tvse8.v v18,(%[o1])\n\t"
+                     "vsetvli zero,%[d],e8,m2,ta,ma\n\tvnclip.wi v20,v8,0\n\tvmax.vx v20,v20,%[m]\n\tvse8.v v20,(%[o2])"
+                     : [t] "=&r"(t)
+                     : [a] "r"(a), [b] "r"(b), [d] "r"(d), [s0] "r"(s0), [s1] "r"(s1), [s2] "r"(s2), [inv] "f"(inv),
+                       [m] "r"(-127L), [o0] "r"(o0), [o1] "r"(o1), [o2] "r"(o2)
+                     : K3_Q8R_CLOB);
+}
 static void i2px_rows(void *vc, int64_t R0, int64_t R1, int wid)
 {
     (void)wid;
@@ -1268,10 +2630,27 @@ static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring 
     /* per output image row: the KH input rows' product / maxima bases (NULL outside the image), and the column
      * maxima cm[iw] = max over the KH rows (max is exact and order-free: the same amax as tap by tap) */
     const float *rpp[16], *rpm[16];
-    float *cm = KH <= 16 ? scratch(5, sizeof(float) * (size_t)(IW + 1)) : NULL;
+    /* --i2px-b (k3_kernopt10): per output image row, the column maxima, the row maxima, the row scales s = amax / 127
+     * (1 for amax 0) and inv = 1 / s by vector ops over the OW rows (the same IEEE divisions and an order-free max:
+     * byte-identical) instead of 3 scalar maxima and two dependent scalar divisions per row */
+    const int64_t bpad = PW > (KW - 1) * DW ? PW : (KW - 1) * DW;
+    const int bat = k3_i2px_bat(rg != NULL) && KH <= 16 && bpad <= 16 && OW <= 4096;
+    float *cm = KH <= 16 ? scratch(5, sizeof(float) * (size_t)(IW + 1 + (bat ? 2 * bpad + 3 * OW + 16 : 0))) : NULL;
+    float *cmz = bat ? cm : NULL, *bs = NULL, *bi = NULL;
+    if (bat) {
+        cm = cmz + bpad;                                    /* cmz: cm with bpad zeros on either side */
+        bs = cmz + IW + 2 * bpad + 16; bi = bs + OW;
+        for (int64_t j = 0; j < bpad; j++) { cmz[j] = 0.0f; cm[IW + j] = 0.0f; }
+    }
     int64_t coh = -1;
+    const int il = k3_i2px_il && bat && cm && KH == 3 && DW == 1 && !y && !k3_i2px_ph && k3_i2px_nc && (k3_frm_bits() & 4) &&
+                   kwic <= (int64_t)__riscv_vsetvlmax_e32m8();
+    const int64_t owlo = (PW + SW - 1) / SW, owhi0 = IW - KW + PW >= 0 ? (IW - KW + PW) / SW + 1 : 0, owhi = owhi0 < OW ? owhi0 : OW;
+    int64_t oh_ = R0 / OW, ow_ = R0 % OW - 1;              /* row -> (oh, ow) by counting, not two divisions */
     for (int64_t r = R0; r < R1; r++) {
-        const int64_t oh = r / OW, ow = r % OW, iw0 = ow * SW - PW;
+        if (++ow_ == OW) { ow_ = 0; oh_++; }
+        if (k3_i2px_ph & 64) continue;                     /* timing: no per-row work */
+        const int64_t oh = oh_, ow = ow_, iw0 = ow * SW - PW;
         float amax = 0.0f;
         if (cm) {
             if (oh != coh) {
@@ -1282,12 +2661,53 @@ static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring 
                     rpp[kh] = in ? PPX(ih, 0) : NULL;
                     rpm[kh] = in ? (rg ? rg->pm[ih % rg->n] : pm + ih * IW) : NULL;
                 }
+                if (bat && (k3_i2px_ph & 128)) ;               /* timing: no per-image-row batch */
+                else if (bat) {
+                    for (int64_t iw = 0; iw < IW;) {
+                        const size_t vl = __riscv_vsetvl_e32m4(IW - iw);
+                        vfloat32m4_t m = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                        for (int64_t kh = 0; kh < KH; kh++) if (rpm[kh]) m = __riscv_vfmax_vv_f32m4(m, __riscv_vle32_v_f32m4(rpm[kh] + iw, vl), vl);
+                        __riscv_vse32_v_f32m4(cm + iw, m, vl);
+                        iw += (int64_t)vl;
+                    }
+                    /* row maxima (taps outside the image read the zero pads), scales and inverses for the OW rows */
+                    for (int64_t w = 0; w < OW;) {
+                        const size_t vl = __riscv_vsetvl_e32m4(OW - w);
+                        vfloat32m4_t m = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                        const float *b0 = cm + w * SW - PW;
+                        for (int64_t kw = 0; kw < KW; kw++)
+                            m = __riscv_vfmax_vv_f32m4(m, SW == 1 ? __riscv_vle32_v_f32m4(b0 + kw * DW, vl)
+                                                                  : __riscv_vlse32_v_f32m4(b0 + kw * DW, SW * 4, vl), vl);
+                        vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(m, 0.0f, vl);
+                        vfloat32m4_t sv = __riscv_vfmerge_vfm_f32m4(__riscv_vfmv_v_f_f32m4(0.0f, vl), 1.0f, __riscv_vmnot_m_b8(pos, vl), vl);
+                        sv = __riscv_vfdiv_vf_f32m4_mu(pos, sv, m, 127.0f, vl);
+                        __riscv_vse32_v_f32m4(bs + w, sv, vl);
+                        __riscv_vse32_v_f32m4(bi + w, __riscv_vfrdiv_vf_f32m4(sv, 1.0f, vl), vl);
+                        w += (int64_t)vl;
+                    }
+                } else
                 for (int64_t iw = 0; iw < IW; iw++) {
                     float m = 0.0f;
                     for (int64_t kh = 0; kh < KH; kh++) if (rpm[kh]) { const float v = rpm[kh][iw]; m = v > m ? v : m; }
                     cm[iw] = m;
                 }
             }
+            if (il && ow >= owlo && ow < owhi && rpp[0] && rpp[1] && rpp[2]) {
+                /* --i2px-il (k3_kernopt10): the interior rows of this image row in one tight loop (same scales,
+                 * the same k3_q8r_tri2 per row as below: byte-identical; no per-row branch chain) */
+                int64_t n = owhi - ow; if (n > R1 - r) n = R1 - r;
+                const int64_t st = SW * IC;
+                const float *b0 = rpp[0] + iw0 * IC, *b1 = rpp[1] + iw0 * IC, *b2 = rpp[2] + iw0 * IC;
+                for (int64_t i = 0; i < n; i++, b0 += st, b1 += st, b2 += st) {
+                    rs[r + i] = bs[ow + i];
+                    int8_t *o = q->lay ? k3_lay_row(q, out, KK, r + i) : out + (r + i) * KK;
+                    k3_q8r_tri2(o, b0, (size_t)kwic, o + kwic, b1, (size_t)kwic, o + 2 * kwic, b2, (size_t)kwic, bi[ow + i]);
+                    if (q->lay) k3_lay_done(q, out, KK, r + i, P(3) * P(4));
+                }
+                r += n - 1; ow_ += n - 1;
+                continue;
+            }
+            if (bat) goto have_s;
             for (int64_t kw = 0; kw < KW; kw++) {
                 const int64_t iw = iw0 + kw * DW;
                 if (iw >= 0 && iw < IW) { const float m = cm[iw]; amax = m > amax ? m : amax; }
@@ -1301,10 +2721,12 @@ static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring 
                 if (iw >= 0 && iw < IW) { const float m = PMX(ih, iw); amax = m > amax ? m : amax; }
             }
         }
-        const float s = amax > 0.0f ? amax / 127.0f : 1.0f;
-        const float inv = 1.0f / s;
-        rs[r] = s;
-        int8_t *o = k3_lay_row(q, out, KK, r);
+        float s, inv;
+        if (0) { have_s: if (k3_i2px_ph & 1024) { s = 1.0f; inv = 1.0f; } else { s = bs[ow]; inv = bi[ow]; } }
+        else { s = amax > 0.0f ? amax / 127.0f : 1.0f; inv = 1.0f / s; }
+        if (!(k3_i2px_ph & 256)) rs[r] = s;
+        int8_t *o = (k3_i2px_ph & 512) ? out + r * KK : k3_lay_row(q, out, KK, r);
+        if (k3_i2px_ph & 2048) continue;
         if (y)                              /* --check: the im2col matrix for the quantize's reference rerun */
             for (int64_t kh = 0; kh < KH; kh++) {
                 const int64_t ih = oh * SH - PH + kh * DH;
@@ -1314,6 +2736,18 @@ static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring 
                     vcopy16(d + kw * IC, ih >= 0 && ih < IH && iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC);
                 }
             }
+        if (k3_i2px_ph & 1) { k3_lay_done(q, out, KK, r, P(3) * P(4)); continue; }   /* timing: no quantize */
+        if (k3_i2px_ph & 8) { static __thread int8_t sink[4096] __attribute__((aligned(64))); if (KK <= 4096) o = sink; }  /* timing: rows to an L1 sink */
+        if ((k3_frm_bits() & 4) && cm && KH == 3 && DW == 1 && iw0 >= 0 && iw0 + KW <= IW && rpp[0] && rpp[1] && rpp[2] &&
+            kwic <= (int64_t)__riscv_vsetvlmax_e32m8() && k3_i2px_nc) {      /* --i2px-nc: the int8 clamp after the narrow */
+            k3_q8r_tri2(o, rpp[0] + iw0 * IC, (size_t)kwic, o + kwic, rpp[1] + iw0 * IC, (size_t)kwic,
+                        o + 2 * kwic, rpp[2] + iw0 * IC, (size_t)kwic, inv);
+        } else
+        if ((k3_frm_bits() & 4) && cm && KH == 3 && DW == 1 && iw0 >= 0 && iw0 + KW <= IW && rpp[0] && rpp[1] && rpp[2] &&
+            kwic <= (int64_t)__riscv_vsetvlmax_e32m8() && (k3_i2px_ph & 2)) {     /* timing: no frm switch */
+            k3_q8r_tri_nf(o, rpp[0] + iw0 * IC, (size_t)kwic, o + kwic, rpp[1] + iw0 * IC, (size_t)kwic,
+                          o + 2 * kwic, rpp[2] + iw0 * IC, (size_t)kwic, inv);
+        } else
         if ((k3_frm_bits() & 4) && cm && KH == 3 && DW == 1 && iw0 >= 0 && iw0 + KW <= IW && rpp[0] && rpp[1] && rpp[2] &&
             kwic <= (int64_t)__riscv_vsetvlmax_e32m8()) {      /* interior 3-row window: one batch, one frm switch */
             k3_q8r_tri(o, rpp[0] + iw0 * IC, (size_t)kwic, o + kwic, rpp[1] + iw0 * IC, (size_t)kwic,
@@ -1357,7 +2791,7 @@ static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring 
                 }
             }
         }
-        float *sb = scratch(7, sizeof(float) * (size_t)KK), *o0 = sb;
+        float *sb = (k3_frm_bits() & 5) == 1 ? scratch(7, sizeof(float) * (size_t)KK) : NULL, *o0 = sb;
         float *o_ = sb;
         for (int64_t kh = 0; kh < KH && (k3_frm_bits() & 5) == 1; kh++, o_ += kwic) {
             const int64_t ih = oh * SH - PH + kh * DH;
@@ -1398,6 +2832,7 @@ static void i2px_tcm_unit(void *vc, int64_t u0, int64_t u1, int wid)
         if (i2px_heap_n < rowf * 4 * (size_t)n) { free(i2px_heap); i2px_heap_n = rowf * 4 * (size_t)n; i2px_heap = aligned_alloc(64, (i2px_heap_n + 63) & ~(size_t)63); }
         base = i2px_heap;
     }
+    if (k3_i2px_ph & 16) return;                                   /* timing: dispatch only */
     i2px_ring rg;
     rg.n = (int)n;
     /* products in TCM (vector reads), maxima in the heap (the amax loop reads them with scalar loads, which are
@@ -1411,10 +2846,11 @@ static void i2px_tcm_unit(void *vc, int64_t u0, int64_t u1, int wid)
             for (int64_t kh = 0; kh < KH; kh++) {
                 const int64_t ih = oh * SH - PH + kh * DH;
                 if (ih < 0 || ih >= IH || rg.ih[ih % n] == ih) continue;
+                if (!(k3_i2px_ph & 4) || rg.ih[ih % n] < 0)
                 i2px_pix_to(c, ih * IW, (ih + 1) * IW, rg.pp[ih % n], rg.pm[ih % n]);
                 rg.ih[ih % n] = ih;
             }
-            i2px_rows_core(c, oh * OW, (oh + 1) * OW, &rg);
+            if (!(k3_i2px_ph & 32)) i2px_rows_core(c, oh * OW, (oh + 1) * OW, &rg);   /* timing: phase 1 only */
         }
     }
 }
@@ -1519,16 +2955,7 @@ static void i2cq_range(void *vc, int64_t R0, int64_t R1, int wid)
             rs[r] = s;
             int8_t *o = out + r * KK;
             const float *pj = prod + (size_t)j * KK;
-            for (int64_t k = 0; k < KK;) {
-                size_t vl = __riscv_vsetvl_e32m4(KK - k);
-                vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(pj + k, vl), inv, vl);
-                /* RMM conversion narrowing to int16 (saturating; NaN -> 32767), max(q, -127), saturating narrow
-                 * to int8 (shift 0): for every input the reference's clamp(RMM(v) as int32, -127, 127) */
-                vint16m2_t q16 = __riscv_vfncvt_x_f_w_i16m2_rm(v, __RISCV_FRM_RMM, vl);
-                q16 = __riscv_vmax_vx_i16m2(q16, -127, vl);
-                __riscv_vse8_v_i8m1(o + k, __riscv_vnclip_wx_i8m1(q16, 0, __RISCV_VXRM_RNU, vl), vl);
-                k += (int64_t)vl;
-            }
+            q8_rmm_s16(o, pj, KK, inv);
         }
     }
 }
@@ -1723,11 +3150,19 @@ static void i2cs_range(void *vc, int64_t oh0, int64_t oh1, int wid)
     }
 }
 
+static __thread i2cq_ctx i2cq_keep;
+static void i2cq_prod(void *vc, int64_t r0, int64_t r1) { i2cq_range1(vc, r0, r1, 0); }
+int k3_i2gemm_r = 0;     /* --i2gemm-row 0/1 (k3_kernopt8) */
+static int k3_i2gemm_row(int64_t rows) { (void)rows; return k3_i2gemm_r > 0; }
 void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
 {
-    { static int once; if (!once) { const char *e = getenv("K3_I2CQ_GRP"); k3_i2cq_grp = e ? atoi(e) : 0; once = 1; } }
+    { static int once; if (!once) { const char *e = getenv("K3_I2CQ_GRP"); k3_i2cq_grp = e ? atoi(e) : 0;
+                                    e = getenv("K3_I2PX_PH"); k3_i2px_ph = e ? atoi(e) : 0; once = 1; } }
     i2cq_ctx c = {g, op, &g->ops[op->prep.npad]};
     extern int k3_rowop_w;
+    { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_I2CQ_DBG"); dbg = e ? atoi(e) : 0; }
+      if (dbg) fprintf(stderr, "I2CQ IC=%d IH=%d IW=%d K=%dx%d S=%d P13=%d lay=%d px_ok=%d\n", (int)P(0), (int)P(1), (int)P(2), (int)P(5),
+                       (int)P(6), (int)P(7), (int)P(13), c.q->lay, P(13) ? i2px_ok(g, op, c.q) : -9); }
     if (P(13) == 0) {                              /* fused only as a small-IC stem (i2cq_try) */
         if (i2cs_ok(g, op, c.q)) {
             i2cs_ctx d = {g, op, c.q};
@@ -1779,7 +3214,28 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
         else par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2px_rows, &d);
         return;
     }
-    if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_range1, &c);
+    /* --i2gemm (k3_kernopt8: also the row path): the next int8 GEMM produces each m-chunk's rows (i2cq_range1) right before
+     * packing them, so the rows are read back from L1 / L2 instead of DRAM */
+    op->i2fuse = 0;
+    {
+        const int qi = op->prep.npad;
+        if (k3_i2gemm_row(P(4) * P(3)) && !c.q->lay && qi + 1 < g->n_ops) {
+            k3_op *gm = &g->ops[qi + 1];
+            if (gm->nin >= 2 && gm->in[0] == c.q->out[0] && gm->in[1] == c.q->out[1] && k3_gemm_mc_fusable(g, gm)) {
+                i2cq_keep = c;
+                k3_gemm_set_producer(gm, i2cq_prod, &i2cq_keep);
+                op->i2fuse = 1;
+                return;
+            }
+        }
+    }
+    const int i2b = (k3_i2cq_batch > 0 || (k3_i2cq_batch < 0 && __riscv_vlenb() == 32)) && (k3_frm_bits() & 1) && !(k3_frm_bits() & 4) &&
+                    !k3_i2cq_grp;
+    if (c.q->lay && i2b && (P(0) * P(5) * P(6) <= 64 ? 32 : P(0) * P(5) * P(6) <= 1024 ? 8 : 4) % (2 * c.q->lay_tm) == 0)
+        k3_lay_par_rows(P(3) * P(4), 2 * c.q->lay_tm, P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_rangeB, &c);
+    else if (c.q->lay) k3_lay_par(c.q, P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_range1, &c);
+    else if (i2b)
+        par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, i2cq_rangeB, &c);
     else par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6) * k3_rowop_w, k3_i2cq_grp && P(0) * P(5) * P(6) >= 1024 ? i2cq_range : i2cq_range1, &c);
 }
 
@@ -1976,7 +3432,54 @@ static int block_store_vp(const k3_epi16 *e, const float *yb, int ni, int mt0, i
     return 1;
 }
 #endif
+static void block_store_main(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0);
+/* (k3_dconv) silu in place on the binary16 values a block store just wrote (single output, no split) */
+static void block_silu(const k3_epi16 *e, int ni, int mt0, int nt0)
+{
+    const int TM = e->tm, TN = e->tn, n0 = nt0 * TN, n1 = (nt0 + e->nbt) * TN < e->N ? (nt0 + e->nbt) * TN : e->N;
+    if (n1 <= n0) return;
+    h16 *y = (h16 *)e->out[0];
+    for (int i = 0; i < ni; i++) {
+        const int mt = mt0 + i, rows = e->M - mt * TM < TM ? e->M - mt * TM : TM;
+        for (int r = 0; r < rows; r++) {
+            h16 *p = y + (size_t)(mt * TM + r) * e->N;
+            for (int n = n0; n < n1;) {
+                size_t vl = __riscv_vsetvl_e32m4(n1 - n);
+                st16(p + n, hew_vec(K_SILU, ld16(p + n, vl), NULL, 0.0f, vl), vl);
+                n += (int)vl;
+            }
+        }
+    }
+}
+int k3_silu_blk = 0;                /* (k3_dconv) --silu-blk 1: the silu inside each block store (short vectors; board s1: X1 / A1
+                                      +3 / +8 ms on YOLOv8n); 0: one parallel pass after the GEMM (k3_f16_silu_par) */
 void k3_f16_block_store(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
+{
+    block_store_main(e, yb, ni, mt0, nt0);
+    if (e->silu && k3_silu_blk) block_silu(e, ni, mt0, nt0);
+}
+/* (k3_dconv) the silu op's arithmetic in place over n binary16 values, split over the pool */
+typedef struct { h16 *y; } silu_ctx;
+static void silu_range(void *vc, int64_t i0, int64_t i1, int wid)
+{
+    (void)wid;
+    h16 *y = ((silu_ctx *)vc)->y;
+    const int fast = silu_fast_ok();
+    for (int64_t i = i0; i < i1;) {
+        size_t vl = __riscv_vsetvl_e32m4(i1 - i);
+        st16(y + i, silu_vec(ld16(y + i, vl), fast, vl), vl);
+        i += (int64_t)vl;
+    }
+}
+void k3_f16_silu_par(void *y, int64_t n)
+{
+    /* the separate silu op's table path first (X100, n >= 65536: the same table, in place element by element) */
+    if (hlut_run((const h16 *)y, (h16 *)y, n, K_SILU, 0.0f)) return;
+    silu_ctx c = {(h16 *)y};
+    if (n * k3_rowop_w < k3_par_min) silu_range(&c, 0, n, 0);
+    else k3_parallel(n, n * k3_rowop_w >= 8 * 8192 ? 8192 : 1024, silu_range, &c);
+}
+static void block_store_main(const k3_epi16 *e, const float *yb, int ni, int mt0, int nt0)
 {
 #ifndef K3_NO_IME
     if (block_store_vp(e, yb, ni, mt0, nt0)) return;
@@ -2059,7 +3562,71 @@ static void dq_run(k3_graph *g, k3_op *op)
 }
 
 /* ---- strided_copy of binary16 rows */
-int k3_tseg = -1;
+int k3_tseg = -1;   /* --tseg: -1 auto (X100: strided segment loads; A100: blocked transpose), 0 off, 1 segment, 2 blocked */
+/* (Q427b) --tseg 2: a transpose (consecutive output rows one source element apart, s4 == 1) as a blocked
+ * transpose for cores where strided / strided-segment LOADS are slow (A100): a block of R output rows (one
+ * d4 group, R <= VLMAX e16m1) is read unit-stride per source column, and 8 columns at a time leave with one
+ * strided segment store (16 B per output row); a column tail with one strided store per column. Same bytes
+ * moved: byte-identical. */
+static void hscopy_blk(const uint16_t *src, uint16_t *o, int64_t R, int64_t d5, int64_t s5, int64_t c0, int64_t c1)
+{
+    const size_t vl = __riscv_vsetvl_e16m1((size_t)R);
+    const ptrdiff_t ost = (ptrdiff_t)d5 * 2;
+    int64_t i = c0;
+    for (; i + 8 <= c1; i += 8) {
+        vuint16m1x8_t t = __riscv_vcreate_v_u16m1x8(
+            __riscv_vle16_v_u16m1(src + (i + 0) * s5, vl), __riscv_vle16_v_u16m1(src + (i + 1) * s5, vl),
+            __riscv_vle16_v_u16m1(src + (i + 2) * s5, vl), __riscv_vle16_v_u16m1(src + (i + 3) * s5, vl),
+            __riscv_vle16_v_u16m1(src + (i + 4) * s5, vl), __riscv_vle16_v_u16m1(src + (i + 5) * s5, vl),
+            __riscv_vle16_v_u16m1(src + (i + 6) * s5, vl), __riscv_vle16_v_u16m1(src + (i + 7) * s5, vl));
+        __riscv_vssseg8e16_v_u16m1x8(o + i, ost, t, vl);
+    }
+    for (; i < c1; i++) __riscv_vsse16_v_u16m1(o + i, ost, __riscv_vle16_v_u16m1(src + i * s5, vl), vl);
+}
+
+/* rows [r, r + n) of the transpose through hscopy_blk, split at d4-group boundaries and VLMAX */
+static void hscopy_blk_rows(const h16 *in, h16 *out, int64_t off, const int64_t *d, const int64_t *s,
+                            int64_t r, int64_t n, int64_t c0, int64_t c1)
+{
+    const int64_t vmax = (int64_t)__riscv_vsetvlmax_e16m1();
+    for (int64_t e = r + n; r < e;) {
+        int64_t R = e - r, g = d[4] - r % d[4];
+        if (R > g) R = g;
+        if (R > vmax) R = vmax;
+        int64_t t = r, b = off;
+        for (int k = 4; k >= 0; k--) { b += (t % d[k]) * s[k]; t /= d[k]; }
+        hscopy_blk((const uint16_t *)in + b, (uint16_t *)out + (size_t)r * d[5], R, d[5], s[5], c0, c1);
+        r += R;
+    }
+}
+int k3_copyfast = 1;    /* (k3_dconv) --copyfast 0/1: row-slice strided copies and catn as parallel 64-bit moves */
+/* (k3_dconv) catn (any element size): per outer row the inputs' c_i x inner element runs, 64-bit moves when aligned */
+static void hcatn_range(void *vc, int64_t x0, int64_t x1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t n_in = P(0), inner = P(2);
+    int64_t ctot = 0;
+    for (int i = 0; i < n_in; i++) ctot += P(3 + i);
+    const size_t es = k3_esz(g->t[op->out[0]].dtype);
+    uint8_t *o = OUT(0);
+    for (int64_t x = x0; x < x1; x++) {
+        int64_t cpos = 0;
+        for (int i = 0; i < n_in; i++) {
+            const int64_t ci = P(3 + i);
+            if ((P(K3_IP_CATSKIP) >> i) & 1) { cpos += ci; continue; }   /* written in place by its producer */
+            uint8_t *dp = o + ((x * ctot + cpos) * inner) * es;
+            const uint8_t *sp = (const uint8_t *)IN(i) + (x * ci * inner) * es;
+            const size_t nb = (size_t)(ci * inner) * es;
+            if (!(((uintptr_t)dp | (uintptr_t)sp | nb) & 7))
+                for (size_t k = 0; k < nb / 8; k++) ((uint64_t *)dp)[k] = ((const uint64_t *)sp)[k];
+            else memcpy(dp, sp, nb);
+            cpos += ci;
+        }
+    }
+}
 static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
 {
     (void)wid;
@@ -2073,7 +3640,50 @@ static void hscopy_range(void *vc, int64_t r0, int64_t r1, int wid)
      * blocks of 8 rows leave with one strided segment load (8 fields = the 8 rows, 16 B contiguous per source row)
      * per 16 source rows and 8 unit-stride stores, instead of 2-byte gathers per element (board: DA-V2 X100
      * interpolation transposes ~46 cycles per element). Same bytes moved: byte-identical. --tseg 0/1 (-1 auto: X100) */
-    const int seg = (k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
+    /* --tseg -1 (auto): the X100 keeps the strided-segment path below; the A100 takes the blocked transpose
+     * (K3 board, FastDepth-224: A100 w1 473.8 -> 385.0 ms, w8 76.7 -> 66.2; X100 w1 -3.5 %, w8 within noise) */
+    if (k3_copyfast && __riscv_vlenb() == 32 && s[4] == 1 && s[5] != 1 && d[5] >= 2 && d[5] <= 4 && d[0] * d[1] * d[2] * d[3] == 1) {
+        /* (k3_dconv) a narrow transpose (NCHW -> NHWC of a 2-4 channel map, e.g. the RGB input of a stem):
+         * out[r][c] = in[off + c s5 + r]; each channel read unit-stride, the pixels written as one segment store of
+         * d5 fields; X100 only (on the A100 the blocked transpose below is faster than scalar moves: board m2, dronet
+         * A1 3.04 -> 3.21 ms with them). Same bytes: byte-identical */
+        const int64_t C = d[5];
+        const uint16_t *ib = (const uint16_t *)in + off;
+        uint16_t *ob = (uint16_t *)out;
+        if (__riscv_vlenb() == 32) {
+            for (int64_t r = r0; r < r1;) {
+                size_t vl = __riscv_vsetvl_e16m1(r1 - r);
+                vuint16m1_t a0 = __riscv_vle16_v_u16m1(ib + r, vl), a1 = __riscv_vle16_v_u16m1(ib + s[5] + r, vl);
+                if (C == 2) __riscv_vsseg2e16_v_u16m1x2(ob + r * 2, __riscv_vcreate_v_u16m1x2(a0, a1), vl);
+                else {
+                    vuint16m1_t a2 = __riscv_vle16_v_u16m1(ib + 2 * s[5] + r, vl);
+                    if (C == 3) __riscv_vsseg3e16_v_u16m1x3(ob + r * 3, __riscv_vcreate_v_u16m1x3(a0, a1, a2), vl);
+                    else __riscv_vsseg4e16_v_u16m1x4(ob + r * 4, __riscv_vcreate_v_u16m1x4(a0, a1, a2, __riscv_vle16_v_u16m1(ib + 3 * s[5] + r, vl)), vl);
+                }
+                r += (int64_t)vl;
+            }
+        } else
+            for (int64_t r = r0; r < r1; r++)
+                for (int64_t c = 0; c < C; c++) ob[r * C + c] = ib[c * s[5] + r];
+        return;
+    }
+    if (k3_copyfast && s[5] == 1 && d[0] * d[1] * d[2] * d[3] == 1) {
+        /* (k3_dconv) rows of d5 contiguous elements at row stride s4 (a channel slice of an NHWC map): no per-row
+         * index divisions; 64-bit moves when every row is 8-byte aligned. Same bytes: byte-identical */
+        const size_t n = (size_t)d[5];
+        if (!(((uintptr_t)in | (uintptr_t)out) & 7) && !(off & 3) && !(s[4] & 3) && !(n & 3)) {
+            for (int64_t r = r0; r < r1; r++) {
+                const uint64_t *sp = (const uint64_t *)(in + off + r * s[4]);
+                uint64_t *dp = (uint64_t *)(out + (size_t)r * n);
+                for (size_t k = 0; k < n / 4; k++) dp[k] = sp[k];
+            }
+        } else
+            for (int64_t r = r0; r < r1; r++) memcpy(out + (size_t)r * n, in + off + r * s[4], n * sizeof(h16));
+        return;
+    }
+    const int blk = k3_tseg == 2 || (k3_tseg < 0 && __riscv_vlenb() != 32);
+    if (blk && s[5] != 1 && s[4] == 1) { hscopy_blk_rows(in, out, off, d, s, r0, r1 - r0, 0, d[5]); return; }
+    const int seg = (k3_tseg == 1 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
                     s[5] * 2 * 16 <= (1 << 20);        /* 16 source rows of a load within 1 MiB (else page-walk bound) */
     for (int64_t r = r0; r < r1; r++) {
         int64_t t = r, b = off;
@@ -2123,6 +3733,11 @@ static void hscopy_trc_range(void *vc, int64_t u0, int64_t u1, int wid)
     for (int64_t u = u0; u < u1; u++) {
         const int64_t rb = u / ncc, c0 = (u % ncc) * 1024, c1 = c0 + 1024 < d[5] ? c0 + 1024 : d[5];
         const int64_t rtot = d[0] * d[1] * d[2] * d[3] * d[4];
+        if (k3_tseg == 2) {
+            const int64_t rr = rb * 8, nn = rr + 8 <= rtot ? 8 : rtot - rr;
+            if (nn > 0) hscopy_blk_rows(in, out, off, d, s, rr, nn, c0, c1);
+            continue;
+        }
         for (int64_t r = rb * 8; r < rb * 8 + 8 && r < rtot; r++) {
             int64_t t = r, b = off;
             for (int k = 4; k >= 0; k--) { b += (t % d[k]) * s[k]; t /= d[k]; }
@@ -2250,8 +3865,106 @@ static void hmaxpool_nhwc_range(void *vc, int64_t r0, int64_t r1, int wid)
  * columns, vfwmacc in the reference's kh, kw order, bias after, one rounding: byte-exact */
 static int hdw_ok(k3_op *op)
 {
-    return P(0) == 1 && P(15) == P(1) && P(4) == P(1) && P(11) == 0 && P(12) == 0 && (P(K3_IP_WF16) & 1) &&
+    return P(0) == 1 && P(15) == P(1) && P(4) == P(1) && (P(K3_IP_WF16) & 1) &&
            (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
+}
+
+int k3_dw_s2 = 2;     /* --dw-s2 0/1/2 (Q427): stride-2 depthwise interior loads, see hdw_pad_range; default 2 (K3 board) */
+int k3_i2c1 = 2;      /* --i2c1 0/1/2 (Q427): 1 x 1 NCHW im2col as a blocked transpose, see him2col_range; default 2 */
+static __thread h16 *dws2_p;
+static __thread size_t dws2_n;
+
+/* (A9) padded depthwise (FastDepth's MobileNet, 3 x 3 / 5 x 5, pad 1 / 2): rows take only the in-range kh taps and
+ * the interior columns (every kw tap in range) the vector loop below; border columns are scalar, skipping the
+ * out-of-range taps exactly as the reference does (no 0 * w terms, so -0 / +0 stay as in the reference): byte-exact */
+static void hdw_pad_range(void *vc, int64_t c0, int64_t c1, int wid)
+{
+    (void)wid;
+    opctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t IH = P(2), IW = P(3), OH = P(5), OW = P(6), KH = P(7), KW = P(8), SH = P(9), SW = P(10),
+                  PH = P(11), PW = P(12), DH = P(13), DW = P(14);
+    const h16 *x = IN(0), *W = op->wp[0], *bias = op->wp[1];
+    h16 *y = OUT(0);
+    int64_t lo = (PW + SW - 1) / SW, hi = (IW - 1 + PW - (KW - 1) * DW) / SW + 1;   /* interior [lo, hi) */
+    if (IW - 1 + PW - (KW - 1) * DW < 0) hi = 0;
+    if (hi > OW) hi = OW;
+    if (lo > hi) lo = hi;
+    /* (Q427) stride-2 interior loads: --dw-s2 0 strided (vlse16), 1 two-field segment load (reads one element
+     * past the last tap: vectors that would leave the row fall back to vlse16), 2 per-channel parity planes.
+     * Same elements, same vfwmacc order: byte-identical. */
+    int s2 = (SW == 2) ? k3_dw_s2 : 0;
+    const int64_t segnum = IW - 2 + PW - (KW - 1) * DW;
+    const int64_t hiseg = segnum < 0 ? 0 : segnum / 2 + 1;                      /* ow < hiseg: tap + 1 in the row */
+    const int64_t PWD = (IW + 1) / 2, phw = IH * PWD;
+    h16 *pp = NULL;
+    if (s2 == 2) {
+        if ((int64_t)dws2_n < 2 * phw) { free(dws2_p); dws2_n = (size_t)(2 * phw); dws2_p = malloc(dws2_n * sizeof(h16)); }
+        pp = dws2_p;
+        if (!pp) { dws2_n = 0; s2 = 0; }
+    }
+    for (int64_t ch = c0; ch < c1; ch++) {
+        const h16 *wc = W + ch * KH * KW, *xc = x + ch * IH * IW;
+        const float bb = bias ? (float)bias[ch] : 0.0f;
+        if (s2 == 2 && hi > lo)                     /* split the channel's rows into even / odd columns */
+            for (int64_t r = 0; r < IH; r++) {
+                const h16 *src = xc + r * IW;
+                h16 *ev = pp + r * PWD, *od = pp + phw + r * PWD;
+                const int64_t npair = IW / 2;
+                for (int64_t j = 0; j < npair;) {
+                    size_t v = __riscv_vsetvl_e16m2((size_t)(npair - j));
+                    vfloat16m2x2_t t = __riscv_vlseg2e16_v_f16m2x2(src + 2 * j, v);
+                    __riscv_vse16_v_f16m2(ev + j, __riscv_vget_v_f16m2x2_f16m2(t, 0), v);
+                    __riscv_vse16_v_f16m2(od + j, __riscv_vget_v_f16m2x2_f16m2(t, 1), v);
+                    j += (int64_t)v;
+                }
+                if (IW & 1) ev[npair] = src[IW - 1];
+            }
+        for (int64_t oh = 0; oh < OH; oh++) {
+            h16 *yr = y + (ch * OH + oh) * OW;
+            for (int64_t ow = 0; ow < OW; ow++) {
+                if (ow == lo && hi > lo) { ow = hi - 1; continue; }
+                float acc = 0.0f;
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    if (ih < 0 || ih >= IH) continue;
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        const int64_t iw = ow * SW - PW + kw * DW;
+                        if (iw < 0 || iw >= IW) continue;
+                        acc += (float)xc[ih * IW + iw] * (float)wc[kh * KW + kw];
+                    }
+                }
+                yr[ow] = (h16)(bias ? acc + bb : acc);
+            }
+            for (int64_t ow0 = lo; ow0 < hi;) {
+                size_t vl = __riscv_vsetvl_e32m4(hi - ow0);
+                vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                for (int64_t kh = 0; kh < KH; kh++) {
+                    const int64_t ih = oh * SH - PH + kh * DH;
+                    if (ih < 0 || ih >= IH) continue;
+                    const h16 *xr = xc + ih * IW + ow0 * SW - PW;
+                    for (int64_t kw = 0; kw < KW; kw++) {
+                        vfloat16m2_t v;
+                        if (SW == 1) v = __riscv_vle16_v_f16m2(xr + kw * DW, vl);
+                        else if (s2 == 1 && ow0 + (int64_t)vl <= hiseg)
+                            /* (Q427) segment load, field 0 = the even elements: unit-stride access */
+                            v = __riscv_vget_v_f16m2x2_f16m2(__riscv_vlseg2e16_v_f16m2x2(xr + kw * DW, vl), 0);
+                        else if (s2 == 2) {
+                            /* (Q427) parity planes: column iw = 2*ow - PW + kw*DW sits in plane (iw & 1) at iw >> 1 */
+                            const int64_t iw0 = ow0 * 2 - PW + kw * DW;
+                            v = __riscv_vle16_v_f16m2(pp + (iw0 & 1) * phw + ih * PWD + (iw0 >> 1), vl);
+                        } else
+                            v = __riscv_vlse16_v_f16m2(xr + kw * DW, SW * 2, vl);
+                        acc = __riscv_vfwmacc_vf_f32m4(acc, wc[kh * KW + kw], v, vl);
+                    }
+                }
+                if (bias) acc = __riscv_vfadd_vf_f32m4(acc, bb, vl);
+                st16(yr + ow0, acc, vl);
+                ow0 += (int64_t)vl;
+            }
+        }
+    }
 }
 
 static void hdw_range(void *vc, int64_t c0, int64_t c1, int wid)
@@ -2312,6 +4025,38 @@ static void him2col_range(void *vc, int64_t R0, int64_t R1, int wid)
         }
         return;
     }
+    if (k3_i2c1 && KH == 1 && KW == 1 && SH == 1 && SW == 1 && PH == 0 && PW == 0 && OW == IW) {
+        /* (Q427) 1 x 1 / s1 / p0 on an NCHW source: the im2col is the transpose [IC][HW] -> [HW][IC]. The
+         * per-element loop above it gathers IC values one plane (IH*IW elements) apart per output row; here a
+         * block of pixels is loaded unit-stride from each channel plane and stored into the block's rows, which
+         * stay L1-resident (<= 8 KB). --i2c1 1: one strided store per channel; 2: 8 channels per strided
+         * segment store (16-byte segments). Data movement only: byte-identical. */
+        const int64_t HW = IH * IW;
+        int64_t blk = 4096 / IC; if (blk < 1) blk = 1;
+        for (int64_t r0 = R0; r0 < R1;) {
+            int64_t rn = R1 - r0; if (rn > blk) rn = blk;
+            for (int64_t p0 = 0; p0 < rn;) {
+                size_t vl = __riscv_vsetvl_e16m1((size_t)(rn - p0));
+                const uint16_t *xs = x + r0 + p0;
+                uint16_t *d = y + (r0 + p0) * IC;
+                int64_t ic = 0;
+                if (k3_i2c1 == 2)
+                    for (; ic + 8 <= IC; ic += 8) {
+                        vuint16m1x8_t t = __riscv_vcreate_v_u16m1x8(
+                            __riscv_vle16_v_u16m1(xs + (ic + 0) * HW, vl), __riscv_vle16_v_u16m1(xs + (ic + 1) * HW, vl),
+                            __riscv_vle16_v_u16m1(xs + (ic + 2) * HW, vl), __riscv_vle16_v_u16m1(xs + (ic + 3) * HW, vl),
+                            __riscv_vle16_v_u16m1(xs + (ic + 4) * HW, vl), __riscv_vle16_v_u16m1(xs + (ic + 5) * HW, vl),
+                            __riscv_vle16_v_u16m1(xs + (ic + 6) * HW, vl), __riscv_vle16_v_u16m1(xs + (ic + 7) * HW, vl));
+                        __riscv_vssseg8e16_v_u16m1x8(d + ic, (ptrdiff_t)(IC * 2), t, vl);
+                    }
+                for (; ic < IC; ic++)
+                    __riscv_vsse16_v_u16m1(d + ic, (ptrdiff_t)(IC * 2), __riscv_vle16_v_u16m1(xs + ic * HW, vl), vl);
+                p0 += (int64_t)vl;
+            }
+            r0 += rn;
+        }
+        return;
+    }
     for (int64_t r = R0; r < R1; r++) {
         const int64_t oh = r / OW, ow = r % OW;
         uint16_t *d = y + r * KK;
@@ -2356,7 +4101,7 @@ int k3_f16_exact_kind(int kind)
     case K_LINEAR: case K_MATMUL: case K_BMM_STRIDED: case K_CONV2D: case K_CONV_T2D: case K_ADD: case K_MUL:
     case K_RELU: case K_EWISE2: case K_MUL_SCALAR: case K_ROPE_HALF: case K_QUANTIZE_ROWS_S8: case K_LINEAR_DQ_S8:
     case K_LINEAR3_DQ_S8: case K_LINEAR_DQ_ADD_S8: case K_CAST: case K_STRIDED_COPY: case K_MAXPOOL2D:
-    case K_UPSAMPLE_NEAREST: case K_IM2COL: case K_CONV2D_GROUPED:
+    case K_UPSAMPLE_NEAREST: case K_IM2COL: case K_CONV2D_GROUPED: case K_CATN:
         return 1;
     default: return 0;
     }
@@ -2376,7 +4121,7 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     switch (op->kind) {
     case K_CAST: return 1;
     case K_LINEAR: return all_f16(g, op) && hlinear_prepare(op);
-    case K_MATMUL: return all_f16(g, op);
+    case K_MATMUL: if (!all_f16(g, op)) return 0; op->prep.wpack = hsmm_prepare(g, op); return 1;
     case K_BMM_STRIDED: return all_f16(g, op) && hbmm_ok(op);
     case K_CONV2D: return all_f16(g, op) && hconv_prepare(op);
     case K_CONV_T2D: return all_f16(g, op) && hconvt_prepare(op);
@@ -2384,13 +4129,15 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     case K_CONV2D_GROUPED: return all_f16(g, op) && hdw_ok(op);
     case K_SOFTMAX: case K_ROPE_HALF: case K_SILU_MUL: case K_GELU_EXACT: case K_GELU: case K_ADD: case K_MUL:
     case K_MUL_SCALAR: case K_SILU: case K_TANH: case K_SOFTPLUS: case K_RELU: case K_SIGMOID: case K_STRIDED_COPY:
-    case K_MAXPOOL2D: case K_UPSAMPLE_NEAREST: case K_IM2COL:
+    case K_MAXPOOL2D: case K_UPSAMPLE_NEAREST: case K_IM2COL: case K_CATN:
+        if (op->kind == K_CATN && !k3_copyfast) return 0;
         if (op->kind == K_MUL && all_f16(g, op)) qgelu_try(g, op);
         if (op->kind == K_RELU && all_f16(g, op)) relu_try(g, op);
+        if (op->kind == K_SILU && all_f16(g, op)) silu_try(g, op);
         return all_f16(g, op);
     case K_LAYER_NORM: case K_RMS_NORM:
         return all_f16(g, op) && (!op->wp[0] || (P(K3_IP_WF16) & 1)) && (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
-    case K_EWISE1: return all_f16(g, op) && P(0) == 14;
+    case K_EWISE1: return all_f16(g, op) && (P(0) == 14 || P(0) == 15);
     case K_EWISE2: return all_f16(g, op) && (P(0) == 0 || P(0) == 2) && op->fp[0] == 1.0 &&
                           (op->ip[7 + 5] == 0 || op->ip[7 + 5] == 1) && (op->ip[13 + 5] == 0 || op->ip[13 + 5] == 1);
     case K_QUANTIZE_ROWS_S8:
@@ -2402,6 +4149,8 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
     }
 }
 
+extern int k3_rowop_w;
+int k3_hew_w = 1;                  /* (k3_dconv) --hew-w 0/1: unary fp16 kinds split by k3_rowop_w-weighted work */
 void k3_f16_run(k3_graph *g, k3_op *op)
 {
     if (op->fuse3 < 0 || op->relu_to < 0) return;   /* computed by the chain's mul_scalar / the producer */
@@ -2420,7 +4169,9 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         break;
     }
     case K_LINEAR: hlinear_run(g, op); break;
-    case K_MATMUL: par((P(0) + 15) / 16, P(0) * P(1) * P(2) / 8, hmatmul_range, &c); break;
+    case K_MATMUL:
+        if (op->prep.wpack) { par((P(0) + 15) / 16, P(0) * P(2) * 4, hsmm_range, &c); break; }
+        par((P(0) + 15) / 16, P(0) * P(1) * P(2) / 8, hmatmul_range, &c); break;
     case K_BMM_STRIDED: hbmm_run(g, op); break;
     case K_CONV2D: hconv_run(g, op); break;
     case K_CONV_T2D: hconvt_run(g, op); break;
@@ -2429,11 +4180,14 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     case K_LAYER_NORM: case K_RMS_NORM: par(P(0), P(0) * P(1), hnorm_range, &c); break;
     case K_ROPE_HALF: par(P(0), P(0) * P(1) * P(2) * 2, hrope_range, &c); break;
     case K_EWISE1:
-        if (hlut_run(IN(0), OUT(0), P(1), K_EWISE1, (float)op->fp[0])) break;
+        if (P(0) == 14 && hlut_run(IN(0), OUT(0), P(1), K_EWISE1, (float)op->fp[0])) break;
         if (P(1) < k3_par_min) hew_range(&c, 0, P(1), 0); else k3_parallel(P(1), 8192, hew_range, &c); break;
     case K_GELU_EXACT: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH: case K_SOFTPLUS: case K_SIGMOID:
         if (hlut_run(IN(0), OUT(0), P(0), op->kind, (float)op->fp[0])) break;
-        if (P(0) < k3_par_min) hew_range(&c, 0, P(0), 0); else k3_parallel(P(0), 8192, hew_range, &c);
+        /* (k3_dconv) the rowop work weight in the split test (these kinds cost ~4 ns per element on one core of either
+         * kind): element splits do not change any result */
+        if (P(0) * (k3_hew_w ? k3_rowop_w : 1) < k3_par_min) hew_range(&c, 0, P(0), 0);
+        else k3_parallel(P(0), P(0) * k3_rowop_w >= 8 * 8192 ? 8192 : 1024, hew_range, &c);
         break;
     case K_SILU_MUL: case K_ADD: case K_MUL: case K_RELU:
         if (P(0) < k3_par_min) hew_range(&c, 0, P(0), 0); else k3_parallel(P(0), 8192, hew_range, &c);
@@ -2444,16 +4198,18 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         break;
     }
     case K_STRIDED_COPY: {
+        if (op->prep.kpad == BIL_MARK) { const bil_d *b_ = op->prep.wpack; par(b_->H2, (int64_t)b_->H2 * b_->W2 * b_->C * 4, bil_range, &c); break; }
         const int64_t *d = op->ip + 1, *s = op->ip + 7, rows = d[0] * d[1] * d[2] * d[3] * d[4];
-        if ((k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
+        if (!(k3_copyfast && __riscv_vlenb() == 32 && d[5] >= 2 && d[5] <= 4) && (k3_tseg > 0 || (k3_tseg < 0 && __riscv_vlenb() == 32)) && s[5] != 1 && s[4] == 1 && d[4] >= 8 &&
             s[5] * 2 * 16 <= (1 << 20) && rows < 8 * 4 * k3_pool_size() && d[5] >= 4096) {
             const int64_t nu = (rows + 7) / 8 * ((d[5] + 1023) / 1024);
             par(nu, rows * d[5], hscopy_trc_range, &c);
             break;
         }
-        par(rows, rows * d[5], hscopy_range, &c);
+        { extern int k3_rowop_w; par(rows, rows * d[5] * (k3_copyfast && (s[5] == 1 || (s[4] == 1 && d[5] <= 4 && __riscv_vlenb() == 32)) ? k3_rowop_w : 1), hscopy_range, &c); }
         break;
     }
+    case K_CATN: { extern int k3_rowop_w; par(P(1), P(1) * P(2) * 16 * k3_rowop_w, hcatn_range, &c); break; }
     case K_QUANTIZE_ROWS_S8:
         if (op->prep.kpad == I2CQ_MARK) break;          /* computed by the fused im2col (k3_f16_i2cq_run) */
         { extern int k3_rowop_w; k3_lay_par(op, P(0), P(0) * P(1) * k3_rowop_w, hqrows_range, &c); }
@@ -2464,8 +4220,11 @@ void k3_f16_run(k3_graph *g, k3_op *op)
         else par(P(0) * P(1), P(0) * P(1) * P(4) * P(5) * P(6) * P(7), hmaxpool_range, &c);
         break;
     case K_UPSAMPLE_NEAREST: par(P(0), P(0) * P(3) * P(4), hups_range, &c); break;
-    case K_IM2COL: par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), him2col_range, &c); break;
-    case K_CONV2D_GROUPED: par(P(1), P(1) * P(5) * P(6) * P(7) * P(8), hdw_range, &c); break;
+    case K_IM2COL:
+        if (op->prep.kpad == BIL_MARK) { const bil_d *b_ = op->prep.wpack; par(b_->H2, (int64_t)b_->H2 * b_->W2 * b_->C * 4, bil_range, &c); break; }
+        par(P(3) * P(4), P(3) * P(4) * P(0) * P(5) * P(6), him2col_range, &c); break;
+    case K_CONV2D_GROUPED: par(P(1), P(1) * P(5) * P(6) * P(7) * P(8), (P(11) || P(12)) ? hdw_pad_range : hdw_range, &c);
+        break;
     default: k3_ref_run(g, op);
     }
 }
@@ -2506,3 +4265,5 @@ void k3_f16_dconv_q(const uint16_t *x, int IW, int IC, int PH, int PW, int Hp, i
             __riscv_vse32_v_f32m1(s8 + pix * 8, __riscv_vfmv_v_f_f32m1(s, v8), v8);
         }
 }
+
+#include "kern_dconv.c"

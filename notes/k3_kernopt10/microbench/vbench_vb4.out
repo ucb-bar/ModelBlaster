@@ -1,0 +1,5 @@
+vle32 m8                     vl=192 20.33 ns 36.6 cyc/insn 5.25 elem/cyc
+vse8 m2                      vl=192 87.32 ns 157.2 cyc/insn 1.22 elem/cyc
+vse8 m2 4 addrs              vl=192 22.09 ns 39.8 cyc/insn 4.83 elem/cyc
+tri2 row (x4 = cyc/row)      vl=192 46.61 ns 83.9 cyc/insn 2.29 elem/cyc
+vle32 m8 + vse8 m2 (x2 pairs) vl=192 21.58 ns 38.9 cyc/insn 4.94 elem/cyc

@@ -333,6 +333,10 @@ for model in "${MODEL_LIST[@]}"; do
     # next schedule may choose different widths, and profile/hash checks refer
     # to the unannotated graph.
     CODEGEN_IR="${base}/graph.xpurt_schedule.json"
+    # Per-model quant: a staged IR may carry its own precision (e.g. an fp32 network
+    # beside int8 ones in one schedule). The staging directory keeps the --quant name;
+    # the kernel generator gets the IR's own quant, which it checks against the graph.
+    MODEL_QUANT="$(${PY} -c 'import json,sys; print(json.load(open(sys.argv[1])).get("quant") or sys.argv[2])' "${base}/graph.json" "${QUANT}")"
     ${PY} -m modelblaster.pipeline.schedule_shards \
         --ir "${base}/graph.json" --schedule "${SCHEDULE}" \
         --network "${model}" --out "${CODEGEN_IR}" --backends "${UNIQUE_BACKENDS}"
@@ -381,7 +385,7 @@ for model in "${MODEL_LIST[@]}"; do
             --backend "${bs}"
         ${PY} -m modelblaster.pipeline.generate_kernels \
             --ir "${CODEGEN_IR}" --out-dir "${bdir}" \
-            --target "${bs}" --backend "${KERNEL_BACKEND}" --quant "${QUANT}" \
+            --target "${bs}" --backend "${KERNEL_BACKEND}" --quant "${MODEL_QUANT}" \
             --global-curated-dir "${REPO_ROOT}/kernels"
     done
 
@@ -422,7 +426,10 @@ ${PY} -m modelblaster.pipeline.ingest_xpurt_schedule \
     --cpu-p-kind "${CPU_P_KIND}" --cpu-e-kind "${CPU_E_KIND}" \
     ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static ]] && echo "--static-program-json ${GEN_DIR}/${SCHED_NAME}_program.json")} \
     ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static && -n "${XPURT_HYPER_MS:-}" ]] && echo --static-cyclic)} \
-    ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static && "${XPURT_STATIC_NO_GANG:-0}" == 1 ]] && echo --static-no-gang)}
+    ${XPURT_WALKER:+$([[ "${XPURT_WALKER}" == static && "${XPURT_STATIC_NO_GANG:-0}" == 1 ]] && echo --static-no-gang)} \
+    ${XPURT_STATIC_LANES:+--static-lanes ${XPURT_STATIC_LANES}} \
+    ${XPURT_STATIC_LANES:+$([[ "${XPURT_STATIC_LANE_UNIFORM:-0}" == 1 ]] && echo --static-lane-uniform)} \
+    ${XPURT_STATIC_LANES:+$([[ "${XPURT_STATIC_LANE_SINGLE:-0}" == 1 ]] && echo --static-lane-single)}
 [[ -f "${SCHED_C}" ]] || { echo "ingest produced no dispatch table" >&2; exit 1; }
 echo "  ${SCHED_C}"
 

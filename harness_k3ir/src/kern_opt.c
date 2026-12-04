@@ -51,7 +51,8 @@ __asm__(".macro k3_vpack16 vd, vs1, vs2\n"
 int k3_vpack = -1;     /* --vpack 0/1: A100 activation pack through the vpack transpose network (-1 auto: A100) */
 int k3_ntl = 0;                /* --ntl (k3_kernopt7 probe): non-temporal hint before the X100 epilogue stores */
 int k3_xg = 0, k3_xg_kb = 40;  /* --xg G / --xg-kb (k3_kernopt7: n-block groups of the m-chunk order; see xg_groups) */
-int k3_x34 = -1, k3_x34_g = 0, k3_x34_kc = 0, k3_x34_nmin = 0;   /* --x34: -1 auto (X100, >= 8 n-blocks), 0 off */   /* --x34 / --x34-g (k3_kernopt7, X100 3 x 4 blocking; see gemm_x34_range) */
+int k3_x34 = -1, k3_x34_g = 0, k3_x34_kc = 0, k3_x34_nmin = 0;
+int k3_x26 = -1, k3_x26_kc = 32, k3_x26_split = 40, k3_x26_ord = 1, k3_x26_l1 = 64;   /* --x26 (k3_kernopt8, X100 2 x 6 blocking; see gemm_x26_range) */   /* --x34: -1 auto (X100, >= 8 n-blocks), 0 off */   /* --x34 / --x34-g (k3_kernopt7, X100 3 x 4 blocking; see gemm_x34_range) */
 int k3_gload = -1;     /* --gload 0/1: K loop operands as one e8 m2 (A) + one e8 m4 (B) load per slab (-1 auto: on) */
 
 /* tile geometry follows the executing thread's cluster (vlenb): thread-local, so two pools on the two
@@ -139,6 +140,7 @@ static void par(int64_t n, int64_t work, k3_range_fn fn, void *ctx)
 
 typedef struct {
     int8_t *bp;            /* packed weights */
+    int8_t *bp6;           /* --x26 (X100): the weights as [n-pair of 12 tiles][k-slab][2][6][TN x TK], or NULL */
     double *wsp;           /* [nblocks*NBT][TM*TN] w_scale pattern (col = idx % TN) */
     float *wsp32;          /* the same pattern in fp32 (epilogue mode 3) */
     float *bip;            /* [nblocks*NBT][TM*TN] bias pattern, NULL if no bias */
@@ -177,6 +179,20 @@ static int gemm_prepare(k3_op *op, int N, int K)
                     }
                 }
             }
+#ifndef K3_NO_IME
+    if (k3_x26 != 0 && TM == 4 && NBT == 4 && w->nblk % 3 == 0 && w->nblk >= 6) {
+        /* n-pair p = n-tiles 12p .. 12p + 11 (3 n-blocks); per slab the two 6-tile halves back to back (384 B), so a K
+         * chunk of a pair is contiguous */
+        const int npair = w->nblk / 3;
+        w->bp6 = xalloc((size_t)w->Np * w->Kp);
+        for (int pp = 0; pp < npair; pp++)
+            for (int s = 0; s < ks; s++)
+                for (int t = 0; t < 12; t++) {
+                    const int nt = 12 * pp + t, nb = nt / NBT, j = nt % NBT;
+                    memcpy(w->bp6 + (((size_t)pp * ks + s) * 12 + t) * tt, w->bp + (((size_t)nb * ks + s) * NBT + j) * tt, tt);
+                }
+    }
+#endif
     const float *ws = op->wp[2], *bias = op->wp[1];
     const int ntl = w->nblk * NBT, tsz = TM * TN;
     w->wsp = xalloc(sizeof(double) * (size_t)ntl * tsz);
@@ -337,17 +353,25 @@ static void pack_a_mb(gemm_ctx *c, int64_t mb, int8_t *dst)
 /* row-scale patterns of m-tile mt (pack_a_mb; alone when the activations arrive packed) */
 static void build_pats(gemm_ctx *c, int mt)
 {
-    {
-        const int tsz = TM * TN;
-        double *rp = c->rsp + (size_t)mt * tsz * NBT;      /* NBT copies: one per n-tile of a block */
-        for (int e = 0; e < tsz; e++) {
-            const int m = mt * TM + e / TN;
-            rp[e] = m < c->M ? (double)c->rs[m] : 0.0;
+    const int tsz = TM * TN;
+    float *rq = c->rsp32 + (size_t)mt * tsz * 2;          /* two copies: one m4 chunk = 2 tiles */
+    if (!c->rsp) {                                         /* (k3_kernopt8) the fp64 pattern only for the epilogue modes
+                                                              that read it (0, 2): it was 4 x 16 doubles per m-tile written
+                                                              for every GEMM (DA-V2 105840 x 32 -> 1: 57 MB, 3 ms on 8 X100) */
+        for (int r = 0; r < TM; r++) {
+            const int m = mt * TM + r;
+            const float v = m < c->M ? c->rs[m] : 0.0f;  /* (float)(double)rs = rs */
+            for (int q = 0; q < TN; q++) rq[r * TN + q] = rq[tsz + r * TN + q] = v;
         }
-        for (int j = 1; j < NBT; j++) memcpy(rp + j * tsz, rp, sizeof(double) * tsz);
-        float *rq = c->rsp32 + (size_t)mt * tsz * 2;      /* two copies: one m4 chunk = 2 tiles */
-        for (int e = 0; e < tsz; e++) rq[e] = rq[e + tsz] = (float)rp[e];
+        return;
     }
+    double *rp = c->rsp + (size_t)mt * tsz * NBT;          /* NBT copies: one per n-tile of a block */
+    for (int e = 0; e < tsz; e++) {
+        const int m = mt * TM + e / TN;
+        rp[e] = m < c->M ? (double)c->rs[m] : 0.0;
+    }
+    for (int j = 1; j < NBT; j++) memcpy(rp + j * tsz, rp, sizeof(double) * tsz);
+    for (int e = 0; e < tsz; e++) rq[e] = rq[e + tsz] = (float)rp[e];
 }
 
 static void pack_a_range(void *vc, int64_t b0, int64_t b1, int wid)
@@ -458,7 +482,7 @@ static __thread int8_t *tcm_p;
 static __thread int tcm_cpu = -1, tcm_bad;
 static int8_t *tcm_get(void)
 {
-#ifdef K3_NO_IME
+#if defined(K3_NO_IME) || defined(K3_SPIKE)
     return NULL;
 #else
     if (!k3_tcm || tcm_bad) return NULL;
@@ -1069,6 +1093,113 @@ static void gemm_x34_range(void *vc, int64_t u0, int64_t u1, int wid)
 }
 #endif
 
+#ifndef K3_NO_IME
+/* --x26 (k3_kernopt8, X100): 2 x 6 register blocking. The K loop runs 2 m-tiles (the 8-row m-blocks of the 2 x 4 path,
+ * packed by pack_a_mb) against 6 n-tiles: A by one e8 m2 load (v2 v3), B tiles 0-3 by one e8 m4 load (v4..v7), tiles 4-5
+ * by one e8 m2 load (v0 v1), 12 int32 accumulator tiles acc(i, j) = v(8 + 4 j + 2 i): 3 loads and 64 A bytes per 12
+ * vmadots (3 x 4: 96 A bytes), so 1/3 less of the A stream that 4 cores pull from the shared L2. The vmadots need vtype
+ * e8 m1 (they trap under m2). Two 6-tile halves form an n-pair of 12 tiles = 3 n-blocks; the tiles go to cb as
+ * [n-block q][m-tile i][4 tiles], so the epilogue runs per n-block (block_epilogue_n, nt0 a multiple of 4) unchanged:
+ * exact int32 sums per tile, the same epilogue: byte-identical. Weights: gemm_w.bp6 (pair-interleaved, 384 B per slab).
+ * xbench (scripts/xbench.c kern 27, C1 shape): 200 MAC/ns from L1 (3 x 4 188), unit order on 4 cores 155-162 (3 x 4 143). */
+#define X26_ACC_LD(o, r) "addi t0, %[c], " #o "\n vle32.v " #r ", (t0)\n"
+#define X26_ACC_ST(o, r) "addi t0, %[c], " #o "\n vse32.v " #r ", (t0)\n"
+/* byte offsets of acc(i, j) in cb for half h: tile (6 h + j) -> n-block q = t / 4, column tile t % 4: ((q * 2 + i) * 4 + t % 4) * 64 */
+#define X26_ACC(OP, a00, a01, a02, a03, a04, a05, a10, a11, a12, a13, a14, a15) \
+    OP(a00, v8) OP(a01, v12) OP(a02, v16) OP(a03, v20) OP(a04, v24) OP(a05, v28) \
+    OP(a10, v10) OP(a11, v14) OP(a12, v18) OP(a13, v22) OP(a14, v26) OP(a15, v30)
+#define X26_H0(OP) X26_ACC(OP, 0, 64, 128, 192, 512, 576, 256, 320, 384, 448, 768, 832)
+#define X26_H1(OP) X26_ACC(OP, 640, 704, 1024, 1088, 1152, 1216, 896, 960, 1280, 1344, 1408, 1472)
+#define X26_BODY(HALF)                                                                                                  \
+    __asm__ volatile(                                                                                                   \
+        "vsetivli zero, 16, e32, m2, ta, ma\n"                                                                          \
+        "beqz %[f], 5f\n"                                                                                               \
+        "vmv.v.i v8, 0\n vmv.v.i v10, 0\n vmv.v.i v12, 0\n vmv.v.i v14, 0\n vmv.v.i v16, 0\n vmv.v.i v18, 0\n"          \
+        "vmv.v.i v20, 0\n vmv.v.i v22, 0\n vmv.v.i v24, 0\n vmv.v.i v26, 0\n vmv.v.i v28, 0\n vmv.v.i v30, 0\n"          \
+        "j 6f\n"                                                                                                        \
+        "5:\n" HALF(X26_ACC_LD)                                                                                         \
+        "6:\n"                                                                                                          \
+        "li t1, 64\n li t2, 32\n li t3, 128\n"                                                                          \
+        "1:\n"                                                                                                          \
+        "vsetvli zero, t3, e8, m4, ta, ma\n"                                                                            \
+        "vle8.v v4, (%[b])\n"                                                                                           \
+        "vsetvli zero, t1, e8, m2, ta, ma\n"                                                                            \
+        "vle8.v v2, (%[a])\n"                                                                                           \
+        "addi t0, %[b], 128\n"                                                                                          \
+        "vle8.v v0, (t0)\n"                                                                                             \
+        "vsetvli zero, t2, e8, m1, ta, ma\n"                                                                            \
+        "k3_vmadot_s8 v8, v2, v4\n k3_vmadot_s8 v10, v3, v4\n k3_vmadot_s8 v12, v2, v5\n k3_vmadot_s8 v14, v3, v5\n"    \
+        "k3_vmadot_s8 v16, v2, v6\n k3_vmadot_s8 v18, v3, v6\n k3_vmadot_s8 v20, v2, v7\n k3_vmadot_s8 v22, v3, v7\n"   \
+        "k3_vmadot_s8 v24, v2, v0\n k3_vmadot_s8 v26, v3, v0\n k3_vmadot_s8 v28, v2, v1\n k3_vmadot_s8 v30, v3, v1\n"   \
+        "addi %[a], %[a], 64\n addi %[b], %[b], 384\n addi %[n], %[n], -1\n bnez %[n], 1b\n"                            \
+        "vsetivli zero, 16, e32, m2, ta, ma\n" HALF(X26_ACC_ST)                                                         \
+        : [a] "+r"(ap), [b] "+r"(bp), [n] "+r"(n)                                                                       \
+        : [c] "r"(cb), [f] "r"(first)                                                                                   \
+        : "t0", "t1", "t2", "t3", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",       \
+          "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",       \
+          "v28", "v29", "v30", "v31", "memory")
+/* K loop of half h of an n-pair over n slabs (ap: the m-block's slab 0 of the range, bp: the pair's slab 0 + h halves) */
+static inline void x26_kloop(const int8_t *ap, const int8_t *bp, long n, int32_t *cb, long first, int h)
+{
+    if (h == 0) X26_BODY(X26_H0);
+    else X26_BODY(X26_H1);
+}
+static inline void x26_epi(gemm_ctx *c, int32_t *cb, int mb, int pp, float *ybuf)
+{
+    const int mt0 = mb * MBT, tsz = TM * TN;
+    const int nv = (c->M - mt0 * TM + TM - 1) / TM >= 2 ? 2 : 1;      /* m-tiles of the block that hold rows */
+    for (int q = 0; q < 3; q++) block_epilogue_n(c, cb + (size_t)q * MBT * NBT * tsz, mt0, 12 * pp + q * NBT, ybuf, nv);
+}
+static void gemm_x26_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    init_tiles();
+    (void)wid;
+    gemm_ctx *c = vc;
+    gemm_w *w = c->w;
+    const int tt = TM * TK, ks = c->ks, tsz = TM * TN, npair = w->nblk / 3, n24 = 24 * tsz;
+    const size_t mbb = (size_t)ks * MBT * tt, pb = (size_t)ks * 12 * tt;
+    float *ybuf = scratch(0, sizeof(float) * (MBT * NBT + 1) * tsz);
+    int32_t *cbuf = scratch(3, sizeof(int32_t) * n24);
+    int8_t *la = scratch(1, mbb * c->mper);
+    const int kcs = c->x34kc > 0 && c->x34kc < ks ? c->x34kc : ks;
+    for (int64_t u = u0; u < u1; u++) {
+        const int b0 = (int)u * c->mper, b1 = b0 + c->mper < c->mblk ? b0 + c->mper : c->mblk;
+        for (int b = b0; b < b1; b++) pack_a_mb(c, b, la + (size_t)(b - b0) * mbb);
+        if (kcs == ks && k3_x26_ord == 0) {      /* per m-block: both halves over the whole K, then the epilogue */
+            for (int pp = 0; pp < npair; pp++)
+                for (int b = b0; b < b1; b++) {
+                    const int8_t *ap = la + (size_t)(b - b0) * mbb, *bp = w->bp6 + (size_t)pp * pb;
+                    x26_kloop(ap, bp, ks, cbuf, 1, 0);
+                    x26_kloop(ap, bp + 6 * tt, ks, cbuf, 1, 1);
+                    x26_epi(c, cbuf, b, pp, ybuf);
+                }
+            continue;
+        }
+        /* K chunks of kcs slabs (both halves of the pair per chunk, A chunk re-read from L1 for half 1), or (--x26-ord 1)
+         * half-major over the whole K; the 24 int32 tiles of each m-block wait in an L1 buffer */
+        int32_t *acc = scratch(4, sizeof(int32_t) * (size_t)n24 * (b1 - b0));
+        for (int pp = 0; pp < npair; pp++) {
+            const int8_t *bpp = w->bp6 + (size_t)pp * pb;
+            if (kcs == ks) {
+                for (int h = 0; h < 2; h++)
+                    for (int b = b0; b < b1; b++)
+                        x26_kloop(la + (size_t)(b - b0) * mbb, bpp + h * 6 * tt, ks, acc + (size_t)(b - b0) * n24, 1, h);
+            } else {
+                for (int s0 = 0; s0 < ks; s0 += kcs) {
+                    const int ns = s0 + kcs < ks ? kcs : ks - s0;
+                    for (int b = b0; b < b1; b++) {
+                        const int8_t *ap = la + (size_t)(b - b0) * mbb + (size_t)s0 * MBT * tt, *bp = bpp + (size_t)s0 * 12 * tt;
+                        x26_kloop(ap, bp, ns, acc + (size_t)(b - b0) * n24, s0 == 0, 0);
+                        x26_kloop(ap, bp + 6 * tt, ns, acc + (size_t)(b - b0) * n24, s0 == 0, 1);
+                    }
+                }
+            }
+            for (int b = b0; b < b1; b++) x26_epi(c, acc + (size_t)(b - b0) * n24, b, pp, ybuf);
+        }
+    }
+}
+#endif
+
 /* --t2-ovl (k3_kernopt6, A100 auto): gemm_block's grouped-load K loop with a copy stream folded in: each slab stores the
  * 512 B loaded at the previous slab and issues the next 512 B load of the following n-block's weights (DRAM -> the other
  * TCM B slot), so the copy's DRAM latency hides behind the slab's vmadots (in-order core: a load stalls only at its first
@@ -1571,7 +1702,8 @@ int k3_gemm_mc_fusable(k3_graph *g, k3_op *op)
 {
     (void)g;
     init_tiles();
-    if (!k3_i2gemm || !TM || op->kind != K_LINEAR_DQ_S8 || !op->prep.wpack || op->impl == 0) return 0;
+    extern int k3_i2gemm_r;
+    if ((!k3_i2gemm && k3_i2gemm_r <= 0) || !TM || op->kind != K_LINEAR_DQ_S8 || !op->prep.wpack || op->impl == 0) return 0;
     gemm_ctx c = {0};
     c.op = op;
     c.w = op->prep.wpack;
@@ -1706,7 +1838,19 @@ static void dconv_run(k3_graph *g, k3_op *op, gemm_ctx *c)
 }
 #endif
 
+static void gemm_run_inner(k3_graph *g, k3_op *op);
+void k3_f16_silu_par(void *y, int64_t n);
+extern int k3_silu_blk;
+int k3_dc_run(k3_graph *g, k3_op *op);
 static void gemm_run(k3_graph *g, k3_op *op)
+{
+    if (op->dc && k3_dc_run(g, op)) return;     /* (k3_dconv) direct conv, silu applied in its epilogue */
+    gemm_run_inner(g, op);
+    /* (k3_dconv) a fused silu (k3_f16_prepare silu_try): one parallel pass over the binary16 output at full vector length */
+    if (op->relu_to > 0 && g->ops[op->relu_to].kind == K_SILU && !k3_silu_blk && g->t[g->ops[op->relu_to].out[0]].dtype == DT_F16)
+        k3_f16_silu_par(k3_ptr(g, g->ops[op->relu_to].out[0]), g->t[g->ops[op->relu_to].out[0]].nelem);
+}
+static void gemm_run_inner(k3_graph *g, k3_op *op)
 {
     init_tiles();
 #ifdef K3_NO_IME
@@ -1725,7 +1869,7 @@ static void gemm_run(k3_graph *g, k3_op *op)
     const int mbr = MBT * TM;
     c.mblk = (c.M + mbr - 1) / mbr;
     c.Mp = c.mblk * mbr;
-    c.rsp = shared_scratch(1, sizeof(double) * (size_t)c.mblk * MBT * TM * TN * NBT);
+    c.rsp = (k3_skip_epilogue == 0 || k3_skip_epilogue == 2) ? shared_scratch(1, sizeof(double) * (size_t)c.mblk * MBT * TM * TN * NBT) : NULL;
     c.rsp32 = shared_scratch(3, sizeof(float) * (size_t)c.mblk * MBT * TM * TN * 2);
     if (op->kind == K_LINEAR3_DQ_S8) {
         w->N0 = (int)P(2); w->N1 = (int)P(3); w->N2 = (int)P(4);
@@ -1749,7 +1893,7 @@ static void gemm_run(k3_graph *g, k3_op *op)
         }
         if (any && op->relu_to > 0 && op->nout == 1 && e16.is16[0]) {    /* fused relu (k3_f16_prepare) */
             e16.out[0] = k3_ptr(g, g->ops[op->relu_to].out[0]);
-            e16.relu = 1;
+            if (g->ops[op->relu_to].kind == K_SILU) e16.silu = 1; else e16.relu = 1;
         }
         if (any) {
             e16.M = c.M; e16.N = w->N; e16.N0 = w->N0; e16.N1 = w->N1; e16.N2 = w->N2;
@@ -1801,6 +1945,27 @@ static void gemm_run(k3_graph *g, k3_op *op)
         k3_parallel(nw, 1, gemm_t2_range, &c);
         return;
     }
+    /* --x26 -1 (auto): when a worker's packed activations exceed the L1 (--x26-l1 KB, default 64), i.e. when the A stream
+     * comes from the shared L2 (board kernopt8 p2: DA-V2 at 8 X100, K 384 (A chunk 27 KB) 3 x 4 faster, K 1536 2 x 6) */
+    /* k3_kernopt9: not with one worker when the pair's weights need the K split (board p1, C2 485 x 3072 -> 768 on one X100:
+     * 2 x 6 8.57 vs 3 x 4 8.16 ms; C1 (K 768, no split) 9.47 vs 9.83, and C2 on 4 X100 2.59 vs 2.99 keep 2 x 6): alone on
+     * its L2 the A stream is not the limit and 3 x 4's smaller weight chunks win */
+    const int x26_split1 = nw == 1 && (size_t)c.ks * 12 * TN * TK > (size_t)k3_x26_split * 1024;
+    if (x34ok && w->bp6 && (k3_x26 > 0 || (k3_x26 < 0 && !x26_split1 && (size_t)((c.mblk + nw - 1) / nw) * mbb > (size_t)k3_x26_l1 * 1024))) {
+        /* --x26: K split when a pair's weights (K x 48 B) exceed --x26-split KB, chunks of --x26-kc KB of the pair;
+         * units of mper m-blocks as --x34 (fewest whose packed chunk fits --mc-kb) */
+        const size_t pbb = (size_t)c.ks * 12 * TN * TK;
+        c.x34kc = pbb > (size_t)k3_x26_split * 1024 ? (int)((size_t)k3_x26_kc * 1024 / ((size_t)12 * TN * TK)) : 0;
+        const size_t cap = (size_t)(k3_mc_kb > 0 ? k3_mc_kb : 512) * 1024;
+        int k = 1;
+        while ((size_t)((c.mblk + nw * k - 1) / (nw * k)) * mbb > cap && (c.mblk + nw * k - 1) / (nw * k) > 1) k++;
+        c.mper = (c.mblk + nw * k - 1) / (nw * k);
+        { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_X34_DBG"); dbg = e ? atoi(e) : 0; }
+          if (dbg) fprintf(stderr, "X26 M=%d N=%d K=%d nblk=%d mblk=%d mper=%d units=%d kc=%d\n", c.M, w->N, w->K, w->nblk, c.mblk,
+                           c.mper, (c.mblk + c.mper - 1) / c.mper, c.x34kc); }
+        k3_parallel((c.mblk + c.mper - 1) / c.mper, 1, gemm_x26_range, &c);
+        return;
+    }
     if (x34ok) {
         /* K split when one n-block's weights exceed 32 KB: --x34-kc KB of weights per chunk (default 16) */
         c.x34kc = nbb > 32 * 1024 ? (int)((size_t)(k3_x34_kc > 0 ? k3_x34_kc : 16) * 1024 / ((size_t)NBT * TN * TK)) : 0;
@@ -1847,6 +2012,21 @@ static void gemm_run(k3_graph *g, k3_op *op)
 /* ======================================================================== quantize_rows_s8 */
 typedef struct { k3_graph *g; k3_op *op; } opctx;
 
+/* static-RMM fallback (--frm-once 0) in its own function: a _rm intrinsic makes GCC switch frm around every call in
+ * the function that contains it (an fsrm, i.e. a vector pipeline drain, before each call; k3_kernopt10) */
+static __attribute__((noinline)) void q8_rmm_xc(int8_t *orow, const float *x, const float *ci, int K, float inv)
+{
+        for (int k = 0; k < K;) {
+            size_t vl = __riscv_vsetvl_e32m4(K - k);
+            vfloat32m4_t v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
+            v = __riscv_vfmul_vf_f32m4(v, inv, vl);
+            vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
+            q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
+            vint16m2_t q16 = __riscv_vnsra_wx_i16m2(q, 0, vl);
+            __riscv_vse8_v_i8m1(orow + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
+            k += (int)vl;
+        }
+}
 static void qrows_range(void *vc, int64_t m0, int64_t m1, int wid)
 {
     (void)wid;
@@ -1884,16 +2064,7 @@ static void qrows_range(void *vc, int64_t m0, int64_t m1, int wid)
             }
             k3_q8_i32(orow, sb, K);
         } else
-        for (int k = 0; k < K;) {
-            size_t vl = __riscv_vsetvl_e32m4(K - k);
-            vfloat32m4_t v = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(x + k, vl), __riscv_vle32_v_f32m4(ci + k, vl), vl);
-            v = __riscv_vfmul_vf_f32m4(v, inv, vl);
-            vint32m4_t q = __riscv_vfcvt_x_f_v_i32m4_rm(v, __RISCV_FRM_RMM, vl);
-            q = __riscv_vmax_vx_i32m4(__riscv_vmin_vx_i32m4(q, 127, vl), -127, vl);
-            vint16m2_t q16 = __riscv_vnsra_wx_i16m2(q, 0, vl);
-            __riscv_vse8_v_i8m1(orow + k, __riscv_vnsra_wx_i8m1(q16, 0, vl), vl);
-            k += (int)vl;
-        }
+        q8_rmm_xc(orow, x, ci, K, inv);
         k3_lay_done(op, out, K, m, P(0));
     }
 }
@@ -2297,7 +2468,7 @@ static inline vfloat32m4_t vexp(vfloat32m4_t x, size_t vl)
     /* exp(x) = 2^n * p(r), r = x - n ln2, |r| <= ln2/2; degree-6 polynomial (rel. err ~2e-7) */
     x = __riscv_vfmin_vf_f32m4(__riscv_vfmax_vf_f32m4(x, -87.3f, vl), 88.3f, vl);
     vfloat32m4_t t = __riscv_vfmul_vf_f32m4(x, 1.44269504088896341f, vl);
-    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4_rm(t, __RISCV_FRM_RNE, vl));
+    vint32m4_t n = ((k3_frm_bits() & 2) ? __riscv_vfcvt_x_f_v_i32m4(t, vl) : __riscv_vfcvt_x_f_v_i32m4(t, vl));
     vfloat32m4_t nf = __riscv_vfcvt_f_x_v_f32m4(n, vl);
     vfloat32m4_t r = __riscv_vfnmsac_vf_f32m4(x, 0.693359375f, nf, vl);
     r = __riscv_vfnmsac_vf_f32m4(r, -2.12194440e-4f, nf, vl);
@@ -2774,12 +2945,24 @@ int k3_layout_plan(k3_graph *g)
     return 0;
 #else
     extern int k3_i2cq_grp;
-    if (!k3_layout_mode || k3_i2cq_grp) return 0;
+    /* --layout 2 (k3_kernopt9; -1 auto = 2 on the X100): only the quantizes fused into an im2col (their batched row
+     * producer writes the packed tiles itself, i2cq_rangeB); 1: every eligible quantize */
+    const int lmode = k3_layout_mode < 0 ? (k3_backend == BK_X100 ? 2 : 0) : k3_layout_mode;
+    if (!lmode || k3_i2cq_grp) return 0;
     int n = 0;
     for (int i = 0; i < g->n_ops; i++) {
         k3_op *q = &g->ops[i];
         if (q->kind != K_QUANTIZE_ROWS_S8 || q->lay) continue;
+        if (lmode == 2) {
+            int fused = 0;
+            for (int j = 0; j < g->n_ops && !fused; j++)
+                fused = g->ops[j].kind == K_IM2COL && g->ops[j].impl == 4 && g->ops[j].prep.npad == i;
+            if (!fused) continue;
+        }
         if (q->impl != 1 && q->impl != 2 && q->impl != 5) continue;
+        { const char *e = getenv("K3_LAY_SKIPK");                    /* probe (k3_kernopt10): ",K1,K2," not packed */
+          char kb[32]; snprintf(kb, sizeof kb, ",%lld,", (long long)q->ip[1]);
+          if (e && strstr(e, kb)) continue; }
         if (q->impl == 2 && !(i > 0 && g->ops[i - 1].impl == 4 && g->ops[i - 1].prep.npad == i)) continue;
         const int t = q->out[0];
         k3_tensor *tt = &g->t[t];
@@ -2873,6 +3056,33 @@ void k3_lay_done(const k3_op *q, int8_t *out, int64_t K, int64_t m, int64_t M)
     else pack_rows_x100(lay_stage, (size_t)K, nrows, d0, dstr);
 #endif
 }
+/* k3_kernopt9: one whole m-block (MBT m-tiles, row-major rows, nrows valid) packed in an L1 buffer and written to its
+ * place in one contiguous copy (the per-tile strided stores write 8 bytes into each of ks lines of the packed tensor
+ * per row: piecewise write-allocation of every line) */
+void k3_lay_put_block(const k3_op *q, int8_t *out, int64_t K, const int8_t *rows, int64_t mb, int nrows)
+{
+#ifdef K3_NO_IME
+    (void)q; (void)out; (void)K; (void)rows; (void)mb; (void)nrows;
+#else
+    init_tiles();
+    (void)q;
+    const size_t ks = (size_t)((K + TK - 1) / TK), tt = (size_t)TM * TK, dstr = MBT * tt, nb = ks * dstr;
+    static __thread int8_t *pk;
+    static __thread size_t npk;
+    if (npk < nb) { free(pk); npk = (nb + 4095) & ~(size_t)4095; pk = aligned_alloc(64, npk); }
+    for (int i = 0; i < MBT; i++) {
+        const int nr = nrows - i * TM < 0 ? 0 : (nrows - i * TM > TM ? TM : nrows - i * TM);
+        if (TM == 8) k3_pack_vpack_rows(rows + (size_t)i * TM * K, (size_t)K, nr, pk + (size_t)i * tt, dstr);
+        else pack_rows_x100(rows + (size_t)i * TM * K, (size_t)K, nr, pk + (size_t)i * tt, dstr);
+    }
+    int8_t *d = out + (size_t)mb * nb;
+    for (size_t o = 0; o < nb;) {
+        const size_t vl = __riscv_vsetvl_e8m8(nb - o);
+        __riscv_vse8_v_i8m8(d + o, __riscv_vle8_v_i8m8(pk + o, vl), vl);
+        o += vl;
+    }
+#endif
+}
 /* tile-aligned split of a packed producer's rows */
 typedef struct { k3_range_fn fn; void *ctx; int64_t M; int tm; } lay_tramp;
 static void lay_tramp_fn(void *vc, int64_t t0, int64_t t1, int wid)
@@ -2880,6 +3090,11 @@ static void lay_tramp_fn(void *vc, int64_t t0, int64_t t1, int wid)
     lay_tramp *c = vc;
     const int64_t r1 = t1 * c->tm < c->M ? t1 * c->tm : c->M;
     c->fn(c->ctx, t0 * c->tm, r1, wid);
+}
+void k3_lay_par_rows(int64_t M, int rows, int64_t work, k3_range_fn fn, void *ctx)   /* k3_kernopt9: units of `rows` rows */
+{
+    lay_tramp c = {fn, ctx, M, rows};
+    par((M + rows - 1) / rows, work, lay_tramp_fn, &c);
 }
 void k3_lay_par(const k3_op *q, int64_t M, int64_t work, k3_range_fn fn, void *ctx)
 {
