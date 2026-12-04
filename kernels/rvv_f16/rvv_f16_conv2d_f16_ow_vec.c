@@ -44,6 +44,11 @@
 #ifndef MB_CF16_OCT
 #define MB_CF16_OCT 4
 #endif
+#if defined(MB_CORE_SATURN) && !defined(MB_CF16_PK_OLD)
+#define MB_CF16_PACKED_FN mb_cf16_packedT
+#else
+#define MB_CF16_PACKED_FN mb_cf16_packed2
+#endif
 
 /* ---- embedded oc_blocked (kernels/rvv_f16/rvv_f16_conv2d_f16_oc_blocked.c, kernel renamed) ---- */
 
@@ -368,6 +373,61 @@ static int mb_cf16_packed2(const _Float16*input,const _Float16*weight,const _Flo
    if(1<noc) __riscv_vse16_v_f16m4(op+(size_t)(oc0+1)*plane,__riscv_vfncvt_f_f_w_f16m4(a1,vl),vl);
  }} return 1; }
 
+/* Saturn (fs-kernels follow-up, 2026-12-04; MB_CORE_SATURN): packed rows with R >= 1 (W <= VLMAX e32m8), so 40-wide "same"
+ * KxK rows take this path instead of oc_blocked / the 32+8 row chunks; MB_CF16_PK_T = 2 (default) or 3 output channels per
+ * tile share each input load. FPGA (F2, yolov8_nano_sh mixed V w1): 3x3 80->80 @40^2 87.6 (oc_blocked) -> 51.3 ms (T = 2) /
+ * 55.1 ms (T = 3); T = 3 is 4-7 % slower on the 20^2 / 10^2 layers, and edge masks held in registers (3x3 unrolled) was
+ * 15-30 % slower there. Arithmetic = mb_cf16_packed2: per output acc = bias, then (ic, kh, kw) in the reference's order,
+ * out-of-range taps skipped (masked, mask-undisturbed): bit-exact (Spike unit gate, 13 shapes, VLEN 256 + 128). */
+#ifndef MB_CF16_PK_T
+#define MB_CF16_PK_T 2
+#endif
+static int mb_cf16_packedT(const _Float16*input,const _Float16*weight,const _Float16*bias,_Float16*output,int IC,int H,int W,int OC,int K,int P){
+ const size_t vlmax=__riscv_vsetvlmax_e32m8(); if(K>16||vlmax>2048||(size_t)W>vlmax) return 0;
+ const int R=(int)(vlmax/(size_t)W); const size_t vfull=(size_t)R*W, plane=(size_t)H*W; const int KK=K*K;
+ uint8_t cmask[16][256]; int cfull[16];
+ vuint32m8_t lane=__riscv_vid_v_u32m8(vfull); vuint32m8_t rowv=__riscv_vdivu_vx_u32m8(lane,(uint32_t)W,vfull); vuint32m8_t colv=__riscv_vremu_vx_u32m8(lane,(uint32_t)W,vfull);
+ for(int kw=0;kw<K;kw++){ const int lo=P-kw, hi=W-1+P-kw; cfull[kw]=(lo<=0&&hi>=W-1); vbool4_t m;
+  if(hi<0||lo>W-1){ m=__riscv_vmclr_m_b4(vfull); cfull[kw]=-1; } else m=__riscv_vmand_mm_b4(__riscv_vmsgeu_vx_u32m8_b4(colv,(uint32_t)(lo<0?0:lo),vfull),__riscv_vmsleu_vx_u32m8_b4(colv,(uint32_t)hi,vfull),vfull);
+  __riscv_vsm_v_b4(cmask[kw],m,vfull); }
+ for(int oc0=0;oc0<OC;oc0+=MB_CF16_PK_T){ const int noc=OC-oc0<MB_CF16_PK_T?OC-oc0:MB_CF16_PK_T;
+  const int c0=oc0+(0<noc?0:noc-1); const _Float16*w0=weight+(size_t)c0*IC*KK; const float b0=bias?(float)bias[c0]:0.0f;
+  const int c1=oc0+(1<noc?1:noc-1); const _Float16*w1=weight+(size_t)c1*IC*KK; const float b1=bias?(float)bias[c1]:0.0f;
+#if MB_CF16_PK_T > 2
+  const int c2=oc0+(2<noc?2:noc-1); const _Float16*w2=weight+(size_t)c2*IC*KK; const float b2=bias?(float)bias[c2]:0.0f;
+#endif
+  for(int oh0=0;oh0<H;oh0+=R){ const int rows=H-oh0<R?H-oh0:R; const size_t vl=(size_t)rows*W;
+   vfloat32m8_t a0=__riscv_vfmv_v_f_f32m8(b0,vl);
+   vfloat32m8_t a1=__riscv_vfmv_v_f_f32m8(b1,vl);
+#if MB_CF16_PK_T > 2
+   vfloat32m8_t a2=__riscv_vfmv_v_f_f32m8(b2,vl);
+#endif
+   for(int ic=0;ic<IC;ic++){ const _Float16*pl=input+(size_t)ic*plane; const _Float16*wi0=w0+(size_t)ic*KK; const _Float16*wi1=w1+(size_t)ic*KK;
+#if MB_CF16_PK_T > 2
+    const _Float16*wi2=w2+(size_t)ic*KK;
+#endif
+    for(int kh=0;kh<K;kh++){ const int ih0=oh0+kh-P; if(ih0+rows-1<0||ih0>H-1) continue; const int rfull=(ih0>=0&&ih0+rows-1<=H-1);
+     vbool4_t rm=__riscv_vmclr_m_b4(vl); if(!rfull){ const int rlo=ih0<0?-ih0:0, rhi=H-1-ih0; rm=__riscv_vmand_mm_b4(__riscv_vmsgeu_vx_u32m8_b4(rowv,(uint32_t)rlo,vl),__riscv_vmsleu_vx_u32m8_b4(rowv,(uint32_t)rhi,vl),vl); }
+     const ptrdiff_t roff=(ptrdiff_t)ih0*W;
+     for(int kw=0;kw<K;kw++){ if(cfull[kw]<0) continue; const int t=kh*K+kw; const _Float16*base=pl+(roff+kw-P);
+      if(rfull&&cfull[kw]){ vfloat16m4_t x=__riscv_vle16_v_f16m4(base,vl); a0=__riscv_vfwmacc_vf_f32m8(a0,wi0[t],x,vl); a1=__riscv_vfwmacc_vf_f32m8(a1,wi1[t],x,vl);
+#if MB_CF16_PK_T > 2
+       a2=__riscv_vfwmacc_vf_f32m8(a2,wi2[t],x,vl);
+#endif
+      } else { vbool4_t m=__riscv_vlm_v_b4(cmask[kw],vl); if(!rfull) m=__riscv_vmand_mm_b4(m,rm,vl); vfloat16m4_t x=__riscv_vle16_v_f16m4_m(m,base,vl); a0=__riscv_vfwmacc_vf_f32m8_mu(m,a0,wi0[t],x,vl); a1=__riscv_vfwmacc_vf_f32m8_mu(m,a1,wi1[t],x,vl);
+#if MB_CF16_PK_T > 2
+       a2=__riscv_vfwmacc_vf_f32m8_mu(m,a2,wi2[t],x,vl);
+#endif
+      }
+   }}}
+   _Float16*op=output+(size_t)oh0*W;
+   if(0<noc) __riscv_vse16_v_f16m4(op+(size_t)(oc0+0)*plane,__riscv_vfncvt_f_f_w_f16m4(a0,vl),vl);
+   if(1<noc) __riscv_vse16_v_f16m4(op+(size_t)(oc0+1)*plane,__riscv_vfncvt_f_f_w_f16m4(a1,vl),vl);
+#if MB_CF16_PK_T > 2
+   if(2<noc) __riscv_vse16_v_f16m4(op+(size_t)(oc0+2)*plane,__riscv_vfncvt_f_f_w_f16m4(a2,vl),vl);
+#endif
+ }} return 1; }
+
 /* Generalised packed rows (K1 fp16 round 5), used for "same" stride-2 KxK layers with OW <= 10
  * (K1 board bench c3bench2: 128->256 14->7 s2 29.2 -> 8.3 ms; wider stride-2 rows lose).
  * Output plane H x W (= OH x OW). Each tap (kh, kw) reads plane src[tap] at row offset ro[tap] and
@@ -533,7 +593,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
         OH == IH && OW == IW) {
         int done = 1;
         for (int n = 0; n < N && done; n++)
-            done = mb_cf16_packed2(input + (size_t)n * IC * IH * IW, weight, bias,
+            done = MB_CF16_PACKED_FN(input + (size_t)n * IC * IH * IW, weight, bias,
                                    output + (size_t)n * OC * OH * OW, IC, IH, IW, OC, KH, PH);
         if (done) return;
     }
