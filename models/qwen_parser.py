@@ -34,7 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 QDIR = os.environ.get("MB_QWEN_DIR", "/scratch2/dima/vq_ports/ext_qwen/Qwen2.5-1.5B-Instruct")
-SPEC = "/scratch2/dima/lang_event/onnx/qwen2.5-1.5b_parser_spec.json"
+SPEC = os.environ.get("MB_QWEN_SPEC", "/scratch2/dima/lang_event/onnx/qwen2.5-1.5b_parser_spec.json")
 NEG = float("-inf")
 
 
