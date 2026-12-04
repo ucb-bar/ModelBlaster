@@ -148,8 +148,8 @@ static inline void rt_breath(void)
 }
 
 /* ---- models --------------------------------------------------------------------------------------- */
-enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH, MT_QRUN, MT_QDDPM, MT_QSEQ, MT_HRUN, MT_GRUN };
-enum { U_OP, U_GLUE, U_SYNTH, U_QNN, U_XOP };
+enum { MT_RUN, MT_DDPM, MT_CHUNK, MT_SYNTH, MT_QRUN, MT_QDDPM, MT_QSEQ, MT_HRUN, MT_GRUN, MT_SU };
+enum { U_OP, U_GLUE, U_SYNTH, U_QNN, U_XOP, U_SU };
 enum { GL_RUN_IN, GL_DD_INIT, GL_DD_PRE, GL_DD_POST, GL_CH_VIN, GL_CH_PIN, GL_CH_SINIT, GL_CH_SPRE, GL_CH_SPOST, GL_Q_IN,
        GL_X_IN };
 /* A9 (vsros sweep, 2026-11-29): own-kernel accelerator kinds. `model NAME hrun PLAN_PREFIX INPUT.bin` = the plan on the
@@ -195,6 +195,10 @@ typedef struct {
     int xn_in, xn_out;
     size_t xin_b[8], xout_b[8];
 } mm_model;
+#ifdef MM_SU
+#include "su.h"   /* suite-ports: libsuite_units (vio_fe, imu_ekf, map_backend, ...): `model NAME su SPEC [| A_SPEC]` */
+static void *g_su[MM_MAXM][2];
+#endif
 static mm_model g_models[MM_MAXM];
 static int g_htp_share;             /* A9: an htp model shares the NPU lane with a QNN HTP context of the same process */
 static int g_fifo;                  /* --fifo (set in k3mm_main; declared here for the htp fallback thread) */
@@ -440,6 +444,25 @@ static void run_xops(mm_model *m, int i0, int i1)
     (void)m; (void)i0; (void)i1;
     m->nexec++;
 }
+#ifdef MM_SU
+typedef struct { void (*body)(void *, int, int); void *arg; } su_job;
+static void su_range(void *ctx, int64_t i0, int64_t i1, int wid) { (void)wid; su_job *j = ctx; j->body(j->arg, (int)i0, (int)i1); }
+static void su_par_mm(void *pctx, int n, void (*body)(void *, int, int), void *arg)
+{
+    (void)pctx;
+    su_job j = {body, arg};
+    rt_breath();
+    k3_parallel(n, 1, su_range, &j);
+}
+static void su_breath_hook(void) { rt_breath(); }
+static void run_su(mm_model *m, int kind, int u)
+{
+    const int mi = (int)(m - g_models);
+    void *h = g_su[mi][kind & 1] ? g_su[mi][kind & 1] : g_su[mi][0];
+    su_set_par(su_par_mm, NULL, k3_pool_size());
+    if (su_run(h, u)) { fprintf(stderr, "k3mm: %s su unit %d failed\n", m->name, u); _exit(5); }
+}
+#endif
 static void run_units(mm_model *m, int kind, int u0, int u1)
 {
     if (m->type == MT_HRUN || m->type == MT_GRUN) {       /* coalesce contiguous op units into one device range */
@@ -465,6 +488,9 @@ static void run_units(mm_model *m, int kind, int u0, int u1)
             if (x->type == U_OP) k3x_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
             else if (x->type == U_QNN) run_qnn(m, x->graph);
             else if (x->type == U_SYNTH) run_synth(m, u);
+#ifdef MM_SU
+            else if (x->type == U_SU) run_su(m, kind, x->op);
+#endif
             else run_glue(m, x->arg, x->op);
             m->optime[kind & 1][u] += k3_now_ns() - t0;
             m->opcount[kind & 1][u]++;
@@ -473,6 +499,9 @@ static void run_units(mm_model *m, int kind, int u0, int u1)
         if (x->type == U_OP) k3x_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
         else if (x->type == U_QNN) run_qnn(m, x->graph);
         else if (x->type == U_SYNTH) run_synth(m, u);
+#ifdef MM_SU
+        else if (x->type == U_SU) run_su(m, kind, x->op);
+#endif
         else run_glue(m, x->arg, x->op);
         rt_breath();
     }
@@ -536,6 +565,26 @@ static void load_model(const char *line)
     char ty[16], a[6][512];
     int steps = 5;
     memset(a, 0, sizeof a);
+#ifdef MM_SU
+    if (sscanf(line, "model %31s %15s", m->name, ty) == 2 && !strcmp(ty, "su")) {   /* (suite-ports) */
+        char spec[2048];
+        snprintf(spec, sizeof spec, "%s", strstr(line, " su ") + 4);
+        char *bar = strchr(spec, '|');
+        if (bar) *bar = 0;
+        const int mi = g_nmodels;
+        g_su[mi][0] = su_open(spec);
+        if (bar) g_su[mi][1] = su_open(bar + 1);
+        if (!g_su[mi][0] || (bar && !g_su[mi][1])) { fprintf(stderr, "k3mm: su model %s: open failed\n", m->name); exit(2); }
+        m->type = MT_SU;
+        m->ng = 0;
+        for (int u = 0; u < su_nunits(g_su[mi][0]); u++) add_unit(m, U_SU, 0, u, 0);
+        printf("SUMODEL %s kind=%s units=%d split=%d\n", m->name, su_kind(g_su[mi][0]), m->nu, bar != NULL);
+        m->unsafe = calloc((size_t)m->nu + 1, 1);
+        for (int k = 0; k < 2; k++) { m->optime[k] = calloc((size_t)m->nu, 8); m->opcount[k] = calloc((size_t)m->nu, 4); }
+        g_nmodels++;
+        return;
+    }
+#endif
     int n = sscanf(line, "model %31s %15s %d %d %511s %511s %511s %511s %511s %511s %d", m->name, ty, &m->attn,
                    &m->rowq, a[0], a[1], a[2], a[3], a[4], a[5], &steps);
     if (n < 6 && !(n >= 2 && (ty[0] == 'q' || !strcmp(ty, "hrun") || !strcmp(ty, "grun")))) { fprintf(stderr, "k3mm: bad model line: %s\n", line); exit(2); }
@@ -1042,6 +1091,7 @@ static void load_table(mm_table *T, const char *path)
         }
         mm_model *m = &g_models[e->model];
         if (m->qkind ? m->qkind != e->kind : e->kind >= KIND_HTP) die("entry kind has no implementation of its model", path);
+        if (e->u1 == -1) e->u1 = m->nu;     /* (suite-ports) U1 -1 = to the end of the job (profile / gate tables) */
         if (e->u0 < 0 || e->u1 > m->nu || e->u0 >= e->u1) die("entry unit range", path);
         (void)m;
     }
@@ -1328,6 +1378,9 @@ int k3mm_main(int argc, char **argv)
     g_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--spin-us", "20")) * 1e3);
     g_team_spin_ns = (int64_t)(atof(k3x_argval(argc, argv, "--team-spin-us", "200")) * 1e3);
     g_breath_ns = g_fifo > 0 ? (int64_t)(atof(k3x_argval(argc, argv, "--breath-ms", "50")) * 1e6) : 0;
+#ifdef MM_SU
+    su_set_breath(su_breath_hook);
+#endif
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], "--optime")) g_optime = 1;
     int units = 0;
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], "--units")) units = 1;
@@ -1488,6 +1541,13 @@ int k3mm_main(int argc, char **argv)
             FILE *f = fopen(p, "wb");
             if (!f) continue;
             if (m->type == MT_DDPM || m->type == MT_QDDPM) fwrite(m->x, 4, m->n, f);
+#ifdef MM_SU
+            else if (m->type == MT_SU) {
+                su_dump(g_su[i][0], f);
+                if (g_su[i][1]) su_dump(g_su[i][1], f);
+                printf("SUHASH %s %08x\n", m->name, su_hash(g_su[i][0]));
+            }
+#endif
 #ifdef XK_QNN
             else if (m->type == MT_QRUN || m->type == MT_QSEQ) {
                 xk_qnn_graph *q = m->qg[m->nq - 1];
