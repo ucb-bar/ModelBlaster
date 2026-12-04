@@ -99,4 +99,4 @@ int k3_hime_bpf;
 int k3_hime_fuse_epi;
 int k3_hime_pack2;
 int k3_hime_cz, k3_hime_nost, k3_hime_conv;
-int k3_attn9_rb, k3_attn9_s16;
+int k3_attn9_rb, k3_attn9_s16, k3_attn9_auto;

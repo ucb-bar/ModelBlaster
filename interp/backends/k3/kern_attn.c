@@ -23,8 +23,10 @@
 #include "mb_interp.h"
 
 int k3_attn_mode = 0;
-int k3_attn9_rb = 128;        /* (k3_a100ime) --attn9-rb: query rows per mode-9 unit (multiple of 32) */
-int k3_attn9_s16 = 1;         /* (k3_a100ime) --attn9-s16 0/1: scores rounded to binary16 (as the unfused chain) by the IME
+int k3_attn9_rb = 256;        /* (k3_a100ime) --attn9-rb: query rows per mode-9 unit (multiple of 32) */
+int k3_attn9_auto = 1;        /* (k3_a100ime, Q635) --attn9-auto 0/1: with --attn 0 and --hime on, every fp16 attention chain
+                                 the A100 IME can take runs as mode 9 (others stay unfused); --attn N != 0 is unchanged */
+int k3_attn9_s16 = 0;         /* (k3_a100ime) --attn9-s16 0/1: scores rounded to binary16 (as the unfused chain) by the IME
                                  register epilogue; 0: fp32 scores */
 int k3_attn_i8_min = 128;     /* --attn 5: int8 path when N >= this, fp32 fused below */
 static int g_dbg = -1;          /* K3_ATTN_DBG bits: 1 no K smoothing, 2 fp32 P V (int8 Q K^T only) */
@@ -317,23 +319,29 @@ static void geometry(attn_d *a)
 
 int k3_attn_fuse(mbpi_graph *g)
 {
-    if (!k3_attn_mode) return 0;
+    extern int k3_hime;
+    int am = k3_attn_mode;
+#ifndef K3_NO_IME
+    if (!am && k3_attn9_auto && k3_hime && __riscv_vlenb() == 128) am = -9;   /* (Q635) auto: eligible chains only */
+#endif
+    if (!am) return 0;
     int n = 0;
     for (int i = 0; i < g->n_ops; i++) {
         attn_d *a = NULL;
         if (g->ops[i].kind == K_SDPA) a = match_sdpa(g, i);
         else if (g->ops[i].kind == K_BMM_STRIDED && g->ops[i].impl != 2) a = match_chain(g, i);
         if (!a) continue;
-        a->mode = k3_attn_mode;
+        a->mode = am;
         if (k3_attn_mode == 5) a->mode = (int64_t)a->N >= k3_attn_i8_min ? 3 : 1;   /* auto: int8 for long key sets */
         if (k3_attn_mode == 7) a->mode = (int64_t)a->N >= k3_attn_i8_min ? 6 : 1;   /* auto with 16-bit Q */
-        if (k3_attn_mode == 9) {                     /* (k3_a100ime) IME binary16 chain: A100, every operand binary16 */
+        if (am == 9 || am == -9) {                   /* (k3_a100ime) IME binary16 chain: A100, every operand binary16 */
             const int ids[4] = {a->qt, a->kt, a->vt, a->ot};
             int ok = __riscv_vlenb() == 128 && a->D >= 8;
             for (int k = 0; k < 4; k++) ok &= g->t[ids[k]].dtype == DT_F16;
             if (a->mt >= 0) ok &= g->t[a->mt].dtype == DT_F16 || g->t[a->mt].dtype == DT_F32;
-            a->mode = ok ? 9 : 1;
+            a->mode = ok ? 9 : am == -9 ? 0 : 1;
         }
+        if (!a->mode) continue;                      /* auto: not eligible, the chain stays unfused */
 #ifdef K3_NO_IME
         a->mode = 1;
 #endif

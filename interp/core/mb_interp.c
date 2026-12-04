@@ -472,7 +472,8 @@ static void prepare_tag(mbpi_graph *g, const char *tag)
             op->impl = a.r;
         }
     }
-    if (mbpi_backend != BK_REF && k3_attn_mode) {
+    extern int k3_attn9_auto;
+    if (mbpi_backend != BK_REF && (k3_attn_mode || (k3_attn9_auto && k3_hime))) {   /* (Q635) auto mode 9 under --hime */
         mbpi_remote(g_place_ops ? 1 : gp, fuse_attn, g);
         if (g_place_ops)
             for (int i = 0; i < g->n_ops; i++) if (g->ops[i].impl == 3) g->ops[i].cl = 1;
@@ -836,7 +837,8 @@ static void setup_flags(int argc, char **argv)
       extern int k3_hime_pack2; k3_hime_pack2 = atoi(argval(argc, argv, "--hime-pack2", "1"));
       extern int k3_hime_cz, k3_hime_nost, k3_hime_conv; k3_hime_conv = atoi(argval(argc, argv, "--hime-conv", "1"));
       extern int k3_hime_cz, k3_hime_nost; k3_hime_cz = atoi(argval(argc, argv, "--hime-cz", "0")); k3_hime_nost = argflag(argc, argv, "--hime-nost");
-      extern int k3_attn9_rb, k3_attn9_s16; k3_attn9_rb = atoi(argval(argc, argv, "--attn9-rb", "128")); k3_attn9_s16 = atoi(argval(argc, argv, "--attn9-s16", "1")); }
+      extern int k3_attn9_rb, k3_attn9_s16; k3_attn9_rb = atoi(argval(argc, argv, "--attn9-rb", "256")); k3_attn9_s16 = atoi(argval(argc, argv, "--attn9-s16", "0"));
+      extern int k3_attn9_auto; k3_attn9_auto = atoi(argval(argc, argv, "--attn9-auto", "1")); }
     { extern int k3_hime_prof; extern void k3_hime_prof_print(void); k3_hime_prof = argflag(argc, argv, "--hime-prof"); if (k3_hime_prof) atexit(k3_hime_prof_print); }
     g_hime_check = atoi(argval(argc, argv, "--hime-check", "0"));   /* 1: lines for ops over 1e-3, 2: every op */
     if (g_hime_check) atexit(hime_check_summary);
