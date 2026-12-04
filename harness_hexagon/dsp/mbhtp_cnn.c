@@ -72,6 +72,10 @@ static int cnn_load(const mbh_op *op, uint8_t *base)
     if (op->ip[5] != CNN_FMT && op->ip[5] != CNN_FMT4) { FARF(ERROR, "mbhtp cnn: plan format %d, need %d / %d: rebuild the plan", op->ip[5], CNN_FMT, CNN_FMT4); return AEE_EVERSIONNOTSUPPORT; }
     g_cnn_tscr = (uint32_t)op->ip[3];
     g_cnn_wsrc = base + op->w;
+    { extern int mbh_share_mode(void);         /* share mode (HTP_SHARE / ROS_HTP_SHARE): VTCM is re-acquired per range and
+                                                  other processes use it in between, with the same address and context id:
+                                                  nothing can be resident (vq-yolo-htp: per-process ROS nodes read stale constants) */
+      if (mbh_share_mode()) mbh_cnn_forget(); }
     const int grp = op->ip[6] == 2;          /* format 4: LOAD at the start of a group (not of an inference) */
     if (!grp) { g_cnn_ntk = 0; g_cnn_t0 = mbh_qt(); g_cnn_lost = 0; }
     /* L2 prefetch of the following ops' table entries and descriptors (DDR; a cold miss per op costs ~0.3 us) */
@@ -120,6 +124,7 @@ static int cnn_restore(const mbh_op *op, uint8_t *base)
     }
     mbh_dma_drain();
     const int32_t *e = d + 1 + 3 * n;
+    g_cnn_ntk = e[1 + 4 * e[0]];             /* this graph's request count at the cut (another cnn graph's LOAD reset it) */
     for (int k = 0; k < e[0]; k++) {
         const int32_t *q = e + 1 + 4 * k;
         if (q[3] < 0 || q[3] >= g_cnn_ntk) return AEE_EBADPARM;
