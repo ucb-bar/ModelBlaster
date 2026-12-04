@@ -1,0 +1,26 @@
+# aocl: Adreno OpenCL backend of the ModelBlaster IR runtime. Built on the board (Ubuntu arm64, gcc, the vendor
+# libOpenCL through the ICD loader):   make  -> build/aocl (CLI), build/libaocl.a (backend for the XPU-RT walker)
+K3      := ../harness_k3ir/src
+LIBSRCS := src/aocl_rt.c src/aocl_kern.c src/aocl_cnn.c src/xk_aocl.c
+SRCS    := $(LIBSRCS) $(K3)/kern_ref.c src/aocl_main.c
+CFLAGS  ?= -O2 -ffp-contract=off -fno-strict-aliasing -Wall -Wno-unused-function
+all: build/aocl build/libaocl.a
+build/kernels_cl.h: src/kernels.cl
+	mkdir -p build && { echo 'static const char aocl_cl_src[] ='; \
+	  awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); print "\"" $$0 "\\n\"" }' $<; echo ';'; } > $@
+build/aocl: $(SRCS) src/aocl.h src/xk_aocl.h $(K3)/k3ir.h build/kernels_cl.h
+	$(CC) $(CFLAGS) -I src -I build -I $(K3) -o $@ $(SRCS) -lOpenCL -lm -lpthread
+# the backend as a static library for the XPU-RT walker (which links its own kern_ref.c / k3_kind_names; -lOpenCL)
+build/libaocl.a: $(LIBSRCS) src/aocl.h src/xk_aocl.h build/kernels_cl.h
+	mkdir -p build/o && for f in $(LIBSRCS); do $(CC) $(CFLAGS) -I src -I build -I $(K3) -c $$f -o build/o/$$(basename $$f .c).o || exit 1; done
+	ar rcs $@ build/o/*.o
+build/gbench: tools/gbench.c
+	mkdir -p build && $(CC) -O2 -o $@ $< -lOpenCL -lm
+build/ub2: tools/ub2.c
+	mkdir -p build && $(CC) -O2 -o $@ $< -lOpenCL -lm
+build/dqtest: tools/dqtest.c
+	mkdir -p build && $(CC) -O2 -ffp-contract=off -o $@ $< -lOpenCL -lm
+build/cbench: tools/cbench.c
+	mkdir -p build && $(CC) -O2 -o $@ $< -lOpenCL -lm
+clean:
+	rm -rf build
