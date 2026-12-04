@@ -1,3 +1,4 @@
+#include <time.h>
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -209,7 +210,16 @@ int main(void)
         }
     }
 
+    long gap_ms = 0;   /* k1-lightchain, opt-in: MODELBLASTER_GAP_MS = idle time before every iteration after the first */
+    {
+        const char *e = getenv("MODELBLASTER_GAP_MS");
+        if (e && *e) gap_ms = strtol(e, NULL, 10);
+    }
     for (long it = 0; it < iters; it++) {
+        if (gap_ms > 0 && it > 0) {
+            struct timespec gs = {gap_ms / 1000, (gap_ms % 1000) * 1000000L};
+            while (nanosleep(&gs, &gs)) {}
+        }
         run_model(model_test_input, model_output, pool);
         if (iters > 1) {
             /* One block per iteration so the host can compare them. A
