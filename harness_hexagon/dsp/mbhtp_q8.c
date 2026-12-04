@@ -245,6 +245,33 @@ int mbh_q8_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64
         (void)dst;
         return 0;
     }
+    if (n == 8192 + 20 && m >= 2048) {            /* probe 30d (vq-yolo-htp): 30b at an activation offset aoff (bytes from a
+                                                     64 KB-aligned VTCM base): can HMX read a cnn plane k-tile in place? */
+        uint32_t ar, nw, ws, md, ao;
+        memcpy(&ar, src + 8192, 4); memcpy(&nw, src + 8196, 4); memcpy(&ws, src + 8200, 4); memcpy(&md, src + 8204, 4);
+        memcpy(&ao, src + 8208, 4);
+        if (nw < 1 || nw > 16 || ws >= nw || ar > 8191 || ao > 8192) return AEE_EBADPARM;
+        uint8_t *A = g_vtcm + 131072 + ao, *W = g_vtcm + 16384, *B = g_vtcm + 65536, *O = g_vtcm + 69632;
+        memset(g_vtcm + 131072, 0, 32768);
+        memcpy(A, src, 8192);
+        memset(W, 0, nw * WT8);
+        for (int k = 0; k < 32; k++) W[ws * WT8 + (k / 4) * 128 + k * 4 + k % 4] = 1;
+        uint32_t *bk = (uint32_t *)B;
+        for (int j = 0; j < 32; j++) { bk[j] = 24u << 10; bk[32 + j] = 0; }
+        memset(O, 0, 2048);
+        const uint32_t wr = mbh_wt_range(nw * WT8), orng = 0x3Fu << 5;
+        __asm__ volatile("mxclracc\n" ::: "memory");
+        if (md == 0) __asm__ volatile("{\n activation.ub = mxmem(%0, %1):above:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(A), "r"(ar), "r"(W), "r"(wr) : "memory");
+        else if (md == 1) __asm__ volatile("{\n activation.ub = mxmem(%0, %1):above\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(A), "r"(ar), "r"(W), "r"(wr) : "memory");
+        else if (md == 2) __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep:cm\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(A), "r"(ar), "r"(W), "r"(wr) : "memory");
+        else __asm__ volatile("{\n activation.ub = mxmem(%0, %1):deep\n weight.b = mxmem(%2, %3)\n}\n" ::"r"(A), "r"(ar), "r"(W), "r"(wr) : "memory");
+        mbh_bias_bank(B);
+        __asm__ volatile("cvt.ub = acc(%0)\n" ::"r"(CT_SAT) : "memory");
+        __asm__ volatile("mxmem(%0, %1):cm = cvt\n" ::"r"(O), "r"(orng) : "memory");
+        __asm__ volatile("syncht\n" ::: "memory");
+        memcpy(dst, O, 2048);
+        return 0;
+    }
     if (n == 8192 + 16 && m >= 2048) {            /* probe 30b: activation modes. src = 8 KB activation | ar, nw, wsel, mode */
         uint32_t ar, nw, ws, md;
         memcpy(&ar, src + 8192, 4); memcpy(&nw, src + 8196, 4); memcpy(&ws, src + 8200, 4); memcpy(&md, src + 8204, 4);

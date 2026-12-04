@@ -9,7 +9,8 @@
  *      VTCM across the boundary)
  *   8  Q8ARENA: a q8 VTCM-arena tensor (HTP_Q8X bit 1) is live across the boundary (produced before op i, read at or
  *      after it); HTP_Q8ARENA_CUTS=i keeps such tensors in DDR
- *  16  CNN: the cnn whole-network VTCM image (q8 subkinds >= 32): planes live in VTCM across every op
+ *  16  CNN: the cnn whole-network VTCM image (q8 subkinds >= 32): planes live in VTCM across every op, except before a
+ *      format-4 group LOAD (vq-yolo-htp --cuts: SPILL / LOAD / RESTORE at the planner's cut points)
  * WPF weight prefetch and VTCM forwarding are range-scoped on the DSP (mbhtp_pf.c), so they do not make a cut unsafe
  * (a cut only loses their overlap). `htp cutmap PREFIX [IN.bin]` prints CUT lines (after htp_prepare with the process'
  * flags: set the same HTP_* flags as the run). */
@@ -34,7 +35,10 @@ int htp_cut_unsafe(htp_graph *G, int i)
     if (!G->oi[i - 1].npu || !G->oi[i].npu) r |= 1;
     if (cut_dav4(G, cut_prev_real(G, i - 1)) && cut_dav4(G, cut_next_real(G, i))) r |= 4;
     if (htp_q8_arena_res(G, i)) r |= 8;
-    for (int j = 0; j < g->n_ops; j++)
+    /* vq-yolo-htp: a format-4 cnn group LOAD (ip[0] 32, ip[6] 2) starts a group whose live planes the previous group
+     * spilled and RESTORE brings back if VTCM was taken: the boundary before it is safe */
+    const int gload = g->ops[i].kind == K_Q8 && g->ops[i].ip[0] == 32 && g->ops[i].ip[5] == 4 && g->ops[i].ip[6] == 2;
+    for (int j = 0; j < g->n_ops && !gload; j++)
         if (g->ops[j].kind == K_Q8 && g->ops[j].ip[0] >= 32) { r |= 16; break; }
     return r;
 }
