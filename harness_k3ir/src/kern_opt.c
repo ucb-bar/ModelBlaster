@@ -1982,7 +1982,7 @@ static void dconv_run(k3_graph *g, k3_op *op, gemm_ctx *c)
  * m-blocks (the n-block's weight chunk stays in L1, every weight byte is read once per GEMM), int32 tiles kept per worker;
  * after the last chunk the block epilogue (mode 3 / --epik1). Exact int32 sums of the same int8 products, the same scales
  * and epilogue: byte-identical. Off under --check (the reference reruns the skipped ops). -1 auto (K1), 0 off, 1 on. */
-int k3_ko = 0, k3_ko_kb = 160, k3_ko_maxmb = 64;
+int k3_ko = 0, k3_ko_kb = 160, k3_ko_maxmb = 64, k3_ko_minkb = 48;
 void k3_f16_pixmax(const void *x, int IC, float *pm, int64_t p0, int64_t p1);
 void k3_f16_ko_quant(const void *src, int8_t *dst, int64_t n, float inv);
 static void pack_rows_x100(const int8_t *r0, size_t K, int nrows, int8_t *d0, size_t dstr);
@@ -2022,7 +2022,7 @@ int k3_ko_plan(k3_graph *g)
         const int ks = w->Kp / TK, mblk = (int)((M + MBT * TM - 1) / (MBT * TM));
         const size_t nbb = (size_t)ks * NBT * TN * TK;
         /* the K1 m-chunk path keeps a whole n-block of weights in L1 when it fits (<= 48 KB): leave those */
-        if (mblk > k3_ko_maxmb || nbb <= 48 * 1024 || w->nblk < nw) continue;
+        if (mblk > k3_ko_maxmb || nbb <= (size_t)k3_ko_minkb * 1024 || w->nblk < nw) continue;
         if (qo->nin > 1) {
             const k3_tensor *ct = &g->t[qo->in[1]];
             if (ct->kind != TK_CONST || ct->dtype != DT_F32 || ct->nelem != K) continue;

@@ -865,8 +865,8 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_ktouch; k3_ktouch = atoi(argval(argc, argv, "--ktouch", "0")); }   /* k1-opt2 */
     { extern int k3_kouter, k3_kouter_kb; k3_kouter = atoi(argval(argc, argv, "--kouter", "0"));    /* k1-opt2 */
       k3_kouter_kb = atoi(argval(argc, argv, "--kouter-kb", "16")); }
-    { extern int k3_laymb; k3_laymb = atoi(argval(argc, argv, "--laymb", "0")); }   /* k1-opt2 */
-    { extern int k3_kc_small; k3_kc_small = atoi(argval(argc, argv, "--kc-small", "0")); }   /* k1-opt2 */
+    { extern int k3_laymb; k3_laymb = atoi(argval(argc, argv, "--laymb", "-1")); }   /* k1-opt2 */
+    { extern int k3_kc_small; k3_kc_small = atoi(argval(argc, argv, "--kc-small", "-1")); }   /* k1-opt2 */
     { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "-1"));
       k3_x34_nmin = atoi(argval(argc, argv, "--x34-nmin", "0"));
       k3_x34_kc = atoi(argval(argc, argv, "--x34-kc", "0"));
@@ -893,6 +893,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_lay_stem; k3_lay_stem = atoi(argval(argc, argv, "--lay-stem", "1")); }   /* k1-vipl */
     { extern int k3_ko, k3_ko_kb, k3_ko_maxmb; k3_ko = atoi(argval(argc, argv, "--ko", "0")); k3_ko_kb = atoi(argval(argc, argv, "--ko-kb", "160"));
       k3_ko_maxmb = atoi(argval(argc, argv, "--ko-maxmb", "64")); }   /* k1-vipl */
+    { extern int k3_ko_minkb; k3_ko_minkb = atoi(argval(argc, argv, "--ko-minkb", "48")); }
     { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
       if (k3_epik1 < 0) k3_epik1 = k3_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
