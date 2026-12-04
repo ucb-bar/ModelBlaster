@@ -123,3 +123,11 @@ int mbh_ut_power(void *ctx, int mode);
 #define UT_DMA_POLL(x) do { } while (0)
 #endif
 #endif
+#ifdef MBH_FIXED_CORNERS
+/* power-pareto B1 (opt-in build -DMBH_FIXED_CORNERS, appended so the default skel stays byte-identical): power mode
+ * 5 / 6 / 7 / 8 / 9 = DCVS off at a fixed TURBO / NOM_PLUS / NOM / SVS_PLUS / SVS corner (core, bus, HMX; dsp/mbhtp_corner.c),
+ * the NPU clock as a planner knob; the default skel has burst (1) and DCVS default (0) only */
+int mbh_corner_power(void *ctx, int mode);
+#undef UT_POWER_FIXED
+#define UT_POWER_FIXED(c, mode, bad) do { if ((mode) >= 5 && (mode) <= 9) (bad) |= mbh_corner_power((void *)(c), mode); } while (0)
+#endif
