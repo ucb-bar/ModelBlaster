@@ -187,6 +187,8 @@ def nhwc(g: dict, w: dict) -> tuple[dict, dict, dict]:
                 rep["chslice_nhwc"] = rep.get("chslice_nhwc", 0) + 1
                 continue
         # (A9) nearest upsampling by an integer factor of an NHWC tensor: one strided copy (rows y, a, x, b, c)
+        if k == "upsample_nearest" and "OH" not in sh and "scale" in sh:      # k1-newnets: scale-only shape (FastDepth's nn.Upsample)
+            sh = dict(sh, OH=sh["IH"] * int(sh["scale"]), OW=sh["IW"] * int(sh["scale"]))
         if (k == "upsample_nearest" and ins[0] in lay and sh.get("N", 1) == 1
                 and sh["OH"] % sh["IH"] == 0 and sh["OW"] % sh["IW"] == 0):
             C, H, W = lay[ins[0]]
