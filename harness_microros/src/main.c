@@ -1236,6 +1236,12 @@ static void mb_edges_sub_run(int k, const void *msgin)
 		MB_CB_T0();
 		c->inst = c->iter;
 		c->run_graph();
+#if defined(MICROROS_EDGE_CHAIN_PUBLISH)
+		/* hw-suite P4-fs (opt-in): a consumer that is itself an edge producer (multi-hop chain asr -> dec -> parser ->
+		 * ground) publishes its own "/<net>/done" after each run, as a timer-driven producer does; without this the
+		 * chain stops after the first hop (zero_iter_nets). No-op for consumers without a publisher (pub_live false). */
+		net_publish_done(c);
+#endif
 		c->iter++;
 		atomic_inc(&edge_runs);
 		MB_CB_T1(to);
