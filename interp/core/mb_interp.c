@@ -70,7 +70,9 @@ uint64_t mbpi_host_ns(void)
 #define MAXW 16
 int mbpi_pool_mode = 0, mbpi_pool2_mode = 0;   /* --pool (pool 0), --pool2 (pool 1) */
 typedef struct mbpi_pool {
-    int nw, id, mode;               /* mode: 0 dynamic, 1 static split */
+    int nw, id, mode;               /* mode: 0 dynamic, 1 static split, 2 (k1-vipl hybrid) static for forks of n == nw
+                                       (one unit per worker: BLIS-style barrier kernels) and dynamic otherwise */
+    int fst;                        /* the current fork's split (1 static), published with gen */
     int cpus[MAXW];
     pthread_t th[MAXW];
     _Atomic uint64_t gen __attribute__((aligned(64)));
@@ -206,7 +208,7 @@ static void *worker(void *arg)
         else spin_wait(&P->gen, seen, &P->stop, &gnow);
         if (gnow == seen) return NULL;              /* stop */
         seen = gnow;
-        if (P->mode == 1) {
+        if (P->fst) {
             run_static(P, wid);
             atomic_store_explicit(&P->wdone[wid].v, gnow, memory_order_release);
         } else {
@@ -245,7 +247,7 @@ __thread void *mbpi_cur_team;
 int mbpi_pool_size(void) { return mbpi_cur_team ? mbpi_team_size(mbpi_cur_team) : tp->nw; }
 /* every unit of a mbpi_parallel(n == pool size, grain 1) call runs on its own worker, concurrently (static split or a
  * multi-model team): kernels may then synchronise inside the call (the BLIS GEMM's team barriers) */
-int mbpi_pool_is_static(void) { extern int mbpi_team_static(void); return mbpi_cur_team ? mbpi_team_static() : tp->mode == 1 || tp->nw == 1; }
+int mbpi_pool_is_static(void) { extern int mbpi_team_static(void); return mbpi_cur_team ? mbpi_team_static() : tp->mode == 1 || tp->mode == 2 || tp->nw == 1; }
 
 void mbpi_parallel(int64_t n, int64_t grain, mbpi_range_fn fn, void *ctx)
 {
@@ -262,7 +264,8 @@ void mbpi_parallel(int64_t n, int64_t grain, mbpi_range_fn fn, void *ctx)
     P->fn = fn;
     P->ctx = ctx;
     const int blk = mbpi_pool_block && P == &g_pool[0];
-    if (P->mode == 1) {
+    P->fst = P->mode == 1 || (P->mode == 2 && n == P->nw && grain == 1);
+    if (P->fst) {
         const uint64_t gen = atomic_load_explicit(&P->gen, memory_order_relaxed) + 1;
         atomic_store_explicit(&P->gen, gen, memory_order_release);
         if (blk) block_publish(P);
@@ -1034,7 +1037,8 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_q8_apf; k3_q8_apf = atoi(argval(argc, argv, "--q8-apf", "0")); }
     { extern int k3_q8_dgat; k3_q8_dgat = atoi(argval(argc, argv, "--q8-dgat", "0")); }
     { extern int k3_q8_eclip; k3_q8_eclip = atoi(argval(argc, argv, "--q8-eclip", "0")); }
-    { extern int k3_q8_depiv; k3_q8_depiv = atoi(argval(argc, argv, "--q8-depiv", "0")); }
+    { extern int k3_q8_depiv; k3_q8_depiv = atoi(argval(argc, argv, "--q8-depiv", "1")); }
+    { extern int k3_q8_gout; k3_q8_gout = atoi(argval(argc, argv, "--q8-gout", "1")); }
     { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
       if (k3_epik1 < 0) k3_epik1 = mbpi_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }

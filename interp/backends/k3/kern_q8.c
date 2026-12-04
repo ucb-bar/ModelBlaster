@@ -284,7 +284,9 @@ int k3_q8_ng = 256;                                /* (default 256: board j23b /
 int k3_q8_ngmax = 4;                               /* --q8-ngmax: at most this many groups (else K-outer / plain) */
 int k3_q8_epi4 = 1;                                /* (default on: j23b / j24) --q8-epi4 1: output stage of 4 positions x 16 channels per vector op */
 extern int k3_q8_mb3, k3_q8_dpf;
-int k3_q8_depiv = 0;                               /* --q8-depiv 1: vector decoder epilogue */
+int k3_q8_gout = 1;                                 /* --q8-gout 0: n-groups numbered group-outer even under a static split */
+int mbpi_pool_is_static(void);
+int k3_q8_depiv = 1;                               /* --q8-depiv: vector decoder epilogue (default on: board j30, --check 0) */
 int k3_q8_eclip = 0;                               /* --q8-eclip 1: narrowing-clip U8 output stage in the epi4 path */
 int k3_q8_sfast = 1;                               /* (default on: j23b / j24) --q8-sfast 1: direct stem A blocks (see q8k.sfast) */
 static inline uint64_t q8_rt(void) { uint64_t t; __asm__ volatile("rdtime %0" : "=r"(t)); return t; }
@@ -631,7 +633,10 @@ static inline void q8_stem_block(const mbpi_op *op, const q8k *d, const uint8_t 
         }
     }
 }
-typedef struct { mbpi_graph *g; mbpi_op *op; q8k *d; uint8_t *Y; int opitch, ocoff, opad, M, R, mc, mu, gper; } q8c_ctx;
+typedef struct { mbpi_graph *g; mbpi_op *op; q8k *d; uint8_t *Y; int opitch, ocoff, opad, M, R, mc, mu, gper, gout; } q8c_ctx;
+/* gout (n-groups under a static contiguous split, e.g. an XPU-RT walker team): units are m-units only and every worker runs
+ * the groups outer over its own m-range, so all workers stream the same group's panel at the same time (group-outer unit
+ * numbering would hand each worker a different group: ngr panels at once, more than the shared L2) */
 static void q8_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     (void)wid;
@@ -662,8 +667,10 @@ static void q8_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
     const int gC = IP(4), gpin = IP(5), gKW = IP(7), gS = IP(8), gP = IP(9), gIWp = IP(3) + 2 * IP(5), gKK = IP(6) * IP(7) * IP(4);
     const int dg = k3_q8_dgat && !d->sfast && !d->dense && !IP(22) && gC % 8 == 0 && R <= 16;
     uint64_t tg = 0, tm = 0, te = 0, t0 = 0, t1;
-    for (int64_t u = u0; u < u1; u++) {
-        const int grp = (int)(u / x->mu), mu = (int)(u % x->mu);
+    const int64_t nit = (u1 - u0) * (x->gout ? x->gout : 1);
+    for (int64_t it = 0; it < nit; it++) {
+        const int64_t u = x->gout ? u0 + it % (u1 - u0) : u0 + it;
+        const int grp = x->gout ? (int)(it / (u1 - u0)) : (int)(u / x->mu), mu = x->gout ? (int)u : (int)(u % x->mu);
         const int nbA = grp * x->gper, nbB = nbA + x->gper < d->nblk ? nbA + x->gper : d->nblk;
         const int mb0 = mu * mc, mb1 = mb0 + mc < mblk ? mb0 + mc : mblk;
         if (pf) t0 = q8_rt();
@@ -897,7 +904,8 @@ static void q8_conv_k1(mbpi_graph *g, mbpi_op *op)
         if (ngr == 1 && q8_conv_ko(g, op, x.Y, x.opitch, x.ocoff, x.opad)) return;
     }
     x.mu = ((OH * OW + x.R - 1) / x.R + x.mc - 1) / x.mc;
-    const int units = x.mu * ngr;
+    int units = x.mu * ngr;
+    if (ngr > 1 && (k3_q8_gout == 2 || (k3_q8_gout && mbpi_pool_size() > 1 && mbpi_pool_is_static())))   /* 2: force (tests) */ { x.gout = ngr; units = x.mu; }
     if (pf) { const uint64_t t = q8_rt(); d->ph[3] += t - tp0; tp0 = t; }
     if (mbpi_pool_size() == 1 || units < 2) q8_conv_range(&x, 0, units, 0); else mbpi_parallel(units, 1, q8_conv_range, &x);
     if (pf) { const uint64_t t = q8_rt(); tp0 = t; }
@@ -1613,10 +1621,10 @@ void k3_q8_prof_dump(void)
    (k1-vipl-dconv) is declared for it and for the reference build with the off values, as on the K1 line */
 #if defined(Q8_NEON)
 int k3_q8k = -1, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
-int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0, k3_q8_depiv = 0;
+int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0, k3_q8_depiv = 0, k3_q8_gout = 1;
 #elif !defined(Q8_IME)
 int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
-int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0, k3_q8_depiv = 0;
+int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0, k3_q8_dgat = 0, k3_q8_eclip = 0, k3_q8_depiv = 0, k3_q8_gout = 1;
 #endif
 #ifdef Q8_IME
 static int q8_slide_ok(const mbpi_op *op);
