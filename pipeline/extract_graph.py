@@ -7951,7 +7951,19 @@ def main() -> None:
         print(f"[extract_graph] int8 with fp32 islands, the model's policy: {int8_mixed}", flush=True)
 
     calibration_samples = None
-    if model_mod is not None and args.quant == "int8" and args.num_calibration > 1:
+    _bank = os.environ.get("MB_CALIB_BANK", "")
+    if _bank and model_mod is not None and args.quant == "int8" and args.num_calibration > 1:
+        # An explicit calibration bank (npz with 'calib' [N, *input_shape]; sample 0 = the io.npz golden
+        # anchor), e.g. the vsros_sweep A8 sets. Takes precedence over the model's own calibration hooks.
+        _z = np.load(_bank)
+        calibration_samples = [torch.from_numpy(_c.copy()) for _c in _z["calib"][:args.num_calibration]]
+        if len(calibration_samples) < args.num_calibration:
+            raise SystemExit(f"MB_CALIB_BANK={_bank}: {len(calibration_samples)} samples < --num-calibration {args.num_calibration}")
+        if tuple(calibration_samples[0].shape) != tuple(sample.shape):
+            raise SystemExit(f"MB_CALIB_BANK={_bank}: sample shape {tuple(calibration_samples[0].shape)} != model input {tuple(sample.shape)}")
+        print(f"[extract_graph] {args.num_calibration} calibration samples from MB_CALIB_BANK={_bank}", flush=True)
+        sample = calibration_samples[0]
+    elif model_mod is not None and args.quant == "int8" and args.num_calibration > 1:
         # A model may define get_calibration_spec and still decline to
         # produce one at runtime (returning None) -- e.g. fastdepth, whose
         # calibration source is configured by env var and is simply absent on
