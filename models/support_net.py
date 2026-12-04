@@ -32,14 +32,20 @@ CAM = dict(x=0.27, z=0.33, pitch=20.0, hfov=87.0)
 _M = {}
 
 
+SRC_H, SRC_W = (int(v) for v in os.environ.get("MB_SUP_SRC", "224,308").split(","))   # camera render size (hfov across SRC_W)
+
+
 def _cam_k(h, w, hfov):
-    f = (w / 2) / math.tan(math.radians(hfov) / 2)
-    return f, w / 2, h / 2
+    """(fx, fy, cx, cy) of the camera image resized from SRC_H x SRC_W to h x w (square pixels at the source; fx == fy at
+    the source size, so the default 224 x 308 is unchanged). Reduced-resolution rungs (support-rung 2026-12-04) resize
+    anisotropically to multiples of 14, hence separate fx / fy."""
+    f0 = (SRC_W / 2) / math.tan(math.radians(hfov) / 2)
+    return f0 * w / SRC_W, f0 * h / SRC_H, w / 2, h / 2
 
 
 def flat_depth(h, w, cam=CAM):
     """distance_to_image_plane of flat ground for every pixel (inf above the horizon)."""
-    f, cx, cy = _cam_k(h, w, cam["hfov"])
+    fx, f, cx, cy = _cam_k(h, w, cam["hfov"])
     v = np.arange(h) + 0.5
     a = np.arctan((v - cy) / f) + math.radians(cam["pitch"])        # ray angle below horizontal
     ray_len_z = np.where(a > 1e-3, cam["z"] / np.sin(np.maximum(a, 1e-3)), np.inf)
@@ -49,7 +55,7 @@ def flat_depth(h, w, cam=CAM):
 
 def lift_matrix(h, w, gx=GX, gy=GY, res=RES, cam=CAM, patch=14):
     """[gx*gy, (h/14)*(w/14)] bilinear weights sampling the patch grid at each ground cell's projection (flat ground)."""
-    f, cx, cy = _cam_k(h, w, cam["hfov"])
+    fx, fy, cx, cy = _cam_k(h, w, cam["hfov"])
     ph, pw = h // patch, w // patch
     M = np.zeros((gx * gy, ph * pw), np.float32)
     th = math.radians(cam["pitch"])
@@ -63,7 +69,7 @@ def lift_matrix(h, w, gx=GX, gy=GY, res=RES, cam=CAM, patch=14):
             xc = -Y
             if zc <= 0.05:
                 continue
-            u = f * xc / zc + cx; v = f * yc / zc + cy
+            u = fx * xc / zc + cx; v = fy * yc / zc + cy
             pu, pv = u / patch - 0.5, v / patch - 0.5
             if not (0 <= pu <= pw - 1 and 0 <= pv <= ph - 1):
                 continue
@@ -92,7 +98,7 @@ class SupportNet(nn.Module):
         self.pool.weight.data.fill_(1.0 / 196.0)                              # (avg_pool lowered to a CPU grouped conv)
         # per-pixel height above the nominal feet level of the depth point (nominal mount, level trunk):
         # h = cam_z - d * (sin(pitch) + cos(pitch) * (v - cy) / f); patch mean and patch minimum (ground seen through gaps)
-        f_, cx_, cy_ = _cam_k(h, w, CAM["hfov"]); th_ = math.radians(CAM["pitch"])
+        _fx, f_, cx_, cy_ = _cam_k(h, w, CAM["hfov"]); th_ = math.radians(CAM["pitch"])
         av = math.sin(th_) + math.cos(th_) * ((torch.arange(h).float() + 0.5) - cy_) / f_
         self.register_buffer("a_v", av.view(1, 1, h, 1).expand(1, 1, h, w).contiguous())
         torch.manual_seed(0)
@@ -117,10 +123,10 @@ class SupportNet(nn.Module):
 def splat_matrix(geo, ph, pw, dev, h=H, w=W):
     """Depth-splat lift (variant b, TerrainNet-style): [B, cells, P] row-normalised assignment of each patch, its mean
     depth (geo[..., 0]) back-projected with the nominal mount, to the grid cell it falls in."""
-    f_, cx_, cy_ = _cam_k(h, w, CAM["hfov"])
+    fx_, fy_, cx_, cy_ = _cam_k(h, w, CAM["hfov"])
     pu = (torch.arange(pw, device=dev).float() + 0.5) * 14; pv = (torch.arange(ph, device=dev).float() + 0.5) * 14
     PV, PU = torch.meshgrid(pv, pu, indexing="ij")
-    xo = ((PU - cx_) / f_).reshape(-1); yo = ((PV - cy_) / f_).reshape(-1); th = math.radians(CAM["pitch"])
+    xo = ((PU - cx_) / fx_).reshape(-1); yo = ((PV - cy_) / fy_).reshape(-1); th = math.radians(CAM["pitch"])
     z = geo[..., 0].float()
     xc, yc = xo[None] * z, yo[None] * z
     X = CAM["x"] + z * math.cos(th) - yc * math.sin(th); Y = -xc
@@ -131,6 +137,27 @@ def splat_matrix(geo, ph, pw, dev, h=H, w=W):
     M = torch.zeros(B, GX * GY, Pn, device=dev)
     M.scatter_(1, cell[:, None, :], ok[:, None, :].float())
     return M / M.sum(2, keepdim=True).clamp(min=1.0)
+
+
+GEO_KEYS = ("lift.weight", "flat_patch", "a_v", "pool.weight")   # fixed geometric constants (recomputed per input size)
+
+
+def load_dec(net, sd):
+    """Load a trained decoder state dict. The fixed geometric constants it carries (lift, flat_patch, a_v, pool) are
+    recomputed for the net's input size; at the training size they are loaded as before (identical values)."""
+    own = net.state_dict()
+    sd = {k: v for k, v in sd.items() if not (k in GEO_KEYS and tuple(v.shape) != tuple(own[k].shape))}
+    return net.load_state_dict(sd, strict=False)
+
+
+def resize_input(img, dep, h=H, w=W):
+    """Reduced-resolution rungs: camera frames (SRC_H x SRC_W) -> h x w; RGB bilinear with antialias, depth nearest
+    (keeps real depth samples for the patch minimum height). Identity at the source size."""
+    if tuple(img.shape[-2:]) == (h, w):
+        return img, dep
+    img = F.interpolate(img, size=(h, w), mode="bilinear", align_corners=False, antialias=True)
+    dep = F.interpolate(dep, size=(h, w), mode="nearest-exact")
+    return img, dep
 
 
 class Predictor:
@@ -146,8 +173,8 @@ class Predictor:
         n_out = int(sd["dec.6.weight"].shape[0])
         if n_out != 3:
             self.net.dec[6] = nn.Conv2d(64, n_out, 1)
-        missing, unexpected = self.net.load_state_dict(sd, strict=False)
-        assert not unexpected and all(k.startswith("b.") for k in missing), (missing, unexpected)
+        missing, unexpected = load_dec(self.net, sd)
+        assert not unexpected and all(k.startswith("b.") or k in GEO_KEYS for k in missing), (missing, unexpected)
         self.net.to(self.dev)
         self.has_cover = n_out >= 4
         self.cover = None          # [B, GX, GY] cover probability of the last call (decoders with the 4th output only)
@@ -158,6 +185,7 @@ class Predictor:
         n = self.net
         img = (rgb.to(self.dev).permute(0, 3, 1, 2).float() / 255.0 - self.m) / self.s
         dep = torch.nan_to_num(depth.to(self.dev).float(), nan=20.0, posinf=20.0).clamp(0, 20.0).unsqueeze(1)
+        img, dep = resize_input(img, dep)
         tok = n.b(pixel_values=img).last_hidden_state[:, 1:, :]
         dp = n.pool(dep); dd = dp - n.flat_patch
         hp = (CAM["z"] - dep * n.a_v).clamp(-1.0, 1.5)
@@ -180,8 +208,8 @@ def get_model():
             sd = torch.load(os.environ["MB_SUP_DEC"], map_location="cpu")
             if int(sd["dec.6.weight"].shape[0]) != 3:
                 net.dec[6] = nn.Conv2d(64, int(sd["dec.6.weight"].shape[0]), 1)
-            missing, unexpected = net.load_state_dict(sd, strict=False)
-            assert not unexpected and all(k.startswith("b.") for k in missing), (missing, unexpected)
+            missing, unexpected = load_dec(net, sd)
+            assert not unexpected and all(k.startswith("b.") or k in GEO_KEYS for k in missing), (missing, unexpected)
         _M["m"] = net
     return _M["m"]
 
@@ -200,9 +228,25 @@ def frames(n, offset=0):
     return out
 
 
+def npz_frames(n, offset=0):
+    """MB_SUP_NPZ=<shard.npz>[,<idx>,...]: recorded RGB-D frames (rgb uint8 [N,SRC_H,SRC_W,3], depth [N,SRC_H,SRC_W]) as
+    model inputs [1, 4, H, W], resized as the Predictor does."""
+    spec = os.environ["MB_SUP_NPZ"].split(",")
+    z = np.load(spec[0])
+    idx = [int(i) for i in spec[1:]] or list(range(offset, offset + n))
+    mean = torch.tensor(Predictor.MEAN).view(1, 3, 1, 1); std = torch.tensor(Predictor.STD).view(1, 3, 1, 1)
+    out = []
+    for i in idx[:n]:
+        img = (torch.from_numpy(z["rgb"][i]).permute(2, 0, 1)[None].float() / 255.0 - mean) / std
+        dep = torch.nan_to_num(torch.from_numpy(z["depth"][i].astype(np.float32)), nan=20.0, posinf=20.0).clamp(0, 20.0)[None, None]
+        img, dep = resize_input(img, dep)
+        out.append(torch.cat([img, dep], 1).contiguous())
+    return out
+
+
 def get_sample_input():
-    return frames(1)[0]
+    return npz_frames(1)[0] if os.environ.get("MB_SUP_NPZ") else frames(1)[0]
 
 
 def get_calibration_samples(n):
-    return frames(n)
+    return npz_frames(n) if os.environ.get("MB_SUP_NPZ") else frames(n)
