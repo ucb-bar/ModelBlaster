@@ -27,8 +27,9 @@ board (K1, K3, VENTUNO, FireSim) have not run yet. Treat outputs as unvalidated 
 | 13 | k1-vipl-dconv | 70d931b8 (dbd6a6e9 q8-depiv default on the K1, 2d3a0980 q8-gout, 70d931b8 --pool 2) |
 | 14 | hw-suite-k3-h9 | 79b07369 (mb-interp su spec words) |
 | 15 | suite-ports-vq-a12su | 3a68b5fc (VENTUNO su form; the same feature was already present) |
+| 16 | hw-yolo-firesim | 523e3642 (H8f gemmini_tiled_conv: identity-matmul transposes, 1x1 as tiled_matmul, 1280 KiB workspace + row bands; a numeric_drift candidate, picked only under the opt-in MB_DRIFT_ATOL) |
 
-Already contained, so no merge was needed: hw-yolo-firesim 2f655199, uros-tuned-overhead 943c4a6c, vq-yolo-htp
+Already contained, so no merge was needed: hw-yolo-firesim 2f655199 (before H8f), uros-tuned-overhead 943c4a6c, vq-yolo-htp
 64ff1df9 (includes 32578e13), suite-ports-p6-k1 f5c0b511, suite-ports-p6-vq 0f328a28.
 
 ## Layout
