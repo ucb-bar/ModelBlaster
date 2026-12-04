@@ -112,13 +112,23 @@ def conv(ir, im: dict, li: dict, x: torch.Tensor, mode: int) -> torch.Tensor:
     return y + b[None, :]
 
 
-def walk(ir, inputs: dict, mode: int, record=None, keep=None, nchw_ok: bool = True, only=None) -> dict:
-    """f16_ir.walk with the dc chains replaced (mode 0: f16_ir.walk itself)"""
-    if mode == 0:
+def walk(ir, inputs: dict, mode: int, record=None, keep=None, nchw_ok: bool = True, only=None, ops=None,
+         one_by_one: bool = True) -> dict:
+    """f16_ir.walk with the dc chains replaced (mode 0: f16_ir.walk itself). only: keep the chains in this set (K1 /
+    VENTUNO line); ops: only the chains whose linear op index is in this set take the dc numerics (k3-mixcheck: a
+    per-group mix, unknown indices refused; None = every chain); one_by_one False = --dc-1x1 0.
+    consolidated (MERGE_LOG M3): both lines' parameters, each default unchanged."""
+    if mode == 0 or (ops is not None and not ops):
         return f16_ir.walk(ir, inputs, record=record, keep=keep)
-    ch = chains(ir, mode, nchw_ok=nchw_ok)
+    ch = chains(ir, mode, one_by_one, nchw_ok=nchw_ok)
     if only is not None:
         ch = {k: v for k, v in ch.items() if k in only}
+    if ops is not None:
+        ops = set(ops)
+        bad = ops - set(ch)
+        if bad:
+            raise ValueError(f"not dc chains: {sorted(bad)}")
+        ch = {k: v for k, v in ch.items() if k in ops}
     skip = {i - 2 for i in ch} | {i - 1 for i in ch}
     wt = M._walk_torch()
     T = ir.graph["tensors"]
