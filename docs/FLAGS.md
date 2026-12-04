@@ -4,7 +4,7 @@ Generated from `tools/flags/registry.yaml` by `tools/flags_registry.py md`; do n
 
 Numerics: **byte-identical** = outputs unchanged against the default; **changes** = opt-in numerics (bounded error, reviewed per model, needs a closed-loop check before a deployed model uses it); **instrumentation**, **debug** (A/B or bisection only), **build**, **compile** (IR generation), **tooling**, **external** (another tool's variable), **unknown** (not classified yet: check the code before relying on it).
 
-Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, external 16, instrumentation 61, tooling 74, unknown 163.
+Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, external 16, instrumentation 61, tooling 74, unknown 232.
 
 ## MB
 
@@ -27,6 +27,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_BUILD_CACHE` | env |  | compile | compile | 582463d1 |  |
 | `MB_BUILD_UNITS` | env | 1 | compile | compile | 582463d1 |  |
 | `MB_CACHE_BESIDE_REJECTED` | env | 1 | compile | compile | 582463d1 |  |
+| `MB_CALIB_BANK` | env |  | unknown | compile | 201afdad |  |
 | `MB_CC_ACT` | env | gelu | compile | compile | efa661cd |  |
 | `MB_CF16_FLAT_OB_RULE` | define |  | unknown | rvv_f16 | 8758f46b | ifdef MB_CF16_FLAT_OB_RULE |
 | `MB_CF16_KB_G` | define |  | unknown | rvv_f16 | c34f206a | ifdef MB_CF16_KB_G |
@@ -42,6 +43,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_CLIPSEG_P3_INPUTS` | env | /scratch2/kris/vq_loop/models/clip/in | compile | compile | 0b4ec14c |  |
 | `MB_CLIPSEG_P3_UNROLL` | env | 1 | compile | compile | 0b4ec14c | 0: batch-5 decoder exactly as the export |
 | `MB_CLIPSEG_PROMPT` | env | a dirt path | compile | compile | 21ec611e |  |
+| `MB_CLIPSEG_PROMPTS` | env | a dirt path/forest floor/a tree/a person | unknown | compile | c75e2cbc |  |
 | `MB_CLIP_IMAGES` | env |  | compile | compile | 3a40f2c6 |  |
 | `MB_CLIP_PROMPTS` | env | p4 | compile | compile | 3a40f2c6 |  |
 | `MB_CLIP_SIZE` | env | 224 | compile | compile | 3a40f2c6 |  |
@@ -65,6 +67,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_DA2_IMAGES` | env |  | compile | compile | 21ec611e |  |
 | `MB_DA2_W` | env | 378 | compile | compile | 21ec611e |  |
 | `MB_DATA_ALIGN64K` | env |  | compile | compile | 8dfb194c |  |
+| `MB_DLMO_ONNX` | env | /scratch2/dima/loco_stairs_teacher/expor | unknown | compile | 977120ce |  |
 | `MB_DLM_ALPHA` | env | 0.5 | compile | compile | 21ec611e |  |
 | `MB_DLM_CKPT` | env |  | compile | compile | 21ec611e |  |
 | `MB_DLM_DATA` | env |  | compile | compile | 21ec611e |  |
@@ -81,6 +84,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_DW5_NOUNROLL` | define |  | unknown | rvv_f16 | 74ea2757 | ifndef MB_DW5_NOUNROLL |
 | `MB_DW_NO_S2SEG` | define |  | unknown | rvv_f16 | 7e3dd9ce |  |
 | `MB_DW_NO_SLIDE5` | define |  | unknown | rvv_f16 | fe528552 | ifndef MB_DW_NO_SLIDE5 |
+| `MB_EDGE_POLL_NS` | define | 100000 | unknown | harness_microros | 83738163 | ifndef MB_EDGE_POLL_NS |
 | `MB_ELU_MEMO_MIN` | define | 32 | unknown | rvv | f206506b | ifndef MB_ELU_MEMO_MIN |
 | `MB_ENABLE_FUSION` | env | 0 | compile | compile | dfe69b07 |  |
 | `MB_EXPORT_CONDITIONING` | env |  | compile | compile | 582463d1 |  |
@@ -137,6 +141,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_INGEST_FUSED` | env | 1 | compile | compile | 582463d1 |  |
 | `MB_INPUT_MAX_ABS` | env |  | compile | compile | b9f7104b |  |
 | `MB_INT8_CALIB_POLICY` | env | max | compile | compile | 527a2cf5 |  |
+| `MB_INT8_CAT_SHARED_SCALE` | env | 0 | unknown | compile | f5c0b511 |  |
 | `MB_INT8_CLAMP_AWARE_RANGES` | env | 0 | compile | compile | 8960da72 |  |
 | `MB_INT8_DUMP_ACTIVATIONS` | env |  | instrumentation | compile | 527a2cf5 |  |
 | `MB_INT8_FUSE_ATTENTION` | env | 0 | compile | compile | 527a2cf5 |  |
@@ -158,6 +163,12 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_MUL_C1_S8_LUT_MIN` | define | 32 | unknown | gemmini_q31 | c510a476 |  |
 | `MB_MUL_S8_TABLE_MIN` | define | 512 | unknown | gemmini_q31 | c510a476 |  |
 | `MB_NET_COUNT` | define |  | unknown | harness_microros | 46a6bce6 | elif MB_NET_COUNT <= MB_MAX_RCL_TIMERS |
+| `MB_NN_CKPT` | env |  | unknown | compile | 857e0793 |  |
+| `MB_NN_CODE` | env | /scratch2/dima/k1_newnets/code | unknown | compile | 857e0793 |  |
+| `MB_NN_H` | env | 128 | unknown | compile | 857e0793 |  |
+| `MB_NN_IMAGES` | env | /scratch2/dima/vq_light_percep/data/x3_p | unknown | compile | 857e0793 |  |
+| `MB_NN_NET` | env | fastdepth | unknown | compile | 857e0793 |  |
+| `MB_NN_W` | env | 224 | unknown | compile | 857e0793 |  |
 | `MB_NO_BN_FOLDING` | env | 0 | compile | compile | 707d9a77 |  |
 | `MB_NO_FP16_PRELUDE` | define |  | unknown | compile | 582463d1 | ifdef MB_NO_FP16_PRELUDE |
 | `MB_N_BUF_SETS` | define |  | unknown | harness_xpurt | 540e0357 |  |
@@ -203,6 +214,10 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_RVV_CROSS` | env | _GARDEN_CROSS | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
 | `MB_RVV_KERNEL_MARCH` | env |  | compile | compile | 1d1a3c1a |  |
 | `MB_SATURN_L2_SHARE` | define | 0 | unknown | rvv | a0ef091e |  |
+| `MB_SEG_ARCH` | env | large | unknown | compile | 84ea04df |  |
+| `MB_SEG_CKPT` | env |  | unknown | compile | 84ea04df |  |
+| `MB_SEG_HW` | env | 180x320 | unknown | compile | 84ea04df |  |
+| `MB_SEG_IMAGES` | env | /scratch2/dima/vq_light_percep/data/x3_p | unknown | compile | 84ea04df |  |
 | `MB_SENT_ON_SUCCESS` | env | 1 | compile | compile | 582463d1 |  |
 | `MB_SENT_RETRY_MAX` | env | 2 | compile | compile | 582463d1 |  |
 | `MB_SHARD_FACTOR` | env | 1 | compile | compile | bc0845a3 |  |
@@ -237,9 +252,19 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_SPIKE_ISA` | env | rv64gcv_zicntr_zicbop_zicboz_zfh_zvfh_zb | tooling | tools | 1d05c0f2 | agent tooling (tools/README.md, Environment) |
 | `MB_SP_T` | env | S | compile | compile | 6d82a8e3 |  |
 | `MB_STRICT_SHAPES` | env |  | instrumentation | compile | 582463d1 |  |
+| `MB_SUP_DEC` | env |  | unknown | compile | 68566aec | trained decoder (code/train_heads.py support_dec_*.pt) |
+| `MB_SUP_GRID` | env | 26,21 | unknown | compile | d1d48ad6 |  |
+| `MB_SUP_H` | env | 224 | unknown | compile | d1d48ad6 |  |
+| `MB_SUP_IMAGES` | env |  | unknown | compile | d1d48ad6 |  |
+| `MB_SUP_REPO` | env | facebook/dinov2-small | unknown | compile | d1d48ad6 |  |
+| `MB_SUP_RES` | env | 0.10 | unknown | compile | d1d48ad6 |  |
+| `MB_SUP_W` | env | 308 | unknown | compile | d1d48ad6 |  |
 | `MB_TACIT_HW` | define |  | unknown | harness | b9f7104b | if defined(MB_TACIT_HW) |
 | `MB_TACIT_TRACE_BUF` | define | 0x90000000UL | instrumentation | harness | b9f7104b | ifndef MB_TACIT_TRACE_BUF |
 | `MB_TACIT_TRACE_MODEL` | define |  | instrumentation | harness | 4196d27a | if defined(MB_TACIT_TRACE_MODEL) |
+| `MB_TEA_CKPT` | env | /scratch2/dima/loco_stairs_teacher/weigh | unknown | compile | 977120ce |  |
+| `MB_TEA_DATA` | env |  | unknown | compile | 977120ce |  |
+| `MB_TEA_NORM` | env | div | unknown | compile | 977120ce |  |
 | `MB_TENSOR_FIDELITY_BANKS` | env |  | compile | compile | 8cb5cc2d |  |
 | `MB_TEST_ARCH` | env | 75 | compile | compile | 582463d1 |  |
 | `MB_TEST_KEEP` | env |  | compile | compile | 582463d1 |  |
@@ -254,12 +279,16 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MB_TORCH_PYTHON` | env |  | compile | compile | 582463d1 |  |
 | `MB_TORCH_SRC` | env |  | compile | compile | 582463d1 |  |
 | `MB_UPS_F16_NODUP2` | define |  | unknown | rvv_f16 | cbd69a5e | ifndef MB_UPS_F16_NODUP2 |
+| `MB_VERIFY_CACHE_DIR` | env |  | unknown | compile | 58bb3a3d |  |
+| `MB_VERIFY_JOBS` | env | 1 | unknown | compile | 58bb3a3d |  |
 | `MB_VIPL_ALPHA` | env | 0.0 | compile | compile | dffb782a |  |
 | `MB_VIPL_CKPT` | env | /scratch2/dima/k3_stacks/dl/viplanner/mo | unknown | compile, htp | dffb782a |  |
 | `MB_VIPL_FOLD_DEPTH` | env | 1 | compile | compile | dffb782a |  |
 | `MB_VIPL_INPUTS` | env |  | compile | compile | dffb782a |  |
 | `MB_VIPL_SAMPLE` | env | 16 | compile | compile | dffb782a |  |
+| `MB_VIPL_SEM_HW` | env | 180x320 | unknown | compile | ac23e47b |  |
 | `MB_VIPL_SPIKE` | env |  | compile | compile | dffb782a |  |
+| `MB_VIPL_UP` | env | nearest | unknown | compile | ac23e47b |  |
 | `MB_VK_ALLOW_CPU` | env |  | compile | compile | 644a298b |  |
 | `MB_VK_ASYNC_COMPUTE` | env |  | compile | compile | 644a298b |  |
 | `MB_VK_CHUNK_MB` | env |  | compile | compile | 644a298b |  |
@@ -483,6 +512,8 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MODELBLASTER_FASTDEPTH_SKIPS` | env | 0 | compile | compile | b4afc935 |  |
 | `MODELBLASTER_FASTDEPTH_WIDTH_MULT` | env | 0.25 | compile | compile | 4ca938fd |  |
 | `MODELBLASTER_FUSED_CKPT` | env | _CKPT | compile | compile | 0c1a619b |  |
+| `MODELBLASTER_GATENET_CALIB` | env |  | unknown | compile | 2ba6bc17 |  |
+| `MODELBLASTER_GATENET_CKPT` | env | _CKPT | unknown | compile | 2ba6bc17 |  |
 | `MODELBLASTER_GEMMINI_CONFIG` | env | default16x16 | compile | compile | 5d979780 |  |
 | `MODELBLASTER_GEMMINI_LIB` | env | _GEMMINI_LIB_FALLBACK | compile | compile | 1c54da6d |  |
 | `MODELBLASTER_GEMMINI_Q31_ACC_SCALE` | define |  | build | gemmini, gemmini_q31, gemmini_q31_rvv | 1c54da6d | ifdef MODELBLASTER_GEMMINI_Q31_ACC_SCALE |
@@ -517,6 +548,8 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MODELBLASTER_PLATFORM_LINUX` | define |  | build | harness_linux, k3ir, runtime, scripts | 2c142617 |  |
 | `MODELBLASTER_POOL_THREADS` | env |  | unknown | harness_linux, harness_xpurt | 1c54da6d |  |
 | `MODELBLASTER_PROFILE_ITERS` | define | 1 | instrumentation | harness | b9f7104b | ifndef MODELBLASTER_PROFILE_ITERS |
+| `MODELBLASTER_RACE_PLANNER_CALIB` | env |  | unknown | compile | 2ba6bc17 |  |
+| `MODELBLASTER_RACE_PLANNER_CKPT` | env | _CKPT | unknown | compile | 2ba6bc17 |  |
 | `MODELBLASTER_REMOTE_WRAP` | env |  | compile | validation | aa4279fe |  |
 | `MODELBLASTER_RVV_IHWOC_WEIGHTS` | define |  | build | ime, rvv_x60 | 1c54da6d | if defined(MODELBLASTER_RVV_IHWOC_WEIGHTS) |
 | `MODELBLASTER_SMOLVLA_DEVICE` | env | _DEFAULT_DEVICE | compile | compile | 253a2ca6 |  |
@@ -540,6 +573,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MODELBLASTER_YOLOV8N_NC` | env | 80 | compile | compile | 1c54da6d |  |
 | `MODELBLASTER_YOLOV8N_PRETRAINED` | env | 1 | compile | compile | 1c54da6d |  |
 | `MODELBLASTER_YOLOV8N_WEIGHTS` | env | STOCK_WEIGHTS | compile | compile | 644fe217 |  |
+| `MODELBLASTER_YOLOV8WD_WEIGHTS_DIR` | env | /scratch2/dima/hw_suite/wp1/yolo/weights | unknown | compile | 3211e7d0 |  |
 | `MODELBLASTER_YOLOV8X_WEIGHTS` | env | yolov8x.pt | compile | compile | 21ec611e |  |
 | `MODELBLASTER_ZVT_SPIKE` | env |  | compile | compile | 2657f3b5 |  |
 
@@ -560,6 +594,7 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `AOCL_CNN_NOFUSE` | env |  | unknown | adreno | 8b8cf914 |  |
 | `AOCL_CNN_OB2` | env |  | unknown | adreno | 0becc01d |  |
 | `AOCL_CNN_OCFAST` | env |  | unknown | adreno | 8b8cf914 |  |
+| `AOCL_CNN_PU4` | env |  | unknown | adreno | 34886939 |  |
 | `AOCL_CNN_ROLL` | env |  | unknown | adreno | 0becc01d |  |
 | `AOCL_CNN_STEM` | env |  | unknown | adreno | 0becc01d |  |
 | `AOCL_CNN_TP` | env |  | unknown | adreno | 8b8cf914 |  |
@@ -609,18 +644,23 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `K3_DC_DBG` | env |  | debug | k3ir | 8c743e93 |  |
 | `K3_DC_LIST` | env |  | instrumentation | k3ir | 8c743e93 |  |
 | `K3_DC_PROF` | env |  | instrumentation | k3ir | 8c743e93 |  |
+| `K3_EPIK1_DBG` | env |  | unknown | k3ir | 3279fd33 |  |
 | `K3_GEMM_DBG` | env |  | debug | k3ir | 20e709af |  |
 | `K3_GEMM_SHAPES` | env |  | instrumentation | k3ir | f9a418fa |  |
-| `K3_HIME_DBG` | env |  | debug | k3ir | 5bf97be5 |  |
+| `K3_HIO_DBG` | env |  | debug | k3ir | 5bf97be5 | idle-opt A100 IME GEMM timing decomposition (renamed from K3_HIME_DBG in the consolidated branch; the k3_a100ime --hime path uses --hime-dbg) |
 | `K3_HSMM_DBG` | env |  | debug | k3ir | 6d5d81fb |  |
 | `K3_I2CQ_DBG` | env |  | debug | k3ir | 11699589 |  |
 | `K3_I2CQ_GRP` | env |  | debug | k3ir | 92c4cc55 |  |
 | `K3_I2PX_DBG` | env |  | debug | k3ir | 877a50f9 |  |
 | `K3_I2PX_PH` | env |  | debug | k3ir | 12e81277 |  |
+| `K3_KO_DBG` | env |  | unknown | k3ir | 3279fd33 |  |
 | `K3_LAY_SKIPK` | env |  | debug | k3ir | 12e81277 | probe (k3_kernopt10): ",K1,K2," not packed |
 | `K3_NO_IME` | define |  | build | k3ir | e461730e | harness_k3ir build without the IME kernels (make spike); int8 GEMMs exact either way |
 | `K3_OPINFO` | env |  | instrumentation | k3ir | 190b7fe9 | k3_kernopt9: operand shapes for the per-op tables |
+| `K3_Q8_PROF` | env |  | unknown | k3ir | ee07ccfd |  |
+| `K3_Q8_TICK_MHZ` | env | 24.0 | unknown | k3ir | c3fe2bec |  |
 | `K3_S8_PROF` | env |  | instrumentation | k3ir | a4d5fe71 |  |
+| `K3_SDPA_PROF` | env |  | unknown | k3ir | bcd0d558 |  |
 | `K3_SILU_FAST_DBG` | env |  | debug | k3ir | 8c743e93 |  |
 | `K3_SPIKE` | define |  | build | k3ir | 82687699 | harness_k3ir build for Spike + pk with the K3 IME extension (single thread, no TCM / AI DMA) |
 | `K3_T2_DBG` | env |  | debug | k3ir | 88791845 |  |
@@ -738,6 +778,19 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `MBB_WL` | env | P + "/roofline/wl.json | tooling | htp | 52ebea99 |  |
 | `MBB_WORK` | env | os.path.expanduser("~/ventuno_bench | tooling | htp | 52ebea99 |  |
 
+## XPURT
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `XPURT_COMPACT_APER` | env |  | compile | compile | dafdcba4 |  |
+| `XPURT_COMPACT_KEEP_FULL` | env |  | compile | compile | dafdcba4 | validation build: compact block, then the full per-entry trace |
+| `XPURT_COMPACT_TRACE` | env |  | instrumentation | compile | dafdcba4 | vsros fig510 compact trace (coordinator [D]) |
+| `XPURT_DEBUG_PROGRESS` | env |  | unknown | compile | c10424d5 | vsros fig510 hang localisation: DEBUG ONLY (prints in the run window) |
+| `XPURT_DEBUG_WATCHDOG` | env |  | unknown | compile | e84667fc | vsros fig510 hang localisation, DEBUG ONLY |
+| `XPURT_PY` | env |  | compile | scripts | 51b9b47c |  |
+| `XPURT_ROOT` | env | str(Path(__file__ | compile | benchmarks, scripts | 2c104fb2 |  |
+| `XPURT_TICKS_PER_SEC` | define | CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC | unknown | runtime | 2c142617 |  |
+
 ## NEON
 
 | flag | kind | default | numerics | backends | since | description |
@@ -761,21 +814,11 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `FAKE_SLEEP_UNLESS` | env |  | tooling | compile | 582463d1 |  |
 | `FAKE_USD_PER_CALL` | env | 0.01 | tooling | compile | 582463d1 |  |
 
-## XPURT
-
-| flag | kind | default | numerics | backends | since | description |
-|---|---|---|---|---|---|---|
-| `XPURT_COMPACT_APER` | env |  | compile | compile | dafdcba4 |  |
-| `XPURT_COMPACT_KEEP_FULL` | env |  | compile | compile | dafdcba4 | validation build: compact block, then the full per-entry trace |
-| `XPURT_COMPACT_TRACE` | env |  | instrumentation | compile | dafdcba4 | vsros fig510 compact trace (coordinator [D]) |
-| `XPURT_PY` | env |  | compile | scripts | 51b9b47c |  |
-| `XPURT_ROOT` | env | str(Path(__file__ | compile | benchmarks, scripts | 2c104fb2 |  |
-| `XPURT_TICKS_PER_SEC` | define | CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC | unknown | runtime | 2c142617 |  |
-
 ## MBH
 
 | flag | kind | default | numerics | backends | since | description |
 |---|---|---|---|---|---|---|
+| `MBH_FIXED_CORNERS` | define |  | unknown | htp | beeed1c6 | ifdef MBH_FIXED_CORNERS |
 | `MBH_UNITTRACE` | define |  | instrumentation | htp | 784189f7 | skel built with the HMX / HVX unit-trace recorder (default skel unchanged) |
 | `MBH_UT_X_DMA` | define |  | instrumentation | htp | 2b99fd9b | if defined(MBH_UNITTRACE) && defined(MBH_UT_X_DMA) |
 | `MBH_UT_X_HMX` | define |  | instrumentation | htp | 2b99fd9b | if defined(MBH_UNITTRACE) && defined(MBH_UT_X_HMX) |
@@ -790,7 +833,39 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `XK_HTP` | define |  | build | k3ir | 1344a4d2 |  |
 | `XK_HTP_POWER` | env | 1 | build | k3ir | 1344a4d2 |  |
 | `XK_ORT` | define |  | build | k3ir | 07af5f36 |  |
+| `XK_ORT_EP` | define |  | unknown | k3ir |  | Runtime / SpaceMIT EP (backends/k3/xk_ort.cpp, -DXK_ORT_EP), dynamically linked with g++, as a30_k3 |
 | `XK_QNN` | define |  | build | k3ir | f567f6ca |  |
+
+## XNAV
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `XNAV_CKPT` | env | /scratch2/dima/planner_port/dl/xnavdp/x- | unknown | compile | 58b09b80 |  |
+| `XNAV_EMB` | env | 2 | unknown | compile | 58b09b80 | 0 dingo, 1 unitree_g1, 2 unitree_go2 |
+| `XNAV_PART` | env | step_ft | unknown | compile | 58b09b80 |  |
+| `XNAV_S` | env | 8 | unknown | compile | 58b09b80 |  |
+| `XNAV_SA` | env |  | unknown | compile | 58b09b80 | opt-in: per-sample self-attention as ONE block-diagonal masked attention |
+| `XNAV_SAMPLE` | env |  | unknown | compile | 58b09b80 |  |
+
+## MIXCHECK
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `MIXCHECK_CACHE` | env | /scratch2/dima/k3_mixcheck/cache | unknown | k3ir | 0a0397a8 |  |
+| `MIXCHECK_GROUPS` | env | f"{A9}/work/groups.json | unknown | k3ir | 0a0397a8 |  |
+| `MIXCHECK_MATRIX` | env | /scratch2/dima/k3_dconv/results/matrix_t | unknown | k3ir | 0a0397a8 |  |
+| `MIXCHECK_OUT` | env | /scratch2/dima/k3_mixcheck/results | unknown | k3ir | 0a0397a8 |  |
+| `MIXCHECK_SPEED` | env |  | unknown | k3ir | 0a0397a8 |  |
+
+## OMNI
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `OMNI_CKPT` | env | /scratch2/dima/planner_port/dl/omnivla/o | unknown | compile | 58b09b80 |  |
+| `OMNI_PART` | env | enc | unknown | compile | 58b09b80 |  |
+| `OMNI_POOL` | env |  | unknown | compile | b0371afb | opt-in: spatial means and the SE gate broadcast as linears (NPU kinds) |
+| `OMNI_SAMPLE` | env |  | unknown | compile | 58b09b80 |  |
+| `OMNI_VENDOR` | env | /scratch2/dima/planner_eval/vendor/omniv | unknown | compile | 58b09b80 |  |
 
 ## UB
 
@@ -808,6 +883,14 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `LB_IMGH` | env | 2048 | unknown | adreno | d90ff8ff |  |
 | `LB_IMGW` | env | 1024, IH = getenv("LB_IMGH | unknown | adreno | d90ff8ff |  |
 | `LB_N` | env | 256 | unknown | adreno | d90ff8ff |  |
+
+## MIXPLAN
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `MIXPLAN_EXACT_DC` | env | 0 | unknown | k3ir | 68223e04 |  |
+| `MIXPLAN_IR` | env | f"{A21}/build/k1/{m}/int8 | unknown | k3ir | 68223e04 |  |
+| `MIXPLAN_STASH` | env | f"{A21}/work/{m}/stash_pc.npz | unknown | k3ir | 68223e04 |  |
 
 ## OVH
 
@@ -839,6 +922,13 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | `HF_HOME` | env |  | external | compile | 253a2ca6 |  |
 | `HF_HUB_OFFLINE` | env |  | compile | compile | f5c23198 |  |
 
+## K3IR
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `K3IR_K1` | env |  | unknown | k3ir | 946bb21a |  |
+| `K3IR_TCM_LOCKDIR` | env |  | unknown | k3ir | 967bbf1b | default: the working directory |
+
 ## SPIKE
 
 | flag | kind | default | numerics | backends | since | description |
@@ -852,6 +942,12 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 |---|---|---|---|---|---|---|
 | `VQ_A9` | env |  | unknown | k3ir | 1344a4d2 | vsros A9: our own kernels on every kind (neon, htp, aocl), not QNN / reference kernels |
 | `VQ_A9_CORES` | env |  | unknown | k3ir | 83a9c8a7 |  |
+
+## A21
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `A21_WALK_THREADS` | env |  | unknown | k3ir | 68223e04 |  |
 
 ## BENCH
 
@@ -895,6 +991,12 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 |---|---|---|---|---|---|---|
 | `CXX` | env | g++ | external | compile | 582463d1 |  |
 
+## EMAP
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `EMAP_CPUS` | env |  | unknown | k3ir | 9cfaf7e3 |  |
+
 ## FD
 
 | flag | kind | default | numerics | backends | since | description |
@@ -937,12 +1039,6 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 |---|---|---|---|---|---|---|
 | `IISWC_ROOT` | env | /nonexistent | compile | compile | 527a2cf5 |  |
 
-## K3IR
-
-| flag | kind | default | numerics | backends | since | description |
-|---|---|---|---|---|---|---|
-| `K3IR_TCM_LOCKDIR` | env |  | unknown | k3ir | 967bbf1b | default: the working directory |
-
 ## LEROBOT
 
 | flag | kind | default | numerics | backends | since | description |
@@ -954,6 +1050,12 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 | flag | kind | default | numerics | backends | since | description |
 |---|---|---|---|---|---|---|
 | `MBHTP_SDK_ENV` | env | /scratch/dima/ventuno/hexagon/sdk_env.sh | tooling | tools | 6948092f | agent tooling (tools/README.md, Environment) |
+
+## MM
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `MM_LLM_TRACE` | env |  | unknown | k3ir | 9cfaf7e3 | gate runs only: the job's tokens on stdout |
 
 ## MODEL
 
@@ -1009,11 +1111,23 @@ Totals: build 17, byte-identical 29, changes 17, compile 274, debug 102, externa
 |---|---|---|---|---|---|---|
 | `RMW_IMPLEMENTATION` | env | (default | unknown | k3ir | 978dc47e |  |
 
+## SEGNET
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `SEGNET_DIR` | env | /scratch2/dima/k1_lightrung/seg | unknown | compile | 84ea04df |  |
+
 ## SOL
 
 | flag | kind | default | numerics | backends | since | description |
 |---|---|---|---|---|---|---|
 | `SOL_BLOB_ROOT` | env |  | tooling | compile | 582463d1 |  |
+
+## SU
+
+| flag | kind | default | numerics | backends | since | description |
+|---|---|---|---|---|---|---|
+| `SU_ASR_CPUS` | env |  | unknown | k3ir | 9cfaf7e3 |  |
 
 ## TMPDIR
 

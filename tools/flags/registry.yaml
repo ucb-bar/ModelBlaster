@@ -121,6 +121,15 @@ flags:
     numerics: byte-identical
     owner: null
     since: null
+  A21_WALK_THREADS:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 68223e04 2026-12-01
   AOCL_ANYDEV:
     backends:
     - adreno
@@ -238,6 +247,15 @@ flags:
     numerics: unknown
     owner: null
     since: 8b8cf914 2026-12-01
+  AOCL_CNN_PU4:
+    backends:
+    - adreno
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 34886939 2026-12-03
   AOCL_CNN_ROLL:
     backends:
     - adreno
@@ -636,6 +654,15 @@ flags:
     numerics: external
     owner: null
     since: 582463d1 2026-11-11
+  EMAP_CPUS:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 9cfaf7e3 2026-12-03
   FAKE_EFFECT:
     backends:
     - compile
@@ -2485,6 +2512,15 @@ flags:
     numerics: compile
     owner: null
     since: 527a2cf5 2026-09-18
+  K3IR_K1:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 946bb21a 2026-12-03
   K3IR_TCM_LOCKDIR:
     backends:
     - k3ir
@@ -2575,6 +2611,15 @@ flags:
     numerics: instrumentation
     owner: null
     since: 8c743e93 2026-11-30
+  K3_EPIK1_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 3279fd33 2026-12-03
   K3_GEMM_DBG:
     backends:
     - k3ir
@@ -2593,11 +2638,12 @@ flags:
     numerics: instrumentation
     owner: null
     since: f9a418fa 2026-11-28
-  K3_HIME_DBG:
+  K3_HIO_DBG:
     backends:
     - k3ir
     default: null
-    doc: null
+    doc: idle-opt A100 IME GEMM timing decomposition (renamed from K3_HIME_DBG in the consolidated branch; the k3_a100ime
+      --hime path uses --hime-dbg)
     kind: env
     numerics: debug
     owner: null
@@ -2647,6 +2693,15 @@ flags:
     numerics: debug
     owner: null
     since: 12e81277 2026-11-28
+  K3_KO_DBG:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 3279fd33 2026-12-03
   K3_LAY_SKIPK:
     backends:
     - k3ir
@@ -2674,6 +2729,24 @@ flags:
     numerics: instrumentation
     owner: null
     since: 190b7fe9 2026-11-28
+  K3_Q8_PROF:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: ee07ccfd 2026-12-03
+  K3_Q8_TICK_MHZ:
+    backends:
+    - k3ir
+    default: '24.0'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: c3fe2bec 2026-12-03
   K3_S8_PROF:
     backends:
     - k3ir
@@ -2683,6 +2756,15 @@ flags:
     numerics: instrumentation
     owner: null
     since: a4d5fe71 2026-12-01
+  K3_SDPA_PROF:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: bcd0d558 2026-12-03
   K3_SILU_FAST_DBG:
     backends:
     - k3ir
@@ -3070,6 +3152,15 @@ flags:
     numerics: tooling
     owner: null
     since: 6948092f 2026-11-28
+  MBH_FIXED_CORNERS:
+    backends:
+    - htp
+    default: null
+    doc: ifdef MBH_FIXED_CORNERS
+    kind: define
+    numerics: unknown
+    owner: null
+    since: beeed1c6 2026-12-03
   MBH_UNITTRACE:
     backends:
     - htp
@@ -3263,6 +3354,15 @@ flags:
     numerics: compile
     owner: null
     since: 582463d1 2026-11-11
+  MB_CALIB_BANK:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 201afdad 2026-11-29
   MB_CC_ACT:
     backends:
     - compile
@@ -3399,6 +3499,15 @@ flags:
     numerics: compile
     owner: null
     since: 21ec611e 2026-11-26
+  MB_CLIPSEG_PROMPTS:
+    backends:
+    - compile
+    default: a dirt path|forest floor|a tree|a person|the sky
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: c75e2cbc 2026-12-01
   MB_CLIP_IMAGES:
     backends:
     - compile
@@ -3610,6 +3719,15 @@ flags:
     numerics: compile
     owner: null
     since: 8dfb194c 2026-11-30
+  MB_DLMO_ONNX:
+    backends:
+    - compile
+    default: /scratch2/dima/loco_stairs_teacher/export/dlm_stairs_dg5_ft3_ddpm2.onnx
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 977120ce 2026-12-02
   MB_DLM_ALPHA:
     backends:
     - compile
@@ -3754,6 +3872,15 @@ flags:
     numerics: unknown
     owner: null
     since: fe528552 2026-12-02
+  MB_EDGE_POLL_NS:
+    backends:
+    - harness_microros
+    default: '100000'
+    doc: ifndef MB_EDGE_POLL_NS
+    kind: define
+    numerics: unknown
+    owner: null
+    since: 83738163 2026-12-03
   MB_ELU_MEMO_MIN:
     backends:
     - rvv
@@ -4267,6 +4394,15 @@ flags:
     numerics: compile
     owner: null
     since: 527a2cf5 2026-09-18
+  MB_INT8_CAT_SHARED_SCALE:
+    backends:
+    - compile
+    default: '0'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: f5c0b511 2026-11-12
   MB_INT8_CLAMP_AWARE_RANGES:
     backends:
     - compile
@@ -4460,6 +4596,60 @@ flags:
     numerics: unknown
     owner: null
     since: 46a6bce6 2026-11-29
+  MB_NN_CKPT:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 857e0793 2026-12-03
+  MB_NN_CODE:
+    backends:
+    - compile
+    default: /scratch2/dima/k1_newnets/code
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 857e0793 2026-12-03
+  MB_NN_H:
+    backends:
+    - compile
+    default: '128'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 857e0793 2026-12-03
+  MB_NN_IMAGES:
+    backends:
+    - compile
+    default: /scratch2/dima/vq_light_percep/data/x3_png
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 857e0793 2026-12-03
+  MB_NN_NET:
+    backends:
+    - compile
+    default: fastdepth
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 857e0793 2026-12-03
+  MB_NN_W:
+    backends:
+    - compile
+    default: '224'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 857e0793 2026-12-03
   MB_NO_BN_FOLDING:
     backends:
     - compile
@@ -4866,6 +5056,42 @@ flags:
     numerics: unknown
     owner: null
     since: a0ef091e 2026-11-27
+  MB_SEG_ARCH:
+    backends:
+    - compile
+    default: large
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 84ea04df 2026-12-03
+  MB_SEG_CKPT:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 84ea04df 2026-12-03
+  MB_SEG_HW:
+    backends:
+    - compile
+    default: 180x320
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 84ea04df 2026-12-03
+  MB_SEG_IMAGES:
+    backends:
+    - compile
+    default: /scratch2/dima/vq_light_percep/data/x3_png
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 84ea04df 2026-12-03
   MB_SENT_ON_SUCCESS:
     backends:
     - compile
@@ -5173,6 +5399,69 @@ flags:
     numerics: instrumentation
     owner: null
     since: 582463d1 2026-11-11
+  MB_SUP_DEC:
+    backends:
+    - compile
+    default: null
+    doc: trained decoder (code/train_heads.py support_dec_*.pt)
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 68566aec 2026-12-02
+  MB_SUP_GRID:
+    backends:
+    - compile
+    default: 26,21
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d1d48ad6 2026-12-02
+  MB_SUP_H:
+    backends:
+    - compile
+    default: '224'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d1d48ad6 2026-12-02
+  MB_SUP_IMAGES:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d1d48ad6 2026-12-02
+  MB_SUP_REPO:
+    backends:
+    - compile
+    default: facebook/dinov2-small
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d1d48ad6 2026-12-02
+  MB_SUP_RES:
+    backends:
+    - compile
+    default: '0.10'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d1d48ad6 2026-12-02
+  MB_SUP_W:
+    backends:
+    - compile
+    default: '308'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: d1d48ad6 2026-12-02
   MB_TACIT_HW:
     backends:
     - harness
@@ -5200,6 +5489,33 @@ flags:
     numerics: instrumentation
     owner: null
     since: 4196d27a 2026-07-29
+  MB_TEA_CKPT:
+    backends:
+    - compile
+    default: /scratch2/dima/loco_stairs_teacher/weights/tea_free_1250.pt
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 977120ce 2026-12-02
+  MB_TEA_DATA:
+    backends:
+    - compile
+    default: ''
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 977120ce 2026-12-02
+  MB_TEA_NORM:
+    backends:
+    - compile
+    default: div
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 977120ce 2026-12-02
   MB_TENSOR_FIDELITY_BANKS:
     backends:
     - compile
@@ -5326,6 +5642,24 @@ flags:
     numerics: unknown
     owner: null
     since: cbd69a5e 2026-12-02
+  MB_VERIFY_CACHE_DIR:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58bb3a3d 2026-12-03
+  MB_VERIFY_JOBS:
+    backends:
+    - compile
+    default: '1'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58bb3a3d 2026-12-03
   MB_VIPL_ALPHA:
     backends:
     - compile
@@ -5372,6 +5706,15 @@ flags:
     numerics: compile
     owner: null
     since: dffb782a 2026-11-26
+  MB_VIPL_SEM_HW:
+    backends:
+    - compile
+    default: 180x320
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: ac23e47b 2026-12-03
   MB_VIPL_SPIKE:
     backends:
     - compile
@@ -5381,6 +5724,15 @@ flags:
     numerics: compile
     owner: null
     since: dffb782a 2026-11-26
+  MB_VIPL_UP:
+    backends:
+    - compile
+    default: nearest
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: ac23e47b 2026-12-03
   MB_VK_ALLOW_CPU:
     backends:
     - compile
@@ -5651,6 +6003,87 @@ flags:
     numerics: unknown
     owner: null
     since: 0d7772ab 2026-11-07
+  MIXCHECK_CACHE:
+    backends:
+    - k3ir
+    default: /scratch2/dima/k3_mixcheck/cache
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0a0397a8 2026-12-01
+  MIXCHECK_GROUPS:
+    backends:
+    - k3ir
+    default: f"{A9}/work/groups.json
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0a0397a8 2026-12-01
+  MIXCHECK_MATRIX:
+    backends:
+    - k3ir
+    default: /scratch2/dima/k3_dconv/results/matrix_tables.md
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0a0397a8 2026-12-01
+  MIXCHECK_OUT:
+    backends:
+    - k3ir
+    default: /scratch2/dima/k3_mixcheck/results
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0a0397a8 2026-12-01
+  MIXCHECK_SPEED:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 0a0397a8 2026-12-01
+  MIXPLAN_EXACT_DC:
+    backends:
+    - k3ir
+    default: '0'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 68223e04 2026-12-01
+  MIXPLAN_IR:
+    backends:
+    - k3ir
+    default: f"{A21}/build/k1/{m}/int8
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 68223e04 2026-12-01
+  MIXPLAN_STASH:
+    backends:
+    - k3ir
+    default: f"{A21}/work/{m}/stash_pc.npz
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 68223e04 2026-12-01
+  MM_LLM_TRACE:
+    backends:
+    - k3ir
+    default: null
+    doc: 'gate runs only: the job''s tokens on stdout'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 9cfaf7e3 2026-12-03
   MODEL:
     backends:
     - compile
@@ -5890,6 +6323,24 @@ flags:
     numerics: compile
     owner: null
     since: 0c1a619b 2026-08-05
+  MODELBLASTER_GATENET_CALIB:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 2ba6bc17 2026-12-03
+  MODELBLASTER_GATENET_CKPT:
+    backends:
+    - compile
+    default: _CKPT
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 2ba6bc17 2026-12-03
   MODELBLASTER_GEMMINI_CONFIG:
     backends:
     - compile
@@ -6202,6 +6653,24 @@ flags:
     numerics: instrumentation
     owner: null
     since: b9f7104b 2026-11-21
+  MODELBLASTER_RACE_PLANNER_CALIB:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 2ba6bc17 2026-12-03
+  MODELBLASTER_RACE_PLANNER_CKPT:
+    backends:
+    - compile
+    default: _CKPT
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 2ba6bc17 2026-12-03
   MODELBLASTER_REMOTE_WRAP:
     backends:
     - validation
@@ -6412,6 +6881,15 @@ flags:
     numerics: compile
     owner: null
     since: 644fe217 2026-08-28
+  MODELBLASTER_YOLOV8WD_WEIGHTS_DIR:
+    backends:
+    - compile
+    default: /scratch2/dima/hw_suite/wp1/yolo/weights
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 3211e7d0 2026-12-03
   MODELBLASTER_YOLOV8X_WEIGHTS:
     backends:
     - compile
@@ -6511,6 +6989,51 @@ flags:
     numerics: compile
     owner: null
     since: 582463d1 2026-11-11
+  OMNI_CKPT:
+    backends:
+    - compile
+    default: /scratch2/dima/planner_port/dl/omnivla/omnivla-edge.pth
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
+  OMNI_PART:
+    backends:
+    - compile
+    default: enc
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
+  OMNI_POOL:
+    backends:
+    - compile
+    default: ''
+    doc: 'opt-in: spatial means and the SE gate broadcast as linears (NPU kinds)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: b0371afb 2026-12-03
+  OMNI_SAMPLE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
+  OMNI_VENDOR:
+    backends:
+    - compile
+    default: /scratch2/dima/planner_eval/vendor/omnivla
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
   OMP_NUM_THREADS:
     backends:
     - htp
@@ -6622,6 +7145,15 @@ flags:
     numerics: unknown
     owner: null
     since: 978dc47e 2026-11-28
+  SEGNET_DIR:
+    backends:
+    - compile
+    default: /scratch2/dima/k1_lightrung/seg
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 84ea04df 2026-12-03
   SOL_BLOB_ROOT:
     backends:
     - compile
@@ -6649,6 +7181,15 @@ flags:
     numerics: compile
     owner: null
     since: 843e9998 2026-05-04
+  SU_ASR_CPUS:
+    backends:
+    - k3ir
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 9cfaf7e3 2026-12-03
   TMPDIR:
     backends:
     - compile
@@ -6766,6 +7307,15 @@ flags:
     numerics: build
     owner: null
     since: 07af5f36 2026-11-29
+  XK_ORT_EP:
+    backends:
+    - k3ir
+    default: null
+    doc: Runtime / SpaceMIT EP (backends/k3/xk_ort.cpp, -DXK_ORT_EP), dynamically linked with g++, as a30_k3
+    kind: define
+    numerics: unknown
+    owner: null
+    since: null
   XK_QNN:
     backends:
     - k3ir
@@ -6775,6 +7325,60 @@ flags:
     numerics: build
     owner: null
     since: f567f6ca 2026-11-28
+  XNAV_CKPT:
+    backends:
+    - compile
+    default: /scratch2/dima/planner_port/dl/xnavdp/x-navdp_posttrain.ckpt
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
+  XNAV_EMB:
+    backends:
+    - compile
+    default: '2'
+    doc: 0 dingo, 1 unitree_g1, 2 unitree_go2
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
+  XNAV_PART:
+    backends:
+    - compile
+    default: step_ft
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
+  XNAV_S:
+    backends:
+    - compile
+    default: '8'
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
+  XNAV_SA:
+    backends:
+    - compile
+    default: ''
+    doc: 'opt-in: per-sample self-attention as ONE block-diagonal masked attention'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
+  XNAV_SAMPLE:
+    backends:
+    - compile
+    default: null
+    doc: null
+    kind: env
+    numerics: unknown
+    owner: null
+    since: 58b09b80 2026-12-03
   XPURT_COMPACT_APER:
     backends:
     - compile
@@ -6802,6 +7406,24 @@ flags:
     numerics: instrumentation
     owner: null
     since: dafdcba4 2026-11-30
+  XPURT_DEBUG_PROGRESS:
+    backends:
+    - compile
+    default: null
+    doc: 'vsros fig510 hang localisation: DEBUG ONLY (prints in the run window)'
+    kind: env
+    numerics: unknown
+    owner: null
+    since: c10424d5 2026-11-30
+  XPURT_DEBUG_WATCHDOG:
+    backends:
+    - compile
+    default: null
+    doc: vsros fig510 hang localisation, DEBUG ONLY
+    kind: env
+    numerics: unknown
+    owner: null
+    since: e84667fc 2026-12-03
   XPURT_PY:
     backends:
     - scripts

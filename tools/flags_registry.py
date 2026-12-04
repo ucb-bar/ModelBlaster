@@ -60,7 +60,7 @@ def _backends(files) -> list[str]:
             b.add("adreno")
         elif "kern_neon" in f or "neon16" in f:
             b.add("neon_a78")
-        elif f.startswith("harness_k3ir"):
+        elif f.startswith(("harness_k3ir", "interp")):   # the plan interpreter (interp/, formerly harness_k3ir/)
             b.add("k3ir")
         elif f.startswith("kernels/"):
             b.add(f.split("/")[1])

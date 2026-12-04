@@ -9,11 +9,11 @@ from pathlib import Path
 
 from . import env
 
-SCAN_DIRS = ("pipeline", "harness", "harness_adreno", "harness_gpu16", "harness_hexagon", "harness_k3ir",
+SCAN_DIRS = ("pipeline", "harness", "harness_adreno", "harness_gpu16", "harness_hexagon", "harness_k3ir", "interp",
              "harness_linux", "harness_microros", "harness_multi", "harness_shared_input", "harness_xpurt", "kernels",
              "runtime", "scripts", "models", "src", "cores", "validation", "optimize", "gpu_eval", "benchmarks",
              "mb_datasets", "microbench", "tools", "bench")
-SKIP = ("third_party/", "notes/", "/cache/", "bench/level1/", "tools/dryrun/sdkstub/")
+SKIP = ("third_party/", "notes/", "interp/src/", "/cache/", "bench/level1/", "tools/dryrun/sdkstub/")
 MACRO_PREFIX = ("MB_", "MBH_", "K3_", "HTP_", "AOCL_", "XK_", "MODELBLASTER_", "XPURT_", "MBHTP_")
 # getenv and the runtimes' wrappers (envi, noenv, tf_noenv, d4_noenv, htp_genv: per-graph NAME_<tag> overrides)
 ENV_C = re.compile(r'\b(?:getenv|[a-z_0-9]*env[a-z_0-9]*)\(\s*(?:[A-Za-z_>\-]+\s*,\s*)?"([A-Z][A-Z0-9_]+)"')
