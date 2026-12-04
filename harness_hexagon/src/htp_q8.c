@@ -409,6 +409,13 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     t->out0 = toff(G, op->nout > 0 ? op->out[0] : -1);
     t->out1 = toff(G, op->nout > 1 ? op->out[1] : -1);
     t->w = doff;
+    if (op->ip[0] == 32 && op->ip[5] == 4 && op->ip[6] == 2) {   /* vq-yolo-htp: a cnn group LOAD shares the data (constants
+                                                                 * image + streamed weights) of the plan's first LOAD */
+        int j = 0;
+        while (j < idx && !(G->g.ops[j].kind == K_Q8 && G->g.ops[j].ip[0] == 32 && G->g.ops[j].ip[6] != 2 && G->g.ops[j].ip[1] == op->ip[1])) j++;
+        if (j == idx) { fprintf(stderr, "htp: cnn group LOAD at op %d has no first LOAD\n", idx); exit(5); }
+        t->w = G->tab[j].w;
+    }
     t->bank = t->cs = doff + (uint32_t)op->ip[31];
     t->fp[0] = (float)op->fp[0];
     if (q8a_G != G) q8_arena_plan(G);
