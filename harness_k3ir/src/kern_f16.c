@@ -1805,13 +1805,47 @@ static void hbmm_range(void *vc, int64_t u0, int64_t u1, int wid)
     }
 }
 
+/* (k1-rung-audit) --bmmc 0/1 (default 1): bmm_strided with a non-unit output column stride (Lite-Mono's XCA attn @ v
+ * writes C transposed): the same kernel into a dense [B][M][N] scratch, then a scatter into the strided output. Same
+ * arithmetic per element: byte-identical (the op covers every output element, p[20] = B M N). */
+int k3_bmmc = 1;
+static void hbmm_run_dense(k3_graph *g, k3_op *op);
 static int hbmm_ok(k3_op *op)
 {
     const int64_t *p = op->ip;
-    return p[9] == 1 && p[19] == 1 && (p[14] == 1 || p[13] == 1) && p[0] * p[1] * p[2] * p[4] == p[20];
+    return p[9] == 1 && (p[19] == 1 || k3_bmmc) && (p[14] == 1 || p[13] == 1) && p[0] * p[1] * p[2] * p[4] == p[20];
 }
 
 static void hbmm_run(k3_graph *g, k3_op *op)
+{
+    const int64_t *q = op->ip;
+    if (q[19] != 1) {
+        const int64_t B0 = q[0], B1 = q[1], M = q[2], N = q[4];
+        k3_op o2 = *op;
+        o2.ip[15] = 0; o2.ip[16] = B1 * M * N; o2.ip[17] = M * N; o2.ip[18] = N; o2.ip[19] = 1;
+        k3_tensor *t = &g->t[op->out[0]];
+        h16 *dst = t->data;
+        h16 *tmp = shared_scratch(3, sizeof(h16) * (size_t)(B0 * B1 * M * N) + 64);
+        t->data = tmp;
+        hbmm_run_dense(g, &o2);
+        t->data = dst;
+        const int64_t co = q[15], cs0 = q[16], cs1 = q[17], csm = q[18], csn = q[19];
+        for (int64_t x = 0; x < B0; x++)
+            for (int64_t y = 0; y < B1; y++)
+                for (int64_t m = 0; m < M; m++) {
+                    const h16 *src = tmp + ((x * B1 + y) * M + m) * N;
+                    h16 *d = dst + co + x * cs0 + y * cs1 + m * csm;
+                    for (int64_t n = 0; n < N;) {
+                        size_t vl = __riscv_vsetvl_e16m4(N - n);
+                        __riscv_vsse16_v_f16m4(d + n * csn, csn * 2, __riscv_vle16_v_f16m4(src + n, vl), vl);
+                        n += (int64_t)vl;
+                    }
+                }
+        return;
+    }
+    hbmm_run_dense(g, op);
+}
+static void hbmm_run_dense(k3_graph *g, k3_op *op)
 {
 #ifndef K3_NO_IME
     if ((k3_hime & 2) && __riscv_vlenb() == 128) { hbmi_run(g, op); return; }
@@ -2482,6 +2516,110 @@ static int hlut_run(const h16 *a, h16 *y, int64_t n, int kind, float sc)
     if (n < k3_par_min) hlut_range(&c, 0, n, 0); else k3_parallel(n, 8192, hlut_range, &c);
     return 1;
 }
+/* (k1-rung-audit) --rlut 1 (default): fp16 unary ops without an fp16 kernel (ewise1 opcodes other than 14 / 15,
+ * ewise_scalar) run through a 65536-entry table built from the reference's own scalar map (kern_ref.c ew1 / ews on the
+ * widened binary16 value, (_Float16) rounding), so every output equals the reference's byte for byte by construction
+ * (NaN encodings included: the table covers every input bit pattern). Built once per (kind, opcode, constants) at
+ * prepare time; lookups as hlut_range (K1: vector gathers). --rlut 0: those ops stay on the reference wrapper. */
+int k3_rlut = 1;
+int k3_ew2x = 1;   /* (k1-rung-audit) --ew2x 0/1: ewise2 sub / div (alpha 1, inner strides 0 / 1) on the fp16 path */
+typedef struct { int kind, opc; uint32_t a, b; uint16_t *t; } rlut_ent;
+static rlut_ent g_rlut[64];
+static int g_nrlut;
+static const uint16_t *rlut_get(int kind, int opc, float a, float b)
+{
+    uint32_t ab, bb;
+    memcpy(&ab, &a, 4); memcpy(&bb, &b, 4);
+    pthread_mutex_lock(&g_hlut_mx);
+    for (int i = 0; i < g_nrlut; i++)
+        if (g_rlut[i].kind == kind && g_rlut[i].opc == opc && g_rlut[i].a == ab && g_rlut[i].b == bb) {
+            const uint16_t *t = g_rlut[i].t;
+            pthread_mutex_unlock(&g_hlut_mx);
+            return t;
+        }
+    uint16_t *t = NULL;
+    if (g_nrlut < 64 && !posix_memalign((void **)&t, 64, 65536 * 2)) {
+        for (int i = 0; i < 65536; i++) {
+            uint16_t u = (uint16_t)i;
+            h16 x;
+            memcpy(&x, &u, 2);
+            const float r = kind == K_EWISE1 ? k3_ref_ew1(opc, (float)x, a, b) : k3_ref_ews(opc, (float)x, a);
+            const h16 y = (h16)r;
+            memcpy(&t[i], &y, 2);
+        }
+        g_rlut[g_nrlut++] = (rlut_ent){kind, opc, ab, bb, t};
+        if (k3_hlut_dbg) fprintf(stderr, "RLUT table kind=%d opc=%d a=%g b=%g\n", kind, opc, (double)a, (double)b);
+    }
+    pthread_mutex_unlock(&g_hlut_mx);
+    return t;
+}
+static int rlut_prepare(k3_graph *g, k3_op *op)
+{
+    if (!k3_rlut) return 0;
+    for (int j = 0; j < op->nin; j++) if (g->t[op->in[j]].dtype != DT_F16) return 0;
+    for (int j = 0; j < op->nout; j++) if (g->t[op->out[j]].dtype != DT_F16) return 0;
+    if (op->nin != 1 || op->nout != 1) return 0;
+    const int opc = (int)P(0);
+    if (op->kind == K_EWISE1 && !(opc <= 17 || opc == 19 || opc == 20 || opc == 30)) return 0;   /* ew1's opcodes */
+    if (op->kind == K_EWISE_SCALAR && !(opc <= 6 || opc == 8 || opc == 9)) return 0;             /* ews's opcodes */
+    if (!rlut_get(op->kind, opc, (float)op->fp[0], op->kind == K_EWISE1 ? (float)op->fp[1] : 0.0f)) return 0;
+    op->prep.kpad = K3_RLUT_MARK;
+    return 1;
+}
+static void rlut_run(k3_graph *g, k3_op *op)
+{
+    const uint16_t *t = rlut_get(op->kind, (int)P(0), (float)op->fp[0], op->kind == K_EWISE1 ? (float)op->fp[1] : 0.0f);
+    const int mode = k3_hlut > 0 ? k3_hlut : (__riscv_vlenb() == 32 ? 2 : 1);
+    hlut_ctx c = {(const uint16_t *)k3_ptr(g, op->in[0]), t, (uint16_t *)k3_ptr(g, op->out[0]), mode};
+    const int64_t n = P(1);
+    if (n < k3_par_min) hlut_range(&c, 0, n, 0); else k3_parallel(n, 8192, hlut_range, &c);
+}
+
+/* (k1-rung-audit) --hred 1 (default): reduce opcodes 0 sum, 1 mean, 5 sum of squares, 6 L2 norm with inner = 1 on binary16
+ * tensors: one output row per vector lane (rows read with a strided load), each lane's sum over r in the reference's
+ * order (fp32 accumulator from 0; v * v of binary16 values is exact in fp32, so vfwmacc equals the reference's
+ * acc += v * v), then mean / sqrt in fp32 (correctly rounded, as divf / sqrtf) and one rounding: byte-identical. */
+int k3_hred = 1;
+typedef struct { k3_graph *g; k3_op *op; } hred_ctx;
+static void hred_range(void *vc, int64_t o0, int64_t o1, int wid)
+{
+    (void)wid;
+    hred_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    const int64_t R = P(1), opc = P(3);
+    const h16 *x = k3_ptr(g, op->in[0]);
+    h16 *y = k3_ptr(g, op->out[0]);
+    for (int64_t o = o0; o < o1;) {
+        const size_t vl = __riscv_vsetvl_e32m4((size_t)(o1 - o));
+        vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        const h16 *xr = x + o * R;
+        for (int64_t r = 0; r < R; r++) {
+            const vfloat16m2_t v = __riscv_vlse16_v_f16m2(xr + r, (ptrdiff_t)(R * 2), vl);
+            acc = (opc == 5 || opc == 6) ? __riscv_vfwmacc_vv_f32m4(acc, v, v, vl) : __riscv_vfwadd_wv_f32m4(acc, v, vl);
+        }
+        if (opc == 1) acc = __riscv_vfdiv_vf_f32m4(acc, (float)R, vl);
+        if (opc == 6) acc = __riscv_vfsqrt_v_f32m4(acc, vl);
+        __riscv_vse16_v_f16m2(y + o, __riscv_vfncvt_f_f_w_f16m2(acc, vl), vl);
+        o += (int64_t)vl;
+    }
+}
+static int hred_ok(k3_graph *g, k3_op *op)
+{
+    if (!k3_hred || P(2) != 1) return 0;
+    const int64_t opc = P(3);
+    if (!(opc == 0 || opc == 1 || opc == 5 || opc == 6)) return 0;
+    return g->t[op->in[0]].dtype == DT_F16 && g->t[op->out[0]].dtype == DT_F16;
+}
+static void hred_run(k3_graph *g, k3_op *op)
+{
+    hred_ctx c = {g, op};
+    const int64_t outer = P(0);
+    const int64_t vmax = (int64_t)__riscv_vsetvlmax_e32m4();
+    if (k3_pool_size() == 1 || outer <= vmax) { hred_range(&c, 0, outer, 0); return; }
+    k3_parallel(outer, vmax, hred_range, &c);
+}
+
 static int only_reader(k3_graph *g, int t, int reader)
 {
     for (int j = 0; j < g->n_ops; j++) {
@@ -2566,6 +2704,19 @@ static void hew2_range(void *vc, int64_t r0, int64_t r1, int wid)
         int64_t pa = 0, pb = 0;
         for (int k = 0; k < 5; k++) { pa += idx[k] * sa[k]; pb += idx[k] * sb[k]; }
         h16 *yo = y + r * n5;
+        if (opc == 1 || opc == 3) {   /* (k1-rung-audit) sub / div: the reference's fp32 operation on the widened
+                                       * operands, one rounding to binary16 (alpha 1 only): byte-identical */
+            for (int64_t i = 0; i < n5;) {
+                size_t vl = __riscv_vsetvl_e16m4(n5 - i);
+                vfloat16m4_t va = sa[5] ? __riscv_vle16_v_f16m4(a + pa + i, vl) : __riscv_vfmv_v_f_f16m4(a[pa], vl);
+                vfloat16m4_t vb = sb[5] ? __riscv_vle16_v_f16m4(b + pb + i, vl) : __riscv_vfmv_v_f_f16m4(b[pb], vl);
+                vfloat32m8_t wa = __riscv_vfwcvt_f_f_v_f32m8(va, vl), wb = __riscv_vfwcvt_f_f_v_f32m8(vb, vl);
+                vfloat32m8_t wr = opc == 1 ? __riscv_vfsub_vv_f32m8(wa, wb, vl) : __riscv_vfdiv_vv_f32m8(wa, wb, vl);
+                __riscv_vse16_v_f16m4(yo + i, __riscv_vfncvt_f_f_w_f16m4(wr, vl), vl);
+                i += (int64_t)vl;
+            }
+            continue;
+        }
         for (int64_t i = 0; i < n5;) {
             size_t vl = __riscv_vsetvl_e16m8(n5 - i);
             vfloat16m8_t va = sa[5] ? __riscv_vle16_v_f16m8(a + pa + i, vl) : __riscv_vfmv_v_f_f16m8(a[pa], vl);
@@ -2689,6 +2840,67 @@ static void hnorm_range(void *vc, int64_t m0, int64_t m1, int wid)
 }
 
 /* ---- sdpa [BH, S, D]: q K^T (fp16 GEMM, fp32 scores), fp32 softmax, P V with V widened, one rounding */
+/* (k1-rung-audit) --sdpa-pv 0/1/2 (default 0): P V variants, each output the same fp32 FMA chain in j order (vfmacc,
+ * fused, accumulator 0 at j = 0), one rounding: byte-identical to 0. 1: D <= VLMAX(e32m8) in one m8 vector, 3 query rows
+ * per widened V row (fewer V loads / widenings and scalar P loads per MAC). 2: as 1, with the j loop in blocks of
+ * --sdpa-jb (64) rows of V (an L1-resident V block for every row group; fp32 partial chains kept in a per-unit buffer,
+ * stored and reloaded exactly). K3_SDPA_PROF=1: per-phase CPU time (transpose, q K^T, softmax, P V) summed over workers,
+ * printed at exit (timing only). */
+int k3_sdpa_pv = 0, k3_sdpa_jb = 64;
+#include <stdatomic.h>
+#include <time.h>
+static _Atomic uint64_t g_sdpa_t[4];
+static int g_sdpa_prof = -1;
+static inline uint64_t sdpa_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static void sdpa_prof_print(void)
+{
+    fprintf(stderr, "SDPA_PHASE_MS tr=%.3f qk=%.3f soft=%.3f pv=%.3f (cpu time, all workers, all calls)\n", g_sdpa_t[0] / 1e6,
+            g_sdpa_t[1] / 1e6, g_sdpa_t[2] / 1e6, g_sdpa_t[3] / 1e6);
+}
+static int sdpa_prof_on(void)
+{
+    if (g_sdpa_prof < 0) { const char *e = getenv("K3_SDPA_PROF"); g_sdpa_prof = e && atoi(e) > 0; if (g_sdpa_prof) atexit(sdpa_prof_print); }
+    return g_sdpa_prof;
+}
+/* rows [i0, i0 + n) of one unit (P in sc, row stride S) times V (S x D, row stride D) into y rows (stride D); jb > 0: blocks */
+static void hsdpa_pv_m8(const float *sc, int S, int D, const h16 *vb, h16 *yo, int n, int jb, float *acc)
+{
+    const size_t vl = __riscv_vsetvl_e32m8((size_t)D);
+    if (jb <= 0) jb = S;
+    for (int j0 = 0; j0 < S; j0 += jb) {
+        const int j1 = j0 + jb < S ? j0 + jb : S, last = j1 == S;
+        int i = 0;
+        for (; i + 3 <= n; i += 3) {
+            const float *p0 = sc + (size_t)i * S, *p1 = p0 + S, *p2 = p1 + S;
+            vfloat32m8_t a0, a1, a2;
+            if (j0 == 0) { a0 = __riscv_vfmv_v_f_f32m8(0.0f, vl); a1 = a0; a2 = a0; }
+            else { a0 = __riscv_vle32_v_f32m8(acc + (size_t)i * D, vl); a1 = __riscv_vle32_v_f32m8(acc + (size_t)(i + 1) * D, vl);
+                   a2 = __riscv_vle32_v_f32m8(acc + (size_t)(i + 2) * D, vl); }
+            for (int j = j0; j < j1; j++) {
+                const vfloat32m8_t vv = __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(vb + (size_t)j * D, vl), vl);
+                a0 = __riscv_vfmacc_vf_f32m8(a0, p0[j], vv, vl);
+                a1 = __riscv_vfmacc_vf_f32m8(a1, p1[j], vv, vl);
+                a2 = __riscv_vfmacc_vf_f32m8(a2, p2[j], vv, vl);
+            }
+            if (last) {
+                __riscv_vse16_v_f16m4(yo + (size_t)i * D, __riscv_vfncvt_f_f_w_f16m4(a0, vl), vl);
+                __riscv_vse16_v_f16m4(yo + (size_t)(i + 1) * D, __riscv_vfncvt_f_f_w_f16m4(a1, vl), vl);
+                __riscv_vse16_v_f16m4(yo + (size_t)(i + 2) * D, __riscv_vfncvt_f_f_w_f16m4(a2, vl), vl);
+            } else {
+                __riscv_vse32_v_f32m8(acc + (size_t)i * D, a0, vl); __riscv_vse32_v_f32m8(acc + (size_t)(i + 1) * D, a1, vl);
+                __riscv_vse32_v_f32m8(acc + (size_t)(i + 2) * D, a2, vl);
+            }
+        }
+        for (; i < n; i++) {
+            const float *pr = sc + (size_t)i * S;
+            vfloat32m8_t a = j0 == 0 ? __riscv_vfmv_v_f_f32m8(0.0f, vl) : __riscv_vle32_v_f32m8(acc + (size_t)i * D, vl);
+            for (int j = j0; j < j1; j++)
+                a = __riscv_vfmacc_vf_f32m8(a, pr[j], __riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(vb + (size_t)j * D, vl), vl), vl);
+            if (last) __riscv_vse16_v_f16m4(yo + (size_t)i * D, __riscv_vfncvt_f_f_w_f16m4(a, vl), vl);
+            else __riscv_vse32_v_f32m8(acc + (size_t)i * D, a, vl);
+        }
+    }
+}
 typedef struct { k3_graph *g; k3_op *op; h16 *kt; } hsdpa_ctx;
 
 static void hsdpa_tr(void *vc, int64_t b0, int64_t b1, int wid)
@@ -2726,11 +2938,22 @@ static void hsdpa_range(void *vc, int64_t u0, int64_t u1, int wid)
     h16 *y = OUT(0);
     float *sc = scratch(1, sizeof(float) * 32 * (size_t)S);
     const float scale = 1.0f / sqrtf((float)D);
+    const int pf = sdpa_prof_on();
+    const int pv8 = k3_sdpa_pv > 0 && (size_t)D <= __riscv_vsetvlmax_e32m8();
+    float *pacc = pv8 && k3_sdpa_pv == 2 ? scratch(6, sizeof(float) * 32 * (size_t)D) : NULL;
     for (int64_t u = u0; u < u1; u++) {
         const int b = (int)(u / nb), i0 = (int)(u % nb) * 32, i1 = i0 + 32 < S ? i0 + 32 : S;
+        uint64_t t0 = pf ? sdpa_now() : 0, t1 = 0, t2 = 0;
         hgemm(q + (size_t)b * S * D + (size_t)i0 * D, D, c->kt + (size_t)b * D * S, S, sc, S, 0, i1 - i0, D, S, NULL, 0, 0);
+        if (pf) t1 = sdpa_now();
         for (int i = 0; i < i1 - i0; i++) soft_row32(sc + (size_t)i * S, sc + (size_t)i * S, S, scale);
+        if (pf) t2 = sdpa_now();
         const h16 *vb = v + (size_t)b * S * D;
+        if (pv8) {
+            hsdpa_pv_m8(sc, S, D, vb, y + ((size_t)b * S + i0) * D, i1 - i0, k3_sdpa_pv == 2 ? k3_sdpa_jb : 0, pacc);
+            if (pf) { const uint64_t t3 = sdpa_now(); g_sdpa_t[1] += t1 - t0; g_sdpa_t[2] += t2 - t1; g_sdpa_t[3] += t3 - t2; }
+            continue;
+        }
         int ib = 0;
         if (K1SEL(32) && (k3_k1sel & 4))   /* k1-envelope: 6 query rows share each widened V row (per output the same fp32 FMA chain in j order) */
             for (; ib + 6 <= i1 - i0; ib += 6) {
@@ -2782,6 +3005,7 @@ static void hsdpa_range(void *vc, int64_t u0, int64_t u1, int wid)
                 d0 += (int)vl;
             }
         }
+        if (pf) { const uint64_t t3 = sdpa_now(); g_sdpa_t[1] += t1 - t0; g_sdpa_t[2] += t2 - t1; g_sdpa_t[3] += t3 - t2; }
     }
 }
 
@@ -2789,7 +3013,9 @@ static void hsdpa_run(k3_graph *g, k3_op *op)
 {
     const int BH = (int)P(0), S = (int)P(1), D = (int)P(2);
     hsdpa_ctx c = {g, op, shared_scratch(2, sizeof(h16) * (size_t)BH * S * D)};
+    const uint64_t tt0 = sdpa_prof_on() ? sdpa_now() : 0;
     par(BH, (int64_t)BH * S * D, hsdpa_tr, &c);
+    if (tt0) g_sdpa_t[0] += sdpa_now() - tt0;
     const int64_t nu = (int64_t)BH * ((S + 31) / 32);
     if (k3_pool_size() == 1) hsdpa_range(&c, 0, nu, 0);
     else k3_parallel(nu, 1, hsdpa_range, &c);
@@ -4743,8 +4969,10 @@ int k3_f16_prepare(k3_graph *g, k3_op *op)
         return all_f16(g, op);
     case K_LAYER_NORM: case K_RMS_NORM:
         return all_f16(g, op) && (!op->wp[0] || (P(K3_IP_WF16) & 1)) && (!op->wp[1] || ((P(K3_IP_WF16) >> 1) & 1));
-    case K_EWISE1: return all_f16(g, op) && (P(0) == 14 || P(0) == 15);
-    case K_EWISE2: return all_f16(g, op) && (P(0) == 0 || P(0) == 2) && op->fp[0] == 1.0 &&
+    case K_EWISE1: return all_f16(g, op) && (P(0) == 14 || P(0) == 15 || rlut_prepare(g, op));
+    case K_EWISE_SCALAR: return rlut_prepare(g, op);
+    case K_REDUCE: if (hred_ok(g, op)) { op->prep.kpad = K3_RLUT_MARK; return 1; } return 0;
+    case K_EWISE2: return all_f16(g, op) && (P(0) == 0 || P(0) == 2 || (k3_ew2x && (P(0) == 1 || P(0) == 3))) && op->fp[0] == 1.0 &&
                           (op->ip[7 + 5] == 0 || op->ip[7 + 5] == 1) && (op->ip[13 + 5] == 0 || op->ip[13 + 5] == 1);
     case K_QUANTIZE_ROWS_S8:
         if (g->t[op->in[0]].dtype != DT_F16) return 0;
@@ -4796,7 +5024,10 @@ void k3_f16_run(k3_graph *g, k3_op *op)
     case K_SOFTMAX: par(P(0), P(0) * P(1), hsoftmax_range, &c); break;
     case K_LAYER_NORM: case K_RMS_NORM: par(P(0), P(0) * P(1), hnorm_range, &c); break;
     case K_ROPE_HALF: par(P(0), P(0) * P(1) * P(2) * 2, hrope_range, &c); break;
+    case K_EWISE_SCALAR: rlut_run(g, op); break;
+    case K_REDUCE: hred_run(g, op); break;
     case K_EWISE1:
+        if (op->prep.kpad == K3_RLUT_MARK) { rlut_run(g, op); break; }
         if (P(0) == 14 && hlut_run(IN(0), OUT(0), P(1), K_EWISE1, (float)op->fp[0])) break;
         if (P(1) < k3_par_min) hew_range(&c, 0, P(1), 0); else k3_parallel(P(1), 8192, hew_range, &c); break;
     case K_GELU_EXACT: case K_MUL_SCALAR: case K_SILU: case K_GELU: case K_TANH: case K_SOFTPLUS: case K_SIGMOID:
