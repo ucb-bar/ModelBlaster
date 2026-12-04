@@ -10,7 +10,7 @@ int k3_blis_grid[1];
 int k3_blis_pf;
 int k3_attn_mode;
 int k3_t2_parts, k3_t2_ovl, k3_t2_dma, k3_dconv, k3_dconv_wkb;
-int k3_copyfast, k3_dc_1x1, k3_silu_fast, k3_dc_nchw, k3_dc_nbmaj, k3_dc_cat, k3_dc_pw, k3_dc_vst;
+int k3_copyfast, k3_dc_1x1, k3_silu_fast, k3_dc_nchw, k3_dc_nbmaj, k3_dc_cat, k3_dc_pw, k3_dc_vst, k3_dc_nchwim;
 int g_silu_fast_cache[2] = {-1, -1};
 int k3_silufuse, k3_hew_w, k3_silu_blk, k3_dc, k3_dc_check, k3_dc_sl;
 const char *k3_dc_ops;
@@ -65,6 +65,10 @@ int k3_i2cs_zip = 1;
 int k3_gemm_order, k3_mc_kb;
 int k3_apf;
 int k3_fstore16;
+int k3_epik1, k3_i2gs, k3_epiz, k3_lay_stem, k3_ko, k3_ko_kb, k3_ko_maxmb, k3_ko_minkb, k3_i2px16;
+int k3_ko_plan(k3_graph *g) { (void)g; return 0; }
+long k3_epik1_n;
+int k3_kc_small, k3_kouter, k3_kouter_kb, k3_ktouch, k3_laymb;   /* k1-opt2 knobs (kern_opt.c only) */
 int k3_kc_kb;
 int k3_xg, k3_xg_kb, k3_ntl;
 int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin;
@@ -88,4 +92,6 @@ int k3_dw_s2, k3_i2c1;
 int k3_hgemm32;
 /* idle-opt --hime (kern_f16.c, K3 only): flags k3ir.c sets from its arguments (ventuno-scenarios merge: host build links) */
 int k3_hime, k3_hime_check, k3_hime_sc, k3_hime_tm, k3_hime_tcm, k3_hime_own, k3_hime_bt, k3_hime_pkv, k3_hime_dbg;
+int k3_k1opt, k3_k1sel, k3_hkc;   /* k1-envelope track A (kern_f16.c) */
 long k3_hime_bad, k3_hime_nchk;
+int k3_is_k1(void) { return 0; }    /* k1-envelope (kern_opt.c on riscv) */

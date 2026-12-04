@@ -28,7 +28,7 @@ import f16_ir  # noqa: E402
 from modelblaster.pipeline import int8_mixed as M  # noqa: E402
 
 
-def chains(ir, mode: int = 8, one_by_one: bool = True) -> dict:
+def chains(ir, mode: int = 8, one_by_one: bool = True, nchw_ok: bool = True) -> dict:
     """linear op index -> (im2col op, quantize op, linear op) for every chain the C plan takes (mode 16 also takes
     the 1 x 1 convs unless one_by_one is False, as --dc-1x1)"""
     T, ops, W = ir.graph["tensors"], ir.ops, ir.weights
@@ -38,7 +38,8 @@ def chains(ir, mode: int = 8, one_by_one: bool = True) -> dict:
         if f16_ir.base_kind(im["op"]) != "im2col" or qo["op"] != "quantize_rows_s8" or li["op"] != "linear_dq_s8":
             continue
         sh = im["shape"]
-        if sh.get("layout") != "nhwc" or (sh["KH"] * sh["KW"] < 2 and not (mode == 16 and one_by_one)) or sh["KH"] > 7 or sh["KW"] > 7:
+        nchw = sh.get("layout") != "nhwc"     # (k1-vipl) NCHW im2col ((ic, kh, kw) columns): stems with IC <= 4
+        if (nchw and (sh["IC"] > 4 or not nchw_ok)) or (sh["KH"] * sh["KW"] < 2 and not (mode == 16 and one_by_one)) or sh["KH"] > 7 or sh["KW"] > 7:
             continue
         if sh["SH"] != sh["SW"] or sh["SH"] not in (1, 2) or sh["DH"] != 1 or sh["DW"] != 1:
             continue
@@ -77,7 +78,12 @@ def conv(ir, im: dict, li: dict, x: torch.Tensor, mode: int) -> torch.Tensor:
     sh = im["shape"]
     IC, KH, KW = sh["IC"], sh["KH"], sh["KW"]
     N = li["shape"]["N"]
-    w = torch.from_numpy(np.asarray(ir.weights[li["weight"]], np.int8).astype(np.float64)).reshape(N, KH * KW, IC)
+    w = torch.from_numpy(np.asarray(ir.weights[li["weight"]], np.int8).astype(np.float64))
+    if sh.get("layout") != "nhwc":                                # (k1-vipl) (ic, kh, kw) columns, NCHW source
+        w = w.reshape(N, IC, KH * KW).transpose(1, 2).contiguous()
+        x = x.reshape(IC, sh["IH"] * sh["IW"]).T.contiguous()
+    else:
+        w = w.reshape(N, KH * KW, IC)
     ws = torch.from_numpy(np.asarray(ir.weights[li["w_scale"]], np.float32))
     b = torch.from_numpy(np.asarray(ir.weights[li["bias"]], np.float32)) if li.get("bias") else torch.zeros(N)
     x = x.reshape(sh["IH"] * sh["IW"], IC).float()
@@ -106,11 +112,13 @@ def conv(ir, im: dict, li: dict, x: torch.Tensor, mode: int) -> torch.Tensor:
     return y + b[None, :]
 
 
-def walk(ir, inputs: dict, mode: int, record=None, keep=None) -> dict:
+def walk(ir, inputs: dict, mode: int, record=None, keep=None, nchw_ok: bool = True, only=None) -> dict:
     """f16_ir.walk with the dc chains replaced (mode 0: f16_ir.walk itself)"""
     if mode == 0:
         return f16_ir.walk(ir, inputs, record=record, keep=keep)
-    ch = chains(ir, mode)
+    ch = chains(ir, mode, nchw_ok=nchw_ok)
+    if only is not None:
+        ch = {k: v for k, v in ch.items() if k in only}
     skip = {i - 2 for i in ch} | {i - 1 for i in ch}
     wt = M._walk_torch()
     T = ir.graph["tensors"]

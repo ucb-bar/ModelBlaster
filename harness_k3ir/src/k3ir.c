@@ -39,7 +39,7 @@ const char *k3_kind_names[K_NKINDS] = {
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
     "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce",
     "topk", "row_gather", "msda", "wattn",
-    "conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8", "qin_s8", "dq_s8"};
+    "conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8", "qin_s8", "dq_s8", "q8"};
 
 int k3_backend = BK_REF;
 int k3_opt_mask = -1;
@@ -417,6 +417,7 @@ static void load_graph(k3_graph *g, const char *plan, const char *wb, const char
         k3_op *op = &g->ops[i];
         const int64_t *q = p;
         op->kind = (int)q[0];
+        if (op->kind == 100) op->kind = K_Q8;         /* (k1-vipl) harness_hexagon/q8 plans: static W8A8 kinds */
         op->nin = (int)q[1];
         op->nout = (int)q[2];
         q += 3;
@@ -468,6 +469,10 @@ static void prepare_tag(k3_graph *g, const char *tag)
         op->impl = 0;
         op->cl = g_place_ops ? is_gemm_kind(op->kind) : gp;
         op->f16 = k3_op_is_f16(g, op);
+        if (op->kind == K_Q8) {                 /* (k1-vipl) static W8A8 ViPlanner (kern_q8.c) */
+            if (k3_backend != BK_REF) op->impl = k3_q8_prepare(g, op);
+            continue;
+        }
         if (op->kind >= K_CONV_S8) {            /* (k3_m5) static int8 path */
             if (k3_backend != BK_REF) op->impl = k3_s8_prepare(g, op);
             continue;
@@ -492,6 +497,7 @@ static void prepare_tag(k3_graph *g, const char *tag)
     { extern int k3_bil, k3_bil_plan(k3_graph *); if (k3_backend != BK_REF && k3_bil) { const int nb = k3_bil_plan(g); if (nb) printf("BIL %s chains=%d\n", tag, nb); } }
     { extern int k3_dconv, k3_dconv_plan(k3_graph *); if (k3_backend != BK_REF && k3_dconv && !g_check) printf("DCONV %s convs=%d\n", tag, k3_dconv_plan(g)); }
     if (k3_backend != BK_REF) k3_s8_plan(g);
+    { extern int k3_ko_plan(k3_graph *); if (k3_backend != BK_REF && !g_check) { const int nk = k3_ko_plan(g); if (nk) printf("KO %s chains=%d\n", tag, nk); } }
     { extern int k3_dc, k3_dc_plan(k3_graph *); extern void k3_dc_report(k3_graph *, const char *);
       if (k3_backend != BK_REF && k3_dc && !g_check) { k3_dc_plan(g); k3_dc_report(g, tag); } }
     g->prof = calloc(g->n_ops, sizeof(uint64_t));
@@ -623,7 +629,9 @@ static void run_op_here(k3_graph *g, k3_op *op, int idx)
     g_cur_kind = op->kind;
     if (op->impl == 2) return;                    /* fused into a later op */
     uint64_t t0 = g_prof_on ? k3_now_ns() : 0;
-    if (op->impl == 3) {
+    if (op->kind == K_Q8) {
+        if (op->impl) k3_q8_run(g, op); else k3_q8_ref(g, op);
+    } else if (op->impl == 3) {
         k3_attn_run(g, op);
         if (k3_attn_check) { extern void k3_attn_verify(k3_graph *, k3_op *); k3_attn_verify(g, op); }
     } else if (op->impl == 4) {
@@ -825,6 +833,7 @@ static void setup_flags(int argc, char **argv)
       k3_dc_check = atoi(argval(argc, argv, "--dc-check", "0")); k3_dc_sl = atoi(argval(argc, argv, "--dc-sl", "1"));
       { extern int k3_dc_1x1, k3_dc_nchw; k3_dc_1x1 = atoi(argval(argc, argv, "--dc-1x1", "1")); k3_dc_nchw = atoi(argval(argc, argv, "--dc-nchw", "1"));
         { extern int k3_dc_nbmaj, k3_dc_cat; k3_dc_nbmaj = atoi(argval(argc, argv, "--dc-nbmaj", "1")); k3_dc_cat = atoi(argval(argc, argv, "--dc-cat", "1")); }
+        { extern int k3_dc_nchwim; k3_dc_nchwim = atoi(argval(argc, argv, "--dc-nchwim", "1")); }
         { extern int k3_dc_pw, k3_dc_vst; k3_dc_pw = atoi(argval(argc, argv, "--dc-pw", "1")); k3_dc_vst = atoi(argval(argc, argv, "--dc-vst", "0")); }
         { extern int k3_s8, k3_s8_pw; k3_s8 = atoi(argval(argc, argv, "--s8", "1")); k3_s8_pw = atoi(argval(argc, argv, "--s8-pw", "1"));
           extern int k3_s8_vst; k3_s8_vst = atoi(argval(argc, argv, "--s8-vst", "1")); } }
@@ -846,11 +855,25 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_i2px_b; k3_i2px_b = atoi(argval(argc, argv, "--i2px-b", "-1")); }
     g_prof_on = argflag(argc, argv, "--prof");
     extern int k3_par_min, k3_prefetch, k3_cbozero, k3_skip_epilogue;
-    k3_par_min = atoi(argval(argc, argv, "--par-min", "32768"));
+    /* k1-envelope: on the K1's X60 harts (k3_cpu_x60, kern_f16.c) small row ops go parallel from 2048 elements (the
+     * DiffuseLoco student's softmax / layer norm / bmm / gelu ran serial at the K3 threshold); byte-identical (only the
+     * partition of rows over the team changes). Elsewhere unchanged. --pool 1 (static split) saves another ~7 % on the
+     * student at 4 harts but costs ViPlanner W8A8 +8 % (437 -> 467 ms), so it is not a default. */
+    extern int k3_cpu_x60(void) __attribute__((weak));
+    const int x60 = k3_cpu_x60 && k3_cpu_x60();
+    k3_par_min = atoi(argval(argc, argv, "--par-min", x60 ? "2048" : "32768"));
     { extern int k3_gemm_order, k3_mc_kb; k3_gemm_order = atoi(argval(argc, argv, "--gemm-order", "-1"));
-      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1")); }
+      k3_mc_kb = atoi(argval(argc, argv, "--mc-kb", "-1"));
+      /* k1-envelope: on the K1 the auto packed-activation chunk is 48 KB (board: ViPlanner 4 harts 437 -> 425 ms, Qwen
+       * group 188 -> 187, DA-V2 154 int8 unchanged; byte-identical: the chunking changes no operand or order) */
+      { extern int k3_is_k1(void); if (k3_mc_kb < 0 && k3_backend == BK_X100 && k3_is_k1()) k3_mc_kb = 48; } }
     { extern int k3_apf; k3_apf = argflag(argc, argv, "--apf"); }
     { extern int k3_kc_kb; k3_kc_kb = atoi(argval(argc, argv, "--kc-kb", "-1")); }
+    { extern int k3_ktouch; k3_ktouch = atoi(argval(argc, argv, "--ktouch", "0")); }   /* k1-opt2 */
+    { extern int k3_kouter, k3_kouter_kb; k3_kouter = atoi(argval(argc, argv, "--kouter", "0"));    /* k1-opt2 */
+      k3_kouter_kb = atoi(argval(argc, argv, "--kouter-kb", "16")); }
+    { extern int k3_laymb; k3_laymb = atoi(argval(argc, argv, "--laymb", "-1")); }   /* k1-opt2 */
+    { extern int k3_kc_small; k3_kc_small = atoi(argval(argc, argv, "--kc-small", "-1")); }   /* k1-opt2 */
     { extern int k3_x34, k3_x34_g, k3_x34_kc, k3_x34_nmin; k3_x34 = atoi(argval(argc, argv, "--x34", "-1"));
       k3_x34_nmin = atoi(argval(argc, argv, "--x34-nmin", "0"));
       k3_x34_kc = atoi(argval(argc, argv, "--x34-kc", "0"));
@@ -872,12 +895,28 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_vpack, k3_gload; k3_vpack = atoi(argval(argc, argv, "--vpack", "-1"));
       k3_gload = atoi(argval(argc, argv, "--gload", "-1")); }
     { extern int k3_fstore16; k3_fstore16 = atoi(argval(argc, argv, "--fstore16", "-1")); }
+    { extern int k3_i2gs; k3_i2gs = atoi(argval(argc, argv, "--i2gs", "0")); }   /* k1-vipl */
+    { extern int k3_epiz; k3_epiz = atoi(argval(argc, argv, "--epiz", "0")); }   /* k1-vipl */
+    { extern int k3_lay_stem; k3_lay_stem = atoi(argval(argc, argv, "--lay-stem", "1")); }   /* k1-vipl */
+    { extern int k3_ko, k3_ko_kb, k3_ko_maxmb; k3_ko = atoi(argval(argc, argv, "--ko", "0")); k3_ko_kb = atoi(argval(argc, argv, "--ko-kb", "160"));
+      k3_ko_maxmb = atoi(argval(argc, argv, "--ko-maxmb", "64")); }   /* k1-vipl */
+    { extern int k3_ko_minkb; k3_ko_minkb = atoi(argval(argc, argv, "--ko-minkb", "48")); }
+    { extern int k3_i2px16; k3_i2px16 = atoi(argval(argc, argv, "--i2px16", "0")); }   /* k1-vipl */
+    { extern int k3_q8k, k3_q8_mckb; k3_q8k = atoi(argval(argc, argv, "--q8k", "-1")); k3_q8_mckb = atoi(argval(argc, argv, "--q8-mckb", "48")); }   /* k1-vipl */
+    { extern int k3_q8_vepi, k3_q8_dkb; k3_q8_vepi = atoi(argval(argc, argv, "--q8-vepi", "1")); k3_q8_dkb = atoi(argval(argc, argv, "--q8-dkb", "160")); }
+    { extern int k3_q8_ko; k3_q8_ko = atoi(argval(argc, argv, "--q8-ko", "-1")); }
+    { extern int k3_q8_slide; k3_q8_slide = atoi(argval(argc, argv, "--q8-slide", "0")); }   /* board j20: the sliding conv loses (338 vs 281 ms): off */
+    { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
+      if (k3_epik1 < 0) k3_epik1 = k3_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
     k3_skip_epilogue = argflag(argc, argv, "--no-epilogue") ? 1 : atoi(argval(argc, argv, "--epi-mode", "3"));
     k3_prefetch = argflag(argc, argv, "--prefetch");
     k3_cbozero = !argflag(argc, argv, "--no-cbozero");
     extern int k3_vperm, k3_hg_cfg;
     k3_hg_cfg = atoi(argval(argc, argv, "--hg-cfg", "0"));
+    { extern int k3_k1opt; k3_k1opt = atoi(argval(argc, argv, "--k1opt", "-1")); }   /* k1-envelope track A */
+    { extern int k3_k1sel; const char *v = argval(argc, argv, "--k1sel", NULL); if (v) k3_k1sel = atoi(v); }
+    { extern int k3_hkc; k3_hkc = atoi(argval(argc, argv, "--hkc", "128")); }
     k3_vperm = argflag(argc, argv, "--no-vperm") ? 0 : argflag(argc, argv, "--vperm") ? 1 : -1;
     k3_attn_mode = atoi(argval(argc, argv, "--attn", "0"));
     k3_pool_mode = atoi(argval(argc, argv, "--pool", "0"));
@@ -1117,6 +1156,7 @@ static int cmd_run(int argc, char **argv)
     printf("RESULT wall_ms_median=%.3f min=%.3f max=%.3f iters=%d check_mismatches=%ld\n",
            median(wall, iters) / 1e6, mn / 1e6, mx / 1e6, iters, g_check_bad);
     { extern int k3_dc_check; extern long k3_dc_bad; if (k3_dc_check) printf("DC_CHECK mismatches=%ld\n", k3_dc_bad); }
+    { extern long k3_epik1_n; if (getenv("K3_EPIK1_DBG")) printf("EPIK1 blocks=%ld\n", k3_epik1_n); }
     { extern void k3_dc_prof_dump(k3_graph *); k3_dc_prof_dump(&g); }
     { extern void k3_s8_prof_dump(k3_graph *); k3_s8_prof_dump(&g); }
     { extern int g_silu_fast_cache[2]; if (g_silu_fast_cache[0] >= 0 || g_silu_fast_cache[1] >= 0)
