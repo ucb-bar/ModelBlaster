@@ -267,6 +267,7 @@ typedef struct {
     int8_t *wp;                                    /* [nblk][ks][4][4][8] */
     int32_t *corr, *sh, *ib;                       /* per n (padded to nblk * 16) */
     int mc;                                        /* m-blocks per unit */
+    int8_t *wsl;                                   /* sliding direct conv weights (3x3 s1 p1), or NULL */
 } q8k;
 int k3_q8k = -1;                                   /* --q8k: K1 kernels for the q8 kinds (-1 auto: X100 tiles, 0 reference) */
 int k3_q8_mckb = 48;                               /* --q8-mckb: A bytes per unit (KB) */
@@ -456,6 +457,152 @@ static void q8_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
         }
     }
 }
+/* 3x3 s2 p1 max pool on uint8 (padded NHWC in and out), vector over the channels, parallel over output rows: the
+ * reference's max over the 9 taps (borders are zero and every value >= 0, so the max over the padded window is the
+ * reference's) */
+typedef struct { const uint8_t *X; uint8_t *Y; int IW, C, pin, OH, OW, opad; } q8p_ctx;
+static void q8_pool_range(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    (void)wid;
+    const q8p_ctx *p = vc;
+    const int IWp = p->IW + 2 * p->pin, OWp = p->OW + 2 * p->opad, C = p->C;
+    for (int64_t oy = r0; oy < r1; oy++)
+        for (int ox = 0; ox < p->OW; ox++) {
+            uint8_t *y = p->Y + ((size_t)(oy + p->opad) * OWp + ox + p->opad) * C;
+            for (int c = 0; c < C;) {
+                const size_t vl = __riscv_vsetvl_e8m2((size_t)(C - c));
+                vuint8m2_t m = __riscv_vmv_v_x_u8m2(0, vl);
+                for (int kh = 0; kh < 3; kh++) {
+                    const uint8_t *x = p->X + ((size_t)(2 * oy - 1 + kh + p->pin) * IWp + 2 * ox - 1 + p->pin) * C + c;
+                    m = __riscv_vmaxu_vv_u8m2(m, __riscv_vle8_v_u8m2(x, vl), vl);
+                    m = __riscv_vmaxu_vv_u8m2(m, __riscv_vle8_v_u8m2(x + C, vl), vl);
+                    m = __riscv_vmaxu_vv_u8m2(m, __riscv_vle8_v_u8m2(x + 2 * C, vl), vl);
+                }
+                __riscv_vse8_v_u8m2(y + c, m, vl);
+                c += (int)vl;
+            }
+        }
+}
+static void q8_pool_k1(const uint8_t *X, uint8_t *Y, int IW, int C, int pin, int OH, int OW, int opad)
+{
+    q8p_ctx p = {X, Y, IW, C, pin, OH, OW, opad};
+    if (k3_pool_size() == 1) q8_pool_range(&p, 0, OH, 0); else k3_parallel(OH, 1, q8_pool_range, &p);
+}
+/* ---- sliding direct conv (3x3, stride 1, pad 1, C % 8 == 0): the X60's vmadot1 / vmadot2 (f7 0x73, f3 3 / 7: A rows of
+ * the register pair vs1|vs1+1 slid by 1 / 2, board probe j19) give the kw = 1, 2 taps from the A pair of kw = 0, so no
+ * im2col: per (kh, slab) two A pairs (pixels x0 .. x0+7, x0+4 .. x0+11 of one input row, one 8-channel slab) and 12 B tiles
+ * (3 kw x 4 n-tiles) feed 24 vmadots into the 8 accumulators of a 2 x 4 block. The input is transposed once per conv into
+ * slab rows Xs[y][s][x][8] (a - 128); weights [nb][kh][s][kw][4][4][8]. Exact int32 sums: byte-equal to the reference. */
+#define W8(f3, f7, vd, vs1, vs2) ".word " #f7 "<<25 | " #vs2 "<<20 | " #vs1 "<<15 | " #f3 "<<12 | " #vd "<<7 | 0x2b\n\t"
+#define SLIDE_TAP(f3, f7, b0, b1, b2, b3) W8(f3, f7, 8, 24, b0) W8(f3, f7, 10, 24, b1) W8(f3, f7, 12, 24, b2) W8(f3, f7, 14, 24, b3) \
+                                          W8(f3, f7, 16, 26, b0) W8(f3, f7, 18, 26, b1) W8(f3, f7, 20, 26, b2) W8(f3, f7, 22, 26, b3)
+static inline void q8_slide_kh(const int8_t *a, size_t astr, const int8_t *b, long ns, int first)
+{
+    if (first) __asm__ volatile("vsetvli t0, zero, e32, m8, ta, ma\n vmv.v.i v8, 0\n vmv.v.i v16, 0\n" ::: "t0", "v8", "v9", "v10", "v11", "v12",
+                                "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");
+    __asm__ volatile(
+        "vsetvli t0, zero, e8, m1, ta, ma\n\t"
+        "1:\n\t vl2re8.v v24, (%[a])\n\t addi t1, %[a], 32\n\t vl2re8.v v26, (t1)\n\t"
+        "vl4re8.v v0, (%[b])\n\t addi t1, %[b], 128\n\t vl4re8.v v4, (t1)\n\t addi t1, %[b], 256\n\t vl4re8.v v28, (t1)\n\t"
+        SLIDE_TAP(3, 0x71, 0, 1, 2, 3) SLIDE_TAP(3, 0x73, 4, 5, 6, 7) SLIDE_TAP(7, 0x73, 28, 29, 30, 31)
+        "add %[a], %[a], %[as]\n\t addi %[b], %[b], 384\n\t addi %[n], %[n], -1\n\t bnez %[n], 1b\n\t"
+        : [a] "+r"(a), [b] "+r"(b), [n] "+r"(ns)
+        : [as] "r"(astr)
+        : "t0", "t1", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+}
+static inline void q8_slide_store(int32_t *cb)
+{
+    __asm__ volatile("vsetivli zero, 16, e32, m2, ta, ma\n vse32.v v8, (%[c])\n addi t1, %[c], 64\n vse32.v v10, (t1)\n addi t1, t1, 64\n"
+                     "vse32.v v12, (t1)\n addi t1, t1, 64\n vse32.v v14, (t1)\n addi t1, t1, 64\n vse32.v v16, (t1)\n addi t1, t1, 64\n"
+                     "vse32.v v18, (t1)\n addi t1, t1, 64\n vse32.v v20, (t1)\n addi t1, t1, 64\n vse32.v v22, (t1)\n"
+                     :: [c] "r"(cb) : "t1", "memory");
+}
+int k3_q8_slide = -1;                              /* --q8-slide: sliding direct conv for 3x3 s1 p1 convs (-1 auto: on) */
+typedef struct { k3_graph *g; k3_op *op; q8k *d; int8_t *xs, *wsl; int XW, nsl; uint8_t *Y; int opitch, ocoff, opad; } q8s_ctx;
+static void q8_slide_tr(void *vc, int64_t y0, int64_t y1, int wid)       /* padded NHWC rows -> slab rows (XOR 0x80) */
+{
+    (void)wid;
+    q8s_ctx *x = vc;
+    k3_graph *g = x->g;
+    const k3_op *op = x->op;
+    const uint8_t *X = TD(op->in[0]);
+    const int C = IP(4), IWp = IP(3) + 2 * IP(5);
+    for (int64_t y = y0; y < y1; y++)
+        for (int sl = 0; sl < x->nsl; sl++) {
+            uint64_t *dst = (uint64_t *)(x->xs + ((size_t)y * x->nsl + sl) * x->XW * 8);
+            const uint8_t *src = X + (size_t)y * IWp * C + (size_t)sl * 8;
+            for (int px = 0; px < IWp;) {
+                const size_t vl = __riscv_vsetvl_e64m4((size_t)(IWp - px));
+                vuint64m4_t v = __riscv_vlse64_v_u64m4((const uint64_t *)(src + (size_t)px * C), C, vl);
+                __riscv_vse64_v_u64m4(dst + px, __riscv_vxor_vx_u64m4(v, 0x8080808080808080ull, vl), vl);
+                px += (int)vl;
+            }
+            for (int px = IWp; px < x->XW; px++) dst[px] = 0x8080808080808080ull;
+        }
+}
+static void q8_slide_range(void *vc, int64_t u0, int64_t u1, int wid)
+{
+    (void)wid;
+    q8s_ctx *x = vc;
+    k3_graph *g = x->g;
+    const k3_op *op = x->op;
+    const q8k *d = x->d;
+    const uint8_t *Sk = op->nin > 1 && op->in[1] >= 0 ? TD(op->in[1]) : NULL;
+    const int OH = IP(10), OW = IP(11), N = d->N, OWp = OW + 2 * x->opad, nsl = x->nsl;
+    const size_t rowb = (size_t)x->XW * 8, astr = rowb;            /* slab s -> s + 1: next slab row of the same y */
+    int32_t *cb = q8_scratch(2, 512 + 64);
+    for (int64_t u = u0; u < u1; u++) {
+        const int oy = (int)(u % OH), nb = (int)(u / OH);          /* n-block major: the n-block's weights stay in L1 */
+        const int8_t *wb = x->wsl + (size_t)nb * 3 * nsl * 384;
+        const int n0 = nb * 16, nn = N - n0 < 16 ? N - n0 : 16;
+        for (int ox0 = 0; ox0 < OW; ox0 += 8) {
+            for (int kh = 0; kh < 3; kh++)
+                q8_slide_kh(x->xs + ((size_t)(oy + kh) * nsl) * rowb + (size_t)ox0 * 8, astr, wb + (size_t)kh * nsl * 384, nsl, kh == 0);
+            q8_slide_store(cb);
+            for (int r = 0; r < 8 && ox0 + r < OW; r++) {
+                uint8_t *yp = x->Y + ((size_t)(oy + x->opad) * OWp + ox0 + r + x->opad) * x->opitch + x->ocoff;
+                q8_conv_outv(op, d, cb, r / 4, r % 4, yp, Sk, oy, ox0 + r, n0, nn);
+            }
+        }
+    }
+}
+static int q8_slide_ok(const k3_op *op)
+{
+    return k3_q8_slide != 0 && IP(6) == 3 && IP(7) == 3 && IP(8) == 1 && IP(9) == 1 && IP(5) == 1 && !IP(22) && !(op->ip[24] & 1) &&
+           IP(4) % 8 == 0 && IP(10) == IP(2) && IP(11) == IP(3);
+}
+static int8_t *q8_slide_w(const k3_op *op, const q8k *d)  /* [nb][kh][s][kw][4][4][8] from the HMX tiles */
+{
+    const int C = IP(4), nsl = C / 8, N = d->N, kt = IP(17);
+    int8_t *w = q8_xalloc((size_t)d->nblk * 3 * nsl * 384);
+    for (int n = 0; n < N; n++)
+        for (int kh = 0; kh < 3; kh++)
+            for (int kw = 0; kw < 3; kw++)
+                for (int c = 0; c < C; c++) {
+                    const int nb = n / 16, j = (n % 16) / 4, col = n % 4, sl = c / 8;
+                    w[((((size_t)nb * 3 + kh) * nsl + sl) * 3 + kw) * 128 + j * 32 + col * 8 + c % 8] =
+                        (int8_t)wtile(op->wp[0], kt, (kh * 3 + kw) * C + c, n);
+                }
+    return w;
+}
+static int q8_conv_slide(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff, int opad)
+{
+    q8k *d = op->s8;
+    if (!d->wsl) return 0;
+    const int OH = IP(10), IH = IP(2), IWp = IP(3) + 2 * IP(5), nsl = IP(4) / 8;
+    const int XW = IWp + 16;
+    static __thread int8_t *xs; static __thread size_t nxs;
+    const size_t nb = (size_t)(IH + 2) * nsl * XW * 8 + 64;
+    if (nxs < nb) { free(xs); xs = aligned_alloc(64, nxs = (nb + 4095) & ~(size_t)4095); }
+    q8s_ctx x = {g, op, d, xs, d->wsl, XW, nsl, Y, opitch, ocoff, opad};
+    const int nw = k3_pool_size();
+    if (nw == 1) q8_slide_tr(&x, 0, IH + 2, 0); else k3_parallel(IH + 2, 1, q8_slide_tr, &x);
+    const int64_t units = (int64_t)OH * d->nblk;
+    if (nw == 1) q8_slide_range(&x, 0, units, 0); else k3_parallel(units, 1, q8_slide_range, &x);
+    return 1;
+}
+static int q8_conv_ko(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff, int opad);
 static void q8_conv_k1(k3_graph *g, k3_op *op)
 {
     q8k *d = op->s8;
@@ -464,12 +611,18 @@ static void q8_conv_k1(k3_graph *g, k3_op *op)
     uint8_t *tmp = NULL;
     if (op->ip[24] & 1) {                          /* stem + maxpool: conv into a padded temporary, then pool */
         tmp = q8_scratch(3, (size_t)(OH + 2) * (OW + 2) * N + 64);
-        memset(tmp, 0, (size_t)(OH + 2) * (OW + 2) * N);
+        const size_t rb = (size_t)(OW + 2) * N;    /* zero border (the conv writes every interior byte) */
+        memset(tmp, 0, rb); memset(tmp + (size_t)(OH + 1) * rb, 0, rb);
+        for (int r = 1; r <= OH; r++) { memset(tmp + r * rb, 0, N); memset(tmp + r * rb + (size_t)(OW + 1) * N, 0, N); }
         x.Y = tmp; x.opitch = N; x.ocoff = 0; x.opad = 1;
-    } else x.Y = TD(op->out[0]);
+    } else {
+        x.Y = TD(op->out[0]);
+        if (q8_conv_slide(g, op, x.Y, x.opitch, x.ocoff, x.opad)) return;
+        if (q8_conv_ko(g, op, x.Y, x.opitch, x.ocoff, x.opad)) return;
+    }
     const int units = ((OH * OW + 7) / 8 + d->mc - 1) / d->mc;
     if (k3_pool_size() == 1 || units < 2) q8_conv_range(&x, 0, units, 0); else k3_parallel(units, 1, q8_conv_range, &x);
-    if (tmp) q8_ref_pool_buf(tmp, TD(op->out[0]), OW, N, 1, OH / 2, OW / 2, 1);
+    if (tmp) q8_pool_k1(tmp, TD(op->out[0]), OW, N, 1, OH / 2, OW / 2, 1);
 }
 
 /* ---- DCONV (decoder): GEMM rows = (plane, position): one plane (conv1, u8 concat) or lo / hi (conv2, u16), K-outer: per K
@@ -608,6 +761,92 @@ static void q8_dconv_k1(k3_graph *g, k3_op *op)
     if (nw == 1) q8_depi_range(&x, 0, M, 0); else k3_parallel(M, 1, q8_depi_range, &x);
 }
 
+/* ---- CONV K-outer (small M, large weights: ViPlanner layers 3-4): the decoder's chunked GEMM with the conv's K-range row
+ * gather and output stage */
+static void q8_conv_rowk(const k3_op *op, const uint8_t *X, int m, int8_t *row, int kb0, int kb1)
+{
+    const int C = IP(4), pin = IP(5), KH = IP(6), KW = IP(7), S = IP(8), P = IP(9), IW = IP(3), OW = IP(11), st32 = IP(22);
+    const int IWp = IW + 2 * pin, oy = m / OW, ox = m % OW, seg = st32 ? 32 : KW * C, KK = KH * seg;
+    for (int k = kb0; k < kb1;) {
+        if (k >= KK) { memset(row + (k - kb0), 0x80, (size_t)(kb1 - k)); break; }
+        const int kh = k / seg, rem = k % seg;
+        if (rem >= KW * C) { const int run = seg - rem < kb1 - k ? seg - rem : kb1 - k; memset(row + (k - kb0), 0x80, (size_t)run); k += run; continue; }
+        int run = KW * C - rem;
+        if (run > kb1 - k) run = kb1 - k;
+        q8_cpx(row + (k - kb0), X + ((size_t)(oy * S - P + kh + pin) * IWp + (ox * S - P + pin)) * C + rem, run);
+        k += run;
+    }
+}
+static void q8_cprod_range(void *vc, int64_t b0, int64_t b1, int wid)
+{
+    (void)wid;
+    q8d_ctx *x = vc;
+    k3_graph *g = x->g;
+    const k3_op *op = x->op;
+    const int kb0 = x->k0 * 8, kb1 = (x->k0 + x->kc) * 8, kb = kb1 - kb0;
+    int8_t *rows = q8_scratch(0, (size_t)8 * kb + 64);
+    for (int64_t b = b0; b < b1; b++) {
+        for (int r = 0; r < 8; r++) {
+            const int m = (int)b * 8 + r;
+            if (m >= x->M) memset(rows + (size_t)r * kb, 0x80, (size_t)kb);
+            else q8_conv_rowk(op, TD(op->in[0]), m, rows + (size_t)r * kb, kb0, kb1);
+        }
+        q8_pack8(rows, kb, x->ach + (size_t)b * x->kc * 64);
+    }
+}
+typedef struct { q8d_ctx *x; uint8_t *Y; int opitch, ocoff, opad; } q8ce_ctx;
+static void q8_cepi_range(void *vc, int64_t b0, int64_t b1, int wid)
+{
+    (void)wid;
+    q8ce_ctx *e = vc;
+    q8d_ctx *x = e->x;
+    k3_graph *g = x->g;
+    const k3_op *op = x->op;
+    const q8k *d = x->d;
+    const uint8_t *Sk = op->nin > 1 && op->in[1] >= 0 ? TD(op->in[1]) : NULL;
+    const int OW = IP(11), N = d->N, OWp = OW + 2 * e->opad;
+    for (int64_t b = b0; b < b1; b++)
+        for (int nb = 0; nb < d->nblk; nb++) {
+            const int32_t *cb = x->part + ((size_t)nb * x->mblk + b) * 128;
+            const int n0 = nb * 16, nn = N - n0 < 16 ? N - n0 : 16;
+            for (int r = 0; r < 8; r++) {
+                const int m = (int)b * 8 + r;
+                if (m >= x->M) break;
+                const int oy = m / OW, ox = m % OW;
+                uint8_t *yp = e->Y + ((size_t)(oy + e->opad) * OWp + ox + e->opad) * e->opitch + e->ocoff;
+                q8_conv_outv(op, d, cb, r / 4, r % 4, yp, Sk, oy, ox, n0, nn);
+            }
+        }
+}
+int k3_q8_ko = -1;                                 /* --q8-ko: K-outer convs (-1 auto by estimated traffic, 0 off, 1 all) */
+static int q8_conv_ko(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff, int opad)
+{
+    q8k *d = op->s8;
+    const int M = IP(10) * IP(11), mblk = (M + 7) / 8;
+    int kc = (int)((size_t)k3_q8_dkb * 1024 / ((size_t)mblk * 64));
+    if (kc < 8) kc = 8;
+    if (kc > d->ks) kc = d->ks;
+    const double wb = (double)d->nblk * d->ks * 128, pb = (double)d->nblk * mblk * 512;
+    const int units = (mblk + d->mc - 1) / d->mc, nch = (d->ks + kc - 1) / kc;
+    const double tA = wb > 128 * 1024 ? units * wb : wb, tB = wb + (nch > 1 ? 2.0 * nch * pb : pb);
+    if (!(k3_q8_ko > 0 || (k3_q8_ko < 0 && tB < tA))) return 0;
+    static __thread int8_t *ach; static __thread size_t nach;
+    static __thread int32_t *part; static __thread size_t npart;
+    const size_t na = (size_t)mblk * kc * 64 + 64, np = sizeof(int32_t) * (size_t)d->nblk * mblk * 128 + 64;
+    if (nach < na) { free(ach); ach = aligned_alloc(64, nach = (na + 4095) & ~(size_t)4095); }
+    if (npart < np) { free(part); part = aligned_alloc(64, npart = (np + 4095) & ~(size_t)4095); }
+    q8d_ctx x = {g, op, d, M, M, mblk, 0, 0, ach, part, NULL};
+    const int nw = k3_pool_size();
+    for (int k0 = 0; k0 < d->ks; k0 += kc) {
+        x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
+        if (nw == 1) q8_cprod_range(&x, 0, mblk, 0); else k3_parallel(mblk, 1, q8_cprod_range, &x);
+        if (nw == 1) q8_dgemm_range(&x, 0, 1, 0); else k3_parallel(nw, 1, q8_dgemm_range, &x);
+    }
+    q8ce_ctx e = {&x, Y, opitch, ocoff, opad};
+    if (nw == 1) q8_cepi_range(&e, 0, mblk, 0); else k3_parallel(mblk, 1, q8_cepi_range, &e);
+    return 1;
+}
+
 /* ---- FC (GEMV on the u16 lo / hi planes): one 4-row A tile per slab (rows lo, hi, 0, 0) packed once, workers own n-blocks;
  * the fp32 epilogue of q8_ref_fc */
 typedef struct { k3_graph *g; k3_op *op; q8k *d; int8_t *a; } q8f_ctx;
@@ -707,7 +946,11 @@ static void q8_in_k1(k3_graph *g, k3_op *op)
 
 /* ---------------------------------------------------------------- prepare / run */
 #ifndef Q8_IME
-int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160;
+int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0;
+#endif
+#ifdef Q8_IME
+static int q8_slide_ok(const k3_op *op);
+static int8_t *q8_slide_w(const k3_op *op, const q8k *d);
 #endif
 int k3_q8_prepare(k3_graph *g, k3_op *op)
 {
@@ -720,6 +963,7 @@ int k3_q8_prepare(k3_graph *g, k3_op *op)
     if (IP(0) == Q8_CONV) {
         if (IP(1) > Q8CV_ADDV || IP(12) > 4096) return 0;
         op->s8 = q8k_build(op, Q8_CONV, IP(17) * 32, IP(12), IP(17));
+        if (q8_slide_ok(op)) ((q8k *)op->s8)->wsl = q8_slide_w(op, op->s8);
         return 1;
     }
     if (IP(0) == Q8_DCONV) { op->s8 = q8k_build(op, Q8_DCONV, IP(13) * 32, IP(11), IP(13)); return 1; }
