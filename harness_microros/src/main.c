@@ -1189,6 +1189,9 @@ BUILD_ASSERT(MB_MAX_HART_GROUPS <= 4,
  * ("Simultaneous CREATE handshakes saturate the broker queue and the later
  * one faults on a corrupted response"). A counter generalises the chain. */
 static atomic_t mb_groups_ready = ATOMIC_INIT(0);
+#if defined(MICROROS_T0_AT_READY)
+static atomic_t mb_t0_set = ATOMIC_INIT(0);
+#endif
 
 static bool mb_group_done(const struct mb_hart_group *g)
 {
@@ -1494,7 +1497,21 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 	}
 #endif
 
+#if defined(MICROROS_T0_AT_READY)
+	/* hw-suite FireSim P3 (opt-in; PREDECLARE H20 timer phase alignment): the trace origin global_t0 is set by the
+	 * last group to finish its bring-up, at the common start barrier, so the rcl timers (reset right after it) tick on
+	 * the T0 + k P grid. Default: global_t0 is set in main before the broker and the groups start, so the timers'
+	 * phase includes the session / entity bring-up (~5.7 ms on the 8-network FireSim P3 cell). */
+	if (atomic_inc(&mb_groups_ready) + 1 == mb_n_groups) {
+		global_t0 = (uint64_t)k_cycle_get_64();
+		atomic_set(&mb_t0_set, 1);
+	}
+	while (!atomic_get(&mb_t0_set)) {
+		k_usleep(100);
+	}
+#else
 	atomic_inc(&mb_groups_ready);
+#endif
 
 	/* vsros_sweep start barrier (PREDECLARE F1, the K1 v2 ROS 2 semantics):
 	 * every hart group finishes its session/node/timer bring-up first, then
