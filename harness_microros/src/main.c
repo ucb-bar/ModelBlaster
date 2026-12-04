@@ -1562,7 +1562,20 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 			} else {
 				const int64_t tick_ns = 1000000000LL / CONFIG_SYS_CLOCK_TICKS_PER_SEC;
 				int64_t wt = (wait_ns + tick_ns - 1) / tick_ns;
+#ifdef MICROROS_SPIN_TUNED_DEBUG
+				static int _dbg_n[MB_MAX_HART_GROUPS];
+				if (_dbg_n[g->session_idx] < 40 || (_dbg_n[g->session_idx] % 64) == 0) {
+					printk("[dbg %s] it=%d wait_ns=%lld wt=%lld now=%lld\n", g->node_name, _dbg_n[g->session_idx],
+					       (long long)wait_ns, (long long)wt, (long long)k_uptime_ticks());
+				}
+				_dbg_n[g->session_idx]++;
+#endif
 				k_sleep(K_TIMEOUT_ABS_TICKS(k_uptime_ticks() + wt));
+#ifdef MICROROS_SPIN_TUNED_DEBUG
+				if (_dbg_n[g->session_idx] < 40) {
+					printk("[dbg %s] woke now=%lld\n", g->node_name, (long long)k_uptime_ticks());
+				}
+#endif
 			}
 		}
 #else
