@@ -106,6 +106,10 @@
 #ifdef XK_AOCL
 #include "xk_aocl.h"                /* harness_adreno: ModelBlaster kernels on the Adreno 623 (aocl kind) */
 #endif
+#ifdef XK_ORT_EP   /* consolidated (MERGE_LOG O1): the K3 SpacemiT-EP ORT unit (k3-ort, backends/k3/xk_ort.cpp); `make k3ort` */
+#include "xk_ort.h"   /* PREDECLARE A30 (K3): vendor ORT/EP sessions as a unit kind (U_ORT) */
+int mbpi_team_size(void *t);
+#endif
 
 #define MM_MAXH 24
 #define MM_LANE0 MM_MAXH            /* walker slot of CPU hart 0's S8 lane walker (A16a): slot MM_LANE0 + h */
@@ -227,7 +231,7 @@ typedef struct {
     _Atomic long synth_bad;
     /* QNN models: graphs (segments), host buffers by tensor name, staged inputs, DDPM pointers */
     int qkind, nq, nbuf, nstage;
-    void *ort;                 /* model NAME ort ONNX INPUT.raw (vsros A10): ONNX Runtime CPU session */
+    void *ort;                 /* MT_ORT: VENTUNO ONNX Runtime CPU session (XK_ORT) or K3 xk_ort_model * (XK_ORT_EP) */
 #ifdef XK_QNN
     xk_qnn_graph *qg[MM_MAXQ];
 #endif
@@ -725,6 +729,13 @@ static void run_units(mm_model *m, int kind, int u0, int u1)
     }
     for (int u = u0; u < u1; u++) {
         const mm_unit *x = &m->u[u];
+#ifdef XK_ORT_EP
+        if (x->type == U_ORT) {     /* A30: one Run of the vendor session of this entry's width (team size) */
+            extern __thread void *mbpi_cur_team;
+            xk_ort_run((xk_ort_model *)m->ort, mbpi_cur_team ? mbpi_team_size(mbpi_cur_team) : 1);
+            continue;
+        }
+#endif
         if (g_optime) {
             const uint64_t t0 = mbpi_now_ns();
             if (x->type == U_OP) mbpi_run_ops(&m->g[x->graph][kind], x->op, x->op + 1);
@@ -991,7 +1002,13 @@ static void load_model(const char *line)
         add_unit(m, U_GLUE, 0, 0, GL_X_IN);
         for (int i = 0; i < nops; i++) add_unit(m, U_XOP, 0, i, 0);
     } else if (!strcmp(ty, "ort")) {
-#ifdef XK_ORT
+#if defined(XK_ORT_EP)
+        /* (k3-ort, A30 K3) model NAME ort 0 0 ONNX INPUT.bin: vendor ORT / SpaceMIT EP sessions, one Run per job */
+        m->type = MT_ORT;
+        m->ng = 0;
+        m->ort = xk_ort_load(m->name, a[0], a[1]);
+        add_unit(m, U_ORT, 0, 0, 0);
+#elif defined(XK_ORT)
         /* model NAME ort ONNX INPUT.raw : one ONNX Runtime CPU inference per job (one unit) */
         memset(a, 0, sizeof a);
         if (sscanf(line, "model %31s %15s %511s %511s", m->name, ty, a[0], a[1]) != 4) { fprintf(stderr, "k3mm: bad ort line: %s\n", line); exit(2); }
@@ -1002,7 +1019,7 @@ static void load_model(const char *line)
         add_unit(m, U_ORT, 0, 0, 0);
         printf("ORTMODEL %s %s\n", m->name, a[0]);
 #else
-        fprintf(stderr, "k3mm: ORT model %s needs a build with -DXK_ORT\n", m->name);
+        fprintf(stderr, "mb-interp mm: ORT model %s needs -DXK_ORT (VENTUNO, make ventuno) or -DXK_ORT_EP (K3, make k3ort)\n", m->name);
         exit(2);
 #endif
     } else if (!strcmp(ty, "synth")) {
@@ -1183,6 +1200,8 @@ typedef struct mm_team {
     _Alignas(64) _Atomic uint32_t left;     /* helper departures, monotone (futex word of the master) */
     _Atomic int lsleep;
     uint32_t nopened;                       /* sessions opened (written by the master hart only) */
+    _Atomic uint32_t nospin;                /* A30: token of a session whose helpers sleep without spinning (U_ORT:
+                                             * the helpers only reserve their harts; the EP's own workers run there) */
 } mm_team;
 
 int mbpi_team_size(void *t) { return ((mm_team *)t)->nw; }
@@ -1267,8 +1286,9 @@ static int team_serve(mm_team *T, int wid, uint32_t tok)
         uint32_t g = atomic_load_explicit(&T->gen, memory_order_acquire);
         if (g == seen) {
             t0 = mm_now();
+            const int64_t lim = atomic_load_explicit(&T->nospin, memory_order_acquire) == tok ? 0 : g_team_spin_ns;
             while ((g = atomic_load_explicit(&T->gen, memory_order_acquire)) == seen) {
-                if (mm_now() - t0 < g_team_spin_ns) { cpu_relax(); continue; }
+                if (mm_now() - t0 < lim) { cpu_relax(); continue; }
                 atomic_fetch_add_explicit(&T->nsleep_gen, 1, memory_order_seq_cst);
                 g = atomic_load_explicit(&T->gen, memory_order_seq_cst);
                 if (g == seen) { fx_wait(&T->gen, seen, 2000000); tc->futex_waits++; }
@@ -1580,6 +1600,9 @@ static void walk(mm_table *T, mm_hart *me)
                 continue;
             }
             if (tm) {
+#ifdef XK_ORT_EP
+                if (m->type == MT_ORT) atomic_store_explicit(&tm->nospin, tok, memory_order_release);
+#endif
                 team_open(tm, tok, 0);
                 mbpi_cur_team = tm;
             }
@@ -1744,6 +1767,16 @@ int mbpi_mm_main(int argc, char **argv)
     int units = 0;
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], "--units")) units = 1;
     const double grace_s = atof(mbpi_argval(argc, argv, "--grace-s", "5"));
+#ifdef XK_ORT_EP
+    {   /* A30: the ORT proxy (caller) thread, before any ORT model is loaded */
+        FILE *f = fopen(mf, "r");
+        char l2[4096]; int any = 0;
+        while (f && fgets(l2, sizeof l2, f)) if (!strncmp(l2, "model ", 6) && strstr(l2, " ort ")) any = 1;
+        if (f) fclose(f);
+        if (any) xk_ort_init(atoi(mbpi_argval(argc, argv, "--ort-caller", "7")),
+                             (long)(atof(mbpi_argval(argc, argv, "--spin-us", "20")) * 1e3));
+    }
+#endif
     {
         FILE *f = fopen(mf, "r");
         if (!f) die("cannot open", mf);
@@ -1841,6 +1874,9 @@ int mbpi_mm_main(int argc, char **argv)
                 for (int o = 0; o < m->g[gi][0].n_ops; o++, nops++) diff += m->g[gi][0].ops[o].impl != m->g[gi][1].ops[o].impl;
         int nsafe = 0;
         for (int u = 1; u < m->nu; u++) nsafe += !m->unsafe[u];
+#ifdef XK_ORT_EP
+        if (m->type == MT_ORT) printf("MMORT %s\n", m->name);
+#endif
         printf("MMMODEL %s units=%d safe_cuts=%d prepared_X=%d prepared_A=%d impl_diff=%d/%d\n", m->name, m->nu, nsafe,
                m->prepared[0], m->prepared[1], diff, nops);
         if (m->kinds_used == 3) printf("MMPW %s both kinds: prepared without producer-side plane writes\n", m->name);
@@ -1943,6 +1979,10 @@ int mbpi_mm_main(int argc, char **argv)
     }
     for (int c = 0; c < MM_MAXW; c++)
         if (g_used[c]) pthread_join(th[c], NULL);
+    for (int i = 0; i < g_nmodels; i++)
+#ifdef XK_ORT_EP
+        if (g_models[i].type == MT_ORT) printf("XKORT_RUNS %s %ld caller_moved=%ld\n", g_models[i].name, xk_ort_runs((xk_ort_model *)g_models[i].ort), xk_ort_moved());
+#endif
     if (mbpi_argval(argc, argv, "--dump", NULL)) {    /* the output of each model's last completed job */
         for (int i = 0; i < g_nmodels; i++) {
             mm_model *m = &g_models[i];
@@ -1951,6 +1991,10 @@ int mbpi_mm_main(int argc, char **argv)
             snprintf(p, sizeof p, "%s.%s.out", mbpi_argval(argc, argv, "--dump", NULL), m->name);
             FILE *f = fopen(p, "wb");
             if (!f) continue;
+#ifdef XK_ORT_EP
+            if (m->type == MT_ORT) { size_t no; const float *o = xk_ort_out((xk_ort_model *)m->ort, &no); fwrite(o, 4, no, f); }
+            else
+#endif
             if (m->type == MT_DDPM || m->type == MT_QDDPM) fwrite(m->x, 4, m->n, f);
 #ifdef XK_QNN
             else if (m->type == MT_QRUN || m->type == MT_QSEQ) {

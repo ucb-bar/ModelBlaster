@@ -150,3 +150,19 @@ build/mb-interp_arm: $(VQSRCS) backends/neon/kern_neon.c backends/neon/neon_stub
 	$(ACC) $(VQINC) $(COMMON) $(AMARCH) -static -DMODELBLASTER_PLATFORM_LINUX -o $@ $(VQSRCS) backends/neon/neon_stub.c $(RT)/mb_placement.c \
 	  build/o_arm/kern_neon.o -lm -lpthread
 .PHONY: k1noime ventuno ventuno_a9 arm
+
+# consolidated (MERGE_LOG O1): k3-ort (PREDECLARE A30, K3): the k3 build plus the U_ORT unit over the vendor ONNX
+# Runtime / SpaceMIT EP (backends/k3/xk_ort.cpp, -DXK_ORT_EP), dynamically linked with g++, as a30_k3
+# scripts/build_k3ir_ort.sh (ORT 1.24.2+spacemit.a1 / EP 2.0.7; ORTEP = include/ + lib/ of that runtime).
+ORTEP ?= /scratch2/dima/vsros_sweep/a7_riscv/k1_rt
+k3ort: build/mb-interp_k3ort
+	$(call alias,k3ort)
+build/mb-interp_k3ort: $(CORE) $(REF) $(Q8) $(K3BE) $(HDR) backends/k3/xk_ort.cpp backends/k3/xk_ort.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
+	mkdir -p build/o_k3ort && for f in ref/kern_ref k3/kern_f16 k3/kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
+	  -c backends/$$f.c -o build/o_k3ort/$$(basename $$f).o || exit 1; done
+	for f in $(CORE) backends/ref/kern_s8_ref.c $(Q8) backends/k3/kern_s8.c backends/k3/kern_opt.c $(RT)/mb_placement.c; do \
+	  $(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -DMODELBLASTER_PLATFORM_LINUX -DMODELBLASTER_AI_CPUS=\"8-15\" \
+	  -DXK_ORT_EP -c $$f -o build/o_k3ort/$$(basename $$f .c).mo || exit 1; done
+	$(CROSS)g++ -O2 -std=c++17 -march=rv64gcv_zicbop_zicboz -mabi=lp64d -I backends/k3 -I $(ORTEP)/include -c backends/k3/xk_ort.cpp -o build/o_k3ort/xk_ort.mo
+	$(CROSS)g++ -o $@ build/o_k3ort/*.mo build/o_k3ort/*.o -L$(ORTEP)/lib -lonnxruntime -lspacemit_ep -lm -lpthread
+.PHONY: k3ort
