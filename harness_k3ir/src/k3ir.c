@@ -1761,10 +1761,53 @@ void *k3x_read_file(const char *path, int64_t *size) { return read_file(path, si
 const char *k3x_argval(int argc, char **argv, const char *k, const char *def) { return argval(argc, argv, k, def); }
 int k3x_parse_cpus(const char *s, int *cpus) { return parse_cpus(s, cpus); }
 
+#ifdef MM_SU
+/* (suite-ports, K1 H9m ROS 2 arm) k3ir su KIND ARGS... [--cpus C --backend B] --period-ms P ... [--out DUMP] [--jobs N]: one suite
+ * unit (libsuite_units, libgomp variant) per process, its parallel regions on this process's pool; the ROS 2 form of the
+ * K1 walker's su model (same objects). The block's CPU list is exported to the OpenMP units (EMAP_CPUS). */
+#include "su.h"
+typedef struct { void (*body)(void *, int, int); void *arg; } su_pjob;
+static void su_prange(void *ctx, int64_t i0, int64_t i1, int wid) { (void)wid; su_pjob *j = ctx; j->body(j->arg, (int)i0, (int)i1); }
+static void su_ppar(void *pctx, int n, void (*body)(void *, int, int), void *arg)
+{
+    (void)pctx;
+    su_pjob j = {body, arg};
+    k3_parallel(n, 1, su_prange, &j);
+}
+static void su_job(void *m_)
+{
+    su_model *m = m_;
+    for (int u = 0; u < su_nunits(m); u++)
+        if (su_run(m, u)) { fprintf(stderr, "k3ir su: unit %d failed\n", u); exit(5); }
+}
+static int cmd_su(int argc, char **argv)
+{
+    const char *cl = argval(argc, argv, "--cpus", NULL);
+    if (cl) setenv("EMAP_CPUS", cl, 0);
+    setup(argc, argv);
+    su_set_par(su_ppar, NULL, k3_pool_size());
+    char spec[2048] = "";
+    for (int i = 2; i < argc && strncmp(argv[i], "--", 2); i++) { strncat(spec, argv[i], sizeof spec - strlen(spec) - 2); strcat(spec, " "); }
+    su_model *m = su_open(spec);
+    if (!m) return 2;
+    int r = 0;
+    if (argval(argc, argv, "--period-ms", NULL)) r = periodic(argc, argv, su_job, m, argval(argc, argv, "--name", su_kind(m)));
+    else {
+        const int n = atoi(argval(argc, argv, "--jobs", "10"));
+        for (int i = 0; i < n; i++) su_job(m);
+    }
+    if (argval(argc, argv, "--out", NULL)) { FILE *f = fopen(argval(argc, argv, "--out", NULL), "wb"); if (f) { su_dump(m, f); fclose(f); } }
+    printf("SUHASH %s %08x\n", su_kind(m), su_hash(m));
+    return r;
+}
+#endif
 static int dispatch(int argc, char **argv) __attribute__((noinline));
 static int dispatch(int argc, char **argv)
 {
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
+#ifdef MM_SU
+    if (!strcmp(argv[1], "su")) return cmd_su(argc, argv);
+#endif
     if (!strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (!strcmp(argv[1], "chunk")) return cmd_chunk(argc, argv);
     if (!strcmp(argv[1], "bench")) return cmd_bench(argc, argv);
