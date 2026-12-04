@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #include "k3ir.h"
 
 enum { Q8_IN = 1, Q8_CONV = 2, Q8_POOL = 3, Q8_DCONV = 4, Q8_FC = 5, Q8_UP = 6 };
@@ -268,6 +269,8 @@ typedef struct {
     int32_t *corr, *sh, *ib;                       /* per n (padded to nblk * 16) */
     int mc;                                        /* m-blocks per unit */
     int8_t *wsl;                                   /* sliding direct conv weights (3x3 s1 p1), or NULL */
+    int dense;                                     /* (stem32 convs) K = (kh, kw, c) dense, padded to 8: the plan's 32-wide
+                                                      per-kernel-row k-tiles hold KW * C values, the rest zero weights */
 } q8k;
 int k3_q8k = -1;                                   /* --q8k: K1 kernels for the q8 kinds (-1 auto: X100 tiles, 0 reference) */
 int k3_q8_mckb = 48;                               /* --q8-mckb: A bytes per unit (KB) */
@@ -285,9 +288,16 @@ static inline int32_t q8_w(const k3_op *op, int sub, int kt, int K, int k, int n
     if (sub == Q8_FC) return (int32_t)((const uint8_t *)op->wp[0])[((size_t)(n >> 5) * (K / 4) + (k >> 2)) * 128 + (n & 31) * 4 + (k & 3)] - 128;
     return wtile(op->wp[0], kt, k, n);
 }
+int k3_q8_dense = 1;                               /* --q8-dense 0: stems keep the plan's stem32 K (A/B) */
 static q8k *q8k_build(const k3_op *op, int sub, int K, int N, int kt)
 {
     q8k *d = calloc(1, sizeof(q8k));
+    int kwc = 0;
+    if (sub == Q8_CONV && IP(22) && k3_q8_dense) {   /* dense stem K: k -> HMX k = kh * 32 + rem */
+        kwc = IP(7) * IP(4);
+        K = (IP(6) * kwc + 7) / 8 * 8;
+        d->dense = 1;
+    }
     d->sub = sub; d->K = K; d->N = N; d->ks = K / 8; d->nblk = (N + 15) / 16;
     d->wp = q8_xalloc((size_t)d->nblk * d->ks * 128);
     d->corr = q8_xalloc(sizeof(int32_t) * d->nblk * 16);
@@ -296,7 +306,8 @@ static q8k *q8k_build(const k3_op *op, int sub, int K, int N, int kt)
     for (int n = 0; n < N; n++) {
         int64_t cs = 0;
         for (int k = 0; k < K; k++) {
-            const int32_t w = q8_w(op, sub, kt, K, k, n);
+            const int kh_ = kwc ? k / kwc : 0;
+            const int32_t w = !kwc ? q8_w(op, sub, kt, K, k, n) : kh_ < IP(6) ? q8_w(op, sub, kt, K, kh_ * 32 + k % kwc, n) : 0;
             cs += w;
             const int nb = n / 16, j = (n / 4) % 4, col = n % 4, s = k / 8;
             d->wp[(((size_t)nb * d->ks + s) * 4 + j) * 32 + col * 8 + (k % 8)] = (int8_t)w;
@@ -331,6 +342,38 @@ static inline void q8_kloop(const int8_t *a, const int8_t *b, long ns, int32_t *
         : "t0", "t1", "t2", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v8", "v9", "v10", "v11", "v12", "v13",
           "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");
 }
+/* 3 x 4: 12-row m-blocks [slab][3][4][8], 12 accumulators (v8 .. v31), tiles to cb in [i][j][4][4] order */
+static inline void q8_kloop3(const int8_t *a, const int8_t *b, long ns, int32_t *cb)
+{
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m8, ta, ma\n vmv.v.i v8, 0\n vmv.v.i v16, 0\n vmv.v.i v24, 0\n"
+        "vsetvli t0, zero, e8, m1, ta, ma\n"
+        "1:\n vl2re8.v v2, (%[a])\n addi t2, %[a], 64\n vl1re8.v v1, (t2)\n vl4re8.v v4, (%[b])\n"
+        "q8_vmadot v8, v2, v4\n q8_vmadot v10, v2, v5\n q8_vmadot v12, v2, v6\n q8_vmadot v14, v2, v7\n"
+        "q8_vmadot v16, v3, v4\n q8_vmadot v18, v3, v5\n q8_vmadot v20, v3, v6\n q8_vmadot v22, v3, v7\n"
+        "q8_vmadot v24, v1, v4\n q8_vmadot v26, v1, v5\n q8_vmadot v28, v1, v6\n q8_vmadot v30, v1, v7\n"
+        "addi %[a], %[a], 96\n addi %[b], %[b], 128\n addi %[k], %[k], -1\n bnez %[k], 1b\n"
+        "vsetvli t0, zero, e32, m8, ta, ma\n vse32.v v8, (%[c])\n addi t1, %[c], 256\n vse32.v v16, (t1)\n addi t1, t1, 256\n vse32.v v24, (t1)\n"
+        : [a] "+r"(a), [b] "+r"(b), [k] "+r"(ns)
+        : [c] "r"(cb)
+        : "t0", "t1", "t2", "memory", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+}
+/* R (8 or 12) rows (row-major, K bytes each) -> one packed m-block [ks][R / 4][4][8] */
+static inline void q8_packr(const int8_t *rows, int K, int8_t *dst, int R)
+{
+    const int ks = K / 8;
+    for (int r = 0; r < R; r++) {
+        const int8_t *row = rows + (size_t)r * K;
+        int8_t *d = dst + (r / 4) * 32 + (r % 4) * 8;
+        for (int s = 0; s < ks;) {
+            const size_t v = __riscv_vsetvl_e64m4((size_t)(ks - s));
+            __riscv_vsse64_v_u64m4((uint64_t *)(d + (size_t)s * R * 8), (ptrdiff_t)R * 8, __riscv_vle64_v_u64m4((const uint64_t *)(row + (size_t)s * 8), v), v);
+            s += (int)v;
+        }
+    }
+}
+int k3_q8_mb3 = 0;                                 /* --q8-mb3 1: 3 x 4 register blocking (12-row m-blocks) in the m-chunk convs */
 /* copy n bytes XOR 0x80 */
 static inline void q8_cpx(int8_t *d, const uint8_t *s, int n)
 {
@@ -359,6 +402,12 @@ static void q8_conv_row(const k3_op *op, const uint8_t *X, int m, int8_t *row, i
 {
     const int C = IP(4), pin = IP(5), KH = IP(6), KW = IP(7), S = IP(8), P = IP(9), IW = IP(3), OW = IP(11), st32 = IP(22);
     const int IWp = IW + 2 * pin, oy = m / OW, ox = m % OW;
+    if (st32 && K < KH * 32) {                     /* dense stem K (q8k.dense): KW * C bytes per kernel row, back to back */
+        for (int kh = 0; kh < KH; kh++)
+            q8_cpx(row + kh * KW * C, X + ((size_t)(oy * S - P + kh + pin) * IWp + (ox * S - P + pin)) * C, KW * C);
+        if (KH * KW * C < K) memset(row + KH * KW * C, 0x80, (size_t)(K - KH * KW * C));
+        return;
+    }
     if (st32) {                                    /* per kh one 32-wide tile: (kw, c) = KW * C contiguous bytes, rest 0 */
         for (int kh = 0; kh < KH; kh++) {
             const uint8_t *px = X + ((size_t)(oy * S - P + kh + pin) * IWp + (ox * S - P + pin)) * C;
@@ -411,7 +460,7 @@ static inline void q8_conv_outv(const k3_op *op, const q8k *d, const int32_t *cb
     __riscv_vse8_v_u8mf2(yp + n0, __riscv_vncvt_x_x_w_u8mf2(__riscv_vncvt_x_x_w_u16m1(__riscv_vreinterpret_v_i32m2_u32m2(t), vl), vl), vl);
 }
 int k3_q8_vepi = 1;                                /* --q8-vepi 0: the scalar output stage (A/B) */
-typedef struct { k3_graph *g; k3_op *op; q8k *d; uint8_t *Y; int opitch, ocoff, opad, M; } q8c_ctx;
+typedef struct { k3_graph *g; k3_op *op; q8k *d; uint8_t *Y; int opitch, ocoff, opad, M, R, mc; } q8c_ctx;
 static void q8_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
 {
     (void)wid;
@@ -422,27 +471,29 @@ static void q8_conv_range(void *vc, int64_t u0, int64_t u1, int wid)
     const uint8_t *X = TD(op->in[0]);
     const uint8_t *Sk = op->nin > 1 && op->in[1] >= 0 ? TD(op->in[1]) : NULL;
     const int K = d->K, ks = d->ks, M = x->M, OW = IP(11), N = d->N, OWp = OW + 2 * x->opad;
-    const size_t mbb = (size_t)ks * 64;
-    const int mblk = (M + 7) / 8;
-    int8_t *rows = q8_scratch(0, (size_t)8 * K + 64);
-    int8_t *A = q8_scratch(1, mbb * d->mc + 64);
-    int32_t *cb = q8_scratch(2, 512 + 64), acc[16];
+    const int R = x->R, mc = x->mc;                /* rows per m-block (8: 2 x 4, 12: 3 x 4), m-blocks per unit */
+    const size_t mbb = (size_t)ks * R * 8;
+    const int mblk = (M + R - 1) / R;
+    int8_t *rows = q8_scratch(0, (size_t)R * K + 64);
+    int8_t *A = q8_scratch(1, mbb * mc + 64);
+    int32_t *cb = q8_scratch(2, 768 + 64), acc[16];
     for (int64_t u = u0; u < u1; u++) {
-        const int mb0 = (int)u * d->mc, mb1 = mb0 + d->mc < mblk ? mb0 + d->mc : mblk;
+        const int mb0 = (int)u * mc, mb1 = mb0 + mc < mblk ? mb0 + mc : mblk;
         for (int mb = mb0; mb < mb1; mb++) {
-            for (int r = 0; r < 8; r++) {
-                const int m = mb * 8 + r;
+            for (int r = 0; r < R; r++) {
+                const int m = mb * R + r;
                 if (m < M) q8_conv_row(op, X, m, rows + (size_t)r * K, K); else memset(rows + (size_t)r * K, 0x80, (size_t)K);
             }
-            q8_pack8(rows, K, A + (size_t)(mb - mb0) * mbb);
+            q8_packr(rows, K, A + (size_t)(mb - mb0) * mbb, R);
         }
         for (int nb = 0; nb < d->nblk; nb++) {
             const int8_t *B = d->wp + (size_t)nb * ks * 128;
             const int n0 = nb * 16, n1 = n0 + 16 < N ? n0 + 16 : N;
             for (int mb = mb0; mb < mb1; mb++) {
-                q8_kloop(A + (size_t)(mb - mb0) * mbb, B, ks, cb);
-                for (int r = 0; r < 8; r++) {
-                    const int m = mb * 8 + r;
+                if (R == 12) q8_kloop3(A + (size_t)(mb - mb0) * mbb, B, ks, cb);
+                else q8_kloop(A + (size_t)(mb - mb0) * mbb, B, ks, cb);
+                for (int r = 0; r < R; r++) {
+                    const int m = mb * R + r;
                     if (m >= M) break;
                     const int i = r / 4, rr = r % 4, oy = m / OW, ox = m % OW;
                     for (int n = n0; n < n1 && !k3_q8_vepi; n++) {
@@ -607,7 +658,8 @@ static void q8_conv_k1(k3_graph *g, k3_op *op)
 {
     q8k *d = op->s8;
     const int OH = IP(10), OW = IP(11), N = IP(12);
-    q8c_ctx x = {g, op, d, NULL, IP(13), IP(14), IP(15), OH * OW};
+    q8c_ctx x = {g, op, d, NULL, IP(13), IP(14), IP(15), OH * OW, k3_q8_mb3 ? 12 : 8, d->mc};
+    if (x.R == 12) { x.mc = (int)((size_t)k3_q8_mckb * 1024 / ((size_t)d->ks * 96)); if (x.mc < 1) x.mc = 1; }
     uint8_t *tmp = NULL;
     if (op->ip[24] & 1) {                          /* stem + maxpool: conv into a padded temporary, then pool */
         tmp = q8_scratch(3, (size_t)(OH + 2) * (OW + 2) * N + 64);
@@ -620,7 +672,7 @@ static void q8_conv_k1(k3_graph *g, k3_op *op)
         if (q8_conv_slide(g, op, x.Y, x.opitch, x.ocoff, x.opad)) return;
         if (q8_conv_ko(g, op, x.Y, x.opitch, x.ocoff, x.opad)) return;
     }
-    const int units = ((OH * OW + 7) / 8 + d->mc - 1) / d->mc;
+    const int units = ((OH * OW + x.R - 1) / x.R + x.mc - 1) / x.mc;
     if (k3_pool_size() == 1 || units < 2) q8_conv_range(&x, 0, units, 0); else k3_parallel(units, 1, q8_conv_range, &x);
     if (tmp) q8_pool_k1(tmp, TD(op->out[0]), OW, N, 1, OH / 2, OW / 2, 1);
 }
@@ -725,6 +777,9 @@ static void q8_depi_range(void *vc, int64_t m0, int64_t m1, int wid)
     }
 }
 int k3_q8_dkb = 160;                               /* --q8-dkb: shared A chunk (KB) of the decoder's K-outer GEMM */
+static uint64_t q8_pt[3][3], q8_pn[3];             /* K3_Q8_PROF: [dconv1, dconv2, conv K-outer][gather, GEMM, epilogue] ns */
+static int q8_prof_on(void) { static int on = -1; if (on < 0) on = getenv("K3_Q8_PROF") != NULL; return on; }
+static uint64_t q8_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void q8_dconv_k1(k3_graph *g, k3_op *op)
 {
     q8k *d = op->s8;
@@ -752,13 +807,17 @@ static void q8_dconv_k1(k3_graph *g, k3_op *op)
             }
     }
     q8d_ctx x = {g, op, d, M, R, mblk, 0, 0, ach, part, Gc};
-    const int nw = k3_pool_size();
+    const int nw = k3_pool_size(), pf = q8_prof_on(), pi = in16 ? 1 : 0;
+    uint64_t t0 = pf ? q8_ns() : 0, t1;
     for (int k0 = 0; k0 < d->ks; k0 += kc) {
         x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
         if (nw == 1) q8_dprod_range(&x, 0, mblk, 0); else k3_parallel(mblk, 1, q8_dprod_range, &x);
+        if (pf) { t1 = q8_ns(); q8_pt[pi][0] += t1 - t0; t0 = t1; }
         if (nw == 1) q8_dgemm_range(&x, 0, 1, 0); else k3_parallel(nw, 1, q8_dgemm_range, &x);
+        if (pf) { t1 = q8_ns(); q8_pt[pi][1] += t1 - t0; t0 = t1; }
     }
     if (nw == 1) q8_depi_range(&x, 0, M, 0); else k3_parallel(M, 1, q8_depi_range, &x);
+    if (pf) { q8_pt[pi][2] += q8_ns() - t0; q8_pn[pi]++; }
 }
 
 /* ---- CONV K-outer (small M, large weights: ViPlanner layers 3-4): the decoder's chunked GEMM with the conv's K-range row
@@ -836,14 +895,18 @@ static int q8_conv_ko(k3_graph *g, k3_op *op, uint8_t *Y, int opitch, int ocoff,
     if (nach < na) { free(ach); ach = aligned_alloc(64, nach = (na + 4095) & ~(size_t)4095); }
     if (npart < np) { free(part); part = aligned_alloc(64, npart = (np + 4095) & ~(size_t)4095); }
     q8d_ctx x = {g, op, d, M, M, mblk, 0, 0, ach, part, NULL};
-    const int nw = k3_pool_size();
+    const int nw = k3_pool_size(), pf = q8_prof_on();
+    uint64_t t0 = pf ? q8_ns() : 0, t1;
     for (int k0 = 0; k0 < d->ks; k0 += kc) {
         x.k0 = k0; x.kc = d->ks - k0 < kc ? d->ks - k0 : kc;
         if (nw == 1) q8_cprod_range(&x, 0, mblk, 0); else k3_parallel(mblk, 1, q8_cprod_range, &x);
+        if (pf) { t1 = q8_ns(); q8_pt[2][0] += t1 - t0; t0 = t1; }
         if (nw == 1) q8_dgemm_range(&x, 0, 1, 0); else k3_parallel(nw, 1, q8_dgemm_range, &x);
+        if (pf) { t1 = q8_ns(); q8_pt[2][1] += t1 - t0; t0 = t1; }
     }
     q8ce_ctx e = {&x, Y, opitch, ocoff, opad};
     if (nw == 1) q8_cepi_range(&e, 0, mblk, 0); else k3_parallel(mblk, 1, q8_cepi_range, &e);
+    if (pf) { q8_pt[2][2] += q8_ns() - t0; q8_pn[2]++; }
     return 1;
 }
 
@@ -944,9 +1007,19 @@ static void q8_in_k1(k3_graph *g, k3_op *op)
 }
 #endif
 
+void k3_q8_prof_dump(void)
+{
+#ifdef Q8_IME
+    if (!q8_prof_on()) return;
+    const char *nm[3] = {"dconv1", "dconv2", "conv_ko"};
+    for (int i = 0; i < 3; i++)
+        if (q8_pn[i]) printf("Q8PROF %s calls=%llu gather_ms=%.2f gemm_ms=%.2f epi_ms=%.2f (per call)\n", nm[i], (unsigned long long)q8_pn[i],
+                             q8_pt[i][0] / 1e6 / q8_pn[i], q8_pt[i][1] / 1e6 / q8_pn[i], q8_pt[i][2] / 1e6 / q8_pn[i]);
+#endif
+}
 /* ---------------------------------------------------------------- prepare / run */
 #ifndef Q8_IME
-int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0;
+int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
 #endif
 #ifdef Q8_IME
 static int q8_slide_ok(const k3_op *op);
