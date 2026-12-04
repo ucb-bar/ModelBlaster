@@ -26,8 +26,10 @@ enum {
     K_CONV_S8, K_MAP_S8, K_CAT_S8, K_ADD_S8, K_MAXPOOL_S8, K_UPS_S8, K_QIN_S8, K_DQ_S8,   /* (k3_m5) static per-tensor int8 path (s8_pack.py, kern_s8.c) */
     /* merge note (ventuno-scenarios): the k3_m5 kinds follow the vq-lang-gd kinds; s8_pack.py appends to pack_ir.KINDS,
      * so both orders agree. Plans packed by idle-opt-k3-hgemm before this merge carry s8 kind ids 4 lower: re-pack. */
+    K_Q8,                                         /* (k1-vipl) static W8A8 ViPlanner kinds (kern_q8.c); plan kind 100 */
     K_NKINDS
 };
+
 extern const char *k3_kind_names[K_NKINDS];
 
 typedef struct {
@@ -93,6 +95,9 @@ typedef struct {
     uint64_t *prof;               /* per-op ns accumulated under --prof (NULL when off) */
 } k3_graph;
 
+void k3_q8_ref(k3_graph *g, k3_op *op);           /* (k1-vipl) kern_q8.c */
+int k3_q8_prepare(k3_graph *g, k3_op *op);
+void k3_q8_run(k3_graph *g, k3_op *op);
 static inline size_t k3_esz(int dt) { return dt == DT_I8 ? 1 : dt == DT_F16 ? 2 : 4; }
 static inline void *k3_ptr(k3_graph *g, int id) { return g->t[id].data; }
 

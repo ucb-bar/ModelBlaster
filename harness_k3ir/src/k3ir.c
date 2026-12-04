@@ -39,7 +39,7 @@ const char *k3_kind_names[K_NKINDS] = {
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
     "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce",
     "topk", "row_gather", "msda", "wattn",
-    "conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8", "qin_s8", "dq_s8"};
+    "conv_s8", "map_s8", "cat_s8", "add_s8", "maxpool_s8", "ups_s8", "qin_s8", "dq_s8", "q8"};
 
 int k3_backend = BK_REF;
 int k3_opt_mask = -1;
@@ -417,6 +417,7 @@ static void load_graph(k3_graph *g, const char *plan, const char *wb, const char
         k3_op *op = &g->ops[i];
         const int64_t *q = p;
         op->kind = (int)q[0];
+        if (op->kind == 100) op->kind = K_Q8;         /* (k1-vipl) harness_hexagon/q8 plans: static W8A8 kinds */
         op->nin = (int)q[1];
         op->nout = (int)q[2];
         q += 3;
@@ -468,6 +469,10 @@ static void prepare_tag(k3_graph *g, const char *tag)
         op->impl = 0;
         op->cl = g_place_ops ? is_gemm_kind(op->kind) : gp;
         op->f16 = k3_op_is_f16(g, op);
+        if (op->kind == K_Q8) {                 /* (k1-vipl) static W8A8 ViPlanner (kern_q8.c) */
+            if (k3_backend != BK_REF) op->impl = k3_q8_prepare(g, op);
+            continue;
+        }
         if (op->kind >= K_CONV_S8) {            /* (k3_m5) static int8 path */
             if (k3_backend != BK_REF) op->impl = k3_s8_prepare(g, op);
             continue;
@@ -624,7 +629,9 @@ static void run_op_here(k3_graph *g, k3_op *op, int idx)
     g_cur_kind = op->kind;
     if (op->impl == 2) return;                    /* fused into a later op */
     uint64_t t0 = g_prof_on ? k3_now_ns() : 0;
-    if (op->impl == 3) {
+    if (op->kind == K_Q8) {
+        if (op->impl) k3_q8_run(g, op); else k3_q8_ref(g, op);
+    } else if (op->impl == 3) {
         k3_attn_run(g, op);
         if (k3_attn_check) { extern void k3_attn_verify(k3_graph *, k3_op *); k3_attn_verify(g, op); }
     } else if (op->impl == 4) {
@@ -895,6 +902,8 @@ static void setup_flags(int argc, char **argv)
       k3_ko_maxmb = atoi(argval(argc, argv, "--ko-maxmb", "64")); }   /* k1-vipl */
     { extern int k3_ko_minkb; k3_ko_minkb = atoi(argval(argc, argv, "--ko-minkb", "48")); }
     { extern int k3_i2px16; k3_i2px16 = atoi(argval(argc, argv, "--i2px16", "0")); }   /* k1-vipl */
+    { extern int k3_q8k, k3_q8_mckb; k3_q8k = atoi(argval(argc, argv, "--q8k", "-1")); k3_q8_mckb = atoi(argval(argc, argv, "--q8-mckb", "48")); }   /* k1-vipl */
+    { extern int k3_q8_vepi, k3_q8_dkb; k3_q8_vepi = atoi(argval(argc, argv, "--q8-vepi", "1")); k3_q8_dkb = atoi(argval(argc, argv, "--q8-dkb", "160")); }
     { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
       if (k3_epik1 < 0) k3_epik1 = k3_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
