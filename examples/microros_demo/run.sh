@@ -213,6 +213,10 @@ for _v in MICROROS_EDGE_MODE MICROROS_INSTANCE_WINDOW \
         WEST_CMAKE_ARGS+=("-D${_v}=${!_v}")
     fi
 done
+# fs-su (opt-in): extra objects / flags for the final link (the su unit code, objs/<tag>/fsu_units.o); unset = unchanged
+if [[ -n "${EXTRA_LDFLAGS:-}" ]]; then
+    WEST_CMAKE_ARGS+=("-DEXTRA_LDFLAGS=${EXTRA_LDFLAGS}")
+fi
 # run_graph_b interrupt-mask debug knob (default MICROROS_MASK_TIMER).
 # See modelblaster/harness_microros/src/main.c::run_graph_b.
 for _knob in MICROROS_FORCE_NET_TABLE \
