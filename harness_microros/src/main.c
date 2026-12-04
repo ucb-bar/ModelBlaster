@@ -964,6 +964,20 @@ static void timer_cb_bc_fused(rcl_timer_t *t, int64_t last_call_time) {
 		mb_ctx[i].wall_cycles = (uint64_t)k_cycle_get_64() - t_run;     \
 	}
 
+/* uros_overhead (2026-12-04) MICROROS_NET_EDGE (opt-in): the NET_TABLE path never implemented the pub/sub edge (only the
+ * legacy node_thread_fn path did): every presented NET_TABLE build with an edge ran the consumer on its own timer at the
+ * common start (EDGE_AUDIT signals=0 runs=0). With MICROROS_NET_EDGE the producer group creates the "/<from>/done"
+ * publisher and publishes its instance index after every completed instance, and the consumer group subscribes to it
+ * instead of arming a timer: the consumer runs once per producer instance, from the executor's subscription callback. */
+#if defined(MICROROS_NET_EDGE)
+#if !defined(MICROROS_NET_TABLE) || MICROROS_EDGE_MODE != 2
+#error "MICROROS_NET_EDGE needs the NET_TABLE path and MICROROS_EDGE_MODE=2"
+#endif
+#define MB_EDGE_PRODUCED(c) do { if ((c)->idx == MICROROS_EDGE_FROM) { atomic_inc(&edge_signals); } } while (0)
+#else
+#define MB_EDGE_PRODUCED(c) do { } while (0)
+#endif
+
 #ifdef MB_SPIN_STATS
 #define MB_CB_T0() uint64_t _cb0 = mb_rdcycle()
 #define MB_CB_T1(i) do { mb_cb_cyc[i] += mb_rdcycle() - _cb0; mb_cb_n[i]++; } while (0)
@@ -989,6 +1003,7 @@ static void timer_cb_bc_fused(rcl_timer_t *t, int64_t last_call_time) {
 		mb_run_graph_##i();                                            \
 		c->done_msg.data = (int32_t)(c->wall_cycles / 1000);           \
 		net_publish_done(c);                                           \
+		MB_EDGE_PRODUCED(c);                                           \
 		c->iter++;                                                     \
 		MB_CB_T1(i);                                                   \
 	}
@@ -1160,6 +1175,29 @@ static bool mb_group_done(const struct mb_hart_group *g)
 	return true;
 }
 
+#if defined(MICROROS_NET_EDGE) && !MB_TIMER_PER_NET
+#error "MICROROS_NET_EDGE needs one rcl timer per network (MB_TIMER_PER_NET)"
+#endif
+#if defined(MICROROS_NET_EDGE)
+/* Consumer end of the NET_TABLE pub/sub edge: one dispatch per received producer instance (payload = its index). */
+static rcl_subscription_t   mb_edge_sub;
+static std_msgs__msg__Int32 mb_edge_msg;
+static void mb_edge_sub_cb(const void *msgin)
+{
+	const std_msgs__msg__Int32 *m = (const std_msgs__msg__Int32 *)msgin;
+	struct net_ctx *c = &mb_ctx[MICROROS_EDGE_TO];
+	if (m == NULL || c->iter >= c->target_iters) {
+		return;
+	}
+	MB_CB_T0();
+	c->inst = (uint64_t)m->data;
+	c->run_graph();
+	c->iter++;
+	atomic_inc(&edge_runs);
+	MB_CB_T1(MICROROS_EDGE_TO);
+}
+#endif
+
 static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 {
 	ARG_UNUSED(arg2); ARG_UNUSED(arg3);
@@ -1273,6 +1311,36 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 	rclc_executor_init(&executor, &support.context, g->n_nets, &allocator);
 	for (int i = 0; i < g->n_nets; i++) {
 		struct net_ctx *c = &mb_ctx[g->net[i]];
+#if defined(MICROROS_NET_EDGE)
+		if (g->net[i] == MICROROS_EDGE_FROM) {
+			if (rclc_publisher_init_default(&c->pub_done, &node,
+					ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
+					c->done_topic) != RCL_RET_OK) {
+				printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=edge_publisher_init -- run is INVALID !!!\n",
+				       c->node_name);
+				atomic_inc(&net_init_failures);
+				return;
+			}
+			std_msgs__msg__Int32__init(&c->done_msg);
+			c->pub_live = true;
+		}
+		if (g->net[i] == MICROROS_EDGE_TO) {
+			if (rclc_subscription_init_default(&mb_edge_sub, &node,
+					ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Int32),
+					mb_ctx[MICROROS_EDGE_FROM].done_topic) != RCL_RET_OK ||
+			    (std_msgs__msg__Int32__init(&mb_edge_msg), false) ||
+			    rclc_executor_add_subscription(&executor, &mb_edge_sub, &mb_edge_msg,
+					&mb_edge_sub_cb, ON_NEW_DATA) != RCL_RET_OK) {
+				printk("!!! MODELBLASTER_NET_INIT_FAILED: net=%s stage=edge_subscription -- run is INVALID !!!\n",
+				       c->node_name);
+				atomic_inc(&net_init_failures);
+				return;
+			}
+			printk("[%s] edge consumer %s subscribed to %s (no timer)\n", g->node_name, c->node_name,
+			       mb_ctx[MICROROS_EDGE_FROM].done_topic);
+			continue;
+		}
+#endif
 		uint64_t period_ns = (c->period_us == 0)
 					 ? 1ULL : (c->period_us * 1000ULL);
 		/* The return value this harness used to DROP. Dropping it is
@@ -1357,15 +1425,26 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 	}
 #if MB_TIMER_PER_NET
 	for (int i = 0; i < g->n_nets; i++) {
+#if defined(MICROROS_NET_EDGE)
+		if (g->net[i] == MICROROS_EDGE_TO) {
+			continue;
+		}
+#endif
 		(void)rcl_timer_reset(&mb_timers[g->net[i]]);
 	}
 	for (int i = 0; i < g->n_nets; i++) {
 		struct net_ctx *c = &mb_ctx[g->net[i]];
+#if defined(MICROROS_NET_EDGE)
+		if (g->net[i] == MICROROS_EDGE_TO) {
+			continue;   /* driven by the producer's message only */
+		}
+#endif
 		if (c->iter < c->target_iters) {
 			c->inst = c->iter;
 			c->run_graph();
 			c->done_msg.data = (int32_t)(c->wall_cycles / 1000);
 			net_publish_done(c);
+			MB_EDGE_PRODUCED(c);
 			c->iter++;
 		}
 	}
@@ -1450,6 +1529,12 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 				if (c->iter >= c->target_iters) {
 					continue;
 				}
+#if defined(MICROROS_NET_EDGE)
+				if (g->net[i] == MICROROS_EDGE_TO) {
+					wait_ns = 0;   /* a pending subscription: poll it (rmw-microxrcedds has no blocking wait here) */
+					continue;
+				}
+#endif
 				int64_t w;
 				if (rcl_timer_get_time_until_next_call(&mb_timers[g->net[i]], &w) == RCL_RET_OK &&
 				    w < wait_ns) {
@@ -2711,6 +2796,9 @@ int main(void) {
         nets[2] = &ctx_c;
 #else
         nets[2] = NULL;
+#endif
+#if defined(MICROROS_NET_EDGE)
+        nets[0] = &mb_ctx[0]; nets[1] = &mb_ctx[1]; nets[2] = (MB_NET_COUNT > 2) ? &mb_ctx[2] : NULL;
 #endif
         s_edge_topic = nets[MICROROS_EDGE_FROM]->done_topic;
         /* A chained consumer runs once per producer instance, never more. */
