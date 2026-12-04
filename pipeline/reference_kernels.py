@@ -6022,6 +6022,16 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     ],
     argtypes_factory=_conv2d_f16_argtypes,
     algorithms=[
+        # K1 fp16 task (ModelBlaster consolidated 79cdb815), Saturn-tuned for FireSim (fs-kernels): vectorised over
+        # output pixels, fp32 register accumulators, taps in the reference's (ic, kh, kw) order -> bit-exact.
+        AlgorithmCandidate(
+            name="ow_vec",
+            target_affinity=("rvv_f16",),
+            description=("conv2d_f16 vectorised over output pixels; OCT output channels per "
+                         "input load; masked edge taps; bit-exact (ic, kh, kw) order."),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         AlgorithmCandidate(
             name="oc_blocked",
             target_affinity=("rvv_f16",),
@@ -6416,6 +6426,16 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     ],
     argtypes_factory=_depthwise_conv2d_f16_argtypes,
     algorithms=[
+        # K1 fp16 task (ModelBlaster consolidated 79cdb815), Saturn-tuned for FireSim (fs-kernels): vectorised over
+        # output columns, fp32 register accumulator, masked edge taps; bit-exact (kh, kw) order.
+        AlgorithmCandidate(
+            name="ow_vec",
+            target_affinity=("rvv_f16",),
+            description=("depthwise_conv2d_f16 vectorised over output columns; masked edge "
+                         "taps; bit-exact (kh, kw) order."),
+            reference_impl="(use the curated kernel in kernels/rvv_f16/)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         AlgorithmCandidate(
             name="oc_vec",
             target_affinity=("rvv_f16",),
