@@ -913,6 +913,7 @@ static void setup_flags(int argc, char **argv)
       k3_q8_sfast = atoi(argval(argc, argv, "--q8-sfast", "0")); }
     { extern int k3_q8_dpf, k3_q8_dmb3; k3_q8_dpf = atoi(argval(argc, argv, "--q8-dpf", "0")); k3_q8_dmb3 = atoi(argval(argc, argv, "--q8-dmb3", "0")); }
     { extern int k3_q8_inseg; k3_q8_inseg = atoi(argval(argc, argv, "--q8-inseg", "0")); }
+    { extern int k3_q8_apf; k3_q8_apf = atoi(argval(argc, argv, "--q8-apf", "0")); }
     { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
       if (k3_epik1 < 0) k3_epik1 = k3_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }

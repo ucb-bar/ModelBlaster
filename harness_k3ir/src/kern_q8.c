@@ -355,7 +355,7 @@ static q8k *q8k_build(const k3_op *op, int sub, int K, int N, int kt)
     return d;
 }
 /* ns slabs of one 2 x 4 block, int32 tiles to cb in [i][j][4][4] order */
-static inline void q8_kloop(const int8_t *a, const int8_t *b, long ns, int32_t *cb)
+static inline void q8_kloop_np(const int8_t *a, const int8_t *b, long ns, int32_t *cb)
 {
     __asm__ volatile(
         "vsetivli zero, 16, e32, m2, ta, ma\n vmv.v.i v8, 0\n vmv.v.i v10, 0\n vmv.v.i v12, 0\n vmv.v.i v14, 0\n vmv.v.i v16, 0\n vmv.v.i v18, 0\n vmv.v.i v20, 0\n vmv.v.i v22, 0\n"
@@ -373,7 +373,7 @@ static inline void q8_kloop(const int8_t *a, const int8_t *b, long ns, int32_t *
           "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");
 }
 /* 3 x 4: 12-row m-blocks [slab][3][4][8], 12 accumulators (v8 .. v31), tiles to cb in [i][j][4][4] order */
-static inline void q8_kloop3(const int8_t *a, const int8_t *b, long ns, int32_t *cb)
+static inline void q8_kloop3_np(const int8_t *a, const int8_t *b, long ns, int32_t *cb)
 {
     __asm__ volatile(
         "vsetvli t0, zero, e32, m8, ta, ma\n vmv.v.i v8, 0\n vmv.v.i v16, 0\n vmv.v.i v24, 0\n"
@@ -388,6 +388,51 @@ static inline void q8_kloop3(const int8_t *a, const int8_t *b, long ns, int32_t 
         : [c] "r"(cb)
         : "t0", "t1", "t2", "memory", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
           "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+}
+/* (--q8-apf N) prefetch.r of the A and B streams N slabs ahead inside the loop */
+/* ns slabs of one 2 x 4 block, int32 tiles to cb in [i][j][4][4] order */
+static inline void q8_kloop_pf(const int8_t *a, const int8_t *b, long ns, int32_t *cb, long pa, long pb)
+{
+    __asm__ volatile(
+        "vsetivli zero, 16, e32, m2, ta, ma\n vmv.v.i v8, 0\n vmv.v.i v10, 0\n vmv.v.i v12, 0\n vmv.v.i v14, 0\n vmv.v.i v16, 0\n vmv.v.i v18, 0\n vmv.v.i v20, 0\n vmv.v.i v22, 0\n"
+        "li t0, 32\n vsetvli zero, t0, e8, m1, ta, ma\n"
+        "1:\n add t3, %[a], %[pa]\n prefetch.r 0(t3)\n add t3, %[b], %[pb]\n prefetch.r 0(t3)\n prefetch.r 64(t3)\n vle8.v v0, (%[a])\n addi t2, %[a], 32\n vle8.v v1, (t2)\n vle8.v v2, (%[b])\n addi t2, %[b], 32\n vle8.v v3, (t2)\n"
+        "q8_vmadot v8, v0, v2\n q8_vmadot v10, v1, v2\n q8_vmadot v12, v0, v3\n q8_vmadot v14, v1, v3\n"
+        "addi t2, %[b], 64\n vle8.v v4, (t2)\n addi t2, %[b], 96\n vle8.v v5, (t2)\n"
+        "q8_vmadot v16, v0, v4\n q8_vmadot v18, v1, v4\n q8_vmadot v20, v0, v5\n q8_vmadot v22, v1, v5\n"
+        "addi %[a], %[a], 64\n addi %[b], %[b], 128\n addi %[k], %[k], -1\n bnez %[k], 1b\n"
+        "vsetivli zero, 16, e32, m2, ta, ma\n vse32.v v8, (%[c])\n addi t1, %[c], 64\n vse32.v v12, (t1)\n addi t1, t1, 64\n vse32.v v16, (t1)\n addi t1, t1, 64\n vse32.v v20, (t1)\n"
+        "addi t1, t1, 64\n vse32.v v10, (t1)\n addi t1, t1, 64\n vse32.v v14, (t1)\n addi t1, t1, 64\n vse32.v v18, (t1)\n addi t1, t1, 64\n vse32.v v22, (t1)\n"
+        : [a] "+r"(a), [b] "+r"(b), [k] "+r"(ns)
+        : [c] "r"(cb), [pa] "r"(pa), [pb] "r"(pb)
+        : "t0", "t1", "t2", "t3", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v8", "v9", "v10", "v11", "v12", "v13",
+          "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");
+}
+/* 3 x 4: 12-row m-blocks [slab][3][4][8], 12 accumulators (v8 .. v31), tiles to cb in [i][j][4][4] order */
+static inline void q8_kloop3_pf(const int8_t *a, const int8_t *b, long ns, int32_t *cb, long pa, long pb)
+{
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m8, ta, ma\n vmv.v.i v8, 0\n vmv.v.i v16, 0\n vmv.v.i v24, 0\n"
+        "vsetvli t0, zero, e8, m1, ta, ma\n"
+        "1:\n add t3, %[a], %[pa]\n prefetch.r 0(t3)\n prefetch.r 64(t3)\n add t3, %[b], %[pb]\n prefetch.r 0(t3)\n prefetch.r 64(t3)\n vl2re8.v v2, (%[a])\n addi t2, %[a], 64\n vl1re8.v v1, (t2)\n vl4re8.v v4, (%[b])\n"
+        "q8_vmadot v8, v2, v4\n q8_vmadot v10, v2, v5\n q8_vmadot v12, v2, v6\n q8_vmadot v14, v2, v7\n"
+        "q8_vmadot v16, v3, v4\n q8_vmadot v18, v3, v5\n q8_vmadot v20, v3, v6\n q8_vmadot v22, v3, v7\n"
+        "q8_vmadot v24, v1, v4\n q8_vmadot v26, v1, v5\n q8_vmadot v28, v1, v6\n q8_vmadot v30, v1, v7\n"
+        "addi %[a], %[a], 96\n addi %[b], %[b], 128\n addi %[k], %[k], -1\n bnez %[k], 1b\n"
+        "vsetvli t0, zero, e32, m8, ta, ma\n vse32.v v8, (%[c])\n addi t1, %[c], 256\n vse32.v v16, (t1)\n addi t1, t1, 256\n vse32.v v24, (t1)\n"
+        : [a] "+r"(a), [b] "+r"(b), [k] "+r"(ns)
+        : [c] "r"(cb), [pa] "r"(pa), [pb] "r"(pb)
+        : "t0", "t1", "t2", "t3", "memory", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+}
+int k3_q8_apf = 0;                                  /* --q8-apf N: kloops prefetch A / B N slabs ahead (0 off) */
+static inline void q8_kloop(const int8_t *a, const int8_t *b, long ns, int32_t *cb)
+{
+    if (k3_q8_apf) q8_kloop_pf(a, b, ns, cb, (long)k3_q8_apf * 64, (long)k3_q8_apf * 128); else q8_kloop_np(a, b, ns, cb);
+}
+static inline void q8_kloop3(const int8_t *a, const int8_t *b, long ns, int32_t *cb)
+{
+    if (k3_q8_apf) q8_kloop3_pf(a, b, ns, cb, (long)k3_q8_apf * 96, (long)k3_q8_apf * 128); else q8_kloop3_np(a, b, ns, cb);
 }
 /* R (8 or 12) rows (row-major, K bytes each) -> one packed m-block [ks][R / 4][4][8] */
 static inline void q8_packr(const int8_t *rows, int K, int8_t *dst, int R)
@@ -1225,7 +1270,7 @@ void k3_q8_prof_dump(void)
 /* ---------------------------------------------------------------- prepare / run */
 #ifndef Q8_IME
 int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
-int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0;
+int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0, k3_q8_apf = 0;
 #endif
 #ifdef Q8_IME
 static int q8_slide_ok(const k3_op *op);
