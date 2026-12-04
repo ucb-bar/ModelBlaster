@@ -239,6 +239,8 @@ class QwenRunner:
 # ---------------------------------------------------------------- build
 def env_cfg() -> Cfg:
     c = Cfg(n=int(os.environ.get("MB_QWEN_N", 7)), T=int(os.environ.get("MB_QWEN_T", 32)), S=int(os.environ.get("MB_QWEN_S", 512)))
+    if os.environ.get("MB_QWEN_SIZE", "1.5b") == "0.5b":   # k1-lightchain: Qwen2.5-0.5B-Instruct dims (its config.json)
+        c = replace(c, hidden=896, inter=4864, heads=14, kv_heads=2, head_dim=64, layers=24)
     if os.environ.get("MB_QWEN_LAYERS_TOTAL"):
         c = replace(c, layers=int(os.environ["MB_QWEN_LAYERS_TOTAL"]))
     return c
