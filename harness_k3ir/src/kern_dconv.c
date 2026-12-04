@@ -35,6 +35,7 @@ int k3_dc_check = 0;        /* --dc-check 1: every direct conv recomputed with t
 int k3_dc_cat = 1;           /* --dc-cat 0: no direct writes into catn outputs */
 int k3_dc_nbmaj = 1;         /* --dc-nbmaj 0: units m-tile major (n-block minor) */
 int k3_dc_nchw = 1;          /* --dc-nchw 0: stems read the NHWC transpose instead of its NCHW source */
+int k3_dc_nchwim = 1;        /* (k1-vipl) --dc-nchwim 0: NCHW im2cols (stems with IC <= 4) stay on im2col + GEMM */
 int k3_dc_1x1 = 1;          /* --dc-1x1 0: dc 16 leaves the 1 x 1 convs on the int8 GEMM */
 int k3_dc_sl = 1;           /* --dc-sl 0: dc 16 without the sliding forms (one A load per tap; for A/B timing) */
 int k3_dc_pw = 1;           /* (k3_m5) --dc-pw 0: no producer-side plane writes (dc 16) */
@@ -60,6 +61,7 @@ typedef struct {
     int ldo, ooff;              /* output row stride / channel offset (a catn's buffer when the conv writes its slice
                                    directly, --dc-cat), else N / 0 */
     int nchw;                   /* 1: xt is the NCHW source of a skipped transpose (stems, IC <= 4): read channel planes */
+    int kcm;                    /* (k1-vipl) 1: the linear's K columns in (ic, kh, kw) order (an NCHW im2col, IC <= 4) */
     int span_lo, span_hi;       /* (A43c, k3mm --dc-mix) ops lo..hi form this conv's chain in the dc copy (skipped stem
                                    transpose / im2col / quantize, the conv, its fused activation, a catn written in place
                                    and the C2f slices / readers of that catn buffer): a cut before op j, lo < j <= hi, splits
@@ -77,6 +79,8 @@ typedef struct {
 
 static inline int dc_plane(const dc_d *d, int kh, int kw) { return (kh % d->S) * d->S + (kw % d->S); }
 static inline int dc_off(const dc_d *d, int kh, int kw) { return (kh / d->S) * d->Wq + kw / d->S; }
+/* weight column of tap t, input channel ic: NHWC im2col (kh, kw, ic); NCHW im2col (ic, kh, kw) (k1-vipl stems) */
+static inline size_t dc_wk(const dc_d *d, int t, int ic) { return d->kcm ? (size_t)ic * d->KH * d->KW + t : (size_t)t * d->IC + ic; }
 
 /* ---- plan: eligible chains -> descriptors (called after every op is prepared, on the main pool's thread) */
 static int dc_listed(int i)
@@ -171,7 +175,9 @@ int k3_dc_plan(k3_graph *g)
         if (op->in[0] != qo->out[0] || op->in[1] != qo->out[1] || qo->in[0] != im->out[0]) continue;
         if (!dc_listed(i + 2)) continue;
         const int64_t *ip = im->ip;
-        if (ip[13] != 1 || ip[11] != 1 || ip[12] != 1 || ip[7] != ip[8] || ip[7] < 1 || ip[7] > 2) continue;
+        /* (k1-vipl) an NCHW im2col (ip[13] 0: NCHW source, (ic, kh, kw) columns) is taken for IC <= 4 (stems): the input
+         * pass reads the source's channel planes, the weights are packed from (ic, kh, kw) columns */
+        if (!(ip[13] == 1 || (ip[13] == 0 && ip[0] <= 4 && k3_dc_nchwim)) || ip[11] != 1 || ip[12] != 1 || ip[7] != ip[8] || ip[7] < 1 || ip[7] > 2) continue;
         if ((ip[5] * ip[6] < 2 && !(k3_dc == 16 && k3_dc_1x1)) || ip[5] > 7 || ip[6] > 7) continue;
         if (g->t[im->in[0]].dtype != DT_F16 || g->t[op->out[0]].dtype != DT_F16) continue;
         if (op->ip[1] != ip[0] * ip[5] * ip[6] || op->ip[0] != ip[3] * ip[4] || op->ip[2] % (vb == 128 ? 8 : 4)) continue;
@@ -203,6 +209,7 @@ int k3_dc_plan(k3_graph *g)
         d->q = xalloc((size_t)d->np * d->nsl * d->plen * d->TKB);
         if (d->mode == 8) d->s = xalloc(sizeof(float) * (size_t)d->np * d->plen * d->TN);
         d->w8 = op->wp[0]; d->bias = op->wp[1]; d->ws = op->wp[2];
+        d->kcm = ip[13] == 0;
         /* weights: dc 8 [nb][tap][slab][NT][TN][TKB] int8; dc 16 ord 1 [nb][kh][slab][kw][NT][TN][8] fp16, ord 0
          * [nb][tap][slab][NT][TN][8] fp16 */
         const int T = d->KH * d->KW, tile = d->TN * d->TKB;
@@ -218,7 +225,7 @@ int k3_dc_plan(k3_graph *g)
                                 const int nn = (nb * d->NT + nt) * d->TN + c;
                                 for (int k = 0; k < d->cs; k++) {
                                     const int ic = sl * d->cs + k;
-                                    const int8_t w = (nn < d->N && ic < d->IC) ? d->w8[(size_t)nn * d->K + (size_t)t * d->IC + ic] : 0;
+                                    const int8_t w = (nn < d->N && ic < d->IC) ? d->w8[(size_t)nn * d->K + dc_wk(d, t, ic)] : 0;
                                     if (d->mode == 8) ((int8_t *)wpp)[c * d->TKB + k] = w;
                                     else ((h16 *)wpp)[c * d->cs + k] = (h16)(float)w;
                                 }
@@ -234,9 +241,10 @@ int k3_dc_plan(k3_graph *g)
                 d->bip[(size_t)t * tsz + e] = nn < d->N && d->bias ? d->bias[nn] : 0.0f;
             }
         d->xt = im->in[0];
+        if (d->kcm) { d->nchw = 1; d->span_lo = i; }   /* (k1-vipl) the im2col's own source is NCHW: channel planes */
         /* (stems) the input is an NCHW -> NHWC transpose (nhwc_ir to_nhwc) read only by this im2col: read the NCHW
          * source's channel planes in the input pass and skip the transpose */
-        if (d->IC <= 4 && k3_dc_nchw) {
+        if (d->IC <= 4 && k3_dc_nchw && !d->kcm) {
             for (int j = 0; j < i; j++) {
                 k3_op *tp = &g->ops[j];
                 if (tp->kind != K_STRIDED_COPY || tp->nout != 1 || tp->out[0] != d->xt || tp->impl == 2) continue;
@@ -763,7 +771,7 @@ static void dc_ref(k3_graph *g, const dc_d *d, h16 *out)
                             float s = 0.0f;
                             if (in) {
                                 const int m = iy * d->IW + ix;
-                                for (int k = 0; k < IC; k++) acc += (int32_t)q[(size_t)m * IC + k] * wr[(kh * d->KW + kw) * IC + k];
+                                for (int k = 0; k < IC; k++) acc += (int32_t)q[(size_t)m * IC + k] * wr[dc_wk(d, kh * d->KW + kw, k)];
                                 s = sp[m];
                             }
                             f = fmaf(s, (float)acc, f);
@@ -780,7 +788,7 @@ static void dc_ref(k3_graph *g, const dc_d *d, h16 *out)
                                     for (int k = sl * cs; k < (sl + 1) * cs && k < IC; k++) {
                                         float xv = (float)x[((size_t)iy * d->IW + ix) * IC + k];
                                         if (fabsf(xv) < 0x1p-14f) xv = 0.0f;      /* vfwmadot: binary16 subnormal A -> 0 */
-                                        sum += (long double)xv * (long double)wr[(kh * d->KW + kw) * IC + k];
+                                        sum += (long double)xv * (long double)wr[dc_wk(d, kh * d->KW + kw, k)];
                                     }
                                 f = (float)sum;
                             }

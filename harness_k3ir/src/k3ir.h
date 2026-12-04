@@ -70,6 +70,8 @@ typedef struct k3_op {
     void *dc;                     /* (k3_dconv) --dc 8 / 16 (opt-in numerics): this int8 GEMM runs as a direct conv (kern_dconv.c),
                                      its im2col + quantize skipped */
     void *s8;                     /* (k3_m5) kern_s8.c descriptor of a static int8 conv */
+    void *ko;                     /* (k1-vipl) --ko: this int8 GEMM runs K-outer with its im2col + quantize produced per K chunk
+                                     (kern_opt.c ko_d; byte-identical), the im2col and quantize ops skipped */
     int dcskip;                   /* (k3_m5) impl 2 set by the direct-conv plan (kern_dconv.c): the op's work is done by a
                                      direct conv or its producer; a walker cut before / after it is safe */
     int fuse3;                    /* fp16 x * sigmoid(c x) chain: > 0 on the mul_scalar (index of the final mul), -1 on
