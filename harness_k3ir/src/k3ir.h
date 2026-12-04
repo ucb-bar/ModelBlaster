@@ -139,7 +139,10 @@ void k3_opt_run(k3_graph *g, k3_op *op);
 int k3_op_is_f16(k3_graph *g, k3_op *op);                /* any float operand or weight in binary16 */
 int k3_f16_prepare(k3_graph *g, k3_op *op);              /* 1 if kern_f16.c takes the fp16 op */
 void k3_f16_run(k3_graph *g, k3_op *op);
-int k3_f16_exact_kind(int kind);                         /* fp16 kernels byte-identical to the reference */
+int k3_f16_exact_kind(int kind);
+#define K3_RLUT_MARK (-7180)   /* (k1-rung-audit) prep.kpad of an fp16 unary op run through a reference-exact table */
+float k3_ref_ew1(int opc, float x, float p0, float p1);
+float k3_ref_ews(int opc, float x, float c);                         /* fp16 kernels byte-identical to the reference */
 void k3_f16_convert(const void *src, void *dst, int64_t n, int dir);   /* dir 0: f16 -> f32, 1: f32 -> f16 (RNE) */
 /* int8 GEMM epilogue with binary16 outputs / addend (kern_opt.c gemm_run -> kern_f16.c): the fp32 block of
  * dequantised (+ bias) values is stored with the addend added in fp32 and one rounding to fp16 per element,

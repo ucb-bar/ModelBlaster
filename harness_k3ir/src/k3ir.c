@@ -645,7 +645,7 @@ static void run_op_here(k3_graph *g, k3_op *op, int idx)
     /* a GEMM that produced its im2col + quantize rows: the quantize is checked once they exist */
     if (g_check && idx >= 2 && g->ops[idx - 2].impl == 4 && g->ops[idx - 2].i2fuse && g->ops[idx - 2].prep.npad == idx - 1)
         check_op(g, &g->ops[idx - 1], idx - 1);
-    if (g_check && ((op->impl == 1 && is_s8_kind(op->kind)) || (op->impl == 5 && k3_f16_exact_kind(op->kind))))
+    if (g_check && ((op->impl == 1 && is_s8_kind(op->kind)) || (op->impl == 5 && (k3_f16_exact_kind(op->kind) || op->prep.kpad == K3_RLUT_MARK))))
         check_op(g, op, idx);
 }
 
@@ -779,6 +779,10 @@ static void write_file(const char *path, const void *p, size_t n)
 
 static void setup_flags(int argc, char **argv)
 {
+    { extern int k3_rlut, k3_ew2x, k3_bmmc; k3_rlut = atoi(argval(argc, argv, "--rlut", "1")); k3_ew2x = atoi(argval(argc, argv, "--ew2x", "1"));
+      k3_bmmc = atoi(argval(argc, argv, "--bmmc", "1")); }
+    { extern int k3_hred; k3_hred = atoi(argval(argc, argv, "--hred", "1")); }
+    { extern int k3_sdpa_pv, k3_sdpa_jb; k3_sdpa_pv = atoi(argval(argc, argv, "--sdpa-pv", "0")); k3_sdpa_jb = atoi(argval(argc, argv, "--sdpa-jb", "64")); }
     const char *be = argval(argc, argv, "--backend", "ref");
     k3_backend = !strcmp(be, "a100") ? BK_A100 : !strcmp(be, "x100") ? BK_X100 : BK_REF;
 #if defined(__aarch64__)
@@ -929,6 +933,8 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_k1opt; k3_k1opt = atoi(argval(argc, argv, "--k1opt", "-1")); }   /* k1-envelope track A */
     { extern int k3_k1sel; const char *v = argval(argc, argv, "--k1sel", NULL); if (v) k3_k1sel = atoi(v); }
     { extern int k3_hkc; k3_hkc = atoi(argval(argc, argv, "--hkc", "128")); }
+    { extern int k3_h16kc, k3_h16rows; k3_h16kc = atoi(argval(argc, argv, "--h16kc", "32")); k3_h16rows = atoi(argval(argc, argv, "--h16rows", "6")); }
+    { extern int k3_hpk_kmin, k3_hmb; k3_hpk_kmin = atoi(argval(argc, argv, "--hpk-kmin", "768")); k3_hmb = atoi(argval(argc, argv, "--hmb", "70")); }
     k3_vperm = argflag(argc, argv, "--no-vperm") ? 0 : argflag(argc, argv, "--vperm") ? 1 : -1;
     k3_attn_mode = atoi(argval(argc, argv, "--attn", "0"));
     k3_pool_mode = atoi(argval(argc, argv, "--pool", "0"));

@@ -172,6 +172,10 @@ static float ews(int opc, float x, float c)
     }
 }
 
+/* (k1-rung-audit) the reference's unary maps, for kern_f16.c's reference-exact tables */
+float k3_ref_ew1(int opc, float x, float p0, float p1) { return ew1(opc, x, p0, p1); }
+float k3_ref_ews(int opc, float x, float c) { return ews(opc, x, c); }
+
 static void strided_copy(const uint8_t *in, uint8_t *out, const int64_t *ip, size_t es)
 {
     const int64_t off = ip[0];
