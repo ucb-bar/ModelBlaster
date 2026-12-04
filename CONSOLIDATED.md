@@ -39,6 +39,7 @@ Not gated: the VENTUNO native walker builds (`make ventuno` / `ventuno_a9`: QNN,
 | 14 | hw-suite-k3-h9 | 79b07369 (mb-interp su spec words) |
 | 15 | suite-ports-vq-a12su | 3a68b5fc (VENTUNO su form; the same feature was already present) |
 | 16 | hw-yolo-firesim | 523e3642 (H8f gemmini_tiled_conv: identity-matmul transposes, 1x1 as tiled_matmul, 1280 KiB workspace + row bands; a numeric_drift candidate, picked only under the opt-in MB_DRIFT_ATOL) |
+| 17 | vq-yolo-htp-on-rtgantt | f2a127e0 (VENTUNO static W8A8 HTP YOLO, format 4, opt-in; 103d8421 group-LOAD data share; adf81cad / f2a127e0 board-found fixes: group-cut RESTORE resets its own weight-request count, share-mode LOAD always reloads; gated by the vq-yolo-htp agent on its branch, not by this branch's VENTUNO gate) |
 
 Already contained, so no merge was needed: hw-yolo-firesim 2f655199 (before H8f), uros-tuned-overhead 943c4a6c, vq-yolo-htp
 64ff1df9 (includes 32578e13), suite-ports-p6-k1 f5c0b511, suite-ports-p6-vq 0f328a28.
