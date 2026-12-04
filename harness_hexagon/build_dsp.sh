@@ -11,6 +11,7 @@ OBJ=""
 for f in build/gen/mbhtp_skel.c dsp/*.c; do
   # the opt-in unit trace recorder (dsp/mbhtp_ut.c) links only into -DMBH_UNITTRACE builds (default skel unchanged)
   case "$f:${MBHTP_DSP_CFLAGS:-}" in dsp/mbhtp_ut.c:*MBH_UNITTRACE*) ;; dsp/mbhtp_ut.c:*) continue ;; esac
+  case "$f:${MBHTP_DSP_CFLAGS:-}" in dsp/mbhtp_corner.c:*MBH_FIXED_CORNERS*) ;; dsp/mbhtp_corner.c:*) continue ;; esac
   o=build/dsp/$(basename ${f%.c}).o; $HEXCC $CF -c $f -o $o; OBJ="$OBJ $o"
 done
 $HEXCC $HEX_SOFLAGS -o build/libmbhtp_skel.so -Wl,-soname=libmbhtp_skel.so $OBJ -lc
