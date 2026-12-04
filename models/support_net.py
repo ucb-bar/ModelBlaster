@@ -120,6 +120,60 @@ class SupportNet(nn.Module):
         return torch.cat([y[:, :1], torch.sigmoid(y[:, 1:])], 1)
 
 
+# ---- int8 rungs (support-rung 2026-12-04): emulation of an int8_mixed IR's int8 linears in the PyTorch net ----------
+def _round_half_away(v):
+    t = torch.trunc(v)
+    return torch.where((v - t).abs() >= 0.5, t + torch.sign(v), t)
+
+
+class QLinearDQ(nn.Module):
+    """ModelBlaster int8_mixed ``quantize_rows_s8`` + ``linear_dq_s8`` (k1-envelope wt_i8num pipeline/int8_mixed.py
+    reference rules): per-row dynamic int8 activation after the calibrated SmoothQuant column factor, int8 per-output-channel
+    weight, exact integer accumulation (float64), one rounding of acc * row_scale * w_scale to fp32, + fp32 bias."""
+
+    def __init__(self, col_inv, wq, ws, bias):
+        super().__init__()
+        self.register_buffer("col_inv", torch.as_tensor(col_inv, dtype=torch.float32))
+        self.register_buffer("wq", torch.as_tensor(wq.astype(np.float64)))
+        self.register_buffer("ws", torch.as_tensor(ws, dtype=torch.float32))
+        self.register_buffer("bias", torch.as_tensor(bias, dtype=torch.float32) if bias is not None else None)
+
+    def forward(self, x):
+        shp = x.shape
+        v = x.reshape(-1, shp[-1]).float() * self.col_inv
+        a = torch.nan_to_num(v.abs(), nan=0.0).amax(1)
+        sc = torch.where(a > 0, a / 127.0, torch.ones_like(a))
+        q = _round_half_away(v * (1.0 / sc)[:, None]).clamp(-127.0, 127.0)
+        acc = q.double() @ self.wq.T
+        y = (acc * (sc.double()[:, None] * self.ws.double()[None, :])).float()
+        if self.bias is not None:
+            y = y + self.bias
+        return y.reshape(*shp[:-1], y.shape[-1])
+
+
+def apply_int8(net, ir_dir):
+    """Replace every nn.Linear the int8_mixed IR at ir_dir runs in int8 (linear_dq_s8 / linear3_dq_s8, by module name) with
+    QLinearDQ carrying that IR's col_inv / int8 weight / w_scale / bias. Linears the IR keeps fp32 stay. Returns the names."""
+    import json as _json
+    g = _json.load(open(f"{ir_dir}/graph.json")); W = np.load(f"{ir_dir}/weights.npz")
+    T = g["tensors"]; qrows = {o["outputs"][0]: o for o in g["ops"] if o["op"] == "quantize_rows_s8"}
+    mods = dict(net.named_modules()); done = []
+    for o in g["ops"]:
+        if o["op"] not in ("linear_dq_s8", "linear3_dq_s8"):
+            continue
+        ci = W[T[qrows[o["inputs"][0]]["inputs"][1]]["const"]]
+        wq, ws = W[o["weight"]], W[o["w_scale"]]; b = W[o["bias"]] if o.get("bias") else None
+        names = o.get("merged") or [o["name"]]
+        sh = o["shape"]; ns = [sh["N0"], sh["N1"], sh["N2"]] if o["op"] == "linear3_dq_s8" else [sh["N"]]
+        off = 0
+        for nm, n in zip(names, ns):
+            parent, _, leaf = nm.rpartition(".")
+            assert isinstance(mods[nm], nn.Linear) and mods[nm].out_features == n, nm
+            setattr(mods[parent] if parent else net, leaf, QLinearDQ(ci, wq[off:off + n], ws[off:off + n], None if b is None else b[off:off + n]))
+            off += n; done.append(nm)
+    return done
+
+
 def splat_matrix(geo, ph, pw, dev, h=H, w=W):
     """Depth-splat lift (variant b, TerrainNet-style): [B, cells, P] row-normalised assignment of each patch, its mean
     depth (geo[..., 0]) back-projected with the nominal mount, to the grid cell it falls in."""
@@ -175,6 +229,7 @@ class Predictor:
             self.net.dec[6] = nn.Conv2d(64, n_out, 1)
         missing, unexpected = load_dec(self.net, sd)
         assert not unexpected and all(k.startswith("b.") or k in GEO_KEYS for k in missing), (missing, unexpected)
+        self.int8 = apply_int8(self.net, os.environ["MB_SUP_INT8"]) if os.environ.get("MB_SUP_INT8") else []   # int8 rung (IR dir)
         self.net.to(self.dev)
         self.has_cover = n_out >= 4
         self.cover = None          # [B, GX, GY] cover probability of the last call (decoders with the 4th output only)
