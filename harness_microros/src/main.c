@@ -45,6 +45,7 @@
 #include <zephyr/fatal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 
 #include <rcl/rcl.h>
 #include <rcl/init_options.h>
@@ -369,6 +370,30 @@ static struct k_thread thread_c;
 #define MB_MAX_HART_GROUPS CONFIG_MP_MAX_NUM_CPUS
 K_THREAD_STACK_ARRAY_DEFINE(mb_stacks, MB_MAX_HART_GROUPS, EXECUTOR_STACK_SIZE);
 static struct k_thread mb_threads[MB_MAX_HART_GROUPS];
+#endif
+
+#if defined(MICROROS_NET_TABLE) && (defined(MICROROS_SPIN_STATS) || defined(MICROROS_SPIN_TUNED))
+/* uros_overhead (2026-12-04): executor-iteration breakdown. Core-cycle counter (rdcycle, 1 GHz core) around every
+ * part of the hart-group spin loop; accumulated in memory, printed by main() after every group has joined, so
+ * nothing is printed inside any timed window. Cost: a few rdcycle reads per iteration (ns). */
+#define MB_SPIN_STATS 1
+static inline uint64_t mb_rdcycle(void)
+{
+	uint64_t c;
+	__asm__ volatile("rdcycle %0" : "=r"(c));
+	return c;
+}
+struct mb_spin_stats {
+	uint64_t iters, cyc_loop, cyc_spin, cyc_sleep, cyc_other, spin_max, sleep_max;
+	uint64_t mtime_loop_us;        /* same loop in k_cycle (mtime, 1 MHz) for the core-clock cross-check */
+	uint64_t cb_fired;             /* callbacks that ran a graph, inside spin_some */
+	/* post-run micro-benchmarks (after EVERY group finished; untimed for the workload) */
+	uint64_t bench_n, bench_spin_cyc, bench_spin_min, bench_clk_cyc, bench_clk_n;
+};
+static struct mb_spin_stats mb_sstats[MB_MAX_HART_GROUPS];
+static uint64_t mb_cb_cyc[MB_NET_COUNT];      /* cycles in the graph+publish part of timer callbacks */
+static uint64_t mb_cb_n[MB_NET_COUNT];
+static atomic_t mb_groups_finished = ATOMIC_INIT(0);
 #endif
 
 /* ----- trace storage ------------------------------------------------- */
@@ -939,6 +964,14 @@ static void timer_cb_bc_fused(rcl_timer_t *t, int64_t last_call_time) {
 		mb_ctx[i].wall_cycles = (uint64_t)k_cycle_get_64() - t_run;     \
 	}
 
+#ifdef MB_SPIN_STATS
+#define MB_CB_T0() uint64_t _cb0 = mb_rdcycle()
+#define MB_CB_T1(i) do { mb_cb_cyc[i] += mb_rdcycle() - _cb0; mb_cb_n[i]++; } while (0)
+#else
+#define MB_CB_T0() do { } while (0)
+#define MB_CB_T1(i) do { } while (0)
+#endif
+
 /* The target_iters guard is what makes a ONE-SHOT network safe to drive from
  * a shared executor. A one-shot timer is armed with a 1 ns period (same as the
  * legacy path) so it fires as soon as the executor spins; without this guard
@@ -951,11 +984,13 @@ static void timer_cb_bc_fused(rcl_timer_t *t, int64_t last_call_time) {
 		if (c->iter >= c->target_iters) {                              \
 			return;                                                \
 		}                                                              \
+		MB_CB_T0();                                                    \
 		c->inst = c->iter;                                             \
 		mb_run_graph_##i();                                            \
 		c->done_msg.data = (int32_t)(c->wall_cycles / 1000);           \
 		net_publish_done(c);                                           \
 		c->iter++;                                                     \
+		MB_CB_T1(i);                                                   \
 	}
 
 #define MB_NET_INIT(i, name_str, name_c, NAME_UP, bs, hart, per_us, insts)     \
@@ -1071,11 +1106,13 @@ static void mb_group_release(struct mb_hart_group *g)
 		if (c->period_us != 0 && now_us < mb_next_due_us[n]) {
 			continue;
 		}
+		MB_CB_T0();
 		c->inst = c->iter;
 		c->run_graph();
 		c->done_msg.data = (int32_t)(c->wall_cycles / 1000);
 		net_publish_done(c);
 		c->iter++;
+		MB_CB_T1(n);
 		if (c->period_us) {
 			/* Advance from the DUE time, not from now, so a late
 			 * release does not permanently slip the cadence -- same
@@ -1358,8 +1395,23 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 	}
 	const int64_t deadline = k_uptime_get() + MICROROS_WINDOW_DEADLINE_MS;
 	int _diag = 0;
+#ifdef MB_SPIN_STATS
+	struct mb_spin_stats *st = &mb_sstats[g->session_idx];
+	const uint64_t _loop0 = mb_rdcycle(), _loop0_us = (uint64_t)k_cycle_get_64();
+#endif
 	while (!mb_group_done(g)) {
+#ifdef MB_SPIN_STATS
+		const uint64_t _i0 = mb_rdcycle();
+#endif
 		rcl_ret_t _rc = rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
+#ifdef MB_SPIN_STATS
+		const uint64_t _i1 = mb_rdcycle();
+		st->iters++;
+		st->cyc_spin += _i1 - _i0;
+		if (_i1 - _i0 > st->spin_max) {
+			st->spin_max = _i1 - _i0;
+		}
+#endif
 		if (_diag < 3 && _rc != RCL_RET_OK) {
 			/* Only on error: a spinning executor whose timers are
 			 * invalid is the failure that used to be silent. */
@@ -1378,6 +1430,49 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 				oneshot_pending = true;
 			}
 		}
+#ifdef MB_SPIN_STATS
+		const uint64_t _i2 = mb_rdcycle();
+		st->cyc_other += _i2 - _i1;
+#endif
+#ifdef MICROROS_SPIN_TUNED
+		/* uros_overhead TUNED loop (opt-in, labelled): block until the earliest timer of this executor is due, as
+		 * rcl_wait would if rmw_wait blocked on timers (it does not: with timers only, rmw-microxrcedds takes its
+		 * non-blocking branch). Sleep to the ABSOLUTE tick at which the rcl steady clock (clock_gettime =
+		 * k_uptime_ticks) reaches the due time; no fixed floor, no relative-timeout +1 tick. Due now -> spin again
+		 * at once (k_yield). The hart idles while waiting, so a co-located broker still runs. */
+		if (oneshot_pending) {
+			k_yield();
+		} else {
+			int64_t wait_ns = INT64_MAX;
+#if MB_TIMER_PER_NET
+			for (int i = 0; i < g->n_nets; i++) {
+				const struct net_ctx *c = &mb_ctx[g->net[i]];
+				if (c->iter >= c->target_iters) {
+					continue;
+				}
+				int64_t w;
+				if (rcl_timer_get_time_until_next_call(&mb_timers[g->net[i]], &w) == RCL_RET_OK &&
+				    w < wait_ns) {
+					wait_ns = w;
+				}
+			}
+#else
+			{
+				int64_t w;
+				if (rcl_timer_get_time_until_next_call(&mb_timers[g->session_idx], &w) == RCL_RET_OK) {
+					wait_ns = w;
+				}
+			}
+#endif
+			if (wait_ns <= 0 || wait_ns == INT64_MAX) {
+				k_yield();
+			} else {
+				const int64_t tick_ns = 1000000000LL / CONFIG_SYS_CLOCK_TICKS_PER_SEC;
+				int64_t wt = (wait_ns + tick_ns - 1) / tick_ns;
+				k_sleep(K_TIMEOUT_ABS_TICKS(k_uptime_ticks() + wt));
+			}
+		}
+#else
 		if (oneshot_pending) {
 			k_yield();
 		} else if (min_period_us && min_period_us < 4000ULL) {
@@ -1386,6 +1481,16 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 		} else {
 			k_msleep(1);
 		}
+#endif
+#ifdef MB_SPIN_STATS
+		{
+			const uint64_t _i3 = mb_rdcycle();
+			st->cyc_sleep += _i3 - _i2;
+			if (_i3 - _i2 > st->sleep_max) {
+				st->sleep_max = _i3 - _i2;
+			}
+		}
+#endif
 		if (k_uptime_get() > deadline) {
 			printk("[%s] window deadline %d ms hit -- force-closing\n",
 			       g->node_name, (int)MICROROS_WINDOW_DEADLINE_MS);
@@ -1393,12 +1498,44 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 		}
 	}
 
+#ifdef MB_SPIN_STATS
+	st->cyc_loop = mb_rdcycle() - _loop0;
+	st->mtime_loop_us = (uint64_t)k_cycle_get_64() - _loop0_us;
+#endif
 	for (int i = 0; i < g->n_nets; i++) {
 		const struct net_ctx *c = &mb_ctx[g->net[i]];
 		printk("[%s] done -- total iters=%llu, last wall_cycles=%llu\n",
 		       c->node_name, (unsigned long long)c->iter,
 		       (unsigned long long)c->wall_cycles);
 	}
+#ifdef MB_SPIN_STATS
+	/* Post-run micro-benchmarks, only after EVERY group has left its timed loop (no overlap with any timed
+	 * dispatch): (1) back-to-back rclc_executor_spin_some on this executor (its timers keep firing, the callbacks
+	 * return at once on the target_iters guard), (2) clock_gettime(CLOCK_MONOTONIC) = the rcl steady clock. */
+	atomic_inc(&mb_groups_finished);
+	while (atomic_get(&mb_groups_finished) < mb_n_groups) {
+		k_msleep(1);
+	}
+	k_msleep(2 * (g->session_idx + 1));   /* stagger the groups: one bench at a time on the shared rmw lock */
+	st->bench_spin_min = UINT64_MAX;
+	for (int r = 0; r < 256; r++) {
+		uint64_t a = mb_rdcycle();
+		(void)rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
+		uint64_t d = mb_rdcycle() - a;
+		st->bench_n++;
+		st->bench_spin_cyc += d;
+		if (d < st->bench_spin_min) {
+			st->bench_spin_min = d;
+		}
+	}
+	for (int r = 0; r < 256; r++) {
+		struct timespec ts;
+		uint64_t a = mb_rdcycle();
+		(void)clock_gettime(CLOCK_MONOTONIC, &ts);
+		st->bench_clk_cyc += mb_rdcycle() - a;
+		st->bench_clk_n++;
+	}
+#endif
 }
 
 /* Build the hart groups from the table's static pinning. Pure bookkeeping:
@@ -2615,6 +2752,35 @@ int main(void) {
     for (int g = 0; g < mb_n_groups; g++) {
         k_thread_join(&mb_threads[g], K_FOREVER);
     }
+#ifdef MB_SPIN_STATS
+    printk("=== UROS_SPIN_STATS_BEGIN mode=%s ticks_per_sec=%d ===\n",
+#ifdef MICROROS_SPIN_TUNED
+           "tuned",
+#else
+           "as_deployed",
+#endif
+           (int)CONFIG_SYS_CLOCK_TICKS_PER_SEC);
+    printk("spin,group,hart,iters,cyc_loop,mtime_loop_us,cyc_spin,cyc_other,cyc_sleep,spin_max,sleep_max,cb_n,cb_cyc,"
+           "bench_n,bench_spin_cyc,bench_spin_min,bench_clk_n,bench_clk_cyc\n");
+    for (int g = 0; g < mb_n_groups; g++) {
+        const struct mb_hart_group *gr = &mb_groups[g];
+        const struct mb_spin_stats *s = &mb_sstats[gr->session_idx];
+        uint64_t cbn = 0, cbc = 0;
+        for (int i = 0; i < gr->n_nets; i++) {
+            cbn += mb_cb_n[gr->net[i]];
+            cbc += mb_cb_cyc[gr->net[i]];
+        }
+        printk("spin,%s,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+               gr->node_name, gr->hart, (unsigned long long)s->iters, (unsigned long long)s->cyc_loop,
+               (unsigned long long)s->mtime_loop_us, (unsigned long long)s->cyc_spin,
+               (unsigned long long)s->cyc_other, (unsigned long long)s->cyc_sleep,
+               (unsigned long long)s->spin_max, (unsigned long long)s->sleep_max,
+               (unsigned long long)cbn, (unsigned long long)cbc, (unsigned long long)s->bench_n,
+               (unsigned long long)s->bench_spin_cyc, (unsigned long long)s->bench_spin_min,
+               (unsigned long long)s->bench_clk_n, (unsigned long long)s->bench_clk_cyc);
+    }
+    printk("=== UROS_SPIN_STATS_END ===\n");
+#endif
 #elif defined(MICROROS_SINGLE_EXECUTOR)
     k_tid_t tid_se = k_thread_create(
         &thread_a, stack_a, K_THREAD_STACK_SIZEOF(stack_a),
