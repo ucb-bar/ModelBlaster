@@ -2860,7 +2860,7 @@ int k3_i2cq_px = 1;                  /* --i2cq-px 0/1 */
 int k3_i2px_g = 1;                   /* --i2px-g 0/1 (k3_kernopt10) */
 int k3_i2px_b = -1;                  /* --i2px-b -1 auto (A100 TCM ring path) / 0 / 1 (k3_kernopt10) */
 static inline int k3_i2px_bat(int ring) { return k3_i2px_b > 0 || (k3_i2px_b < 0 && ring); }
-typedef struct { k3_graph *g; k3_op *op, *q; float *pp; float *pm; int64_t nu; } i2px_ctx;
+typedef struct { k3_graph *g; k3_op *op, *q; float *pp; float *pm; int64_t nu; int h16; } i2px_ctx;
 static __thread void *i2px_p; static __thread size_t i2px_n;
 /* pixels [p0, p1) -> products at dpp[(p - p0) IC], maxima at dpm[p - p0] */
 static void i2px_pix_to(i2px_ctx *c, int64_t p0, int64_t p1, float *dpp, float *dpm)
@@ -2935,6 +2935,28 @@ static inline void i2px_s(float *d, const float *src, int64_t n, float inv)
         k += (int64_t)vl;
     }
 }
+/* (k1-vipl) --i2px16: the scaled products of n elements from the binary16 source (unit column factors: x * 1.0f = x, so
+ * the same fp32 values as i2px_s on the stored products) */
+static inline void i2px_s16(float *d, const h16 *src, int64_t n, float inv)
+{
+    if (!src) { i2px_s(d, NULL, n, inv); return; }
+    for (int64_t k = 0; k < n;) {
+        size_t vl = __riscv_vsetvl_e16m4(n - k);
+        __riscv_vse32_v_f32m8(d + k, __riscv_vfmul_vf_f32m8(__riscv_vfwcvt_f_f_v_f32m8(__riscv_vle16_v_f16m4(src + k, vl), vl), inv, vl), vl);
+        k += (int64_t)vl;
+    }
+}
+/* phase 1 of --i2px16: pixel maxima only (no products array) */
+void k3_f16_pixmax(const h16 *x, int IC, float *pm, int64_t p0, int64_t p1);
+static void i2px_pmax(void *vc, int64_t p0, int64_t p1, int wid)
+{
+    (void)wid;
+    i2px_ctx *c = vc;
+    k3_graph *g = c->g;
+    k3_op *op = c->op;
+    k3_f16_pixmax((const h16 *)IN(0), (int)P(0), c->pm, p0, p1);
+}
+int k3_i2px16 = 0;                   /* (k1-vipl) --i2px16 0/1/-1 auto (K1): unit-factor per-pixel im2cols read the binary16 source */
 static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring *rg);
 /* K3_I2PX_PH (timing only, wrong outputs): bit 0 no quantize of the rows, bit 1 interior rows without the frm switch,
  * bit 2 no phase 1 in the TCM ring (stale products) */
@@ -3168,6 +3190,14 @@ static void i2px_rows_core(i2px_ctx *c, int64_t R0, int64_t R1, const i2px_ring 
         for (int64_t kh = 0; kh < KH && (k3_frm_bits() & 5) == 1; kh++, o_ += kwic) {
             const int64_t ih = oh * SH - PH + kh * DH;
             if (ih < 0 || ih >= IH) { i2px_s(o_, NULL, kwic, inv); continue; }
+            if (c->h16) {                       /* --i2px16: from the binary16 source */
+                if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { i2px_s16(o_, x + (ih * IW + iw0) * IC, kwic, inv); continue; }
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    const int64_t iw = iw0 + kw * DW;
+                    i2px_s16(o_ + kw * IC, iw >= 0 && iw < IW ? x + (ih * IW + iw) * IC : NULL, IC, inv);
+                }
+                continue;
+            }
             if (DW == 1 && iw0 >= 0 && iw0 + KW <= IW) { i2px_s(o_, PPX(ih, iw0), kwic, inv); continue; }
             for (int64_t kw = 0; kw < KW; kw++) {
                 const int64_t iw = iw0 + kw * DW;
@@ -3242,7 +3272,9 @@ static int i2px_ok(k3_graph *g, k3_op *op, k3_op *q)
     const float *ci = k3_ptr(g, q->in[1]);
     int ok = q->nin > 1 && ci != NULL;
     for (int64_t k = IC; ok && k < KK; k++) ok = memcmp(&ci[k], &ci[k - IC], 4) == 0;
-    op->i2px = ok ? 1 : -1;
+    int ones = ok;                              /* (k1-vipl) every factor exactly 1.0f: products = x (--i2px16) */
+    for (int64_t k = 0; ones && k < IC; k++) ones = ci[k] == 1.0f;
+    op->i2px = ok ? (ones ? 2 : 1) : -1;
     return ok;
 }
 
@@ -3551,7 +3583,12 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
     if (k3_i2cq_px && i2px_ok(g, op, c.q)) {
         const int64_t npx = P(1) * P(2), need = npx * (P(0) + 1) * 4 + 128;
         if ((int64_t)i2px_n < need) { free(i2px_p); i2px_n = ((size_t)need + 4095) & ~(size_t)4095; i2px_p = aligned_alloc(64, i2px_n); }
-        i2px_ctx d = {g, op, c.q, i2px_p, (float *)i2px_p + npx * P(0), 0};
+        i2px_ctx d = {g, op, c.q, i2px_p, (float *)i2px_p + npx * P(0), 0, 0};
+        {
+            extern int k3_is_k1(void);
+            /* --i2px16 only on the phase-2 path that reads products through i2px_s ((frm & 5) == 1: the K1) */
+            d.h16 = (k3_i2px16 > 0 || (k3_i2px16 < 0 && k3_is_k1())) && op->i2px == 2 && (k3_frm_bits() & 5) == 1;
+        }
 #ifdef K3_NO_IME
         const int i2t_kind = 0;                     /* no TCM: the ring path only when forced (--i2px-tcm 2) */
 #else
@@ -3567,7 +3604,7 @@ void k3_f16_i2cq_run(k3_graph *g, k3_op *op)
             return;
         }
         { static int dbg = -1; if (dbg < 0) { const char *e = getenv("K3_I2PX_DBG"); dbg = e ? atoi(e) : 0; }
-          if (!(dbg & 1)) par(npx, npx * P(0) * k3_rowop_w, i2px_pix, &d);    /* K3_I2PX_DBG (timing only): 1 no */
+          if (!(dbg & 1)) par(npx, npx * P(0) * k3_rowop_w, d.h16 ? i2px_pmax : i2px_pix, &d);    /* K3_I2PX_DBG (timing only): 1 no */
           if (dbg & 2) return; }                                                /* phase 1, 2 no phase 2 */
         /* the quantised rows feed only the next op's int8 GEMM in its m-chunk order: that GEMM produces each chunk
          * (i2px_prod) right before consuming it, instead of a separate pass writing every row to memory first */

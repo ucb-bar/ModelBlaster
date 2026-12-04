@@ -894,6 +894,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_ko, k3_ko_kb, k3_ko_maxmb; k3_ko = atoi(argval(argc, argv, "--ko", "0")); k3_ko_kb = atoi(argval(argc, argv, "--ko-kb", "160"));
       k3_ko_maxmb = atoi(argval(argc, argv, "--ko-maxmb", "64")); }   /* k1-vipl */
     { extern int k3_ko_minkb; k3_ko_minkb = atoi(argval(argc, argv, "--ko-minkb", "48")); }
+    { extern int k3_i2px16; k3_i2px16 = atoi(argval(argc, argv, "--i2px16", "0")); }   /* k1-vipl */
     { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
       if (k3_epik1 < 0) k3_epik1 = k3_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }

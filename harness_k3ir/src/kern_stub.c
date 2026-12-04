@@ -65,7 +65,7 @@ int k3_i2cs_zip = 1;
 int k3_gemm_order, k3_mc_kb;
 int k3_apf;
 int k3_fstore16;
-int k3_epik1, k3_i2gs, k3_epiz, k3_lay_stem, k3_ko, k3_ko_kb, k3_ko_maxmb, k3_ko_minkb;
+int k3_epik1, k3_i2gs, k3_epiz, k3_lay_stem, k3_ko, k3_ko_kb, k3_ko_maxmb, k3_ko_minkb, k3_i2px16;
 int k3_ko_plan(k3_graph *g) { (void)g; return 0; }
 long k3_epik1_n;
 int k3_kc_small, k3_kouter, k3_kouter_kb, k3_ktouch, k3_laymb;   /* k1-opt2 knobs (kern_opt.c only) */
