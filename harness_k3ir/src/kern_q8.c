@@ -1162,9 +1162,42 @@ static void q8_in_range(void *vc, int64_t r0, int64_t r1, int wid)
         }
     }
 }
+/* (--q8-inseg 1) C = 3, Cs = 4: one pass per row, the 3 quantised channels + a zero 4th byte stored by one segment store
+ * (same per-element arithmetic; the reference leaves channel 3 untouched: zero in the plan's input buffer) */
+int k3_q8_inseg = 0;
+static void q8_in_seg_range(void *vc, int64_t r0, int64_t r1, int wid)
+{
+    (void)wid;
+    void **cx = vc;
+    k3_graph *g = cx[0];
+    const k3_op *op = cx[1];
+    const float *x = TD(op->in[0]);
+    uint8_t *y = TD(op->out[0]);
+    const int H = IP(2), W = IP(3), p = IP(4), Wp = W + 2 * p;
+    const float inv = (float)op->fp[0];
+    for (int64_t r = r0; r < r1; r++) {
+        uint8_t *yr = y + ((size_t)(r + p) * Wp + p) * 4;
+        for (int q = 0; q < W;) {
+            const size_t vl = __riscv_vsetvl_e32m8((size_t)(W - q));
+            vuint8m2x4_t tu = __riscv_vundefined_u8m2x4();
+#define Q8_INQ(c) do { vfloat32m8_t t = __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(x + ((size_t)(c) * H + r) * W + q, vl), inv, vl); \
+                t = __riscv_vfadd_vf_f32m8(t, 0.5f, vl); t = __riscv_vfmin_vf_f32m8(__riscv_vfmax_vf_f32m8(t, 0.0f, vl), 255.0f, vl); \
+                tu = __riscv_vset_v_u8m2_u8m2x4(tu, c, __riscv_vncvt_x_x_w_u8m2(__riscv_vncvt_x_x_w_u16m4(__riscv_vfcvt_rtz_xu_f_v_u32m8(t, vl), vl), vl)); } while (0)
+            Q8_INQ(0); Q8_INQ(1); Q8_INQ(2);
+#undef Q8_INQ
+            tu = __riscv_vset_v_u8m2_u8m2x4(tu, 3, __riscv_vmv_v_x_u8m2(0, vl));
+            __riscv_vsseg4e8_v_u8m2x4(yr + (size_t)q * 4, tu, vl);
+            q += (int)vl;
+        }
+    }
+}
 static void q8_in_k1(k3_graph *g, k3_op *op)
 {
     void *cx[2] = {g, op};
+    if (k3_q8_inseg && IP(1) == 3 && IP(5) == 4) {
+        if (k3_pool_size() == 1) q8_in_seg_range(cx, 0, IP(2), 0); else k3_parallel(IP(2), 1, q8_in_seg_range, cx);
+        return;
+    }
     const int64_t n = (int64_t)IP(1) * IP(2);
     if (k3_pool_size() == 1) q8_in_range(cx, 0, n, 0); else k3_parallel(n, 1, q8_in_range, cx);
 }
@@ -1192,7 +1225,7 @@ void k3_q8_prof_dump(void)
 /* ---------------------------------------------------------------- prepare / run */
 #ifndef Q8_IME
 int k3_q8k = 0, k3_q8_mckb = 48, k3_q8_vepi = 1, k3_q8_dkb = 160, k3_q8_ko = 0, k3_q8_slide = 0, k3_q8_dense = 0, k3_q8_mb3 = 0;
-int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0;
+int k3_q8_ng = 0, k3_q8_ngmax = 4, k3_q8_epi4 = 0, k3_q8_sfast = 0, k3_q8_dpf = 0, k3_q8_dmb3 = 0, k3_q8_inseg = 0;
 #endif
 #ifdef Q8_IME
 static int q8_slide_ok(const k3_op *op);
