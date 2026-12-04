@@ -24,9 +24,53 @@ build/k3ir_k3: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir.h 
 	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DMODELBLASTER_PLATFORM_LINUX \
 	  -DMODELBLASTER_AI_CPUS=\"8-15\" -o $@ src/k3ir.c src/k3mm.c src/rowinv.c src/kern_opt.c $(RT)/mb_placement.c build/o_k3/*.o -lm -lpthread
 
+# VENTUNO Q (QCS8275, aarch64 Linux), built natively on the board: reference kernels on the A78 / A55 cores (the
+# NEON / OpenCL / HVX ModelBlaster backends plug in as further kinds) + QNN context graphs as a kernel kind
+# (xk_qnn.c, QAIRT dlopen'ed at run time; QNN_INC = the QAIRT include/QNN directory).
+QNN_INC ?= /home/arduino/vq/qairt-2.45/include/QNN
+VQFLAGS := -march=armv8.2-a+dotprod+fp16 -DMODELBLASTER_PLATFORM_LINUX -DXK_QNN -I$(QNN_INC)
+ventuno: build/k3ir_vq build/xk_probe
+# CPU kinds use the neon-a78 kernels (kern_neon.c, `--backend neon`); VQNEONCC compiles kern_neon.c (board gcc 13).
+VQNEONCC ?= gcc
+build/k3ir_vq: $(SRCS) src/kern_neon.c src/neon_stub.c src/xk_qnn.c src/xk_qnn.h src/k3ir.h
+	mkdir -p build/o_vq && $(VQNEONCC) $(COMMON) $(VQFLAGS) -mcpu=cortex-a78 -c src/kern_neon.c -o build/o_vq/kern_neon.o
+	gcc $(COMMON) $(VQFLAGS) -o $@ $(SRCS) src/neon_stub.c src/xk_qnn.c $(RT)/mb_placement.c build/o_vq/kern_neon.o -lm -lpthread -ldl
+build/xk_probe: src/xk_probe.c src/xk_qnn.c src/xk_qnn.h
+	mkdir -p build && gcc -O2 -Wall $(VQFLAGS) -o $@ src/xk_probe.c src/xk_qnn.c -lm -lpthread -ldl
+
+# A9 (vsros sweep): the VENTUNO walker with our own accelerator kinds: NEON CPU kinds B / L (kern_neon.c), htp on the
+# v75 NPU (harness_hexagon host side; DSP skel built on garden, SDK) and aocl on the Adreno 623 (harness_adreno). Built
+# natively on the board from a staged tree: HX = harness_hexagon staging dir (htp sources, qaic stub, SDK headers),
+# AO = harness_adreno dir (build/libaocl.a). QNN contexts (xk_qnn.c, dlopen'ed QAIRT) only for the vendor-kernel units
+# Dima allows (Q277: ViPlanner QAIRT W8A8 on the HTP lane).
+HX ?= ../htp
+# A20: the q8 (static W8A8 ViPlanner) htp tree adds htp_q8.c
+HXQ8 := $(if $(wildcard $(HX)/htp_q8.c),htp_q8,)
+AO ?= ../aocl/harness_adreno
+ventuno_a9: build/k3ir_vqa9
+build/k3ir_vqa9: $(SRCS) src/kern_neon.c src/neon_stub.c src/k3ir.h
+	mkdir -p build/o_a9 && gcc $(COMMON) -march=armv8.2-a+dotprod+fp16 -mcpu=cortex-a78 -DMODELBLASTER_PLATFORM_LINUX -c src/kern_neon.c -o build/o_a9/kern_neon.o
+	for f in htp_rt htp_kern mbhtp_stub $(HXQ8); do gcc $(COMMON) -Dk3_kind_names=htp_k3_kind_names -I$(HX)/sdkinc -I$(HX) -I src -c $(HX)/$$f.c -o build/o_a9/$$f.o || exit 1; done
+	gcc $(COMMON) -march=armv8.2-a+dotprod+fp16 -DMODELBLASTER_PLATFORM_LINUX -DXK_HTP -DXK_AOCL -DXK_QNN -I$(QNN_INC) -I$(HX)/sdkinc -I$(HX) -I$(AO)/src \
+	  -o $@ $(SRCS) src/neon_stub.c src/xk_qnn.c $(RT)/mb_placement.c build/o_a9/*.o $(AO)/build/libaocl.a \
+	  -L/home/arduino/vq/syslink -lcdsprpc -lOpenCL -lm -lpthread -ldl
+
 spike: build/k3ir_spike
 build/k3ir_spike: $(SRCS) src/kern_opt.c src/kern_attn.c src/kern_f16.c src/k3ir.h $(RT)/mb_hwdesc.h $(RT)/mb_blis.h
 	mkdir -p build/o_spike && for f in kern_ref kern_f16 kern_attn; do $(CROSS)gcc $(COMMON) -march=$(F16MARCH) -mabi=lp64d \
 	  -DK3_NO_IME -c src/$$f.c -o build/o_spike/$$f.o || exit 1; done
 	$(CROSS)gcc $(COMMON) -march=rv64gcv_zicbop_zicboz -mabi=lp64d -static -DK3_NO_IME \
 	  -o $@ src/k3ir.c src/k3mm.c src/rowinv.c src/kern_opt.c build/o_spike/*.o -lm -lpthread
+
+# AArch64 NEON build for the Arduino VENTUNO Q (QCS8275: 4 Cortex-A78C + 4 Cortex-A55, Armv8.2-A + dotprod + fp16,
+# no i8mm / bf16 / SVE): reference kernels + kern_neon.c, static. ACROSS = aarch64 glibc cross prefix (garden:
+# aarch64-linux-gnu-, gcc 10 with libc.a). NEONCC compiles kern_neon.c (default clang 18 --target aarch64).
+ACROSS  ?= aarch64-linux-gnu-
+ACC     ?= $(ACROSS)gcc-10
+NEONCC  ?= clang --target=aarch64-linux-gnu
+AMARCH  := -march=armv8.2-a+dotprod+fp16
+arm: build/k3ir_arm
+build/k3ir_arm: $(SRCS) src/kern_neon.c src/neon_stub.c src/k3ir.h $(RT)/mb_placement.c
+	mkdir -p build/o_arm && $(NEONCC) $(COMMON) $(AMARCH) -mcpu=cortex-a78 -c src/kern_neon.c -o build/o_arm/kern_neon.o
+	$(ACC) $(COMMON) $(AMARCH) -static -DMODELBLASTER_PLATFORM_LINUX -o $@ $(SRCS) src/neon_stub.c $(RT)/mb_placement.c \
+	  build/o_arm/kern_neon.o -lm -lpthread
