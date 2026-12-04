@@ -1784,6 +1784,12 @@ static int cmd_su(int argc, char **argv)
 {
     const char *cl = argval(argc, argv, "--cpus", NULL);
     if (cl) setenv("EMAP_CPUS", cl, 0);
+    if (cl) {   /* (hw-suite K1 v4) the asr unit's ggml threads on the block (SU_ASR_CPUS: comma list; as speech_bench under taskset) */
+        int cc[64]; const int nc = parse_cpus(cl, cc);
+        char b[512] = "";
+        for (int i = 0; i < nc && i < 64; i++) snprintf(b + strlen(b), sizeof b - strlen(b), i ? ",%d" : "%d", cc[i]);
+        if (nc > 0) setenv("SU_ASR_CPUS", b, 0);
+    }
     setup(argc, argv);
     su_set_par(su_ppar, NULL, k3_pool_size());
     char spec[2048] = "";
