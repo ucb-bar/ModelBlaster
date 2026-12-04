@@ -974,6 +974,9 @@ static void timer_cb_bc_fused(rcl_timer_t *t, int64_t last_call_time) {
 #error "MICROROS_NET_EDGE needs the NET_TABLE path and MICROROS_EDGE_MODE=2"
 #endif
 #define MB_EDGE_PRODUCED(c) do { if ((c)->idx == MICROROS_EDGE_FROM) { atomic_inc(&edge_signals); } } while (0)
+#ifndef MB_EDGE_POLL_NS
+#define MB_EDGE_POLL_NS 100000   /* tuned loop: subscription poll period while the consumer waits (100 us) */
+#endif
 #else
 #define MB_EDGE_PRODUCED(c) do { } while (0)
 #endif
@@ -1531,7 +1534,12 @@ static void mb_hart_thread_fn(void *arg1, void *arg2, void *arg3)
 				}
 #if defined(MICROROS_NET_EDGE)
 				if (g->net[i] == MICROROS_EDGE_TO) {
-					wait_ns = 0;   /* a pending subscription: poll it (rmw-microxrcedds has no blocking wait here) */
+					/* A pending subscription: poll it every MB_EDGE_POLL_NS (rmw-microxrcedds has no blocking
+					 * wait here). Sleeping, not k_yield: the broker may share this hart at a lower priority
+					 * (rvvpair: broker hart 3 = consumer hart), and a k_yield poll starved it (no delivery). */
+					if (wait_ns > (int64_t)MB_EDGE_POLL_NS) {
+						wait_ns = (int64_t)MB_EDGE_POLL_NS;
+					}
 					continue;
 				}
 #endif
