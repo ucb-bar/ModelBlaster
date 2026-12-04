@@ -908,6 +908,10 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_q8_slide; k3_q8_slide = atoi(argval(argc, argv, "--q8-slide", "0")); }
     { extern int k3_q8_dense; k3_q8_dense = atoi(argval(argc, argv, "--q8-dense", "1")); }
     { extern int k3_q8_mb3; k3_q8_mb3 = atoi(argval(argc, argv, "--q8-mb3", "0")); }   /* board j20: the sliding conv loses (338 vs 281 ms): off */
+    { extern int k3_q8_ng, k3_q8_ngmax, k3_q8_epi4, k3_q8_sfast; k3_q8_ng = atoi(argval(argc, argv, "--q8-ng", "0"));   /* k1-vipl-2 */
+      k3_q8_ngmax = atoi(argval(argc, argv, "--q8-ngmax", "4")); k3_q8_epi4 = atoi(argval(argc, argv, "--q8-epi4", "0"));
+      k3_q8_sfast = atoi(argval(argc, argv, "--q8-sfast", "0")); }
+    { extern int k3_q8_dpf; k3_q8_dpf = atoi(argval(argc, argv, "--q8-dpf", "0")); }
     { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
       if (k3_epik1 < 0) k3_epik1 = k3_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
