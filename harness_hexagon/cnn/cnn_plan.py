@@ -945,6 +945,7 @@ class Builder:
         ws += [len(re)]
         for c in re:
             ws += [c["wt_off"], self.sbase + c["wt_src"], c["wt"].nbytes, c["ticket"]]
+        ws += [sum(1 for c in self.recs if c["kind"] == "conv" and "ticket" in c and c["issue_step"] <= kst)]   # requests so far
         P.op(f"restore @{kst}", SUB_RESTORE, [t], [], [], i32(*ws))
         self.cut_info.append(dict(after_step=kst, live_planes=len(sp), spill_bytes=off, reissue=len(re)))
 
