@@ -262,6 +262,11 @@ typedef struct {
     int MT, kt, nct, mode, Wp, H, W, nb, npu, nunits, ch, fine, nofix, relu;
     int R, wslot;                        /* format 4: pack ring rows (R < MT: ring), weight-stream slot to wait for (-1 none) */
     int cm;                              /* format 4 (d[15] bit 1): natural row order, HMX :deep:cm, no unperm in the epilogue */
+    const int32_t *pfe;                  /* UDMA pack: weight requests of this conv, issued in slices between pack chunks */
+    int pfk;
+    uint32_t pfo;
+    int qd, kd, dnext;                   /* format 4 (d[15] bit 2, cm only): the first qd pack units of a row (kd k-tiles) are
+                                            copied by VTCM -> VTCM UDMA issued by the HMX (executor) thread, the rest by HVX */
     int hch;                             /* format 4: k-tiles per HMX instruction (decoupled from the pack unit ch; HMX
                                             :deep costs ~31 ns + 3.4 ns per tile, probe atime: longer is cheaper) */
     uint8_t *gscr;                       /* mode 3 (16-bit input): group output tiles [MT][nct][group][lo/hi][2048] */
@@ -310,6 +315,7 @@ static inline __attribute__((always_inline)) void cv_pack_tile(uint8_t *restrict
 static void cv_pack_unit(cv_t *c, int u)
 {
     const int r = u / c->npu, j = u - r * c->npu;
+    if (j < c->qd) { atomic_store_explicit(&g_cvflag[u], c->gen, memory_order_release); return; }   /* UDMA unit */
     const int i0 = j * c->ch, i1 = imin(i0 + c->ch, c->kt);
     for (int i = i0; i < i1; i++) {
         const int thr = c->items[2 * i + 1];
@@ -517,11 +523,50 @@ static void cv_fix_units(cv_t *c)
         c->td = mbh_qt();
     }
 }
+/* UDMA pack (format 4, d[15] bit 2): k-tile i of rows [a, b) = one 2D descriptor (2 KB rows: the plane is contiguous
+ * along the o-space, so row r of tile i is items[i] + 2048 r; destination stride kt x 2 KB). Issued by the executor ahead
+ * of the HMX: rows below r + R (ring slots whose previous row HMX has finished) and r + CV_DLA. g_cvdslot[row] = last
+ * descriptor covering the row. */
+#define CV_DLA 16
+#define CV_DCH 8
+static int g_cvdslot[CV_MAXU];
+#define CV_WSLICE (64u << 10)
+/* weight requests deferred by a UDMA-pack conv: up to `budget` bytes now (descriptors complete in order on the one chain,
+ * so a 2 MB request issued at once would hold the pack copies behind it for ~40 us) */
+static void cv_wslice(cv_t *c, uint32_t budget)
+{
+    if (!c->pfe) return;
+    while (c->pfk < c->pfe[0] && budget) {
+        const int32_t *q = c->pfe + 1 + 3 * c->pfk;
+        const uint32_t n = imin((int)budget, (int)((uint32_t)q[2] - c->pfo));
+        if (c->pfo == 0) g_cnn_ntk++;                          /* ticket of this request (plan order) */
+        g_cnn_tk[g_cnn_ntk - 1] = mbh_dma_1d(VT(q[0]) + c->pfo, g_cnn_wsrc + q[1] + c->pfo, n);
+        c->pfo += n;
+        budget -= n;
+        if (c->pfo == (uint32_t)q[2]) { c->pfk++; c->pfo = 0; g_cnn_wstat[1]++; g_cnn_wstat[2] += (uint32_t)q[2]; }
+    }
+    if (c->pfk >= c->pfe[0]) c->pfe = NULL;
+}
+static void cv_dma_issue(cv_t *c, int r)
+{
+    const int lim = imin(c->MT, imin(r + c->R, r + CV_DLA));
+    while (c->dnext < lim) {
+        const int a = c->dnext, b = imin(lim, a + (c->R < c->MT ? 1 : CV_DCH));
+        int sl = -1;
+        cv_wslice(c, CV_WSLICE);
+        for (int i = 0; i < c->kd; i++)
+            sl = mbh_dma_2d(c->pk + ((size_t)(a % c->R) * c->kt + i) * 2048, VT(c->items[2 * i]) + (size_t)a * 2048, 2048u,
+                            (uint32_t)(b - a), (uint32_t)c->kt * 2048u, 2048u);
+        for (int x = a; x < b; x++) g_cvdslot[x] = sl;
+        c->dnext = b;
+    }
+}
 static void cv_hmx(cv_t *c)
 {
     const uint32_t orng = 0x3Fu << 5;
     const int kt = c->kt;
     for (int r = 0; r < c->MT; r++) {
+        if (c->kd) cv_dma_issue(c, r);
         for (int j = 0; j < c->nct; j++) {
             const uint8_t *w0 = c->wt + (size_t)j * kt * 1024;
             __asm__ volatile("mxclracc\n" ::: "memory");
@@ -530,7 +575,8 @@ static void cv_hmx(cv_t *c)
                     const int n = imin(c->hch, kt - i0);
                     if (j == 0) {
                         uint64_t a = mbh_qt();
-                        for (int q = i0 / c->ch; q <= (i0 + n - 1) / c->ch; q++)
+                        if (i0 < c->kd) mbh_dma_wait(g_cvdslot[r]);
+                        for (int q = imax(i0 / c->ch, c->qd); q <= (i0 + n - 1) / c->ch; q++)
                             while (atomic_load_explicit(&g_cvflag[r * c->npu + q], memory_order_acquire) != c->gen)
                                 if (cv_try_pack(c) <= 0) MBH_PAUSE(4);
                         STA(0, a);
@@ -639,6 +685,7 @@ static void cv_task(void *vc, int w, int nw)
             a = e;
         }
         UT_HOPEN(); if (c->mode == 3) cv_hmx16(c); else cv_hmx(c); UT_HCLOSE(); STA(2, a); c->tb = mbh_qt();
+        cv_wslice(c, 0xFFFFFFFFu);               /* UDMA pack: the rest of the deferred weight requests */
     }
     else for (;;) {
         const int k = cv_try_pack(c);
@@ -687,6 +734,14 @@ static int cnn_conv(const mbh_op *op, uint8_t *base)
         c->cm = 1;
         c->hch = imin(32, d[14] > 0 ? d[14] : c->ch);                         /* the hch loop has the :deep:cm form */
     }
+    c->qd = c->kd = c->dnext = 0;
+    c->pfe = NULL;
+    if (c->cm && (d[15] & 4) && (d[15] >> 8) > 0 && c->MT <= CV_MAXU) {    /* UDMA pack of the first d[15] >> 8 k-tiles */
+        c->qd = imin(c->npu, ((d[15] >> 8) + c->ch - 1) / c->ch);
+        c->kd = imin(c->kt, c->qd * c->ch);
+        for (int i = 0; i < c->kd; i++)
+            if (c->items[2 * i + 1] || (c->items[2 * i] & 31)) { c->qd = c->kd = 0; break; }   /* thresholds: HVX only */
+    }
     if (d[13] & 8) {                           /* format 4 ext block */
         const int32_t *e = d + 16 + 4 * c->nct + 2 * c->kt + ((d[13] & 2) ? 5 * c->nct : 0) + ((d[13] & 4) ? 7 * c->nct : 0);
         if (e[0] >= 1 && e[0] < c->MT) c->R = e[0];
@@ -694,8 +749,11 @@ static int cnn_conv(const mbh_op *op, uint8_t *base)
             if (e[1] >= g_cnn_ntk) return AEE_EBADPARM;     /* own request not issued yet: plan error */
             c->wslot = g_cnn_tk[e[1]];
         }
-        const int ie = cnn_issue(e + 2);           /* the next convs' weights: behind this conv's on the chain */
-        if (ie) return ie;
+        if (c->kd && e[2] > 0) { c->pfe = e + 2; c->pfk = 0; c->pfo = 0; }    /* UDMA pack: sliced between pack chunks */
+        else {
+            const int ie = cnn_issue(e + 2);       /* the next convs' weights: behind this conv's on the chain */
+            if (ie) return ie;
+        }
     }
     c->gen++;
     g_q8stat[6]++;
