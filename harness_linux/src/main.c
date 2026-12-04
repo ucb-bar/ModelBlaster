@@ -217,8 +217,14 @@ int main(void)
     }
     for (long it = 0; it < iters; it++) {
         if (gap_ms > 0 && it > 0) {
-            struct timespec gs = {gap_ms / 1000, (gap_ms % 1000) * 1000000L};
-            while (nanosleep(&gs, &gs)) {}
+            const char *sp = getenv("MODELBLASTER_GAP_SPIN");   /* hw_suite_k1p4 opt-in: busy-wait the gap (unset = sleep) */
+            if (sp && *sp == '1') {
+                struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+                do { clock_gettime(CLOCK_MONOTONIC, &t1); } while ((t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L < gap_ms);
+            } else {
+                struct timespec gs = {gap_ms / 1000, (gap_ms % 1000) * 1000000L};
+                while (nanosleep(&gs, &gs)) {}
+            }
         }
         run_model(model_test_input, model_output, pool);
         if (iters > 1) {

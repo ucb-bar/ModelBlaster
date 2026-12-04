@@ -26,6 +26,7 @@
 #define MB_POSIX_COMPAT_H_
 
 #include <errno.h>
+#include <stdlib.h>   /* getenv (hw_suite_k1p4 opt-in MB_POOL_SPIN) */
 #include <sched.h>
 #include <semaphore.h>
 #include <stdint.h>
@@ -91,6 +92,11 @@ static inline int k_sem_take(struct k_sem *p, int timeout)
 {
 	if (timeout == K_NO_WAIT)
 		return sem_trywait(&p->s) == 0 ? 0 : -EBUSY;
+	{   /* hw_suite_k1p4, opt-in MB_POOL_SPIN=1 (cold-call diagnosis): busy-wait instead of blocking; unset = unchanged */
+		static int spin_ = -1;
+		if (spin_ < 0) { const char *e = getenv("MB_POOL_SPIN"); spin_ = (e && *e == '1'); }
+		if (spin_) { while (sem_trywait(&p->s) != 0) { } return 0; }
+	}
 	/* Restart on EINTR. Returning early would let a signal be read as a
 	 * satisfied dependency, which silently corrupts the dispatch order. */
 	while (sem_wait(&p->s) != 0) {
