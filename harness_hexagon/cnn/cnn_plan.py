@@ -177,6 +177,7 @@ class Builder:
         self.ring = ring                 # None, or the pack scratch cap in bytes above which a conv packs into a ring
         self.hch = 0                     # format 4: k-tiles per HMX instruction (conv d[14]; 0 = the pack unit size)
         self.cuts = set()                # format 4: group cuts after these steps (--cuts=k,..; SPILL / LOAD / RESTORE)
+        self.dpack = 0.0                 # format 4 + cm: share of each row's k-tiles copied by VTCM -> VTCM UDMA (--dpack=F)
         self.cm = False                  # format 4: natural [px][32] k-tiles read by HMX :deep:cm (conv d[15] bit 1; probe 30d)
         self.fold = set(FOLD_ALL if fold is None else fold)    # compile-time layout folds (see emit)
         self.ir = qm.ir
@@ -744,7 +745,7 @@ class Builder:
                 hdr = [r["MT"], r["kt"], r["nct"], r["mode"], r["Wpo"], r["OH"], r["OW"], r["wt_off"], r["bk_off"],
                        r["lut_off"], r["nb"], 1 if "thr" in r else 0, r.get("scr_off", self.scr_off),
                        (0 if self.needs_pads(d["out"]) else 1) | (2 if r.get("phs") else 0) | (4 if r.get("adds") else 0)
-                       | (8 if self.fmt4 else 0), self.hch if self.fmt4 else 0, (2 if self.cm else 0) if self.fmt4 else 0]
+                       | (8 if self.fmt4 else 0), self.hch if self.fmt4 else 0, ((2 if self.cm else 0) | ((4 | (self.dma_kd(r) << 8)) if self.cm and self.dpack else 0)) if self.fmt4 else 0]
                 ws = list(hdr)
                 for lo, hi in r["outs"]:
                     ws += [lo.A0, hi.A0 if hi is not None else 0, lo.pat_off, hi.pat_off if hi is not None else 0]
@@ -947,6 +948,12 @@ class Builder:
         P.op(f"restore @{kst}", SUB_RESTORE, [t], [], [], i32(*ws))
         self.cut_info.append(dict(after_step=kst, live_planes=len(sp), spill_bytes=off, reissue=len(re)))
 
+    def dma_kd(self, r):
+        """k-tiles of a row copied by UDMA (--dpack share of kt, rounded; 0 for thresholded / single-row convs)"""
+        if "thr" in r or r["MT"] < 2:
+            return 0
+        return max(0, min(r["kt"], int(round(self.dpack * r["kt"]))))
+
     def pf_words(self, convs):
         """npf {VTCM dst, LOAD-data src offset, bytes} x npf (format 4 weight-stream issues, in ticket order)"""
         ws = [len(convs)]
@@ -1034,6 +1041,8 @@ def main():
             B.hch = int(a.split("=")[1])
         if a == "--cm":
             B.cm = True
+        if a.startswith("--dpack="):
+            B.dpack = float(a.split("=")[1])
         if a.startswith("--cuts="):
             B.cuts = {int(x) for x in a.split("=")[1].split(",") if x}
     B.build()
