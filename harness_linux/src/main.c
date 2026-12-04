@@ -1,4 +1,3 @@
-#include <time.h>
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -35,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "model.h"
 #include "test_io.h"
