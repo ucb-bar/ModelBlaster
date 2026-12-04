@@ -680,7 +680,7 @@ static void run_op_here(mbpi_graph *g, mbpi_op *op, int idx)
         check_op(g, &g->ops[idx - 1], idx - 1);
     if (g_check && ((op->impl == 1 && is_s8_kind(op->kind)) || (op->impl == 5 && k3_f16_exact_kind(op->kind) && !op->hime)))
         check_op(g, op, idx);
-    if (g_hime_check && op->hime) hime_check_op(g, op, idx);
+    if (g_hime_check && op->hime && op->impl == 5) hime_check_op(g, op, idx);   /* not when an attention chain absorbed the op (impl 3) */
 }
 
 static void run_graph(mbpi_graph *g)
