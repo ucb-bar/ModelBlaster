@@ -6,8 +6,9 @@
 #   ARM tuned_blk (A19): as tuned, ros/ros2_synth_blk (libk3ir_blk.a) with --pool-block 1 (blocking pool waits)
 #   ARM tuned (A6): k3ir --cpus <team> --backend <kind> (one worker per team core; A100 teams register via
 #             set_ai_thread), no process affinity
+#   ARM@SUF (A35): any arm above with ros/ros2_synth_SUF (built against libk3ir_SUF.a) in place of ros2_synth / ros2_synth_blk
 # cfg/CELL.ARM line: NODE PERIOD_MS N_INST DEADLINE_MS CPUS BACKEND -- k3ir args
-ARM=$1; C=$2; N=$3; LEAD=${LEAD:-10}
+ARM=${1%@*}; RSUF=; [ "$ARM" != "$1" ] && RSUF=${1#*@}; C=$2; N=$3; LEAD=${LEAD:-10}
 [ -n "$N" ] || exit 2
 cd /root/dima_k3_vsros_a9 || exit 2
 O=out/$N
@@ -27,6 +28,7 @@ while read -r node per ni dl cpus be dd rest; do
   [ -z "$node" ] || [ "${node:0:1}" = "#" ] && continue
   if [ "$ARM" = def ]; then place="--backend x100"; else place="--cpus $cpus --backend $be"; fi
   RB=ros/ros2_synth; [ "$ARM" = tuned_blk ] && { RB=ros/ros2_synth_blk; place="$place --pool-block 1 --pool-spin-us 200"; }
+  [ -n "$RSUF" ] && RB=ros/ros2_synth_$RSUF
   kp=$per; [ "$per" = 0 ] && kp=1000
   timeout -s KILL 120 $RB --node $node --period-ms $per --n-inst $ni --deadline-ms $dl --t0-ns $T0 \
     --trace $O/$node.csv -- $rest $place --warm 2 --period-ms $kp \
