@@ -35,7 +35,9 @@ def test_kind_tables_agree():
     import s8_pack  # noqa: PLC0415
     kn = planmod.kind_names()
     assert kn[:len(pack_ir.KINDS)] == pack_ir.KINDS
-    assert kn == s8_pack.KINDS
+    # consolidated: the K1 line's K_Q8 follows the packers' kinds (harness_hexagon/q8 plans address it as plan kind 100,
+    # mapped at load), so it is the one runtime kind the packers do not list
+    assert kn[:len(s8_pack.KINDS)] == s8_pack.KINDS and kn[len(s8_pack.KINDS):] == ["q8"]
     e2k = planmod.enum_to_kind()
     assert e2k["CONV_T2D"] == "conv_transpose2d" and e2k["SDPA"] == "sdpa"
 
