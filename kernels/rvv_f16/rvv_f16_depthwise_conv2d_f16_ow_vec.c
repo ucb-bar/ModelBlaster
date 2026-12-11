@@ -346,6 +346,46 @@ __attribute__((noinline)) MB_DW5U_ATTR static void mb_dw5_unroll(const _Float16 
     }
 }
 
+#ifdef MB_CORE_SATURN
+__attribute__((noinline)) MB_DW5U_ATTR static void mb_dw5_unroll_rows(const _Float16 *in, const _Float16 *w, const _Float16 *bias, _Float16 *out, int C, int H, int W)
+{
+    /* fs-kernels (Saturn, 16 KiB L1D): row groups outermost, column chunks inner, so the 9 input rows of a group
+     * (9 x W x 2 B: 4 KB at W = 224) are read from L2 once and reused by every chunk (the kw = 0..4 overlap reaches
+     * into the neighbouring chunks' lines); the previous chunk-outer order streamed each row line from L2 once per chunk
+     * pass and walked the plane column-wise. Same groups, same operations per output: byte-identical. */
+    for (int c = 0; c < C; c++) {
+        const _Float16 *x = in + (size_t)c * H * W, *wc = w + (size_t)c * 25;
+        _Float16 *y = out + (size_t)c * H * W;
+        const float b = bias ? (float)bias[c] : 0.0f;
+        _Float16 wr[25];
+#pragma GCC unroll 25
+        for (int k = 0; k < 25; k++) wr[k] = wc[k];
+        for (int o0 = 0; o0 < H; o0 += 5) {
+            const int rlo = o0 < 2 ? 2 - o0 : 0, rhi = o0 + 6 > H - 1 ? H - 1 - o0 + 2 : 8, nout = H - o0 < 5 ? H - o0 : 5;
+            for (int c0 = 0; c0 < W;) {
+                const size_t vl = __riscv_vsetvl_e32m4(W - c0);
+                const int mode = (c0 - 2 < 0) | ((c0 + (int)vl + 2 > W) << 1);
+                const _Float16 *xr0 = x + ((ptrdiff_t)o0 - 2) * W + c0;
+                _Float16 *y0 = y + (size_t)o0 * W + c0;
+                if (mode == 0) {
+                    const vbool8_t z = __riscv_vmclr_m_b8(vl);
+                    mb_dw5u_group(0, xr0, W, wr, b, y0, vl, z, z, z, z, rlo, rhi, nout);
+                } else {
+                    const vbool8_t mk0 = mb_dw5_mask(c0, 0, 2, W, vl), mk1 = mb_dw5_mask(c0, 1, 2, W, vl);
+                    const vbool8_t mk3 = mb_dw5_mask(c0, 3, 2, W, vl), mk4 = mb_dw5_mask(c0, 4, 2, W, vl);
+                    switch (mode) {
+                    case 1: mb_dw5u_group(1, xr0, W, wr, b, y0, vl, mk0, mk1, mk3, mk4, rlo, rhi, nout); break;
+                    case 2: mb_dw5u_group(2, xr0, W, wr, b, y0, vl, mk0, mk1, mk3, mk4, rlo, rhi, nout); break;
+                    default: mb_dw5u_group(3, xr0, W, wr, b, y0, vl, mk0, mk1, mk3, mk4, rlo, rhi, nout); break;
+                    }
+                }
+                c0 += (int)vl;
+            }
+        }
+    }
+}
+#endif
+
 #ifndef MB_DW_NO_S2SEG
 /* 3x3 stride-2 pad-1 depthwise, IH = 2*OH, IW = 2*OW (idle-opt, 2026-12-02). The generic path loads every tap with a
  * stride-2 vlse16. Here, per (channel, output row, input row kh), ONE segment load (vlseg2e16) splits the input row
@@ -515,6 +555,19 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
     const int OW = (IW + 2 * PW - KW) / SW + 1;
     if (OH <= 0 || OW <= 0) return;
 #ifndef MB_DW_NO_SLIDE5
+#ifdef MB_CORE_SATURN
+    /* FireSim Saturn V256D128 (fs-kernels, FPGA per-dispatch A/B, FastDepth_224 / fd128): row-group-outer order
+     * (mb_dw5_unroll_rows) and the unrolled path from 24 columns (28^2: 4.97 -> 3.80 ms vs packed rows); 14^2 stays on
+     * packed rows. -DMB_DW5_SAT_MINW=33 restores the K1 threshold. */
+#ifndef MB_DW5_SAT_MINW
+#define MB_DW5_SAT_MINW 24
+#endif
+    if (KH == 5 && KW == 5 && SH == 1 && SW == 1 && PH == 2 && PW == 2 && OH == IH && OW == IW && OW >= MB_DW5_SAT_MINW) {
+        for (int n = 0; n < N; n++)
+            mb_dw5_unroll_rows(input + (size_t)n * OC * IH * IW, weight, bias, output + (size_t)n * OC * IH * IW, OC, IH, IW);
+        return;
+    }
+#endif
     if (KH == 5 && KW == 5 && SH == 1 && SW == 1 && PH == 2 && PW == 2 && OH == IH && OW == IW && OW > 32) {
         for (int n = 0; n < N; n++)
 #ifndef MB_DW5_NOUNROLL

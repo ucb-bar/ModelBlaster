@@ -6224,6 +6224,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
         # K1 fp16 task: vectorised over output pixels (1x1/s1/p0 as one flat plane), 4 output
         # channels per input load, fp32 register accumulators, taps in the reference's (ic, kh, kw)
         # order -> bit-exact. Replaces oc_blocked's strided weight gathers / output scatters.
+        # FireSim Saturn (fs-kernels): MB_CORE_SATURN builds add Saturn-tuned paths in the same kernel file; K1 code unchanged.
         AlgorithmCandidate(
             name="ow_vec",
             target_affinity=("rvv_f16",),
@@ -6629,6 +6630,7 @@ void kernel_depthwise_conv2d_f16(const _Float16 *input, const _Float16 *weight,
         # K1 fp16 task: vectorised over output columns of one (n, c, oh), fp32 register
         # accumulator, one unit-stride load + one vfwmacc.vf per tap, masked edge taps;
         # bit-exact (kh, kw) order. Replaces oc_vec's plane-stride gathers.
+        # FireSim Saturn (fs-kernels): MB_CORE_SATURN builds add Saturn-tuned paths in the same kernel file; K1 code unchanged.
         AlgorithmCandidate(
             name="ow_vec",
             target_affinity=("rvv_f16",),
