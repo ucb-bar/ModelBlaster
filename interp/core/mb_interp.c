@@ -73,6 +73,9 @@ typedef struct mbpi_pool {
     int nw, id, mode;               /* mode: 0 dynamic, 1 static split, 2 (k1-vipl hybrid) static for forks of n == nw
                                        (one unit per worker: BLIS-style barrier kernels) and dynamic otherwise */
     int fst;                        /* the current fork's split (1 static), published with gen */
+    /* mode 3 (k1-vipl): contiguous slices with stealing: worker w owns [n w / nw, n (w + 1) / nw) and claims grain units from
+     * its front; a worker done with its own slice claims from the other slices' fronts (each unit runs once) */
+    struct { _Atomic int64_t next; int64_t end; char pad[48]; } __attribute__((aligned(64))) sl[MAXW];
     int cpus[MAXW];
     pthread_t th[MAXW];
     _Atomic uint64_t gen __attribute__((aligned(64)));
@@ -105,8 +108,20 @@ static void run_static(mbpi_pool *P, int wid)
     if (u1 > u0) P->fn(P->ctx, u0, u1, wid);
 }
 
+static void run_steal(mbpi_pool *P, int wid)
+{
+    for (int k = 0; k < P->nw; k++) {
+        const int v = (wid + k) % P->nw;
+        for (;;) {
+            const int64_t u = atomic_fetch_add_explicit(&P->sl[v].next, P->grain, memory_order_relaxed);
+            if (u >= P->sl[v].end) break;
+            P->fn(P->ctx, u, u + P->grain < P->sl[v].end ? u + P->grain : P->sl[v].end, wid);
+        }
+    }
+}
 static void run_units(mbpi_pool *P, int wid)
 {
+    if (P->mode == 3) { run_steal(P, wid); return; }
     for (;;) {
         int64_t u = atomic_fetch_add_explicit(&P->next, P->grain, memory_order_relaxed);
         if (u >= P->n) break;
@@ -257,6 +272,15 @@ int mbpi_pool_size(void) { return mbpi_cur_team ? mbpi_team_size(mbpi_cur_team) 
 /* every unit of a mbpi_parallel(n == pool size, grain 1) call runs on its own worker, concurrently (static split or a
  * multi-model team): kernels may then synchronise inside the call (the BLIS GEMM's team barriers) */
 int mbpi_pool_is_static(void) { extern int mbpi_team_static(void); return mbpi_cur_team ? mbpi_team_static() : tp->mode == 1 || tp->mode == 2 || tp->nw == 1; }
+/* (k1-vipl) does a fork hand each worker a contiguous slice of the units (static split, or --pool 3 slices with stealing)?
+ * Walker teams: the walker's k3mm_team_contig() when it provides one, else its static flag */
+__attribute__((weak)) int k3mm_team_contig(void);
+int mbpi_pool_contig(void)
+{
+    extern int mbpi_team_static(void);
+    if (mbpi_cur_team) return k3mm_team_contig ? k3mm_team_contig() : mbpi_team_static();
+    return tp->nw > 1 && (tp->mode == 1 || tp->mode == 3);
+}
 
 void mbpi_parallel(int64_t n, int64_t grain, mbpi_range_fn fn, void *ctx)
 {
@@ -287,6 +311,8 @@ void mbpi_parallel(int64_t n, int64_t grain, mbpi_range_fn fn, void *ctx)
     }
     atomic_store_explicit(&P->next, 0, memory_order_relaxed);
     atomic_store_explicit(&P->done, 0, memory_order_relaxed);
+    if (P->mode == 3)
+        for (int w = 0; w < P->nw; w++) { atomic_store_explicit(&P->sl[w].next, n * w / P->nw, memory_order_relaxed); P->sl[w].end = n * (w + 1) / P->nw; }
     atomic_fetch_add_explicit(&P->gen, 1, memory_order_release);
     if (blk) block_publish(P);
     run_units(P, 0);
@@ -1049,6 +1075,7 @@ static void setup_flags(int argc, char **argv)
     { extern int k3_q8_eclip; k3_q8_eclip = atoi(argval(argc, argv, "--q8-eclip", "0")); }
     { extern int k3_q8_depiv; k3_q8_depiv = atoi(argval(argc, argv, "--q8-depiv", "1")); }
     { extern int k3_q8_gout; k3_q8_gout = atoi(argval(argc, argv, "--q8-gout", "1")); }
+    { extern int k3_q8_gfork; k3_q8_gfork = atoi(argval(argc, argv, "--q8-gfork", "1")); }
     { extern int k3_epik1; extern int k3_is_k1(void); k3_epik1 = atoi(argval(argc, argv, "--epik1", "0"));   /* k1-vipl */
       if (k3_epik1 < 0) k3_epik1 = mbpi_backend == BK_X100 && k3_is_k1() ? 1 : 0; }
     { extern int k3_rowop_w; k3_rowop_w = atoi(argval(argc, argv, "--rowop-w", "8")); }
