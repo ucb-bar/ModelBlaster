@@ -47,8 +47,41 @@ static int q8_probe_above(const char *out)
     return 0;
 }
 
+/* q8probe inplace OUT (vq-yolo-htp, probe 30d): HMX :deep:cm / :deep / :above:cm reading a k-tile at activation offset
+ * aoff = 0, 32, 64, 128, 256, 512, 1024, 2048 bytes past an aligned base; identity weight tile (lane k -> column k), so the
+ * output tile shows which activation byte lands at (m, k). Prints "mode aoff m k offset" (offset relative to A; -1 none) */
+static int q8_probe_inplace(const char *out)
+{
+    FILE *f = fopen(out, "w");
+    if (!f) return 2;
+    static uint8_t src[8192 + 20], lo[2048], hi[2048];
+    const uint32_t aos[8] = {0, 32, 64, 128, 256, 512, 1024, 2048}, mds[3] = {2, 3, 0};
+    for (int mi = 0; mi < 3; mi++)
+        for (int a = 0; a < 8; a++) {
+            uint32_t prm[5] = {mds[mi] == 0 ? 4095u : 2047u, 1, 0, mds[mi], aos[a]};
+            int64_t st[1];
+            memcpy(src + 8192, prm, 20);
+            for (int i = 0; i < 8192; i++) src[i] = (uint8_t)((i & 0x7f) + 1);
+            if (htp_probe(30, src, 8192 + 20, lo, 2048, st, 1)) { fclose(f); return 3; }
+            for (int i = 0; i < 8192; i++) src[i] = (uint8_t)(((i >> 7) & 0x3f) + 1);
+            if (htp_probe(30, src, 8192 + 20, hi, 2048, st, 1)) { fclose(f); return 3; }
+            int nat = 0;
+            for (int mm = 0; mm < 64; mm++)
+                for (int k = 0; k < 32; k++) {
+                    const int i = mm * 32 + k;
+                    const int p = lo[i] && hi[i] ? ((hi[i] - 1) << 7) + lo[i] - 1 : -1;
+                    nat += p == i;
+                    fprintf(f, "%u %u %d %d %d\n", mds[mi], aos[a], mm, k, p);
+                }
+            printf("Q8PROBE_INPLACE mode=%u aoff=%u natural_rowmajor=%d/2048\n", mds[mi], aos[a], nat);
+        }
+    fclose(f);
+    return 0;
+}
+
 int htp_q8_probe(int argc, char **argv)
 {
+    if (argc > 3 && !strcmp(argv[2], "inplace")) return q8_probe_inplace(argv[3]);
     if (argc > 3 && !strcmp(argv[2], "above")) return q8_probe_above(argv[3]);
     if (argc > 2 && !strcmp(argv[2], "atime")) {            /* q8probe atime: HMX instruction timing per mode */
         const char *mn[4] = {"above_cm", "deep_cm", "deep", "above"};
@@ -266,6 +299,12 @@ static int32_t *q8a_off;                 /* per tensor: hi, or 0 */
 static uint32_t *q8a_res;                /* per op: reserved bytes */
 static uint32_t q8a_bytes;
 static uint32_t q8_tgen;                 /* table generation (round 5, Q8V_PLC): DSP plan caches are keyed on it (mbh_op fp[6]) */
+static uint8_t *q8a_x;                   /* vq-fd-kernels: per op i, an arena tensor is live across the boundary before i */
+uint32_t htp_q8_arena_res(htp_graph *G, int i)    /* vq-fd-kernels cut map: 1 = a q8 VTCM-arena tensor lives across the
+                                                   * boundary before op i (produced before i, read at or after i) */
+{
+    return q8a_G == G && q8a_x && i >= 0 && i < G->g.n_ops ? q8a_x[i] : 0;
+}
 static void q8_arena_plan(htp_graph *G)
 {
     {
@@ -281,6 +320,8 @@ static void q8_arena_plan(htp_graph *G)
     q8a_off = calloc((size_t)nt, sizeof *q8a_off);
     free(q8a_res);
     q8a_res = calloc((size_t)g->n_ops, sizeof *q8a_res);
+    free(q8a_x);
+    q8a_x = calloc((size_t)g->n_ops + 1, 1);
     q8a_G = G;
     q8a_bytes = 0;
     if (!getenv("HTP_Q8X") || !((strtoul(getenv("HTP_Q8X"), NULL, 0) >> 1) & 1)) return;
@@ -305,6 +346,16 @@ static void q8_arena_plan(htp_graph *G)
             if (i > last[t]) last[t] = i;
             if (sub != Q8_CONV && sub != Q8_DCONV) ok[t] = 0;
         }
+    }
+    /* vq-fd-kernels: HTP_Q8ARENA_CUTS=i,j,..: planned preemption points (a range may end before op i while other graphs
+     * run): tensors live across one stay in DDR, so the cut is safe (src/htp_cut.c bit 8 clears there) */
+    if (getenv("HTP_Q8ARENA_CUTS")) {
+        char *cs = strdup(getenv("HTP_Q8ARENA_CUTS")), *tk, *sv;
+        for (tk = strtok_r(cs, ",", &sv); tk; tk = strtok_r(NULL, ",", &sv)) {
+            const int c = atoi(tk);
+            for (int t = 0; t < nt; t++) if (prod[t] >= 0 && prod[t] < c && last[t] >= c) ok[t] = 0;
+        }
+        free(cs);
     }
     /* opt-in RT layout (HTP_Q8X bit 6, arena plans): the stride-1 3x3 C = N = 64 phase-layout convs (layer 1) keep
      * their activations in row-tiled "cm" planes [cb][H + 2 rows][Tpr tiles of 64 px][32 ch], pixel x at column
@@ -333,6 +384,7 @@ static void q8_arena_plan(htp_graph *G)
             if (getenv("HTP_Q8ARENA_DUMP")) printf("Q8ARENA t%d prod %d last %d lo %u hi %u bytes %zu\n", t, i, last[t], at, at + sz, htp_tbytes(G, t));
             if (at + sz > q8a_bytes) q8a_bytes = at + sz;
             for (int q = i; q <= last[t]; q++) if (q8a_res[q] < at + sz) q8a_res[q] = at + sz;
+            for (int q = i + 1; q <= last[t]; q++) q8a_x[q] = 1;
         }
     if (getenv("HTP_VERBOSE")) {
         int n = 0;
@@ -357,6 +409,13 @@ int htp_q8_prepare(htp_graph *G, int idx, uint8_t *dst, uint32_t doff)
     t->out0 = toff(G, op->nout > 0 ? op->out[0] : -1);
     t->out1 = toff(G, op->nout > 1 ? op->out[1] : -1);
     t->w = doff;
+    if (op->ip[0] == 32 && op->ip[5] == 4 && op->ip[6] == 2) {   /* vq-yolo-htp: a cnn group LOAD shares the data (constants
+                                                                 * image + streamed weights) of the plan's first LOAD */
+        int j = 0;
+        while (j < idx && !(G->g.ops[j].kind == K_Q8 && G->g.ops[j].ip[0] == 32 && G->g.ops[j].ip[6] != 2 && G->g.ops[j].ip[1] == op->ip[1])) j++;
+        if (j == idx) { fprintf(stderr, "htp: cnn group LOAD at op %d has no first LOAD\n", idx); exit(5); }
+        t->w = G->tab[j].w;
+    }
     t->bank = t->cs = doff + (uint32_t)op->ip[31];
     t->fp[0] = (float)op->fp[0];
     if (q8a_G != G) q8_arena_plan(G);

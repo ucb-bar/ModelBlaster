@@ -1,0 +1,74 @@
+# ModelBlaster build manifest: the SDKs, toolchains, emulators and Python packages the results on this branch were
+# built and checked with. `tools/manifest_check.py` compares a host against it (make manifest). A different version
+# is not necessarily wrong, but every port report records the versions it actually used (mb_port.py manifest), and a
+# board result is only comparable with one built from the same entries.
+#
+# version: what was used; expect: the substring the probe must print; probe: how manifest_check.py reads it on a host (empty: not checkable on the host);
+# where: install location on garden (overridable by the env var named in `env`); licence notes where they matter.
+schema: 1
+hosts:
+  garden: {os: Ubuntu 24.04 x86_64, glibc: "2.39", note: build / emulation host; no boards (boards via the arbiter)}
+  ventuno_q: {os: vendor Ubuntu arm64 image (QCS8275), board compiler: gcc 13, note: htp / aocl host binaries built on the board}
+  k3: {os: SpacemiT Bianbu (riscv64), note: static k3ir binaries from garden; FIFO runs only via k3_rt_run.sh}
+toolchains:
+  hexagon_sdk:
+    expect: "19.0.04"
+    version: 6.4.0.2 (HEXAGON_Tools 19.0.04, hexagon-clang, qaic)
+    env: MBHTP_SDK_ENV
+    where: /scratch/dima/ventuno/hexagon/sdk_env.sh
+    licence: Qualcomm; SDK, qaic stub / skel and libmbhtp_skel.so are never committed (harness_hexagon/REPRODUCE.md)
+    probe: "bash -c 'source ${MBHTP_SDK_ENV:-/scratch/dima/ventuno/hexagon/sdk_env.sh} && $HEXCC --version | head -1'"
+  qnn_qairt:
+    version: QNN 2.52 (onnxruntime-qnn 2.8.0 wheel) and QAIRT 2.45.0, reference arms only (not in our path)
+    where: on the board ($QNN252_LIB, $QNN245_LIB)
+  opencl:
+    expect: "3.0~2023.12.14"
+    version: "board: Qualcomm OpenCL 3.0 driver, Adreno 623, compiler E031 (kgsl); garden: Khronos headers 3.0~2023.12.14 (opencl-c-headers) for tools/dryrun"
+    probe: "dpkg-query -W -f='${Version}' opencl-c-headers"
+  riscv_gcc:
+    expect: "14.3.0"
+    version: SpacemiT toolchain v1.1.2, riscv64-unknown-linux-gnu-gcc 14.3.0 (glibc, static libs; RVV fp16 intrinsics need gcc >= 14)
+    env: MB_RVV_CROSS
+    where: /scratch2/dima/misc_sw/merlin/riscv-tools-spacemit/spacemit-toolchain-linux-glibc-x86_64-v1.1.2/bin/riscv64-unknown-linux-gnu-
+    probe: "${MB_RVV_CROSS:-/scratch2/dima/misc_sw/merlin/riscv-tools-spacemit/spacemit-toolchain-linux-glibc-x86_64-v1.1.2/bin/riscv64-unknown-linux-gnu-}gcc --version | head -1"
+  aarch64_gcc:
+    expect: "10.5.0"
+    version: aarch64-linux-gnu-gcc-10 10.5.0 (static libc.a) + clang 18.1.3 for kern_neon.c (harness_k3ir make arm)
+    probe: "aarch64-linux-gnu-gcc-10 --version | head -1"
+  host_gcc:
+    expect: "13.3.0"
+    version: gcc 13.3.0 (tools/dryrun, harness_k3ir make host; _Float16 needs gcc >= 12)
+    probe: "gcc --version | head -1"
+emulators:
+  spike:
+    expect: "1.1.1-dev"
+    version: Spike 1.1.1-dev (chipyard-fsim riscv-tools) + pk
+    env: MB_SPIKE, MB_PK
+    where: /scratch2/dima/chipyard-fsim/.conda-env/riscv-tools/bin/spike
+    probe: "${MB_SPIKE:-/scratch2/dima/chipyard-fsim/.conda-env/riscv-tools/bin/spike} --help 2>&1 | head -1"
+  spike_ime:
+    expect: "4443ee6d51c44f68612dfde16d007518"
+    version: libsmtime.so (K3 IME extension for Spike, /scratch/dima/spike_ime; md5 4443ee6d51c44f68612dfde16d007518)
+    env: MB_SMTIME_LIB
+    where: /scratch/dima/spike_ime/build/libsmtime.so
+    probe: "md5sum ${MB_SMTIME_LIB:-/scratch/dima/spike_ime/build/libsmtime.so} | cut -c1-32"
+  qemu_user:
+    expect: "8.2.2"
+    version: qemu-user 8.2.2 (Ubuntu package 1:8.2.2+ds-0ubuntu1.18; system-wide on garden, no binfmt registration)
+    env: MB_QEMU_AARCH64, MB_QEMU_RISCV64
+    note: functional emulation only (NEON on -cpu cortex-a76, the closest model of the A78C; RVV without IME). Emulated runs say nothing about board timing.
+    probe: "qemu-aarch64 --version | head -1"
+python:
+  version: "3.11 (garden venv /scratch2/dima/k3_rt/venv); CI 3.12"
+  packages:
+    torch: 2.10.0+cpu
+    numpy: 2.2.6
+    pyyaml: 6.0.x
+    onnx: 1.23.2 (optional, ONNX front end; MB_EXTRA_PYTHONPATH)
+    onnxruntime: 1.32.0 (optional)
+    onnx2torch: 1.5.15 (optional, ONNX front end)
+  probe: "python3 -c 'import sys; print(sys.version.split()[0])'"
+glibc_notes:
+  - garden glibc 2.39; the K3 / NEON / spike binaries are static (no glibc dependency on the board).
+  - htp / aocl host binaries are built on the VENTUNO itself (board gcc / glibc); never copy garden-built dynamic binaries there.
+  - tools/dryrun builds against garden glibc only (x86, never deployed).

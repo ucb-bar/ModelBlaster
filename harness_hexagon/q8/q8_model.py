@@ -67,6 +67,8 @@ def fwd_float(m, depth, sem, goal, rec=None, q=None):
                 x = F.relu(blk.conv2(h) + idn); R(f"{e}.l{li}.{bi}.y", x); x = Q(f"{e}.l{li}.{bi}.y", x)
         feats.append(x)
     d = m.decoder
+    if tuple(feats[1].shape[-2:]) != tuple(feats[0].shape[-2:]):      # (k1-vipl) ViPlanner-lite: smaller semantic image
+        feats[1] = F.interpolate(feats[1], size=feats[0].shape[-2:], mode="nearest")
     x = torch.cat(feats, 1)
     g = d.fg(goal[:, 0:3])
     g = g[:, :, None, None].expand(-1, -1, x.shape[2], x.shape[3])
@@ -314,6 +316,11 @@ class Q8Model:
                     q = block_out(vm, vs)
                     T[yn] = q
             feats.append(q)
+        if feats[1].shape[1:] != feats[0].shape[1:]:                                    # (k1-vipl) lite: nearest resize
+            H, W = feats[0].shape[1:]; h, w = feats[1].shape[1:]
+            iy = (np.arange(H) * h) // H; ix = (np.arange(W) * w) // W                  # torch nearest: floor(i * in / out)
+            feats[1] = feats[1][:, iy][:, :, ix]
+            T["s.up"] = feats[1]
         cat = np.concatenate(feats, 0)                                                  # [1024, 12, 20]
         Wm = self.c1_Wq.reshape(512, 5, 5, 1024).transpose(0, 3, 1, 2).astype(np.float64)
         acc = F.conv2d(torch.from_numpy(cat[None].astype(np.float64)), torch.from_numpy(Wm), padding=1)[0].numpy()

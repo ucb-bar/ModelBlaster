@@ -727,6 +727,9 @@ def _static_blocks(upper: str, dispatch_branch: str, program: dict,
     needs_locks = bool(program["needs_locks"])
     net_idx = {n: i for i, n in enumerate(networks)}
     kind_idx = {k: i for i, k in enumerate(core_kinds)}
+    # A41: implementation names beyond the core kinds (per-dispatch impls) get indices after them
+    for _impl in re.findall(r'strcmp\(e_->impl, "([^"]+)"\) == 0', dispatch_branch):
+        kind_idx.setdefault(_impl, len(kind_idx))
 
     # ---- branch text: index compares instead of strcmp, per-worker state ----
     br = dispatch_branch
@@ -747,6 +750,8 @@ def _static_blocks(upper: str, dispatch_branch: str, program: dict,
         old = f'(strcmp(e_->impl, "{kind}") == 0)'
         assert br.count(old) >= 1, "impl select drifted"
         br = br.replace(old, f"(it_->impl == {kind_idx[kind]})")
+    for _impl, _i in kind_idx.items():   # A41: the (core_kind, impl) branches' impl test
+        br = br.replace(f'strcmp(e_->impl, "{_impl}") == 0', f"it_->impl == {_i}")
     assert br.count("pool_for_entry(e_)") >= 1
     br = br.replace("pool_for_entry(e_)", "xs_pool_")
     if not needs_locks:
@@ -1647,8 +1652,14 @@ def _emit(networks: list[str], schedule_name: str,
           hyper_ms: float | None = None,
           rt_prio_default: int = 20,
           program: dict | None = None,
-          static_env: dict | None = None) -> str:
+          static_env: dict | None = None,
+          impl_backends: list[tuple[str, str, str]] | None = None) -> str:
     """Render xpurt_main.c source.
+
+    `impl_backends` (K1 A41): (core_kind, impl, backend) triples for schedules that chose a per-dispatch
+                   implementation (`scheduler.enable_impls`): an entry on a core of `core_kind` whose `impl` is
+                   `impl` runs that backend's dispatch function (same dispatch state, so `.pool` still follows the
+                   entry's cores). Empty: unchanged.
 
     `networks`     is the ordered list of distinct network names the
                    schedule references.
@@ -1729,7 +1740,7 @@ def _emit(networks: list[str], schedule_name: str,
         # dispatch table + the renamed profile API. The harness CMakeLists
         # builds a separate OBJECT lib per pair so these live in distinct
         # TUs and link without collision.
-        for bs in backends:
+        for bs in list(dict.fromkeys(list(backends) + [t[2] for t in (impl_backends or [])])):
             BS = bs.upper()
             forward_decls.append(
                 f"extern const model_{mid}_dispatch_fn "
@@ -1780,9 +1791,19 @@ def _emit(networks: list[str], schedule_name: str,
                 f"(got {core_kinds} vs {backends})"
             )
         bs_select_lines: list[str] = []
+        for kind, impl, bs in (impl_backends or []):
+            BS = bs.upper()
+            kw = "if" if not bs_select_lines else "else if"
+            bs_select_lines.append(
+                f'            {kw} (strcmp(e_->core_kind, "{kind}") == 0 && strcmp(e_->impl, "{impl}") == 0) {{\n'
+                f"                __asm__ volatile(\"fence rw,rw\" ::: \"memory\");\n"
+                f"                MODEL_{umid}_DISPATCH_FNS_{BS}[e_->dispatch_id](&dispatch_state_{mid});\n"
+                f"                __asm__ volatile(\"fence rw,rw\" ::: \"memory\");\n"
+                f"            }}"
+            )
         for i, (kind, bs) in enumerate(zip(core_kinds, backends)):
             BS = bs.upper()
-            kw = "if" if i == 0 else "else if"
+            kw = "if" if not bs_select_lines else "else if"
             bs_select_lines.append(
                 f'            {kw} (strcmp(e_->impl, "{kind}") == 0) {{\n'
                 f"                __asm__ volatile(\"fence rw,rw\" ::: \"memory\");\n"
@@ -2913,6 +2934,8 @@ def main() -> None:
                          "forward-declares MODEL_<UMID>_DISPATCH_FNS_<BS> for "
                          "each backend and dispatches by core_kind. "
                          "Defaults to --core-kinds.")
+    ap.add_argument("--impl-backends", default=None,
+                    help="core_kind:impl=backend[,...] (A41): per-dispatch implementations the schedule chose")
     ap.add_argument("--networks", default=None,
                     help="comma-separated network names in the schedule. "
                          "Supplies the known set that makes the "
@@ -3065,6 +3088,16 @@ def main() -> None:
             pool_sizes_map[k] = n_harts if n_harts >= 2 else 0
     pool_sizes = [pool_sizes_map.get(k, 0) for k in core_kinds]
 
+    impl_backends: list[tuple[str, str, str]] = []
+    for item in (args.impl_backends or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        lhs, eq, bs = item.partition("=")
+        kind, colon, impl = lhs.partition(":")
+        if not (eq and colon and kind and impl and bs):
+            raise SystemExit(f"--impl-backends: bad entry {item!r} (want core_kind:impl=backend)")
+        impl_backends.append((kind.strip(), impl.strip(), bs.strip()))
     src = _emit(networks, args.name, args.dispatch_table_header,
                 core_kinds, backends, pool_sizes, n_instances,
                 platform=args.platform, warmup=args.warmup,
@@ -3073,7 +3106,8 @@ def main() -> None:
                 program=(json.load(open(args.program_json))
                          if args.program_json else None),
                 static_env=(dict(kv.split("=", 1) for kv in args.static_env.split(","))
-                            if args.static_env else None))
+                            if args.static_env else None),
+                impl_backends=impl_backends)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
         f.write(src)

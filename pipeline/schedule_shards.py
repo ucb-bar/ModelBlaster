@@ -22,6 +22,12 @@ _PACKED_WEIGHT_SHARD_OPS = {
     "conv2d_batchnorm2d_silu_s8",
     "conv2d_silu_s8",
 }
+# The per-channel conv's sharded pool entry (parallel_conv2d_s8_pc_sharded, A27: per-shard
+# pre-packed IHWOC weights) is generated only for an op that carries a width. Without this the
+# K1 walker ran every multi-core conv2d_s8_pc on its gang's first core at its one-core time,
+# while the width-2/4 profiles (MB_SHARD_FACTOR) measured the sharded code (C611). K1 builds
+# only: K3 builds keep their own conv2d_s8_pc rules.
+_K1_PACKED_WEIGHT_SHARD_OPS = _PACKED_WEIGHT_SHARD_OPS | {"conv2d_s8_pc"}
 _MARKER = "_xpurt_schedule_shard_factor"
 
 
@@ -85,6 +91,7 @@ def apply_schedule_shards(ir: dict[str, Any], schedule: dict[str, Any],
     divide OC.
     """
     k3_build = any(_k3_pool_backend(b) for b in backends)
+    packed = _PACKED_WEIGHT_SHARD_OPS if k3_build else _K1_PACKED_WEIGHT_SHARD_OPS
     out = copy.deepcopy(ir)
     widths: dict[int, set[int]] = {}
     for entry in (schedule.get("dispatches") or {}).values():
@@ -95,15 +102,22 @@ def apply_schedule_shards(ir: dict[str, Any], schedule: dict[str, Any],
                      if x.strip()])
         widths.setdefault(did, set()).add(width)
 
-    # Runtime-sliceable ops (cores/codegen_contract.json runtime_sliceable_ops:
-    # linear_s8, matmul_s8) may take a different width in every instance; only
-    # the other ops need one width across instances (vsros_sweep; the same
-    # narrowing as the k3_rt study's local change).
-    _sliceable = {int(op["dispatch_id"]) for op in out.get("ops", [])
-                  if op.get("dispatch_id") is not None
-                  and op.get("op") in ("linear_s8", "matmul_s8")}
+    # Only a width that is baked into the generated code must be the same for every periodic instance:
+    # the packed-weight convs (one packed array per shard) on every backend, and on a K3 build the simple
+    # layers (their mbp_ wrapper is emitted for one width). Everything else may vary per instance, as
+    # cores/codegen_contract.json states (uniform_width_across_instances / runtime_sliceable_ops): linears
+    # and the fp16 convs slice at runtime by the entry's own pool width, and an op with no pool path runs on
+    # its group's first core whatever the width.
+    kind_of = {int(op["dispatch_id"]): op.get("op") for op in out.get("ops", [])
+               if op.get("dispatch_id") is not None}
+    simple = _simple_pool_ops()
+
+    def _baked(did: int) -> bool:
+        kind = kind_of.get(did)
+        return kind in packed or (k3_build and kind in simple)
+
     varying = {did: sorted(values) for did, values in widths.items()
-               if len(values) != 1 and did not in _sliceable}
+               if len(values) != 1 and _baked(did)}
     if varying:
         raise ValueError(
             f"{network}: periodic instances choose different widths for the "
@@ -138,7 +152,7 @@ def apply_schedule_shards(ir: dict[str, Any], schedule: dict[str, Any],
             applied.append({"dispatch_id": int(did), "op": op["op"],
                             "oc": 0, "n_shards": width, "axis": "output bytes"})
             continue
-        if op.get("op") not in _PACKED_WEIGHT_SHARD_OPS:
+        if op.get("op") not in packed:
             continue
         width = next(iter(widths.get(int(did), {1})))
         if width <= 1:

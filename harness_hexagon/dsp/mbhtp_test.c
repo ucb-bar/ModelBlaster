@@ -38,7 +38,7 @@ extern void mbh_join(mbh_task_fn fn, void *ctx);
 extern void mbh_spin(int on);
 int mbh_test(int which, const uint8_t *src, int n, uint8_t *dst, int m, int64_t *stt, int ns)
 {
-    uint64_t t0 = mbh_qt();
+    UT_PROBE(which, src, n, dst, m, stt, ns); uint64_t t0 = mbh_qt();
     if (which != 9 && which != 17 && which != 20 && which != 23 && which != 40 && which != 41) { extern void mbh_pf_res_drop(void); mbh_pf_res_drop(); }   /* r4-stu: probes may use VTCM */
     switch (which) {
     case 0: break;

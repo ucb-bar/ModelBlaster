@@ -10,4 +10,7 @@ export MB_DRIFT_ATOL="${MB_DRIFT_ATOL:-2}"
 MODEL_NAME=mlp_control_sf
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export MODEL_NAME REPO_ROOT
+# vsros_sweep A14 (Q298): int8 on the A11 real-rollout calibration (32 samples, sample 0 = golden anchor)
+export NUM_CALIBRATION="${NUM_CALIBRATION:-32}"
+export MB_CALIB_BANK="${MB_CALIB_BANK:-/scratch2/dima/vsros_sweep/a11_mlp/data/real_obs16.npz}"
 source "${REPO_ROOT}/examples/_run_lib.sh"

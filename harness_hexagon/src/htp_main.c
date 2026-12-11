@@ -2,6 +2,7 @@
  *   htp run   G.plan G.wblob G.cblob --in in.bin [--iters N --warm W --out out.bin --prof --check]
  *   htp feed  G.plan G.wblob G.cblob --feed feed.bin --dump dump.bin        (isolation gate; ref_walk.py compare)
  *   htp ddpm  G.plan G.wblob G.cblob --win WIN.bin --sched SCHED.bin --temb TEMB.bin [--iters N --out out.bin]
+ *             [--period-ms P: one action per P ms, early wakeup before each release (vq-dlm-resident)]
  *   htp chunk V.plan V.wblob V.cblob P.plan P.wblob P.cblob S.plan S.wblob S.cblob --obs obs.bin --temb temb.bin
  *              [--steps 5 --nobs N --iters N --warm W --out acts.bin]
  * --check (run): every NPU op is recomputed with the reference C on its own inputs and compared byte for byte
@@ -89,6 +90,7 @@ static void set_inputs(htp_graph *G, const uint8_t *src)
         htp_set_input(G, i, src);
         src += htp_tbytes(G, G->g.inputs[i]);
     }
+    htp_attn_masks_refresh(G);                          /* vq-lang: runtime attention masks (no-op without them) */
 }
 static void get_outputs(htp_graph *G, uint8_t *dst)
 {
@@ -158,6 +160,13 @@ static void run_check(htp_graph *G)
         k3_op *op = &g->ops[i];
         if (!G->oi[i].npu) { htp_enqueue_ops(G, i, i + 1); htp_finish(); continue; }
         if (G->oi[i].npu == 2) { htp_ref_run(G, i); continue; }     /* fused quantize: reference values for the walk */
+        if (getenv("HTP_CHECK_KINDS")) {     /* vq-lang-gd: check only these kinds (comma separated names); others run on the NPU */
+            char kn[64];
+            snprintf(kn, sizeof kn, ",%s,", htp_kind_name(op->kind));
+            char lst[512];
+            snprintf(lst, sizeof lst, ",%s,", getenv("HTP_CHECK_KINDS"));
+            if (!strstr(lst, kn)) { htp_enqueue_ops(G, i, i + 1); htp_finish(); continue; }
+        }
         /* an op whose output was redirected to a later fused op's output (epilogue / model-level fusion): the group
          * i .. jl is compared on that tensor, with the reference run over the whole group */
         int jl = i, tgt = op->out[0];
@@ -481,6 +490,7 @@ static int cmd_ddpm(int argc, char **argv)
     uint8_t *tl_pre[5];
     for (int k = 0; k < 5; k++) { tl_buf[k] = tl_step >= 0 ? calloc(1, tl_cap) : NULL; tl_pre[k] = tl_step >= 0 ? calloc(1, 4 + 512 * 16) : NULL; }
     const int pw = pwr_enabled();
+    const double period = atof(argval(argc, argv, "--period-ms", "0"));   /* vq-dlm-resident: > 0: released actions */
     if (pw) { pwr_idle(); pwr_start(); }
     for (int w = -1; w < nw; w++) {                    /* w = -1: warm-up on window 0 */
         const float *r = (const float *)(win + (size_t)(w < 0 ? 0 : w) * rec);
@@ -496,7 +506,9 @@ static int cmd_ddpm(int argc, char **argv)
                 memcpy(g->t[it_].data, temb + (size_t)c[0] * ne, ne * 4);
                 const int trl = w >= 0 && tl_step >= 0 && nts >= tl_step && nts < tl_step + 5 && tl_n < 5;   /* htp-qnn252-r4-stu: in-loop trace */
                 if (trl) { int en = 1; int64_t s1[1]; htp_probe(23, &en, 4, tl_buf[tl_n], (int)tl_cap, s1, 1); }
+                htp_hoist_pre(G, s, (int)c[0]);                    /* vq-dlm-resident: tab2 + cached temb parts (HTP_HOIST=1) */
                 run_graph(G);
+                htp_hoist_post(G, s, (int)c[0]);
                 if (trl) { int en = 0; int64_t s1[1]; htp_probe(43, &en, 0, tl_pre[tl_n], 4 + 512 * 16, s1, 1); htp_probe(23, &en, 4, tl_buf[tl_n], (int)tl_cap, s1, 1); tl_us[tl_n++] = htp_last_range_us; }
                 htp_get_output(G, 0, eps);
                 if (w >= 0) {
@@ -514,6 +526,7 @@ static int cmd_ddpm(int argc, char **argv)
                 }
             }
             if (w >= 0) ta[nta++] = htp_now_ms() - a0;
+            if (period > 0 && w >= 0) htp_wait_release(a0 + period);   /* vq-dlm-resident: one action per period (idle gaps) */
         }
         if (w >= 0) memcpy(out + (size_t)w * n, x, n * 4);
     }
@@ -591,6 +604,9 @@ static int cmd_ddpm(int argc, char **argv)
         }
         free(tb);
     }
+    htp_hoist_stats(G);
+    if (period > 0) printf("RESULT_PERIODIC period_ms=%.3f action_p50=%.3f action_p90=%.3f action_p99=%.3f action_max=%.3f\n", period,
+                           median(ta, nta), pct(ta, nta, 0.9), pct(ta, nta, 0.99), pct(ta, nta, 1.0));
     printf("RESULT ddpm windows=%d steps=%d iters=%d step_ms=%.3f step_p99=%.3f action_ms=%.3f action_p99=%.3f cpu_ops=%d\n", nw,
            steps, iters, median(ts, nts), pct(ts, nts, 0.99), median(ta, nta), pct(ta, nta, 0.99), G->nfallback);
     const char *outp = argval(argc, argv, "--out", NULL);
@@ -1155,10 +1171,13 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "dprobe")) return cmd_dprobe();
     if (!strcmp(argv[1], "hprobe2")) return cmd_hprobe2();
     if (!strcmp(argv[1], "lintest")) return cmd_lintest(argc, argv);
+    if (!strcmp(argv[1], "cutmap")) { extern int htp_cmd_cutmap(int, char **); return htp_cmd_cutmap(argc, argv); }   /* src/htp_cut.c */
+    if (!strcmp(argv[1], "multi")) { extern int htp_cmd_multi(int, char **); return htp_cmd_multi(argc, argv); }   /* vq-fd-kernels: src/htp_multi.c */
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
     if (!strcmp(argv[1], "feed")) return cmd_feed(argc, argv);
     if (!strcmp(argv[1], "ddpm")) return cmd_ddpm(argc, argv);
     if (!strcmp(argv[1], "chunk")) return cmd_chunk(argc, argv);
+    if (!strcmp(argv[1], "llm")) { extern int htp_cmd_llm(int, char **); return htp_cmd_llm(argc, argv); }   /* vq-lang: src/htp_llm.c */
     fprintf(stderr, "htp: unknown command %s\n", argv[1]);
     return 2;
 }

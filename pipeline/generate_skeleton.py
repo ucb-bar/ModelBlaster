@@ -20,7 +20,7 @@ import json
 import os
 
 # MB_DATA_ALIGN64K=1: weights and intermediate buffers start on 64 KB boundaries
-# (opt-in; see the weights emitter). Read at import so one build is consistent.
+# (see the weights emitter; on by default for K1 builds through scripts/run_model_k1.sh, opt-in elsewhere). Read at import so one build is consistent.
 _DATA_ALIGN64K = os.environ.get("MB_DATA_ALIGN64K") == "1"
 import re
 from typing import Any, Optional
@@ -4984,6 +4984,14 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"kernel_upsample_nearest_s8({in_ptr}, {out_ptr}, "
                 f"{sh['N']}, {sh['C']}, {sh['IH']}, {sh['IW']}, "
                 f"{sh['scale']})"
+            )
+        elif op["op"] in ("cat2_c1_s8_copy", "cat3_c1_s8_copy", "cat4_c1_s8_copy"):
+            sh = op["shape"]
+            in_ptrs = [ptr_for(inp, "in") for inp in op["inputs"]]
+            call = (
+                f"kernel_{op['op']}("
+                + ", ".join(f"{p}, {c}" for p, c in zip(in_ptrs, sh["C_inputs"]))
+                + f", {out_ptr}, {sh['N']}, {sh['H']}, {sh['W']})"
             )
         elif op["op"] in ("cat2_c1_s8", "cat3_c1_s8", "cat4_c1_s8"):
             sh = op["shape"]

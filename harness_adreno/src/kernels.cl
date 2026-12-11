@@ -277,6 +277,19 @@ __kernel void scopy(__global const ET *x, __global ET *y, int off, int d1, int d
     int i0 = t;
     y[o * d5 + i5] = x[off + i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3 + i4 * s4 + i5 * s5];
 }
+// vq-ports: batched 2-D transpose of strided_copy (d0 d1 d2 = 1, s4 = 1): y[b][r][c] = x[off + b sb + r + c sc],
+// 16 x 16 tiles through local memory (reads coalesced along r, writes along c; scopy's gather ran at 1-2 GB/s)
+__kernel void trans(__global const ET *x, __global ET *y, int off, int R, int C, int sb, int sc)
+{
+    __local ET t[16][17];
+    const int lx = (int)get_local_id(0), ly = (int)get_local_id(1), b = (int)get_global_id(2);
+    const int r0 = (int)get_group_id(0) * 16, c0 = (int)get_group_id(1) * 16;
+    int r = r0 + lx, c = c0 + ly;
+    if (r < R && c < C) t[ly][lx] = x[off + b * sb + r + c * sc];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    r = r0 + ly; c = c0 + lx;
+    if (r < R && c < C) y[(b * R + r) * C + c] = t[lx][ly];
+}
 // rows x len elements: y[r * dst_ld + dst_off + i] = x[r * src_ld + i]
 __kernel void copy2d(__global const ET *x, __global ET *y, int len, int src_ld, int dst_ld, int dst_off, int rows)
 {
@@ -324,6 +337,23 @@ __kernel void softmax(__global const T0 *x, __global U0 *y, int K
     for (int k = l; k < K; k += LWS) o[k] = CVU0((exp(SV(k) - mx) / sum));
 }
 
+//@@ softmax2
+// vq-offload: softmax rows with one sub-group per row (LWS = 64 <= the sub-group size): sub_group_reduce_max / add
+// instead of the local-memory tree and its barriers (CLIPSeg's decoder: 1940 rows x 485 per layer, 0.97 ms with softmax)
+__kernel __attribute__((reqd_work_group_size(64, 1, 1))) void softmax2(__global const T0 *x, __global U0 *y, int K)
+{
+    const int m = (int)get_group_id(0), l = (int)get_local_id(0);
+    __global const T0 *r = x + (long)m * K;
+    __global U0 *o = y + (long)m * K;
+    float mx = -INFINITY;
+    for (int k = l; k < K; k += 64) mx = fmax(mx, LDF(r, k));
+    mx = sub_group_reduce_max(mx);
+    float sum = 0.0f;
+    for (int k = l; k < K; k += 64) sum += exp(LDF(r, k) - mx);
+    sum = sub_group_reduce_add(sum);
+    const float inv = 1.0f / sum;
+    for (int k = l; k < K; k += 64) o[k] = CVU0(exp(LDF(r, k) - mx) * inv);
+}
 //@@ lnorm
 // layer_norm (HAS_G / HAS_B: affine weights, WT / BT types) and rms_norm (RMS); one work-group per row
 __kernel void lnorm(__global const T0 *x, __global const WT *ga, __global const BT *be, __global U0 *y, int K, float eps)
@@ -514,6 +544,33 @@ __kernel void convt(__global const T0 *x, __global const WT *w, __global const f
         }
     }
     y[((n * OC + oc) * OH + oh) * OW + ow] = CVU0(acc);
+}
+
+//@@ gconv
+// vq-ports: grouped conv2d (weight [OC, IC/G, KH, KW]; depthwise x m when IC/G = 1), NCHW, one output per work-item,
+// fp32 sums in the reference's (c, kh, kw) order (mad), bias last, one rounding
+__kernel void gconv(__global const T0 *x, __global const WT *w, __global const float *b, __global U0 *y,
+                    int IC, int IH, int IW, int OC, int OH, int OW, int KH, int KW, int SH, int SW, int PH, int PW,
+                    int DH, int DW, int G, int hasb)
+{
+    int ow = (int)get_global_id(0), oh = (int)get_global_id(1), oc = (int)get_global_id(2);
+    if (ow >= OW || oh >= OH || oc >= OC) return;
+    int icg = IC / G, ocg = OC / G, g = oc / ocg;
+    float acc = 0.0f;
+    for (int c = 0; c < icg; c++) {
+        int ic = g * icg + c;
+        for (int kh = 0; kh < KH; kh++) {
+            int ih = oh * SH - PH + kh * DH;
+            if (ih < 0 || ih >= IH) continue;
+            for (int kw = 0; kw < KW; kw++) {
+                int iw = ow * SW - PW + kw * DW;
+                if (iw < 0 || iw >= IW) continue;
+                acc = mad(LDF(x, (ic * IH + ih) * IW + iw), LDF(w, ((oc * icg + c) * KH + kh) * KW + kw), acc);
+            }
+        }
+    }
+    if (hasb) acc += b[oc];
+    y[(oc * OH + oh) * OW + ow] = CVU0(acc);
 }
 
 //@@ maxpool
@@ -1136,4 +1193,398 @@ __kernel void convts(__global const T0 *x, __global const WT *w, __global const 
     if (oc0 + 1 < OC) y[(oc0 + 1) * P + pix] = CVU0(a1);
     if (oc0 + 2 < OC) y[(oc0 + 2) * P + pix] = CVU0(a2);
     if (oc0 + 3 < OC) y[(oc0 + 3) * P + pix] = CVU0(a3);
+}
+//@@ convts4
+// vq-offload: conv_transpose2d with stride == kernel == 4 (no padding / dilation, groups 1): one work-item = one INPUT
+// pixel x one output channel, computing its 4 x 4 output block (16 taps in four float4 accumulators, bias first, then
+// the IC products in order; fp32 math, one rounding per store). x loads are coalesced across work-items (adjacent
+// pixels), the 16 weights of (ic, oc) are uniform over the work-group (oc is dimension 1). CLIPSeg decoder: convts runs
+// its 4 x 4 / 4 convs at 2.5-10.6 GFLOP/s (3.0 / 3.1 ms per prompt).
+__kernel void convts4(__global const T0 *x, __global const WT *w, __global const float *b, __global U0 *y,
+                      int IC, int IH, int IW, int OC)
+{
+    const int p = (int)get_global_id(0), oc = (int)get_global_id(1);
+    const int HW = IH * IW;
+    if (p >= HW || oc >= OC) return;
+    const int ih = p / IW, iw = p - ih * IW, OW = IW * 4;
+    const float bv = b[oc];
+    float4 r0 = (float4)(bv), r1 = r0, r2 = r0, r3 = r0;
+    __global const T0 *xp = x + p;
+    __global const WT *wp = w + (long)oc * 16;
+    for (int ic = 0; ic < IC; ic++) {
+        const float xv = LDF(xp, (long)ic * HW);
+        __global const WT *wi = wp + (long)ic * OC * 16;
+        r0 = mad((float4)(xv), (float4)(LDF(wi, 0), LDF(wi, 1), LDF(wi, 2), LDF(wi, 3)), r0);
+        r1 = mad((float4)(xv), (float4)(LDF(wi, 4), LDF(wi, 5), LDF(wi, 6), LDF(wi, 7)), r1);
+        r2 = mad((float4)(xv), (float4)(LDF(wi, 8), LDF(wi, 9), LDF(wi, 10), LDF(wi, 11)), r2);
+        r3 = mad((float4)(xv), (float4)(LDF(wi, 12), LDF(wi, 13), LDF(wi, 14), LDF(wi, 15)), r3);
+    }
+    __global U0 *yo = y + ((long)oc * IH * 4 + ih * 4) * OW + iw * 4;
+#define ST4(R, k) yo[(long)(k) * OW + 0] = CVU0(R.s0); yo[(long)(k) * OW + 1] = CVU0(R.s1); \
+                  yo[(long)(k) * OW + 2] = CVU0(R.s2); yo[(long)(k) * OW + 3] = CVU0(R.s3);
+    ST4(r0, 0) ST4(r1, 1) ST4(r2, 2) ST4(r3, 3)
+#undef ST4
+}
+//@@ ups
+// upsample_nearest (kern_ref.c K_UPSAMPLE_NEAREST, torch 'nearest'): [NC, IH, IW] -> [NC, OH, OW], src = floor(dst * I / O);
+// moves elements as they are (ET = the element's bit type). One work-item = one output element.
+__kernel void ups(__global const ET *x, __global ET *y, int IH, int IW, int OH, int OW)
+{
+    int ow = (int)get_global_id(0), oh = (int)get_global_id(1), c = (int)get_global_id(2);
+    if (ow >= OW || oh >= OH) return;
+    y[((long)c * OH + oh) * OW + ow] = x[((long)c * IH + oh * IH / OH) * IW + ow * IW / OW];
+}
+//@@ util
+// completion flag (AOCL_WAIT=3) and the warm spin kernel (aocl_warm)
+__kernel void uflag(__global volatile int *f, int v) { f[0] = v; }
+__kernel void uspin(__global int *o, int n)
+{
+    int x = (int)get_global_id(0);
+    for (int i = 0; i < n; i++) x = x * 1103515245 + 12345;
+    if (x == 7) o[0] = x;
+}
+//@@ cnn
+// Fused CNN path (pass 3, aocl_cnn.c, AOCL_CNN=1). Activations live in "arenas": one buffer per activation width W
+// holding 8-channel blocks as 16-byte texels, texel (x = w, y = row0 + (c / 8) * H + h) = channels c..c+7 of pixel
+// (h, w) in binary16, rows of Wp texels (Wp = W rounded up to the image pitch alignment). Kernels write the buffer
+// (vstore8) and read either an image2d view of it (RDIMG=1: RGBA uint32 texels, cl_khr_image2d_from_buffer; x outside
+// [0, W) reads the zero border) or the buffer itself (RDIMG=0, explicit bounds). A channel slice (chunk) is a row
+// offset and a channel concat is a set of producers writing adjacent row ranges (zero-copy). Weights: an RGBA uint32
+// image, texel (ocb, ((kh * KW + kw) * ICB + icb) * 8 + c) = output channels ocb*8..+7 of input channel icb*8+c.
+__constant sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
+#ifndef RDIMG
+#define RDIMG 1
+#endif
+#if RDIMG
+#define XARG __read_only image2d_t
+#define LD8(X, Wd, Wp, x, y) as_half8(read_imageui(X, smp, (int2)((x), (y))))
+#else
+#define XARG __global const half *
+#define LD8(X, Wd, Wp, x, y) ((x) >= 0 && (x) < (Wd) ? vload8(0, (X) + ((long)(y) * (Wp) + (x)) * 8) : (half8)0)
+#endif
+#define ST8(Y, Wp, x, y, v) vstore8((v), 0, (Y) + ((long)(y) * (Wp) + (x)) * 8)
+#define RW8(Wt, ocb, k) as_half8(read_imageui(Wt, smp, (int2)((ocb), (k))))
+#ifndef TP
+#define TP 2
+#endif
+#ifndef HM
+#define HM 0
+#endif
+#ifndef HCH
+#define HCH 4
+#endif
+#ifndef ACT
+#define ACT 0
+#endif
+#ifndef RES
+#define RES 0
+#endif
+#ifndef OCFAST
+#define OCFAST 1
+#endif
+#ifndef KH
+#define KH 1
+#define KW 1
+#define SH 1
+#define SW 1
+#define PH 0
+#define PW 0
+#endif
+#if TP == 1
+#define REP(M) M(0)
+#elif TP == 2
+#define REP(M) M(0) M(1)
+#elif TP == 3
+#define REP(M) M(0) M(1) M(2)
+#elif TP == 4
+#define REP(M) M(0) M(1) M(2) M(3)
+#elif TP == 8
+#define REP(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#else
+#error "cnn: TP"
+#endif
+/* HM = 0: fp32 products and sums (the _f16 contract's math); HM = 1: half mad, half sums; HM = 2: half mad over
+ * chunks of HCH input-channel blocks (HCH * 8 products, never across taps), fp32 sums of the chunks */
+#if HM == 0
+#define ACC8 float8
+#define WV8 float8
+#define WCV(h) convert_float8(h)
+#define AS(j, c) ((float8)((float)(a##j.s##c)))
+#else
+#define ACC8 half8
+#define WV8 half8
+#define WCV(h) (h)
+#define AS(j, c) ((half8)(a##j.s##c))
+#endif
+#ifndef ROLL
+#define ROLL 0
+#endif
+#ifndef PU4
+#define PU4 0
+#endif
+/* PU4 (idle-opt probe of the TP >= 3 cliff): the 8 lanes as a rolled loop of 2 x (4 unrolled lanes); every accumulator
+ * still sees lanes 0..7 in order (byte-identical), with half the unrolled body and 4 weight texels live */
+#if HM == 0
+#define ASH(j, c) ((float8)((float)(b##j.s##c)))
+#else
+#define ASH(j, c) ((half8)(b##j.s##c))
+#endif
+#define LAH(j) const half4 b##j = h ? a##j.hi : a##j.lo;
+#define MH0(j) acc##j = mad(ASH(j, 0), wv, acc##j);
+#define MH1(j) acc##j = mad(ASH(j, 1), wv, acc##j);
+#define MH2(j) acc##j = mad(ASH(j, 2), wv, acc##j);
+#define MH3(j) acc##j = mad(ASH(j, 3), wv, acc##j);
+#define STEPH(c) wv = WCV(RW8(Wt, ocb, kr + 4 * h + c)); REP(MH##c)
+#define LSEL(v, c) ((c) & 4 ? ((c) & 2 ? ((c) & 1 ? v.s7 : v.s6) : ((c) & 1 ? v.s5 : v.s4)) : ((c) & 2 ? ((c) & 1 ? v.s3 : v.s2) : ((c) & 1 ? v.s1 : v.s0)))
+#if HM == 0
+#define MJR(j) acc##j = mad((float8)((float)LSEL(a##j, c)), wv, acc##j);
+#else
+#define MJR(j) acc##j = mad((half8)(LSEL(a##j, c)), wv, acc##j);
+#endif
+#define MJ0(j) acc##j = mad(AS(j, 0), wv, acc##j);
+#define MJ1(j) acc##j = mad(AS(j, 1), wv, acc##j);
+#define MJ2(j) acc##j = mad(AS(j, 2), wv, acc##j);
+#define MJ3(j) acc##j = mad(AS(j, 3), wv, acc##j);
+#define MJ4(j) acc##j = mad(AS(j, 4), wv, acc##j);
+#define MJ5(j) acc##j = mad(AS(j, 5), wv, acc##j);
+#define MJ6(j) acc##j = mad(AS(j, 6), wv, acc##j);
+#define MJ7(j) acc##j = mad(AS(j, 7), wv, acc##j);
+#ifndef OB2
+#define OB2 0
+#endif
+#if OB2
+/* OB2 (idle-opt): two output-channel blocks per work-item (ocb, ocb + 1) share each activation texel */
+#define MJB0(j) accB##j = mad(AS(j, 0), wvB, accB##j);
+#define MJB1(j) accB##j = mad(AS(j, 1), wvB, accB##j);
+#define MJB2(j) accB##j = mad(AS(j, 2), wvB, accB##j);
+#define MJB3(j) accB##j = mad(AS(j, 3), wvB, accB##j);
+#define MJB4(j) accB##j = mad(AS(j, 4), wvB, accB##j);
+#define MJB5(j) accB##j = mad(AS(j, 5), wvB, accB##j);
+#define MJB6(j) accB##j = mad(AS(j, 6), wvB, accB##j);
+#define MJB7(j) accB##j = mad(AS(j, 7), wvB, accB##j);
+#define STEP(c) wv = WCV(RW8(Wt, ocb, kr + c)); wvB = WCV(RW8(Wt, ocb + 1, kr + c)); REP(MJ##c) REP(MJB##c)
+#define DECLB(j) ACC8 accB##j = (ACC8)(0);
+#define SWB(j) acc##j = accB##j;
+#else
+#define STEP(c) wv = WCV(RW8(Wt, ocb, kr + c)); REP(MJ##c)
+#endif
+#define DECL(j) int oy##j, ox##j; { int p = min(p0 + j * T, P - 1), oh = p / OW; oy##j = oh * SH - PH; ox##j = (p - oh * OW) * SW - PW; } \
+    ACC8 acc##j = (ACC8)(0);
+#define FDECL(j) float8 fa##j = (float8)(0.0f);
+#if STEM
+#define XY(j) int x##j = ox##j + kw, y##j = oy##j + kh; x##j = (y##j >= 0 && y##j < IH) ? x##j : -1;
+#else
+#define XY(j) int x##j = ox##j + kw, y##j = oy##j + kh; x##j = (y##j >= 0 && y##j < IH) ? x##j : -1; y##j += xr;
+#endif
+#if STEM
+/* stem (idle-opt): the conv reads the fp32 NCHW graph input itself (SC <= 8 channels), each value rounded to binary16
+ * as cimport does; lanes >= SC are zero and their STEPs are skipped (exact: acc never holds -0, so acc + (+-0) = acc) */
+#define SLD(j, c) (c < SC && x##j >= 0 && x##j < IW && y##j >= 0 ? rnh(X[(long)(c) * IH * IW + (long)y##j * IW + x##j]) : (half)0)
+#define LA(j) half8 a##j = (half8)(SLD(j, 0), SLD(j, 1), SLD(j, 2), SLD(j, 3), SLD(j, 4), SLD(j, 5), SLD(j, 6), SLD(j, 7));
+#else
+#define LA(j) half8 a##j = LD8(X, IW, XWp, x##j, y##j); y##j += IH;
+#endif
+#define FACC(j) fa##j += convert_float8(acc##j); acc##j = (ACC8)(0);
+#if HM == 2
+#define FIN(j) float8 v##j = fa##j + bv;
+#else
+#define FIN(j) float8 v##j = convert_float8(acc##j) + bv;
+#endif
+#if ACT
+#define ACTF(j) v##j = v##j / (1.0f + exp(-v##j));
+#else
+#define ACTF(j)
+#endif
+#if RES
+#define RESF(j) v##j += convert_float8(LD8(R, OW, RWp, ow##j, rrow + ocb * OH + oh##j));
+#else
+#define RESF(j)
+#endif
+#define OUT(j) if (p0 + j * T < P) { int oh##j = (p0 + j * T) / OW, ow##j = p0 + j * T - oh##j * OW; FIN(j) ACTF(j) RESF(j) \
+        ST8(Y, YWp, ow##j, yr + ob * OH + oh##j, rnh8(v##j)); }
+/* conv2d (+ bias, + SiLU if ACT, + residual R if RES) on arenas, taps outer, input-channel blocks inner. Work-item =
+ * TP output pixels T = ceil(P / TP) apart (flattened oh * OW + ow: narrow maps waste no lanes) x 8 output channels
+ * (block ocb). OCFAST = 1 (default): ocb along global id 0, the pixel tile along id 1. Measured on the A623 (YOLOv8n,
+ * board sweeps ys2-ys15, pass-3 commit 8b8cf914): TP 2 with OC-fast work-items is the fastest of every variant tried;
+ * TP >= 3, weights in local memory / buffers / sub-group broadcasts, software pipelining, split K and channel-outer
+ * loops were all slower; texture fetches, mostly the 8 weight texels per block, bound the kernel. */
+#ifndef G2
+#define G2 0
+#endif
+#ifndef STEM
+#define STEM 0
+#endif
+#if STEM
+#define CXARG __global const float *
+#else
+#define CXARG XARG
+#endif
+/* G2 (idle-opt): two independent convs with the same geometry in one launch (YOLOv8 head box / class branches): block
+ * columns [0, OCB0) are conv 0 (args xrow, ICB, yrow), [OCB0, ..) conv 1 (xrow1, ICB1, yrow1); the weight image holds
+ * both side by side and the bias both concatenated, so every output is computed exactly as by its own launch */
+__kernel void cconv(CXARG X, int xrow, int IH, int IW, int XWp, int ICB,
+                    __read_only image2d_t Wt, __global const float *bias,
+                    XARG R, int rrow, int RWp,
+                    __global half *Y, int yrow, int OH, int OW, int YWp
+#if G2
+                    , int OCB0, int xrow1, int ICB1, int yrow1
+#endif
+                    )
+{
+#if OCFAST
+    const int t = (int)get_global_id(1), P = OH * OW;
+    int ocb = (int)get_global_id(0) * (1 + OB2);
+#else
+    const int t = (int)get_global_id(0), P = OH * OW;
+    int ocb = (int)get_global_id(1) * (1 + OB2);
+#endif
+    const int T = (P + TP - 1) / TP, p0 = t;
+    if (p0 >= P || ocb >= get_image_width(Wt)) return;
+#if G2
+    const int g1 = ocb >= OCB0, xr = g1 ? xrow1 : xrow, icbn = g1 ? ICB1 : ICB, yr = g1 ? yrow1 : yrow;
+    int ob = g1 ? ocb - OCB0 : ocb;
+#else
+    const int xr = xrow, icbn = ICB, yr = yrow;
+    int ob = ocb;
+#endif
+    REP(DECL)
+#if OB2
+    REP(DECLB)
+    WV8 wvB;
+#endif
+#if HM == 2
+    REP(FDECL)
+#endif
+    WV8 wv;
+    for (int kh = 0; kh < KH; kh++)
+        for (int kw = 0; kw < KW; kw++) {
+            REP(XY)
+            int kr = (kh * KW + kw) * icbn * 8;
+            for (int icb = 0; icb < icbn; icb++, kr += 8) {
+                REP(LA)
+#if STEM
+                STEP(0)
+#if SC > 1
+                STEP(1)
+#endif
+#if SC > 2
+                STEP(2)
+#endif
+#if SC > 3
+                STEP(3)
+#endif
+#if SC > 4
+                STEP(4)
+#endif
+#if SC > 5
+                STEP(5)
+#endif
+#if SC > 6
+                STEP(6)
+#endif
+#if SC > 7
+                STEP(7)
+#endif
+#elif PU4
+#pragma unroll 1
+                for (int h = 0; h < 2; h++) {
+                    REP(LAH)
+                    STEPH(0) STEPH(1) STEPH(2) STEPH(3)
+                }
+#elif ROLL
+                /* ROLL (idle-opt probe of the TP >= 3 cliff): the 8 lanes as a rolled loop (small code, lane by selects) */
+#pragma unroll 1
+                for (int c = 0; c < 8; c++) {
+                    wv = WCV(RW8(Wt, ocb, kr + c));
+                    REP(MJR)
+                }
+#else
+                STEP(0) STEP(1) STEP(2) STEP(3) STEP(4) STEP(5) STEP(6) STEP(7)
+#endif
+#if HM == 2
+                if (icb % HCH == HCH - 1) { REP(FACC) }
+#endif
+            }
+#if HM == 2
+            REP(FACC)
+#endif
+        }
+    float8 bv = vload8(0, bias + ocb * 8);
+    REP(OUT)
+#if OB2
+    if (ocb + 1 >= get_image_width(Wt)) return;
+    ocb++; ob++;
+    bv = vload8(0, bias + ocb * 8);
+    REP(SWB)
+    REP(OUT)
+#endif
+}
+/* NCHW buffer (T0 = float / half, C channels) -> arena (channels padded to 8 with zeros); work-item = pixel x 8 channels */
+__kernel void cimport(__global const T0 *x, int C, int H, int W, __global half *Y, int yrow, int YWp)
+{
+    const int w = (int)get_global_id(0), r = (int)get_global_id(1), cb = r / H, h = r - cb * H;
+    if (w >= W || cb * 8 >= C) return;
+    const long HW = (long)H * W;
+    __global const T0 *xp = x + (long)cb * 8 * HW + (long)h * W + w;
+    const int n = C - cb * 8;
+    float8 v = (float8)(LDF(xp, 0), n > 1 ? LDF(xp, HW) : 0.0f, n > 2 ? LDF(xp, 2 * HW) : 0.0f, n > 3 ? LDF(xp, 3 * HW) : 0.0f,
+                        n > 4 ? LDF(xp, 4 * HW) : 0.0f, n > 5 ? LDF(xp, 5 * HW) : 0.0f, n > 6 ? LDF(xp, 6 * HW) : 0.0f,
+                        n > 7 ? LDF(xp, 7 * HW) : 0.0f);
+    ST8(Y, YWp, w, yrow + r, rnh8(v));
+}
+/* arena -> NCHW buffer (U0 = float / half, C channels) */
+__kernel void cexport(XARG X, int xrow, int XWp, int C, int H, int W, __global U0 *y)
+{
+    const int w = (int)get_global_id(0), r = (int)get_global_id(1), cb = r / H, h = r - cb * H;
+    if (w >= W || cb * 8 >= C) return;
+    const half8 v = LD8(X, W, XWp, w, xrow + r);
+    const long HW = (long)H * W;
+    __global U0 *yp = y + (long)cb * 8 * HW + (long)h * W + w;
+    const int n = C - cb * 8;
+    yp[0] = (U0)v.s0;
+    if (n > 1) yp[HW] = (U0)v.s1;
+    if (n > 2) yp[2 * HW] = (U0)v.s2;
+    if (n > 3) yp[3 * HW] = (U0)v.s3;
+    if (n > 4) yp[4 * HW] = (U0)v.s4;
+    if (n > 5) yp[5 * HW] = (U0)v.s5;
+    if (n > 6) yp[6 * HW] = (U0)v.s6;
+    if (n > 7) yp[7 * HW] = (U0)v.s7;
+}
+/* max pool (NCHW semantics: padding never wins, floor output size) arena -> arena */
+__kernel void cpool(XARG X, int xrow, int XWp, int IH, int IW, __global half *Y, int yrow, int YWp, int OH, int OW,
+                    int rows, int PKH, int PKW, int PSH, int PSW, int PPH, int PPW)
+{
+    const int ow = (int)get_global_id(0), r = (int)get_global_id(1), cb = r / OH, oh = r - cb * OH;
+    if (ow >= OW || r >= rows) return;
+    half8 m = (half8)(-INFINITY);
+    for (int kh = 0; kh < PKH; kh++) {
+        const int ih = oh * PSH - PPH + kh;
+        if (ih < 0 || ih >= IH) continue;
+        for (int kw = 0; kw < PKW; kw++) {
+            const int iw = ow * PSW - PPW + kw;
+            if (iw < 0 || iw >= IW) continue;
+            m = max(m, LD8(X, IW, XWp, iw, xrow + cb * IH + ih));
+        }
+    }
+    ST8(Y, YWp, ow, yrow + r, m);
+}
+/* upsample_nearest arena -> arena (torch 'nearest': src = floor(dst * I / O)) */
+__kernel void cups(XARG X, int xrow, int XWp, int IH, int IW, __global half *Y, int yrow, int YWp, int OH, int OW, int rows)
+{
+    const int ow = (int)get_global_id(0), r = (int)get_global_id(1), cb = r / OH, oh = r - cb * OH;
+    if (ow >= OW || r >= rows) return;
+    ST8(Y, YWp, ow, yrow + r, LD8(X, IW, XWp, ow * IW / OW, xrow + cb * IH + oh * IH / OH));
+}
+/* elementwise on arena regions (unfused silu / add, concat copies): OPC 0 copy, 14 silu, 1 add */
+__kernel void cew(XARG A, int arow, int AWp, XARG B, int brow, int BWp, __global half *Y, int yrow, int YWp, int W, int rows)
+{
+    const int w = (int)get_global_id(0), r = (int)get_global_id(1);
+    if (w >= W || r >= rows) return;
+    float8 a = convert_float8(LD8(A, W, AWp, w, arow + r));
+#if OPC == 14
+    a = a / (1.0f + exp(-a));
+#elif OPC == 1
+    a += convert_float8(LD8(B, W, BWp, w, brow + r));
+#endif
+    ST8(Y, YWp, w, yrow + r, rnh8(a));
 }

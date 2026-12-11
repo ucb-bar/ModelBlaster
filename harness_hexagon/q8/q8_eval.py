@@ -18,6 +18,8 @@ FOREST = "/scratch2/dima/k3_stacks/work/vipl/forest_in.npz"
 
 
 def frameset(name):
+    if name.startswith("npz:"):          # any npz with depth / sem (/ 255) / goal (/ ref_kp / ref_fear for eval)
+        z = np.load(name[4:]); return z, list(range(len(z["goal"])))
     if name == "calq":
         return np.load(FOREST), list(range(0, 8))
     if name == "evalk3":

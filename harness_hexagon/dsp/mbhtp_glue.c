@@ -78,6 +78,10 @@ static void ew_task(void *vc, int w, int nw)
     case EW_ADD_ALPHA: ew_rows(x, EW_ADD_ALPHA, 1); break;
     case EW_SUB_ALPHA: ew_rows(x, EW_SUB_ALPHA, 1); break;
     case EW_SOFTPLUS: ew_rows(x, EW_SOFTPLUS, 0); break;
+    case EW_ELU: ew_rows(x, EW_ELU, 0); break;
+    case EW_RELU6: ew_rows(x, EW_RELU6, 0); break;
+    case EW_SIN: ew_rows(x, EW_SIN, 0); break;              /* vq-lang-gd */
+    case EW_RSQRT: ew_rows(x, EW_RSQRT, 0); break;          /* vq-lang-gd */
     }
 }
 
@@ -314,6 +318,73 @@ static void softmax_task(void *vc, int w, int nw)
     }
 }
 
+
+/* vq-lang-gd: softmax over dense rows of 16 binary16 values (fusion / decoder text attention: up to 84 k rows of 16),
+ * four rows per vector: the row max / sum as butterflies within aligned groups of 8 sf lanes (even / odd elements
+ * split by the binary16 -> sf conversion), vexp_fast, vrecip; 1D UDMA in / out of 8192-row chunks, double-buffered.
+ * (The generic row path pads every row to 64 lanes: ~420 cycles per row.) Bounded error like the generic kind. */
+typedef struct { const uint8_t *x; uint8_t *y; int nv; atomic_int next; } sm16_ctx;
+static void sm16_task(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    sm16_ctx *c = vc;
+    int32_t idx[32];
+    for (int i = 0; i < 32; i++) idx[i] = i;
+    HVX_Vector iv;
+    memcpy(&iv, idx, 128);
+    HVX_VectorPred q[3];
+    for (int k = 0; k < 3; k++) q[k] = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(iv, Q6_V_vsplat_R(4 >> k)), Q6_V_vzero());
+    for (;;) {
+        const int v0 = atomic_fetch_add(&c->next, 8);
+        if (v0 >= c->nv) break;
+        const int v1 = v0 + 8 < c->nv ? v0 + 8 : c->nv;
+        for (int v = v0; v < v1; v++) {
+            const HVX_VectorPair w2 = Q6_Wsf_vcvt_Vhf(vld(c->x + (size_t)v * 128));
+            const HVX_Vector lo = Q6_V_lo_W(w2), hi = Q6_V_hi_W(w2);
+            HVX_Vector m = Q6_Vsf_vmax_VsfVsf(lo, hi);
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 3; k++) {
+                const int s = 4 >> k;
+                m = Q6_Vsf_vmax_VsfVsf(m, Q6_V_vmux_QVV(q[k], Q6_V_vror_VR(m, 4 * s), Q6_V_vror_VR(m, 128 - 4 * s)));
+            }
+            const HVX_Vector el = vexp_fast(Q6_Vsf_vsub_VsfVsf(lo, m)), eh = vexp_fast(Q6_Vsf_vsub_VsfVsf(hi, m));
+            HVX_Vector sm = Q6_Vsf_vadd_VsfVsf(el, eh);
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 3; k++) {
+                const int s = 4 >> k;
+                sm = Q6_Vsf_vadd_VsfVsf(sm, Q6_V_vmux_QVV(q[k], Q6_V_vror_VR(sm, 4 * s), Q6_V_vror_VR(sm, 128 - 4 * s)));
+            }
+            const HVX_Vector r = vrecip(sm);
+            vst(c->y + (size_t)v * 128, Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(el, r), Q6_Vsf_vmpy_VsfVsf(eh, r)));
+        }
+    }
+}
+static int softmax16_op(const mbh_op *op, uint8_t *base)
+{
+    const int R = op->ip[1];
+    const uint8_t *X = base + op->in0;
+    uint8_t *Y = base + op->out0;
+    const int CR = 8192;                                   /* rows per chunk (256 KB) */
+    uint8_t *xb[2] = {g_vtcm, g_vtcm + CR * 32}, *yb[2] = {g_vtcm + 2 * CR * 32, g_vtcm + 3 * CR * 32};
+    const int nc = (R + CR - 1) / CR;
+    int lin[2] = {-1, -1};
+    for (int b = 0; b <= nc; b++) {
+        if (b < nc) {
+            const int r0 = b * CR, rows = R - r0 < CR ? R - r0 : CR;
+            lin[b & 1] = mbh_dma_1d(xb[b & 1], X + (size_t)r0 * 32, (uint32_t)rows * 32);
+        }
+        if (b == 0) continue;
+        const int bi = b - 1, r0 = bi * CR, rows = R - r0 < CR ? R - r0 : CR, j = bi & 1;
+        mbh_dma_wait(lin[j]);
+        sm16_ctx c = {xb[j], yb[j], (rows + 3) / 4};
+        atomic_store(&c.next, 0);
+        mbh_parallel(sm16_task, &c, mbh_nworkers());
+        mbh_dma_1d(Y + (size_t)r0 * 32, yb[j], (uint32_t)rows * 32);
+    }
+    mbh_dma_drain();
+    return 0;
+}
+
 /* row ops: ip[1] rows R, ip[2] cols C, ip[3] a row stride, ip[4] b row stride (0 = broadcast row), ip[6] out row
  * stride (elements); in0 a, in1 b, out0; cs = gamma | beta (fp32, padded) for norms */
 static int row_op(const mbh_op *op, uint8_t *base, mbh_task_fn fn)
@@ -409,12 +480,19 @@ static int convt_op(const mbh_op *op, uint8_t *base);
 static int trans_op(const mbh_op *op, uint8_t *base);
 static int rope_op(const mbh_op *op, uint8_t *base);
 static int conv_op(const mbh_op *op, uint8_t *base);
+int mbh_dwc(const mbh_op *op, uint8_t *base);          /* dsp/mbhtp_dwc.c (vq-ports) */
+int mbh_msda(const mbh_op *op, uint8_t *base);         /* dsp/mbhtp_msda.c (vq-lang-gd) */
+int mbh_wattn(const mbh_op *op, uint8_t *base);        /* dsp/mbhtp_wattn.c (vq-lang-gd) */
 int mbh_glue(const mbh_op *op, uint8_t *base)
 {
     switch (op->kind) {
     case MBH_EW: return row_op(op, base, ew_task);
     case MBH_LNORM: return row_op(op, base, op->ip[10] == 4 && !op->ip[9] ? norm4_task : norm_task);
-    case MBH_SOFTMAX: return row_op(op, base, softmax_task);
+    case MBH_SOFTMAX:
+        if (op->ip[2] == 16 && op->ip[3] == 16 && op->ip[6] == 16 && (op->flags & MBH_F_IN16) && (op->flags & MBH_F_OUT16) &&
+            !(op->ip[1] & 3) && op->ip[9] == 0)
+            return softmax16_op(op, base);              /* vq-lang-gd: dense rows of 16 */
+        return row_op(op, base, softmax_task);
     case MBH_COPY2D: return dma_list(op, base);
     case MBH_BMM: return bmm_op(op, base);
     case MBH_SDPA: return sdpa_op(op, base);
@@ -424,6 +502,9 @@ int mbh_glue(const mbh_op *op, uint8_t *base)
     case MBH_TRANS: return trans_op(op, base);
     case MBH_ROPE: return rope_op(op, base);
     case MBH_CONV: return conv_op(op, base);
+    case MBH_DWC: return mbh_dwc(op, base);
+    case MBH_MSDA: return mbh_msda(op, base);
+    case MBH_WATTN: return mbh_wattn(op, base);
     }
     if (op->kind >= 32 && op->kind < 48) return mbh_f16x(op, base);     /* dsp/mbhtp_f16x.c */
     if (op->kind >= 56 && op->kind < 64) return mbh_fd(op, base);       /* dsp/mbhtp_fd.c (FastDepth NHWC variant) */
@@ -601,8 +682,9 @@ typedef struct {
     const uint16_t *Vv;                    /* VTCM [S][Dp] */
     uint16_t *Y;                           /* VTCM staging [S][Dp] */
     float *sc;                             /* VTCM per worker [Sp] */
-    int S, D, Sp, Dp;
+    int S, D, Sp, Dp;                      /* S queries; Sp = padded key count */
     float scale;
+    int T;                                 /* keys / values (vq-ports: = S unless the plan gives Skv) */
     atomic_int next;
 } sdpa_ctx;
 
@@ -653,12 +735,12 @@ static void sdpa_task(void *vc, int w, int nw)
             }
         }
         HVX_Vector m = ninf;
-        for (int k = 0; k < c->Sp; k += 32) m = Q6_Vsf_vmax_VsfVsf(m, vtail(vld(sc + k), c->S - k, ninf));
+        for (int k = 0; k < c->Sp; k += 32) m = Q6_Vsf_vmax_VsfVsf(m, vtail(vld(sc + k), c->T - k, ninf));
         const HVX_Vector mv = fsplat(hmax(m));
         HVX_Vector s = zero;
         for (int k = 0; k < c->Sp; k += 64) {
-            HVX_Vector e0 = vtail(vexp(Q6_Vsf_vsub_VsfVsf(vld(sc + k), mv)), c->S - k, zero);
-            HVX_Vector e1 = vtail(vexp(Q6_Vsf_vsub_VsfVsf(vld(sc + k + 32), mv)), c->S - k - 32, zero);
+            HVX_Vector e0 = vtail(vexp(Q6_Vsf_vsub_VsfVsf(vld(sc + k), mv)), c->T - k, zero);
+            HVX_Vector e1 = vtail(vexp(Q6_Vsf_vsub_VsfVsf(vld(sc + k + 32), mv)), c->T - k - 32, zero);
             s = Q6_Vsf_vadd_VsfVsf(s, Q6_Vsf_vadd_VsfVsf(e0, e1));
             vst(pbuf + k, Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(e0, e1)));
         }
@@ -668,18 +750,18 @@ static void sdpa_task(void *vc, int w, int nw)
         if (ndb == 1) {
             HVX_VectorPair a0 = acc[0], a1 = acc[0];          /* two chains (even / odd j), summed at the end */
             int j = 0;
-            for (; j + 1 < c->S; j += 2) {
+            for (; j + 1 < c->T; j += 2) {
                 const uint32_t h0 = pbuf[j], h1 = pbuf[j + 1];
                 a0 = Q6_Wsf_vmpyacc_WsfVhfVhf(a0, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)), vld(c->Vv + (size_t)j * c->Dp));
                 a1 = Q6_Wsf_vmpyacc_WsfVhfVhf(a1, Q6_V_vsplat_R((int32_t)(h1 | h1 << 16)), vld(c->Vv + (size_t)(j + 1) * c->Dp));
             }
-            if (j < c->S) {
+            if (j < c->T) {
                 const uint32_t h0 = pbuf[j];
                 a0 = Q6_Wsf_vmpyacc_WsfVhfVhf(a0, Q6_V_vsplat_R((int32_t)(h0 | h0 << 16)), vld(c->Vv + (size_t)j * c->Dp));
             }
             acc[0] = Q6_W_vcombine_VV(Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(a0), Q6_V_hi_W(a1)), Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(a0), Q6_V_lo_W(a1)));
         } else
-            for (int j = 0; j < c->S; j++) {
+            for (int j = 0; j < c->T; j++) {
                 const uint32_t h = pbuf[j];
                 const HVX_Vector pv = Q6_V_vsplat_R((int32_t)(h | h << 16));
                 const uint16_t *vr = c->Vv + (size_t)j * c->Dp;
@@ -698,6 +780,19 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base);
 int mbh_attn_tiny(const mbh_op *op, uint8_t *base);
 static int sdpa_op(const mbh_op *op, uint8_t *base)
 {
+    const int kvlen = op->ip[21];            /* vq-ports: Skv != S (the host sets it only then) */
+    if (kvlen && op->ip[12]) {               /* HMX: mbh_attn16 (Sk = ip[14], explicit strides) over <= 1024-query chunks */
+        mbh_op o2 = *op;
+        int e = 0;
+        for (int q0 = 0; q0 < op->ip[1] && !e; q0 += 1024) {
+            o2.ip[1] = op->ip[1] - q0 < 1024 ? op->ip[1] - q0 : 1024;
+            o2.in0 = op->in0 + (uint32_t)q0 * op->ip[3] * 2;
+            o2.out0 = op->out0 + (uint32_t)q0 * op->ip[9] * 2;
+            e = mbh_attn16(&o2, base);
+        }
+        if (e != AEE_EUNSUPPORTED && e != AEE_ENOMEMORY) return e;
+    }
+    if (kvlen) goto hvx;                     /* the HVX path below (contiguous q / k / v / y) */
     if (op->ip[12] == 3) {                   /* opt-in fp16 HMX variant, tiny shapes: HVX fp32 (dsp/mbhtp_attn_tiny.c) */
         const int e = mbh_attn_tiny(op, base);
         if (e != AEE_EUNSUPPORTED && e != AEE_ENOMEMORY) return e;
@@ -711,8 +806,9 @@ static int sdpa_op(const mbh_op *op, uint8_t *base)
         const int e = mbh_sdpa_hmx(op, base);
         if (e != AEE_EUNSUPPORTED) return e;
     }
-    const int BH = op->ip[0], S = op->ip[1], D = op->ip[2];
-    const int Sp = (S + 63) & ~63, Dp = (D + 63) & ~63;
+hvx:;
+    const int BH = op->ip[0], S = op->ip[1], D = op->ip[2], T = kvlen ? kvlen : S;
+    const int Sp = (T + 63) & ~63, Dp = (D + 63) & ~63, Sy = kvlen ? S : Sp;      /* Sp: keys (padded); Sy: staged rows of Y */
     if (Dp > 128 || Sp > 2048) return AEE_EUNSUPPORTED;
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
@@ -722,22 +818,22 @@ static int sdpa_op(const mbh_op *op, uint8_t *base)
     uint16_t *Kt = (uint16_t *)V; off = al((uint32_t)Dp * Sp * 2, 2048);
     uint16_t *Ks = (uint16_t *)(V + off); off = al(off + (uint32_t)Sp * Dp * 2, 2048);
     uint16_t *Vv = (uint16_t *)(V + off); off = al(off + (uint32_t)Sp * Dp * 2, 2048);
-    uint16_t *Y = (uint16_t *)(V + off); off = al(off + (uint32_t)Sp * Dp * 2, 2048);
+    uint16_t *Y = (uint16_t *)(V + off); off = al(off + (uint32_t)Sy * Dp * 2, 2048);
     float *sc = (float *)(V + off); off = al(off + (uint32_t)Sp * 4 * MBH_MAXW, 2048);
     HVX_Vector *tbuf = (HVX_Vector *)(V + off); off = al(off + 128u * 128 * MBH_MAXW, 2048);
     if (off > g_vtcm_size) return AEE_ENOMEMORY;
     const float scale = 1.0f / sqrtf((float)D);
     for (int b = 0; b < BH; b++) {
-        const size_t o = (size_t)b * S * D;
-        mbh_dma_2d(Ks, k + o, (uint32_t)D * 2, (uint32_t)S, (uint32_t)Dp * 2, (uint32_t)D * 2);
-        mbh_dma_2d(Vv, v + o, (uint32_t)D * 2, (uint32_t)S, (uint32_t)Dp * 2, (uint32_t)D * 2);
+        const size_t o = (size_t)b * S * D, ok = (size_t)b * T * D;
+        mbh_dma_2d(Ks, k + ok, (uint32_t)D * 2, (uint32_t)T, (uint32_t)Dp * 2, (uint32_t)D * 2);
+        mbh_dma_2d(Vv, v + ok, (uint32_t)D * 2, (uint32_t)T, (uint32_t)Dp * 2, (uint32_t)D * 2);
         mbh_dma_drain();
-        if (D < Dp) for (int s0 = 0; s0 < S; s0++) for (int d = D; d < Dp; d++) Vv[(size_t)s0 * Dp + d] = 0;
+        if (D < Dp) for (int s0 = 0; s0 < T; s0++) for (int d = D; d < Dp; d++) Vv[(size_t)s0 * Dp + d] = 0;
         tr_ctx t = {tbuf, Ks, Kt, Sp, Dp, Sp, Dp};
         atomic_store(&t.next, 0);
         mbh_parallel(trans_task, &t, mbh_nworkers());
         mbh_inval(q + o, (uint32_t)S * D * 2);
-        sdpa_ctx c = {q + o, Kt, Vv, Y, sc, S, D, Sp, Dp, scale};
+        sdpa_ctx c = {q + o, Kt, Vv, Y, sc, S, D, Sp, Dp, scale, T};
         atomic_store(&c.next, 0);
         mbh_parallel(sdpa_task, &c, mbh_nworkers());
         mbh_dma_wait(mbh_dma_2d(y + o, Y, (uint32_t)D * 2, (uint32_t)S, (uint32_t)D * 2, (uint32_t)Dp * 2));
@@ -1017,13 +1113,40 @@ static int trans_op(const mbh_op *op, uint8_t *base)
     return 0;
 }
 
-/* ======================= rope_half, binary16, half = 32 =======================
+/* ======================= rope_half, binary16, half = 32 or 64 (vq-lang: Qwen2 head dim 128) =======================
  * y[j] = x[j] c - x[h+j] s, y[h+j] = x[h+j] c + x[j] s with the reference's fp32 products and one rounding each:
  * byte-identical. ip: R, H, half; in0 x [R][H][2 half], in1 cos [R][half], in2 sin [R][half] */
+/* idle-opt (2026-12-02): rows spread over the HVX workers (rows are independent; per element the same instructions:
+ * byte-identical). The single-threaded loop was 12-16 us of executor time per SmolVLA step rope (R 50, H 5..15).
+ * Merge note: this covers half = 32; the half = 64 path (vq-lang) stays single-threaded in rope_op. */
+typedef struct { const uint16_t *x, *cs, *sn; uint16_t *y; int R, H; atomic_int next; } rope_ctx;
+static void rope_task(void *vc, int w, int nw)
+{
+    (void)w; (void)nw;
+    rope_ctx *t = vc;
+    const int H = t->H;
+    for (;;) {
+        const int r = atomic_fetch_add(&t->next, 1);
+        if (r >= t->R) break;
+        HVX_Vector c0, c1, s0, s1;
+        /* rows of 32 halves are 64-byte aligned only: unaligned loads (only lanes 0..31, c0 / s0, are used) */
+        HVX_Vector cu = *(const HVX_UVector *)(t->cs + (size_t)r * 32), su = *(const HVX_UVector *)(t->sn + (size_t)r * 32);
+        ld64((const uint8_t *)&cu, 1, &c0, &c1);
+        ld64((const uint8_t *)&su, 1, &s0, &s1);
+        for (int h = 0; h < H; h++) {
+            const size_t o = ((size_t)r * H + h) * 64;
+            HVX_Vector a0, a1;
+            ld64((const uint8_t *)(t->x + o), 1, &a0, &a1);
+            HVX_Vector y0 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a0, c0), Q6_Vsf_vmpy_VsfVsf(a1, s0));
+            HVX_Vector y1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a1, c0), Q6_Vsf_vmpy_VsfVsf(a0, s0));
+            st64((uint8_t *)(t->y + o), 1, y0, y1);
+        }
+    }
+}
 static int rope_op(const mbh_op *op, uint8_t *base)
 {
-    const int R = op->ip[0], H = op->ip[1];
-    const uint32_t nx = (uint32_t)R * H * 64 * 2, nc = (uint32_t)R * 32 * 2;
+    const int R = op->ip[0], H = op->ip[1], half = op->ip[2];
+    const uint32_t nx = (uint32_t)R * H * half * 2 * 2, nc = (uint32_t)R * half * 2;
     if (nx * 2 + nc * 2 + 1024 > g_vtcm_size) return AEE_ENOMEMORY;
     uint8_t *V = g_vtcm;
     uint16_t *x = (uint16_t *)V, *y = (uint16_t *)(V + al(nx, 128)), *cs = (uint16_t *)(V + 2 * al(nx, 128)),
@@ -1031,21 +1154,30 @@ static int rope_op(const mbh_op *op, uint8_t *base)
     mbh_dma_1d(x, base + op->in0, nx);
     mbh_dma_1d(cs, base + op->in1, nc);
     mbh_dma_wait(mbh_dma_1d(sn, base + op->in2, nc));
-    for (int r = 0; r < R; r++) {
-        HVX_Vector c0, c1, s0, s1;
-        /* rows of 32 halves are 64-byte aligned only: unaligned loads (only lanes 0..31, c0 / s0, are used) */
-        HVX_Vector cu = *(const HVX_UVector *)(cs + (size_t)r * 32), su = *(const HVX_UVector *)(sn + (size_t)r * 32);
-        ld64((const uint8_t *)&cu, 1, &c0, &c1);
-        ld64((const uint8_t *)&su, 1, &s0, &s1);
-        for (int h = 0; h < H; h++) {
-            const size_t o = ((size_t)r * H + h) * 64;
-            HVX_Vector a0, a1;
-            ld64((const uint8_t *)(x + o), 1, &a0, &a1);
-            HVX_Vector y0 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a0, c0), Q6_Vsf_vmpy_VsfVsf(a1, s0));
-            HVX_Vector y1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a1, c0), Q6_Vsf_vmpy_VsfVsf(a0, s0));
-            st64((uint8_t *)(y + o), 1, y0, y1);
+    if (half == 64) {
+        for (int r = 0; r < R; r++) {
+            HVX_Vector c0, c1, s0, s1;
+            ld64((const uint8_t *)(cs + (size_t)r * 64), 1, &c0, &c1);       /* rows of 64 halves: 128-byte aligned */
+            ld64((const uint8_t *)(sn + (size_t)r * 64), 1, &s0, &s1);
+            for (int h = 0; h < H; h++) {
+                const size_t o = ((size_t)r * H + h) * 128;
+                HVX_Vector a0, a1, b0, b1;                                    /* x[0..63] = a0 a1, x[64..127] = b0 b1 */
+                ld64((const uint8_t *)(x + o), 1, &a0, &a1);
+                ld64((const uint8_t *)(x + o + 64), 1, &b0, &b1);
+                HVX_Vector y0 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a0, c0), Q6_Vsf_vmpy_VsfVsf(b0, s0));
+                HVX_Vector y1 = Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(a1, c1), Q6_Vsf_vmpy_VsfVsf(b1, s1));
+                HVX_Vector z0 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(b0, c0), Q6_Vsf_vmpy_VsfVsf(a0, s0));
+                HVX_Vector z1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(b1, c1), Q6_Vsf_vmpy_VsfVsf(a1, s1));
+                st64((uint8_t *)(y + o), 1, y0, y1);
+                st64((uint8_t *)(y + o + 64), 1, z0, z1);
+            }
         }
+        mbh_dma_wait(mbh_dma_1d(base + op->out0, y, nx));
+        return 0;
     }
+    rope_ctx t = {x, cs, sn, y, R, H};
+    atomic_store(&t.next, 0);
+    mbh_parallel(rope_task, &t, mbh_nworkers());
     mbh_dma_wait(mbh_dma_1d(base + op->out0, y, nx));
     return 0;
 }
