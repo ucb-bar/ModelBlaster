@@ -5166,6 +5166,76 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                     f"{mult}, {shift}, "
                     f"{q['activation_min']}, {q['activation_max']})"
                 )
+        elif op["op"] == "nhwc_to_nchw_slice_s8":
+            sh = op["shape"]
+            call = (f"kernel_nhwc_to_nchw_slice_s8({ptr_for(op['inputs'][0], 'in')}, {out_ptr}, "
+                    f"{sh['N']}, {sh['C_total']}, {sh['coff']}, {sh['C']}, {sh['H']}, {sh['W']})")
+        elif op["op"] == "pad_s2d_s8":
+            sh = op["shape"]
+            call = (f"kernel_pad_s2d_s8({ptr_for(op['inputs'][0], 'in')}, {out_ptr}, "
+                    f"{sh['H']}, {sh['W']}, {sh['P']}, {sh['Hs']}, {sh['Ws']})")
+        elif op["op"] == "cat2_c1_s8_i":
+            q = op["quant"]; sh = op["shape"]
+            ips = [ptr_for(t, "in") for t in op["inputs"]]
+            (i0, m0, s0), (i1, m1, s1) = q["rq"]
+            c0, c1 = sh["C_inputs"]
+            call = (f"kernel_cat2_c1_s8_i({ips[0]}, {c0}, {i0}, {m0}, {s0}, "
+                    f"{ips[1]}, {c1}, {i1}, {m1}, {s1}, {out_ptr}, "
+                    f"{sh['N']}, {sh['H']}, {sh['W']}, "
+                    f"{q['activation_min']}, {q['activation_max']})")
+        elif op["op"] == "conv2d_s8_pc_n":
+            # racing-opt-rvv (pipeline/rvv_graph.py): NCHW conv with a store-side
+            # upsample; channel-plane offsets folded into the pointers here.
+            q = op["quant"]
+            in_ptr = ptr_for(op["inputs"][0], "in")
+            if q.get("in_off", 0):
+                in_ptr = f"({in_ptr} + {q['in_off']})"
+            _no = out_ptr if not q.get("out_off", 0) else f"({out_ptr} + {q['out_off']})"
+            w = _weight_name(model_name, op["weight"], backend)
+            b = _weight_name(model_name, op["bias"], backend) if op.get("bias") else "NULL"
+            sh = op["shape"]
+            mult = _weight_name(model_name, q["output_multiplier_per_oc_key"], backend)
+            shift = _weight_name(model_name, q["output_shift_per_oc_key"], backend)
+            call = (
+                f"kernel_conv2d_s8_pc_n({in_ptr}, {w}, {b}, {_no}, "
+                f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                f"{q['input_offset']}, {q['filter_offset']}, "
+                f"{q['output_offset']}, "
+                f"{mult}, {shift}, "
+                f"{q['activation_min']}, {q['activation_max']}, {q.get('up', 1)}, {q.get('wpk', 0)})"
+            )
+        elif op["op"] == "conv2d_s8_pc_x":
+            # racing-opt (pipeline/fuse_upcat.py): NHWC channel slices. The
+            # channel offsets are folded into the pointers here.
+            q = op["quant"]
+            in_ptr = ptr_for(op["inputs"][0], "in")
+            if q.get("in_coff", 0):
+                in_ptr = f"({in_ptr} + {q['in_coff']})"
+            _xo = out_ptr if not q.get("out_coff", 0) else f"({out_ptr} + {q['out_coff']})"
+            w = _weight_name(model_name, op["weight"], backend)
+            b = _weight_name(model_name, op["bias"], backend) if op.get("bias") else "NULL"
+            sh = op["shape"]
+            mult = _weight_name(model_name, q["output_multiplier_per_oc_key"], backend)
+            shift = _weight_name(model_name, q["output_shift_per_oc_key"], backend)
+            call = (
+                f"kernel_conv2d_s8_pc_x({in_ptr}, {w}, {b}, {_xo}, "
+                f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                f"{q['input_offset']}, {q['filter_offset']}, "
+                f"{q['output_offset']}, "
+                f"{mult}, {shift}, "
+                f"{q['activation_min']}, {q['activation_max']}, "
+                f"{q['in_pstride']}, {q['out_pstride']}, {q['up']}, "
+                f"{q['rq2']}, {q['rq2_mult']}, {q['rq2_shift']}, "
+                f"{q['rq2_min']}, {q['rq2_max']}, "
+                f"{q.get('s2d', 0)}, {q.get('s2d_ih', 0)}, {q.get('s2d_iw', 0)}, {q.get('s2d_p', 0)}, "
+                f"{q.get('in_pitch', sh['IW'])}, {q.get('in_halo', 0)}, "
+                f"{q.get('out_pitch', sh['OW'] * q.get('up', 1))}, {1 if 'gem_scale' in q else 0}, "
+                f"{q.get('gem_scale_bits', 0)}, {q.get('gem_relu', 0)})"
+            )
         elif op["op"] == "linear_s8_pc":
             in_ptr = ptr_for(op["inputs"][0], "in")
             w = _weight_name(model_name, op["weight"], backend)

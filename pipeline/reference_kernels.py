@@ -9454,6 +9454,32 @@ def _cat_gemmini_mvin_scale_algorithm(n_inputs: int) -> AlgorithmCandidate:
     )
 
 
+# racing-opt GateNet / race_planner lowering (ported from ModelBlaster fidelity-sched-variants b0487f16): every
+# algorithm and op spec it adds is registered only with MB_RACING_LOWERING=1, so default builds are unchanged.
+_RACING_LOWERING = __import__("os").environ.get("MB_RACING_LOWERING", "0") == "1"
+
+
+def _cat_per_input_lut_algorithm(n_inputs: int) -> AlgorithmCandidate:
+    """CPU 256-entry table per input for catN_c1_s8 on the pure-Gemmini target
+    (no V on that build, and Gemmini's MVIN_SCALE path rounds ties to even, so
+    it is NUMERIC_DRIFT). Each table entry is the reference's own float32
+    expression, so the op is bit-exact by construction; the per-element loop
+    is a load + table lookup + store instead of a float multiply, divide and
+    roundf. kernels/gemmini/gemmini_cat{n}_c1_s8_per_input_lut.c."""
+    return AlgorithmCandidate(
+        name="per_input_lut",
+        target_affinity=("gemmini",),
+        accuracy_class=AccuracyClass.BIT_EXACT,
+        description=(
+            "Build one 256-entry int8 table per input from the reference's "
+            "float32 expression (roundf((v * scale_i) / scale_out), clamped), "
+            "then copy each input's contiguous [c_i*H*W] run through its "
+            "table; memcpy when the table is the identity."
+        ),
+        reference_impl="",  # the curated file supplies the impl
+    )
+
+
 def _cat_c1_s8_copy_argtypes(n_inputs: int):
     def f():
         import ctypes
@@ -9548,6 +9574,7 @@ CAT2_C1_S8 = KernelSpec(
             ),
         ),
         _cat_gemmini_mvin_scale_algorithm(2),
+        *([_cat_per_input_lut_algorithm(2)] if _RACING_LOWERING else []),
         # T4's LUT LANE.  Registered for this op and NOT for silu_s8, and the difference is
         # measured rather than stylistic: cat2_c1_s8 is 62.3 % table build with a builder that
         # costs 221 cycles/entry (a multiply, a divide, a round -- no transcendental), so the
@@ -9601,7 +9628,8 @@ CAT3_C1_S8 = KernelSpec(
         {"N": 1, "H": 8, "W": 8, "C_inputs": [16, 32, 16], "C_total": 64},
     ],
     argtypes_factory=_cat3_c1_s8_argtypes,
-    algorithms=[_cat_gemmini_mvin_scale_algorithm(3)],
+    algorithms=[_cat_gemmini_mvin_scale_algorithm(3),
+                *([_cat_per_input_lut_algorithm(3)] if _RACING_LOWERING else [])],
 )
 
 CAT4_C1_S8 = KernelSpec(
@@ -9626,7 +9654,8 @@ CAT4_C1_S8 = KernelSpec(
         {"N": 1, "H": 8, "W": 8, "C_inputs": [8, 16, 16, 8],   "C_total": 48},
     ],
     argtypes_factory=_cat4_c1_s8_argtypes,
-    algorithms=[_cat_gemmini_mvin_scale_algorithm(4)],
+    algorithms=[_cat_gemmini_mvin_scale_algorithm(4),
+                *([_cat_per_input_lut_algorithm(4)] if _RACING_LOWERING else [])],
 )
 
 
@@ -16626,3 +16655,399 @@ def load_extensions(paths: Optional[str] = None) -> list[str]:
 from . import integer_kernels as _integer_kernels  # noqa: E402,F401
 
 load_extensions()
+# ---------------------------------------------------------------------------
+# racing-opt (2026-11-12): gemmini_rvv NHWC kernels, prepended so they are the
+# first candidate tried (curated selection is first-accepted-wins). All three
+# are NHWC-only, so they are picked only for graphs whose tensors
+# assign_layouts marked nhwc; an nchw graph skips them.
+# ---------------------------------------------------------------------------
+def _racing_opt_register():
+    _gr = ("gemmini_rvv",)
+    adds = {
+        "conv2d_s8_pc": AlgorithmCandidate(
+            name="gemmini_loopconv_rawacc",
+            description=("Gemmini loop_conv_ws (hardware padding/im2col) on NHWC "
+                         "input + HWIO weights; raw int32 accumulator drain via "
+                         "full-width mvout; RVV integer per-channel requantize "
+                         "(vsmul.vv RNU + vssra.vv RNU)."),
+            reference_impl=KERNEL_SPECS["conv2d_s8_pc"].reference_impl,
+            target_affinity=_gr, accuracy_class=AccuracyClass.BIT_EXACT,
+            weight_layout="hwio", act_layouts=("nhwc",)),
+        "cat2_c1_s8": AlgorithmCandidate(
+            name="rvv_nhwc_lut",
+            description="NHWC channel concat, per-input 256-entry LUT (RVV).",
+            reference_impl=KERNEL_SPECS["cat2_c1_s8"].reference_impl,
+            target_affinity=_gr, accuracy_class=AccuracyClass.BIT_EXACT,
+            act_layouts=("nhwc",)),
+        "upsample_nearest_s8": AlgorithmCandidate(
+            name="rvv_nhwc",
+            description="NHWC nearest upsample (RVV copies).",
+            reference_impl=KERNEL_SPECS["upsample_nearest_s8"].reference_impl,
+            target_affinity=_gr, accuracy_class=AccuracyClass.BIT_EXACT,
+            act_layouts=("nhwc",)),
+    }
+    rvv_pc = AlgorithmCandidate(
+        name="rvv_pc_i16w",
+        description=("Per-channel tiled-direct RVV conv: IHWOC weights widened to "
+                     "int16 once per call, vwmacc.vx e16->e32 over OC lanes, 4-pixel "
+                     "register tiling, vsmul.vv/vssra.vv per-channel requantize."),
+        reference_impl=KERNEL_SPECS["conv2d_s8_pc"].reference_impl,
+        target_affinity=("rvv",), accuracy_class=AccuracyClass.BIT_EXACT,
+        weight_layout="ihwoc")
+    if not any(a.name == rvv_pc.name for a in KERNEL_SPECS["conv2d_s8_pc"].algorithms):
+        KERNEL_SPECS["conv2d_s8_pc"].algorithms.insert(0, rvv_pc)
+    # relayouts at the island edges: reuse the RVV segment-store kernels
+    # (kernels/gemmini_rvv/ copies of the gemmini_q31_rvv files) ahead of the
+    # scalar gemmini_blocked_tb32 inherited from `gemmini`.
+    for op in ("nchw_to_nhwc_s8", "nhwc_to_nchw_s8"):
+        algs = KERNEL_SPECS[op].algorithms
+        for i, a in enumerate(algs):
+            if a.name == "rvv_seg" and "gemmini_rvv" not in a.target_affinity:
+                import dataclasses as _dc
+                algs.pop(i)
+                algs.insert(0, _dc.replace(a, target_affinity=tuple(a.target_affinity) + ("gemmini_rvv",)))
+                break
+    lwx = AlgorithmCandidate(
+        name="gemmini_wx",
+        description=("GEMV as W x on Gemmini (W streamed as A, x stationary), raw int32 drain, "
+                     "RVV per-channel requant."),
+        reference_impl=KERNEL_SPECS["linear_s8_pc"].reference_impl,
+        target_affinity=("gemmini_rvv", "gemmini"), accuracy_class=AccuracyClass.BIT_EXACT)
+    if not any(a.name == lwx.name for a in KERNEL_SPECS["linear_s8_pc"].algorithms):
+        KERNEL_SPECS["linear_s8_pc"].algorithms.insert(0, lwx)
+    ccopy = AlgorithmCandidate(
+        name="rvv", description="RVV block copies (NCHW: one contiguous run per input)",
+        reference_impl=KERNEL_SPECS["cat2_c1_s8_copy"].reference_impl,
+        target_affinity=("rvv", "gemmini_rvv"), accuracy_class=AccuracyClass.BIT_EXACT)
+    if not any(a.name == "rvv" for a in KERNEL_SPECS["cat2_c1_s8_copy"].algorithms):
+        KERNEL_SPECS["cat2_c1_s8_copy"].algorithms.insert(0, ccopy)
+    for op, cand in adds.items():
+        algs = KERNEL_SPECS[op].algorithms
+        if not any(a.name == cand.name for a in algs):
+            algs.insert(0, cand)
+
+
+# racing-opt: conv2d_s8_pc_x -- conv2d_s8_pc with strided NHWC input/output slices,
+# a store-side nearest upsample and an optional exact integer second requantize.
+# Produced only by pipeline/fuse_upcat.py (folding cat2_c1_s8(upsample(a), s)).
+# NHWC by definition (its strides are pixel strides).
+_CONV2D_S8_PC_X_REF = """\
+void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight,
+                           const int32_t *bias, int8_t *output,
+                           int N, int IC, int IH, int IW, int OC,
+                           int KH, int KW, int SH, int SW, int PH, int PW,
+                           int input_offset, int filter_offset, int output_offset,
+                           const int32_t *output_multiplier,
+                           const int32_t *output_shift,
+                           int activation_min, int activation_max,
+                           int in_pstride, int out_pstride, int up,
+                           int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max,
+                           int s2d, int s2d_ih, int s2d_iw, int s2d_p,
+                           int in_pitch, int in_halo, int out_pitch, int native,
+                           int gscale_bits, int grelu) {
+    /* NHWC; weight HWIO [KH][KW][IC][OC] on gemmini-family backends, else OIHW.
+     * in_pitch / out_pitch: pixels per buffer row; native: Gemmini fp32 output scaling
+     * (round half to even of float(acc) * gscale, saturate, ReLU if grelu).
+     * s2d: the input is the 2x2 space-to-depth view of an s2d_ih x s2d_iw x IC/4
+     * tensor zero-padded by s2d_p: (i, j, q*IC/4 + c) = X[2i+q/2-p][2j+q%2-p][c]. */
+    union { int32_t i; float f; } gsu; gsu.i = gscale_bits; (void)in_halo;
+    int OH = (IH + 2*PH - KH) / SH + 1;
+    int OW = (IW + 2*PW - KW) / SW + 1;
+    for (int n = 0; n < N; n++)
+    for (int oh = 0; oh < OH; oh++)
+    for (int ow = 0; ow < OW; ow++)
+    for (int oc = 0; oc < OC; oc++) {
+        int32_t acc = bias ? bias[oc] : 0;
+        for (int kh = 0; kh < KH; kh++) {
+            int ih = oh * SH - PH + kh;
+            for (int kw = 0; kw < KW; kw++) {
+                int iw = ow * SW - PW + kw;
+                for (int ic = 0; ic < IC; ic++) {
+                    int32_t iv = input_offset;
+                    if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
+                        if (!s2d) iv += input[(((size_t)n*IH + ih)*in_pitch + iw)*in_pstride + ic];
+                        else {
+                            int ic4 = IC / 4, q = ic / ic4, c = ic % ic4;
+                            int r = 2 * ih + q / 2 - s2d_p, cc = 2 * iw + q % 2 - s2d_p;
+                            if (r >= 0 && r < s2d_ih && cc >= 0 && cc < s2d_iw)
+                                iv += input[((size_t)r * in_pitch + cc) * in_pstride + c];
+                        }
+                    }
+                    /* s2d == 2: weights stored in the direct-read order (fuse_upcat
+                     * assign_geometry): logical (kh, kw, q*C + c) at (kh, q/2, kw*2C + (q%2)*C + c) */
+                    int wkw = kw, wic = ic;
+                    if (s2d == 2) { int c4 = IC / 4, q = ic / c4; wkw = q / 2; wic = kw * 2 * c4 + (q % 2) * c4 + ic % c4; }
+#if defined(MODELBLASTER_GEMMINI_HWIO_WEIGHTS)
+                    int32_t wv = weight[(((size_t)kh*KW + wkw)*IC + wic)*OC + oc];
+#else
+                    int32_t wv = weight[(((size_t)oc*IC + wic)*KH + kh)*KW + wkw];
+#endif
+                    acc += iv * (wv + filter_offset);
+                }
+            }
+        }
+        int64_t prod = ((int64_t)acc * (int64_t)output_multiplier[oc] + (1LL << 30)) >> 31;
+        int32_t v = (int32_t)prod; int32_t sh = output_shift[oc];
+        if (native) {
+            float f = __builtin_rintf((float)acc * gsu.f);
+            v = f > 127.f ? 127 : (f < -128.f ? -128 : (int32_t)f);
+            if (grelu && v < 0) v = 0;
+            goto store;
+        }
+        if (sh > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (sh - 1))) >> sh);
+        else if (sh < 0) v <<= -sh;
+        v += output_offset;
+        if (v < activation_min) v = activation_min;
+        if (v > activation_max) v = activation_max;
+        if (rq2) {
+            int64_t p2 = ((int64_t)v * (int64_t)rq2_mult + (1LL << 30)) >> 31;
+            v = (int32_t)p2;
+            if (rq2_shift > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (rq2_shift - 1))) >> rq2_shift);
+            if (v < rq2_min) v = rq2_min;
+            if (v > rq2_max) v = rq2_max;
+        }
+    store:
+        for (int dy = 0; dy < up; dy++)
+        for (int dx = 0; dx < up; dx++)
+            output[(((size_t)n*OH*up + oh*up + dy)*out_pitch + ow*up + dx)*out_pstride + oc] = (int8_t)v;
+    }
+}
+"""
+
+
+def _conv2d_s8_pc_x_argtypes():
+    import ctypes
+    return _conv2d_s8_pc_argtypes() + [ctypes.c_int] * 18
+
+
+KERNEL_SPECS["conv2d_s8_pc_x"] = KernelSpec(
+    op="conv2d_s8_pc_x",
+    signature=(
+        "void kernel_conv2d_s8_pc_x(const int8_t *input, const int8_t *weight, "
+        "const int32_t *bias, int8_t *output, "
+        "int N, int IC, int IH, int IW, int OC, "
+        "int KH, int KW, int SH, int SW, int PH, int PW, "
+        "int input_offset, int filter_offset, int output_offset, "
+        "const int32_t *output_multiplier, const int32_t *output_shift, "
+        "int activation_min, int activation_max, "
+        "int in_pstride, int out_pstride, int up, "
+        "int rq2, int rq2_mult, int rq2_shift, int rq2_min, int rq2_max, "
+        "int s2d, int s2d_ih, int s2d_iw, int s2d_p, "
+        "int in_pitch, int in_halo, int out_pitch, int native, int gscale_bits, int grelu)"
+    ),
+    semantics=("conv2d_s8_pc on NHWC slices: input pixel stride in_pstride, output pixel "
+               "stride out_pstride, output written up x up times (nearest upsample), and "
+               "an optional second integer requantize (rq2) applied after the clamp."),
+    reference_impl=_CONV2D_S8_PC_X_REF,
+    argtypes_factory=_conv2d_s8_pc_x_argtypes,
+    algorithms=[
+        AlgorithmCandidate(
+            name="gemmini_loopconv_rawacc",
+            description="Gemmini loop_conv_ws + raw int32 drain + RVV requant, strided NHWC slices.",
+            reference_impl=_CONV2D_S8_PC_X_REF, target_affinity=("gemmini_rvv", "gemmini"),
+            accuracy_class=AccuracyClass.BIT_EXACT, weight_layout="hwio", act_layouts=("nhwc",)),
+        AlgorithmCandidate(
+            name="direct", description="scalar reference",
+            reference_impl=_CONV2D_S8_PC_X_REF, accuracy_class=AccuracyClass.BIT_EXACT,
+            act_layouts=("nhwc",)),
+    ],
+)
+
+
+# racing-opt: cat2_c1_s8_i -- cat2_c1_s8 with the float32 per-input requant replaced
+# by an exact integer one (pipeline/fuse_upcat.py int_cat); ident_i=1 means copy.
+_CAT2_I_REF = """\
+void kernel_cat2_c1_s8_i(const int8_t *in0, int c0, int id0, int m0, int s0,
+                         const int8_t *in1, int c1, int id1, int m1, int s1,
+                         int8_t *output, int N, int H, int W,
+                         int activation_min, int activation_max) {
+    const int8_t *ins[2] = { in0, in1 }; int cs[2] = { c0, c1 };
+    int ids[2] = { id0, id1 }, ms[2] = { m0, m1 }, ss[2] = { s0, s1 };
+    size_t hw = (size_t)H * W;
+    for (int n = 0; n < N; n++) {
+        size_t oc = 0;
+        for (int i = 0; i < 2; i++) {
+            for (size_t k = 0; k < (size_t)cs[i] * hw; k++) {
+                int32_t v = ins[i][(size_t)n * cs[i] * hw + k];
+                if (!ids[i]) {
+                    int64_t p = ((int64_t)v * ms[i] + (1LL << 30)) >> 31;
+                    v = (int32_t)p;
+                    if (ss[i] > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (ss[i] - 1))) >> ss[i]);
+                    if (v < activation_min) v = activation_min;
+                    if (v > activation_max) v = activation_max;
+                }
+                output[((size_t)n * (c0 + c1)) * hw + oc * hw + k] = (int8_t)v;
+            }
+            oc += cs[i];
+        }
+    }
+}
+"""
+
+KERNEL_SPECS["cat2_c1_s8_i"] = KernelSpec(
+    op="cat2_c1_s8_i",
+    signature=("void kernel_cat2_c1_s8_i(const int8_t *in0, int c0, int id0, int m0, int s0, "
+               "const int8_t *in1, int c1, int id1, int m1, int s1, int8_t *output, "
+               "int N, int H, int W, int activation_min, int activation_max)"),
+    semantics="NCHW channel concat; input i copied (id_i=1) or integer-requantized (m_i, s_i).",
+    reference_impl=_CAT2_I_REF,
+    algorithms=[
+        AlgorithmCandidate(name="rvv", description="RVV copy / vsmul+vssra requant",
+            reference_impl=_CAT2_I_REF, target_affinity=("rvv", "gemmini_rvv"),
+            accuracy_class=AccuracyClass.BIT_EXACT),
+        AlgorithmCandidate(name="direct", description="scalar reference",
+            reference_impl=_CAT2_I_REF, accuracy_class=AccuracyClass.BIT_EXACT),
+    ],
+)
+
+
+# racing-opt: pad_s2d_s8 -- zero-pad a C=1 image by P (top/left; zeros past the
+# bottom/right edge) and 2x2 space-to-depth it into NHWC [Hs][Ws][4]:
+# out[i][j][dy*2+dx] = Xpad[2i+dy][2j+dx]. Lets a stride-2 first conv run as a
+# stride-1 conv over 4 channels (pipeline/fuse_upcat.py s2d_first).
+_PAD_S2D_REF = """\
+void kernel_pad_s2d_s8(const int8_t *input, int8_t *output, int H, int W, int P, int Hs, int Ws) {
+    for (int i = 0; i < Hs; i++)
+        for (int j = 0; j < Ws; j++)
+            for (int dy = 0; dy < 2; dy++)
+                for (int dx = 0; dx < 2; dx++) {
+                    int r = 2 * i + dy - P, c = 2 * j + dx - P;
+                    output[((size_t)i * Ws + j) * 4 + dy * 2 + dx] =
+                        (r >= 0 && r < H && c >= 0 && c < W) ? input[(size_t)r * W + c] : 0;
+                }
+}
+"""
+KERNEL_SPECS["pad_s2d_s8"] = KernelSpec(
+    op="pad_s2d_s8",
+    signature="void kernel_pad_s2d_s8(const int8_t *input, int8_t *output, int H, int W, int P, int Hs, int Ws)",
+    semantics="zero pad by P then 2x2 space-to-depth of a C=1 image into NHWC 4 channels",
+    reference_impl=_PAD_S2D_REF,
+    algorithms=[AlgorithmCandidate(name="direct", description="scalar",
+        reference_impl=_PAD_S2D_REF, accuracy_class=AccuracyClass.BIT_EXACT)],
+)
+
+
+_NHWC_SLICE_REF = """\
+void kernel_nhwc_to_nchw_slice_s8(const int8_t *input, int8_t *output, int N, int C_total,
+                                  int coff, int C, int H, int W) {
+    for (int n = 0; n < N; n++)
+        for (int c = 0; c < C; c++)
+            for (int p = 0; p < H * W; p++)
+                output[((size_t)n * C + c) * H * W + p] =
+                    input[((size_t)n * H * W + p) * C_total + coff + c];
+}
+"""
+KERNEL_SPECS["nhwc_to_nchw_slice_s8"] = KernelSpec(
+    op="nhwc_to_nchw_slice_s8",
+    signature=("void kernel_nhwc_to_nchw_slice_s8(const int8_t *input, int8_t *output, int N, "
+               "int C_total, int coff, int C, int H, int W)"),
+    semantics="channels [coff, coff+C) of an NHWC tensor with C_total channels -> NCHW",
+    reference_impl=_NHWC_SLICE_REF,
+    algorithms=[
+        AlgorithmCandidate(name="rvv_sseg", description="RVV strided segment loads, one unit-stride plane store per channel",
+            reference_impl=_NHWC_SLICE_REF, target_affinity=("gemmini_rvv",), accuracy_class=AccuracyClass.BIT_EXACT),
+        # racing-opt isolated targets: Gemmini-only relayout (identity matmul, B through the transposer)
+        AlgorithmCandidate(name="gemmini_tb", description="Gemmini loop_ws: identity A x transposed NHWC B -> NCHW planes, fp32 scale 1.0",
+            reference_impl=_NHWC_SLICE_REF, target_affinity=("gemmini",), accuracy_class=AccuracyClass.BIT_EXACT),
+        AlgorithmCandidate(name="direct", description="scalar", reference_impl=_NHWC_SLICE_REF,
+            accuracy_class=AccuracyClass.BIT_EXACT)],
+)
+
+
+if _RACING_LOWERING:
+    _racing_opt_register()
+
+
+# ---------------------------------------------------------------------------
+# racing-opt-rvv (2026-11-13): Saturn-only (rvv) isolated back end.
+# conv2d_s8_pc_n = conv2d_s8_pc (NCHW, IHWOC weights) + a store-side nearest
+# upsample `up` (pipeline/rvv_graph.py folds upsample + copy-cat into the producer;
+# the caller passes input/output pointers already offset to the channel planes).
+# ---------------------------------------------------------------------------
+_CONV2D_S8_PC_N_REF = """\
+void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight,
+                           const int32_t *bias, int8_t *output,
+                           int N, int IC, int IH, int IW, int OC,
+                           int KH, int KW, int SH, int SW, int PH, int PW,
+                           int input_offset, int filter_offset, int output_offset,
+                           const int32_t *output_multiplier,
+                           const int32_t *output_shift,
+                           int activation_min, int activation_max, int up, int wpk) {
+    /* NCHW activations, IHWOC weights [IC][KH][KW][OC] (wpk == 0) or packed in OC
+     * blocks of wpk, [OC/wpk][IC][KH][KW][wpk] (pipeline/rvv_graph.py); output plane
+     * oc is (OH*up) x (OW*up), every result written up x up times. */
+    int OH = (IH + 2*PH - KH) / SH + 1;
+    int OW = (IW + 2*PW - KW) / SW + 1;
+    for (int n = 0; n < N; n++)
+    for (int oc = 0; oc < OC; oc++)
+    for (int oh = 0; oh < OH; oh++)
+    for (int ow = 0; ow < OW; ow++) {
+        int32_t acc = bias ? bias[oc] : 0;
+        for (int ic = 0; ic < IC; ic++)
+        for (int kh = 0; kh < KH; kh++)
+        for (int kw = 0; kw < KW; kw++) {
+            int ih = oh * SH - PH + kh, iw = ow * SW - PW + kw;
+            int32_t iv = input_offset;
+            if (ih >= 0 && ih < IH && iw >= 0 && iw < IW)
+                iv += input[(((size_t)n*IC + ic)*IH + ih)*IW + iw];
+            size_t wi = wpk ? (((((size_t)(oc / wpk)*IC + ic)*KH + kh)*KW + kw)*wpk + oc % wpk)
+                            : ((((size_t)ic*KH + kh)*KW + kw)*OC + oc);
+            acc += iv * ((int32_t)weight[wi] + filter_offset);
+        }
+        int64_t prod = ((int64_t)acc * (int64_t)output_multiplier[oc] + (1LL << 30)) >> 31;
+        int32_t v = (int32_t)prod; int32_t sh = output_shift[oc];
+        if (sh > 0) v = (int32_t)(((int64_t)v + ((int64_t)1 << (sh - 1))) >> sh);
+        else if (sh < 0) v <<= -sh;
+        v += output_offset;
+        if (v < activation_min) v = activation_min;
+        if (v > activation_max) v = activation_max;
+        for (int dy = 0; dy < up; dy++)
+        for (int dx = 0; dx < up; dx++)
+            output[(((size_t)n*OC + oc)*OH*up + oh*up + dy)*(size_t)(OW*up) + ow*up + dx] = (int8_t)v;
+    }
+}
+"""
+
+
+def _racing_rvv_register():
+    import ctypes
+    KERNEL_SPECS["conv2d_s8_pc_n"] = KernelSpec(
+        op="conv2d_s8_pc_n",
+        signature=(
+            "void kernel_conv2d_s8_pc_n(const int8_t *input, const int8_t *weight, "
+            "const int32_t *bias, int8_t *output, "
+            "int N, int IC, int IH, int IW, int OC, "
+            "int KH, int KW, int SH, int SW, int PH, int PW, "
+            "int input_offset, int filter_offset, int output_offset, "
+            "const int32_t *output_multiplier, const int32_t *output_shift, "
+            "int activation_min, int activation_max, int up, int wpk)"),
+        semantics=("conv2d_s8_pc on NCHW tensors (IHWOC weights) whose output is written "
+                   "up x up times (nearest upsample in the store addressing)."),
+        reference_impl=_CONV2D_S8_PC_N_REF,
+        argtypes_factory=lambda: _conv2d_s8_pc_argtypes() + [ctypes.c_int, ctypes.c_int],
+        algorithms=[
+            AlgorithmCandidate(
+                name="rvv_plane",
+                description=("Pixel-vectorised RVV conv over virtual rows of a zero-padded int16 "
+                             "copy (parity planes for stride 2), OC blocks of vwmacc.vx with "
+                             "scalar weights, exact per-channel requant; OC-vectorised path "
+                             "for small planes."),
+                reference_impl=_CONV2D_S8_PC_N_REF, target_affinity=("rvv",),
+                accuracy_class=AccuracyClass.BIT_EXACT, weight_layout="ihwoc"),
+            AlgorithmCandidate(
+                name="direct", description="scalar reference",
+                reference_impl=_CONV2D_S8_PC_N_REF, accuracy_class=AccuracyClass.BIT_EXACT),
+        ],
+    )
+
+    l4 = AlgorithmCandidate(
+        name="rvv4", description=("M=1 GEMV, four weight rows per input-vector load "
+                                  "(vwmul.vv + vwadd.wv into int32), scalar per-channel requant."),
+        reference_impl=KERNEL_SPECS["linear_s8_pc"].reference_impl,
+        target_affinity=("rvv",), accuracy_class=AccuracyClass.BIT_EXACT)
+    if not any(a.name == l4.name for a in KERNEL_SPECS["linear_s8_pc"].algorithms):
+        KERNEL_SPECS["linear_s8_pc"].algorithms.insert(0, l4)
+
+
+if _RACING_LOWERING:
+    _racing_rvv_register()
