@@ -176,6 +176,12 @@ WEST_CMAKE_ARGS=(
     "-DMODEL_PERIODS_US=${PERIODS_US_LIST}"
     "-DMODELBLASTER_POOL_THREADS=${MODELBLASTER_POOL_THREADS}"
 )
+# hw-suite P4-fs (opt-in): extra whitespace-separated CMake args (e.g. -DEXTRA_DTC_OVERLAY_FILE=..., -DZEPHYR_EXTRA_MODULES=...);
+# unset = unchanged.
+if [[ -n "${MICROROS_EXTRA_CMAKE:-}" ]]; then
+    read -ra _mx_extra <<< "${MICROROS_EXTRA_CMAKE}"
+    WEST_CMAKE_ARGS+=("${_mx_extra[@]}")
+fi
 if [[ -n "${MICROROS_BROKER_HART:-}" ]]; then
     WEST_CMAKE_ARGS+=("-DMICROROS_BROKER_HART=${MICROROS_BROKER_HART}")
 fi
@@ -201,14 +207,23 @@ if [[ -n "${EDGE:-}" ]]; then
     fi
     WEST_CMAKE_ARGS+=("-DMODEL_EDGE=$(IFS=';'; echo "${EDGE_LIST[*]}")")
 fi
+# hw-suite FireSim P3 (opt-in): EDGES=a,b;c,d;... = several edges (MODEL_EDGES); EDGE must be the first pair.
+if [[ -n "${EDGES:-}" ]]; then
+    WEST_CMAKE_ARGS+=("-DMODEL_EDGES=$(echo "${EDGES}" | tr ',' ';')")
+fi
 for _v in MICROROS_EDGE_MODE MICROROS_INSTANCE_WINDOW \
           MICROROS_WINDOW_DEADLINE_MS MICROROS_EDGE_WAIT_MS \
           MICROROS_EDGE_SPIN_MS NET_A_MAX_ITERS ROS_TRACE_MAX \
-          MB_MAX_RCL_TIMERS MICROROS_COMPACT_TRACE MICROROS_COMPACT_KEEP_FULL MICROROS_COMPACT_APER; do
+          MB_MAX_RCL_TIMERS MICROROS_COMPACT_TRACE MICROROS_COMPACT_KEEP_FULL MICROROS_COMPACT_APER \
+          MICROROS_MAX_NETS; do
     if [[ -n "${!_v:-}" ]]; then
         WEST_CMAKE_ARGS+=("-D${_v}=${!_v}")
     fi
 done
+# fs-su (opt-in): extra objects / flags for the final link (the su unit code, objs/<tag>/fsu_units.o); unset = unchanged
+if [[ -n "${EXTRA_LDFLAGS:-}" ]]; then
+    WEST_CMAKE_ARGS+=("-DEXTRA_LDFLAGS=${EXTRA_LDFLAGS}")
+fi
 # run_graph_b interrupt-mask debug knob (default MICROROS_MASK_TIMER).
 # See modelblaster/harness_microros/src/main.c::run_graph_b.
 for _knob in MICROROS_FORCE_NET_TABLE \
@@ -268,11 +283,24 @@ if [[ -n "${MICROROS_EXTRA_CONF:-}" ]]; then
 fi
 WEST_BUILD_EXTRA+=(-DEXTRA_CONF_FILE="${EXTRA_CONF_LIST}")
 
+# hw-suite H22f (opt-in): an explicit ZEPHYR_MODULES list (needed when ZEPHYR_BASE points at a Zephyr worktree outside the
+# west workspace, e.g. fs-su's patched zephyr_fix; west module discovery fails there). Unset = unchanged.
+if [[ -n "${ZEPHYR_MODULES_OVR:-}" ]]; then
+    WEST_CMAKE_ARGS+=("-DZEPHYR_MODULES=${ZEPHYR_MODULES_OVR}")
+fi
 # 5) west build.
 echo "[microros_demo] west build (BACKENDS=${BACKENDS}, MODELS=${MODELS})"
+if [[ -n "${ZEPHYR_MODULES_OVR:-}" ]]; then
+    # hw-suite H22f (opt-in): ZEPHYR_BASE outside the west workspace (west has no 'build' command there): the same
+    # pristine configure + build west build does, as plain cmake + ninja. Unset = the west build below, unchanged.
+    rm -rf "${BUILD_DIR}"
+    cmake -GNinja -B "${BUILD_DIR}" -S harness_microros -DBOARD="${BOARD_TARGET}" "${WEST_CMAKE_ARGS[@]}" "${WEST_BUILD_EXTRA[@]}"
+    ninja -C "${BUILD_DIR}"
+else
 west build -p -b "${BOARD_TARGET}" harness_microros \
     --build-dir "${BUILD_DIR}" \
     -- "${WEST_CMAKE_ARGS[@]}" "${WEST_BUILD_EXTRA[@]}"
+fi
 
 # 6) Run.
 if [[ "${STOP_AFTER}" == "build" ]]; then
