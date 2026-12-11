@@ -229,8 +229,17 @@ static void spawn_workers(mbpi_pool *P)
     }
 }
 
+/* (hw-suite H17, opt-in) one pool for several models of one process (the composed tuned ROS 2 node, ros2_chain --compose):
+ * with mbpi_pool_keep = 1 the first mbpi_pool_start spawns pool 0 and later calls keep it (same workers, same CPUs), and
+ * mbpi_pool_stop leaves it running; mbpi_pool_set_mode switches pool 0's split mode between jobs (each model keeps its own
+ * --pool). Default 0: everything exactly as before. */
+int mbpi_pool_keep = 0;
+static int g_pool_live = 0;
+void mbpi_pool_set_mode(int mode) { g_pool[0].mode = mode; }
 int mbpi_pool_start(const int *cpus, int n)
 {
+    if (mbpi_pool_keep && g_pool_live) return 0;
+    if (mbpi_pool_keep) g_pool_live = 1;
     mbpi_pool *P = &g_pool[0];
     P->mode = mbpi_pool_mode;
     P->nw = n < 1 ? 1 : (n > MAXW ? MAXW : n);
@@ -337,6 +346,7 @@ void mbpi_remote(int pl, void (*fn)(void *), void *arg)
 
 void mbpi_pool_stop(void)
 {
+    if (mbpi_pool_keep) return;   /* (H17) the composed process's shared pool lives until the process exits */
     for (int p = g_npools - 1; p >= 0; p--) {
         mbpi_pool *P = &g_pool[p];
         atomic_store(&P->stop, 1);
