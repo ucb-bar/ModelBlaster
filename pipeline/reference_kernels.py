@@ -2139,6 +2139,21 @@ void kernel_linear_s8(const int8_t *input, const int8_t *weight,
                 "}\n"
             ),
         ),
+        # hw-suite fs-moonshine: the requantise in the Gemmini mvout (Q31 config), no scalar CPU pass.
+        AlgorithmCandidate(
+            name="gemmini_hw_q31",
+            # NOT auto-probed: a drift candidate in the verify prefetch pollutes the shared verify baseline (every
+            # other curated candidate then fails the model-level golden check). Applied by set_pick.py instead.
+            target_affinity=("gemmini_q31_hwq_optin",),
+            accuracy_class=AccuracyClass.NUMERIC_DRIFT,
+            description=(
+                "tiled_matmul_auto(full_C=false): int8 C straight from the Gemmini mvout with the (mult, shift) pair "
+                "folded into one Q0.31 acc_scale (as gemmini_tiled_conv), bias + 1 as a repeating D row, RELU via the "
+                "mvout activation. <= 1 LSB per output vs the two-stage reference rounding; removes the scalar Q0.31 "
+                "requantise loop on the Rocket hart (most of gemmini_tiled_matmul's time on Moonshine)."
+            ),
+            reference_impl="(use the curated kernel gemmini_q31/gemmini_q31_linear_s8_gemmini_hw_q31.c)",
+        ),
         AlgorithmCandidate(
             name="ime_blis",
             target_affinity=("ime", "ime_x60"),
@@ -7220,6 +7235,19 @@ void kernel_matmul_b_s8(const int8_t *a, const int8_t *b, int8_t *output,
     ],
     argtypes_factory=_pointwise2_f16_argtypes,  # placeholder; host-verify disabled
     algorithms=[
+        # hw-suite fs-moonshine: the attention GEMMs on Gemmini (Moonshine Tiny on the FireSim suite image).
+        AlgorithmCandidate(
+            name="gemmini_tiled_matmul",
+            target_affinity=("gemmini", "gemmini_q31"),
+            accuracy_class=AccuracyClass.BIT_EXACT,
+            description=(
+                "Per batch, tiled_matmul_auto(full_C=true) on Gemmini: raw int32 accumulator "
+                "(transpose_B for the Q.K^T form), then the reference's own float requantise "
+                "(roundf(acc * total), same binary32 expression) on the CPU -- bit-exact.  Batches "
+                "under 1024 MACs (decoder self-attention at one query row) stay on the scalar loop."
+            ),
+            reference_impl="(use the curated kernel gemmini_q31/gemmini_q31_matmul_b_s8_gemmini_tiled_matmul.c)",
+        ),
         # patches/0100: multi-head attention in the FX int8 path lowers to this op
         # (Q.K^T and probs.V per head).  pext_nl's matmul_s8 kernel takes DOT8 only
         # when K % 8 == 0 and the operands happen to be 8-aligned; Moonshine's head_dim
@@ -12644,6 +12672,20 @@ void kernel_softmax_s8(const int8_t *input, int8_t *output, int M, int K,
         # curated probe had no named (op, algorithm) pair to look for and
         # softmax ran the scalar reference inside builds labelled rvv_x60 --
         # 6.4% of attn_block, and one of the four ops ViNT still needs.
+        # hw-suite fs-moonshine: rvv_cached_exp + a per-call 256-entry expf table keyed on d = shift - x (the reference's
+        # exp argument takes <= 256 values per call), gathered with vluxei32; small calls keep the per-element expf.
+        AlgorithmCandidate(
+            name="rvv_memo_lut",
+            target_affinity=("rvv", "rvv_f16"),
+            description=(
+                "rvv_cached_exp with expf memoised per call: the argument ((float)x - (float)shift) * scale_in is "
+                "-(float)d * scale_in exactly, d = shift - x in [0, 255], so a 256-entry table of the reference's own "
+                "expression is gathered (vluxei32) instead of one expf per element. Denominator, divides and rounding "
+                "exactly as rvv_cached_exp (bit-exact). Calls under 512 elements keep per-element expf."
+            ),
+            reference_impl="(use the curated kernel rvv/rvv_softmax_s8_rvv_memo_lut.c)",
+            accuracy_class=AccuracyClass.BIT_EXACT,
+        ),
         # Kernel: kernels/rvv/rvv_softmax_s8_rvv_cached_exp.c
         AlgorithmCandidate(
             name="rvv_cached_exp",

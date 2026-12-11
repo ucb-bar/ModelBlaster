@@ -122,6 +122,11 @@ static inline int k_sem_take(struct k_sem *sem, k_timeout_t t)
 		}
 		return 0;
 	}
+	{   /* hw_suite_k1p4, opt-in MB_POOL_SPIN=1 (cold-call diagnosis): busy-wait instead of blocking; unset = unchanged */
+		static int spin_ = -1;
+		if (spin_ < 0) { const char *e = getenv("MB_POOL_SPIN"); spin_ = (e && *e == '1'); }
+		if (spin_) { while (sem_trywait(&sem->s) != 0) { } return 0; }
+	}
 	while (sem_wait(&sem->s) != 0) {
 		if (errno != EINTR) {
 			return -errno;
