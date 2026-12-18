@@ -1,16 +1,4 @@
-"""Hybrid int8/fp16 DroNet simulator for per-op precision characterization.
-
-Runs the extract_int8 graph, but any op whose name is in `fp16_set` executes in
-fp16 (fp16-rounded operands, fp32 accumulate for GEMM/conv -- matches the
-kernel_*_f16 'fp16 storage, fp32 accumulate' contract) using the ORIGINAL FLOAT
-weights, while every other op runs the bit-exact int8 golden (reusing
-int8_sim's primitives). int8<->fp16 boundaries auto-cast via per-tensor scales.
-
-For fused conv2d_batchnorm2d_s8, the conv and bn halves are promoted
-independently (bn sub-op name in fp16_set -> conv stays int8 on the array, bn
-runs fp16 on the vector unit -- the real deployable split). BN ops here also
-fold a following ReLU (quant.activation_min==0), replicated in fp16.
-"""
+"""Hybrid int8/fp16 DroNet simulator for per-op precision characterization."""
 import numpy as np
 from modelblaster.pipeline.extract_graph import (
     _sim_conv2d_s8, _sim_batchnorm2d_s8, _requantize_int)

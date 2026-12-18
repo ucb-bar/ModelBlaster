@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""Train a FRAME-STACKED (temporal) DroNet steering head on the real HM01B0
-PULP-DroNet v3 dataset. N consecutive grayscale frames -> N input channels;
-only conv0 input depth changes, downstream identical -> stays in int8-Gemmini
-envelope with zero new operators.
-
-Adapted from himax/train_himax.py. Correctness rules:
-  - frames time-ordered by int(filename) within an acquisition
-  - stack for target i = [i-(N-1) .. i] (channel order oldest->newest), label=target yaw
-  - NEVER stack across acquisition boundaries
-  - no temporal leakage: all N frames must share the target's partition
-  - hflip flips all N channels together and negates the label
-  - drop anomalous huge-int filenames (>1e12; the ~31 tii uint64-overflow frames)
-"""
+"""Train a FRAME-STACKED (temporal) DroNet steering head on the real HM01B0 PULP-DroNet v3 dataset."""
 import os, sys, time, csv, glob, argparse
 from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]    # this ModelBlaster checkout

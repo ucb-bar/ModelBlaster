@@ -1,23 +1,7 @@
 #include <stdio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/reboot.h>
-/*
- * Load-once conv0 validation microbench.
- *
- * Exercises the REAL DroNet grayscale conv0 + fused maxpool1:
- *   conv : N=1, IC=1, 112x112 -> 56x56, OC=32, 3x3 stride-2 pad-1
- *   pool : 3x3 stride-2 pad-0  (overlapping) -> 27x27x32
- *   requant: Q0.31 folded scale, mult=1118622017 shift=7, clamp [-128,127]
- * (params lifted verbatim from generated_gray_fusedpool/hetero_tiled model.c).
- *
- * Three ways, all NHWC in / NHWC pooled out, checked against a scalar golden:
- *   A) tiled_conv_auto with the HW pool tail  == the CURRENT fused conv0 path
- *   E) mb_conv2d_pool_loadonce_s8             == the load-once kernel under test
- * Prints per-path wall cycles + Gemmini EX/LD/ST/ALL3 perf-counter deltas, and
- *   errA  = A vs scalar golden
- *   errE  = E vs scalar golden
- *   errAE = E vs A   (the bit-exact gate: must be 0)
- */
+/* Load-once conv0 validation microbench. */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>

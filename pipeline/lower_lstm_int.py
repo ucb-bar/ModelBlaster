@@ -1,26 +1,6 @@
 #!/usr/bin/env python3
-"""Lower lstm_s8 to the all-integer cell lstm_q_s8, and re-bake the golden.
-
-  lower_lstm_int.py GRAPH.json WEIGHTS.npz IO.npz [--conv-numerics reference|gemmini]
-                    [--seq-inputs SEQ_IN.npz --seq-out SEQ.npz]
-
-lstm_s8's reference cell (kernel_lstm_s8) dequantizes and evaluates the gates, exp and tanh in double. That is
-exact against the golden only because both sides use IEEE double, it costs ~350 M cycles per FusedSensorNet tick
-on a soft-float core, and no fixed-function datapath can reproduce it. This pass replaces it with the integer
-cell of pipeline/lstm_q.py (same int8 weights, biases and h/c state buffers):
-
-  * every lstm_s8 op becomes lstm_q_s8 with quant {Mx, Mh, S} added (the float scales stay in the record);
-  * IO.npz's `output` is recomputed from its input with the new numerics (the old one is kept as
-    `output_lstm_s8_reference`), so the harness's baked golden is the golden of what the image runs;
-  * with --seq-inputs (int8 packed inputs [T, packed_bytes]), SEQ.npz gets the same inputs and the golden output
-    of every tick, run from reset with the state carried (the multi-tick check of a stateful model).
-
-The rest of the graph is simulated with the numerics of ModelBlaster's C kernels:
-  conv2d_s8   reference: two-stage Q0.31 requantize (scalar reference, Gemmini im2col_full_C); or
-              gemmini:   Gemmini tiled_conv ACC_SCALE fold, sat8(((acc+1)*round(M/2^s) + 2^30) >> 31)
-  linear_s8   two-stage (every kernel); cat/BN/leaky_relu in float32 with roundf (half away from zero), as the
-  C reference kernels do; maxpool, avgpool (round half away, C integer division), view.
-"""
+"""Lower lstm_s8 to the all-integer cell lstm_q_s8 and re-bake the golden.
+Usage: lower_lstm_int.py GRAPH.json WEIGHTS.npz IO.npz [--conv-numerics reference|gemmini] [--seq-inputs IN.npz --seq-out OUT.npz]"""
 from __future__ import annotations
 
 import argparse

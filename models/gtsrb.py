@@ -1,24 +1,4 @@
-"""SignNet GTSRB street-sign classifier wrapper for the modelblaster flow.
-
-Sources the canonical PyTorch class from the vendored gtsrb_arch.py (see that
-module's docstring) and loads the trained GRAYSCALE checkpoint by default. The
-deployed graph is SignNetSoftmax(SignNet(...)) — base logits + a softmax head —
-so the int8 flow exercises softmax_s8, matching the standalone eval_int8.py
-that validated float 99.0% / int8 98.97% (STOP recall 1.0) with the faithful
-fold_conv_bn=False extractor.
-
-Deploy config (the io.npz golden anchor + IR shapes):
-
-    in_ch = 1   input_size = 48   n_classes = 43   ->  [1, 1, 48, 48]
-
-Preprocessing MIRRORS the standalone data.py byte-for-byte so float, calib and
-deploy paths see identical inputs: Resize((48, 48)), Grayscale(1), ToTensor()
-(raw [0, 1], NO mean/std normalization — matches the HM01B0 deploy path of raw
-pixels / 255).
-
-Override the checkpoint path via MODELBLASTER_GTSRB_CKPT, and the GTSRB dataset
-root (for calibration / the golden anchor) via MODELBLASTER_GTSRB_DATA.
-"""
+"""SignNet GTSRB street-sign classifier wrapper for the modelblaster flow."""
 
 from __future__ import annotations
 
@@ -28,17 +8,15 @@ import torch
 
 from . import gtsrb_arch
 
-# Committed alongside this module (mirrors models/dronet.py) — previously an
-# absolute path into one user's scratch dir, which doesn't exist on any other
-# checkout.
+# Committed alongside this module (mirrors models/dronet.py) — previously an absolute path into one user's
+# scratch dir, which doesn't exist on any other checkout.
 _DEFAULT_CKPT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "checkpoints", "gtsrb", "best.pt",
 )
 
-# GTSRB dataset root for calibration / golden-anchor loading (the standalone
-# gtsrb_signclf data dir, the same ROOT data.py used). There is no default:
-# set MODELBLASTER_GTSRB_DATA to any torchvision.datasets.GTSRB layout.
+# GTSRB dataset root for calibration / golden-anchor loading (the standalone gtsrb_signclf data dir, the same
+# ROOT data.py used). There is no default: set MODELBLASTER_GTSRB_DATA to any torchvision.datasets.GTSRB layout.
 _DATA_ROOT = os.environ.get("MODELBLASTER_GTSRB_DATA", "")
 
 # Fixed grayscale deploy config — the trained checkpoint is 1-channel 48x48.
@@ -89,10 +67,7 @@ def _get_transforms():
 
 
 def _train_tensors(n: int) -> list[torch.Tensor]:
-    """`n` real GTSRB *train* images, preprocessed like data.py, each as a
-    [1, 1, 48, 48] tensor. Indices are evenly spaced (np.linspace) over the
-    train split — the same selection eval_int8.py used, so index 0 (== the
-    golden anchor) is train image 0."""
+    """`n` real GTSRB *train* images, preprocessed like data.py, each as a [1, 1, 48, 48] tensor."""
     import numpy as np  # noqa: PLC0415
     from torchvision.datasets import GTSRB  # noqa: PLC0415
 
@@ -103,12 +78,8 @@ def _train_tensors(n: int) -> list[torch.Tensor]:
 
 
 def get_sample_input(seed: int = 1) -> torch.Tensor:
-    """One real GTSRB train frame, NCHW grayscale [1, 1, 48, 48] in [0, 1].
-
-    Real-image input makes a meaningful io.npz golden even at
-    --num-calibration 1. Falls back to a deterministic torch.randn only if the
-    GTSRB dataset isn't available (with a warning); with --num-calibration > 1
-    the golden anchor is get_calibration_samples()[0] anyway."""
+    """One real GTSRB train frame, NCHW grayscale [1, 1, 48, 48] in [0, 1]. Real-image input makes a meaningful
+    io.npz golden even at --num-calibration 1."""
     try:
         return _train_tensors(1)[0]
     except Exception as e:  # noqa: BLE001
@@ -120,10 +91,6 @@ def get_sample_input(seed: int = 1) -> torch.Tensor:
 
 
 def get_calibration_samples(n: int = 32) -> list[torch.Tensor]:
-    """`n` real GTSRB train images for int8 PTQ activation calibration,
-    preprocessed IDENTICALLY to data.py (grayscale, 48x48, ToTensor [0,1]).
-
-    Each sample is a [1, 1, 48, 48] tensor; the first becomes the io.npz
-    golden anchor. More samples widen the per-tensor activation ranges so the
-    int8 scales reflect the true distribution (not a single frame)."""
+    """`n` real GTSRB train images for int8 PTQ activation calibration, preprocessed IDENTICALLY to data.py
+    (grayscale, 48x48, ToTensor [0,1])."""
     return _train_tensors(n)

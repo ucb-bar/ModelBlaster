@@ -135,11 +135,8 @@ def main():
     fp32_dist = float(dist_t[0, 0])
     fp32_wp = action_t[0].cpu().numpy()  # (5, 4), already cumsum'd by ViNT
 
-    # ---- (2) int8 representation ceiling ---------------------------------
-    # io.npz["output"] is the captured tensor (PyTorch fp32 at linear_24,
-    # which is the pre-tail intermediate), passed through our composite
-    # kernel's numpy oracle to apply cumsum + normalize. So this is the
-    # "perfect int8 forward" upper bound on accuracy.
+    # (2) int8 representation ceiling: io.npz["output"] is the captured tensor (PyTorch fp32 at linear_24, the
+    # pre-tail intermediate).
     io = np.load(Path(args.ir_dir) / "io.npz")
     # io.npz["output"] is the composite's expected output (21 fp32):
     ceil_dist = float(io["output"][0])

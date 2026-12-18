@@ -1,28 +1,5 @@
-"""Two silent wrong-answer bugs found in ViNT's extracted int8 graph.
-
-Both were invisible to every existing check: the generated C compiled, ran
-and produced a plausible int8 tensor. A per-op comparison against FP32 on the
-host (rel-L2 0.005 -> 0.907 at dispatch 3; pad error steps of -8..-28 dB) is
-what found them. These tests pin them with SMALL synthetic graphs, generated
-through the real skeleton + kernel generators, compiled with the host cc, and
-compared bit-for-bit against an integer numpy oracle.
-
-1. Weight layout. `conv2d_s8_pc` on a gemmini backend has its weights packed
-   OIHW -> flat HWIO at codegen (gemmini_im2col_full_C declares that layout),
-   but weight emission runs BEFORE kernel selection. When the build then
-   falls back to the scalar reference kernel, the reference indexed OIHW and
-   read the HWIO blob. It must follow the pack macro the backend compiles
-   kernels with, the way conv2d_s8's reference already does.
-
-2. pad_s8 ignored scales. The graph gives output scale != input scale (8 of
-   ViNT's 10 pads) and the kernel copied int8 codes, re-scaling the whole
-   feature map by scale_in/scale_out. It must requantise, integer-only, ties
-   away from zero, and stay a copy when the scales are equal.
-
-The oracle is deliberately NOT the code under test: the conv oracle is a
-straight numpy transcription of the documented Q0.31 per-channel arithmetic
-on OIHW weights, and the pad oracle is exhaustive float64 round-half-away.
-"""
+"""Two silent wrong-answer bugs found in ViNT's extracted int8 graph. Both were invisible to every existing
+check: the generated C compiled, ran and produced a plausible int8 tensor."""
 
 from __future__ import annotations
 
@@ -64,9 +41,7 @@ def _rha(x):
     return np.where(x >= 0, np.floor(x + 0.5), np.ceil(x - 0.5))
 
 
-# --------------------------------------------------------------------------
 # pad arithmetic, independent of C
-# --------------------------------------------------------------------------
 
 class PadRequantArithmetic(unittest.TestCase):
 
@@ -96,9 +71,7 @@ class PadRequantArithmetic(unittest.TestCase):
         self.assertEqual(got.tolist(), [-128, -128, 127, 127])
 
 
-# --------------------------------------------------------------------------
 # generated C, compiled on the host
-# --------------------------------------------------------------------------
 
 _BACKENDS = ["scalar", "gemmini_q31"]
 
@@ -309,10 +282,7 @@ class GeneratedCMatchesGolden(unittest.TestCase):
 
 
 class CuratedPadKernelAgreesWithReference(unittest.TestCase):
-    """kernels/gemmini_q31's pad_s8 is plain C (memset/memcpy), so it can be
-    built and checked on the host. A copy-only curated kernel would pass the
-    old verify shapes and silently reintroduce bug 2 where it is selected.
-    (kernels/rvv_f16's needs RVV intrinsics and is NOT checked here.)"""
+    """kernels/gemmini_q31's pad_s8 is plain C (memset/memcpy), so it can be built and checked on the host."""
 
     def test_row_memcpy_matches_reference_including_requantise(self):
         import ctypes
@@ -371,9 +341,7 @@ class PackingAgreesWithKernelCflags(unittest.TestCase):
         self.assertGreater(packed, 0)
 
     def test_pc_pack_follows_a_declared_kernel_not_a_mentioned_macro(self):
-        # "The op's reference mentions a pack macro" must not turn into IHWOC. A backend
-        # packs conv2d_s8_pc IHWOC only because an algorithm affined to it declares that
-        # layout (rvv_vsmul_vnclip_pc on the rvv family); with no such kernel it stays OIHW.
+        # "The op's reference mentions a pack macro" must not turn into IHWOC.
         from modelblaster.pipeline.reference_kernels import KERNEL_SPECS
         for name in ("rvv", "rvv_x60", "rvv_f16"):
             declared = {a.weight_layout for a in KERNEL_SPECS["conv2d_s8_pc"].algorithms

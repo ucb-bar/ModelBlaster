@@ -1,17 +1,4 @@
-"""SignNet model definition (PyTorch) — GTSRB street-sign classifier.
-
-Vendored from the standalone gtsrb_signclf/model.py so this submodule doesn't
-depend on a specific parent-repo layout to find its own architecture. Keep in
-sync if the upstream copy changes.
-
-Compact standard-conv CNN for GTSRB, envelope-matched to the KU040 Gemmini.
-All convs are plain 3x3 (NO depthwise), BN + ReLU, global-avg-pool + FC head.
-FX-traceable so modelblaster.pipeline.extract_graph can quantize it faithfully.
-
-SignNetSoftmax is the DEPLOY wrapper: base logits + a softmax head so the int8
-flow exercises softmax_s8 (this is the module the standalone eval_int8.py
-quantized to reach float 99.0% / int8 98.97%, STOP recall 1.0).
-"""
+"""SignNet model definition (PyTorch) — GTSRB street-sign classifier."""
 
 import torch
 import torch.nn as nn

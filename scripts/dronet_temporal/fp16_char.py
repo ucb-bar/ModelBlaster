@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""Per-op fp16 characterization for DroNet int8->hybrid.
-Which ops, run in fp16 (compute+accumulate, full-precision weights), recover the
-most of the float steering EVA? Measures a progressive promotion sweep + isolates.
-DATASET=simforest|himax. Faithful: non-promoted ops use the int8 golden; hybrid
-with no promotions is verified bit-exact vs int8_sim."""
+"""Per-op fp16 characterization for DroNet int8->hybrid. Which ops, run in fp16 (compute+accumulate, full-
+precision weights), recover the most of the float steering EVA?"""
 import os, sys, json, csv, glob, time
 os.environ["MODELBLASTER_DRONET_CHANNELS"]="1"
 DATASET=os.environ.get("DATASET","simforest")

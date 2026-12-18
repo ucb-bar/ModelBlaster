@@ -1,19 +1,4 @@
-"""DroNet checkpoint selection for scaled / grayscale geometries.
-
-A non-default geometry (MODELBLASTER_DRONET_CHANNELS != 3 or
-MODELBLASTER_DRONET_INPUT != 112) cannot use the default 3x112x112
-checkpoint. It must:
-
-- stay at its seeded random init when MODELBLASTER_DRONET_CKPT is unset, so
-  images built without a checkpoint keep their exact weights;
-- load a checkpoint named by MODELBLASTER_DRONET_CKPT strictly when every key
-  and shape matches;
-- refuse a checkpoint for another geometry with an error that names the
-  mismatch, never fall back to random weights.
-
-models/dronet.py reads the environment at import, so each case runs in a
-fresh interpreter.
-"""
+"""DroNet checkpoint selection for scaled / grayscale geometries."""
 
 from __future__ import annotations
 

@@ -121,10 +121,7 @@ def main():
             print(f"{nm:<22s}  size mismatch: ref={ref_arr.size} "
                   f"spike={spike_arr.size}")
             continue
-        # Reference: PyTorch fp32 values. But the spike returns values
-        # at the int8 representation's scale — so we compare apples to
-        # apples by also quantize+dequant the fp32 reference at the
-        # same scale (the "int8 ceiling" at this tensor).
+        # Reference: PyTorch fp32 values.
         scale = spike_blocks[nm]["scale"]
         ref_quant = np.round(ref_arr / scale).clip(-127, 127).astype(np.int8)
         ref_ceil = ref_quant.astype(np.float32) * scale

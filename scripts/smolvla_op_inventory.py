@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""Inventory SmolVLA's operator composition and ModelBlaster's coverage of it.
-
-The plan's SmolVLA milestone is deliberately staged: export and inventory first,
-identify the dominant ops, and only then decide what lowering to add. Full int8
-SmolVLA is a separate milestone and must not block anything.
-
-This produces the inventory. It reads the torch.export graph directly rather
-than ModelBlaster's IR, because the point is to see *everything the model
-contains*, including what the lowering path currently drops -- a walker that
-emits 2 ops for a 450M model is reporting its own coverage, not the model.
-
-Output: counts per aten op, which map to an existing ModelBlaster kernel, and
-which do not, ordered so the biggest gaps come first.
-"""
+"""Inventory SmolVLA's operator composition and ModelBlaster's coverage of it."""
 
 from __future__ import annotations
 
@@ -42,9 +29,8 @@ ATEN_TO_KERNEL = {
     # calling an RMSNorm module, so the decomposed ops map to the same kernel.
     "pow": "rmsnorm_s8", "rsqrt": "rmsnorm_s8",
     "sin": "sin_s8", "cos": "cos_s8",
-    # sdpa is decomposed into matmul_s8 -> softmax_s8 -> matmul_s8 rather than
-    # given a fused kernel: matmul_s8 already carries transpose_b and scale_div,
-    # which is exactly QK^T/sqrt(d).
+    # sdpa is decomposed into matmul_s8 -> softmax_s8 -> matmul_s8 rather than given a fused kernel: matmul_s8
+    # already carries transpose_b and scale_div, which is exactly QK^T/sqrt(d).
     "scaled_dot_product_attention": "matmul_s8",
     "where": "mul_s8", "clamp": "relu_s8", "min": "relu_s8",
     "reciprocal": "mul_s8", "sum": "avgpool2d_s8",
@@ -60,9 +46,8 @@ ATEN_TO_KERNEL = {
     "full": None, "zeros": None, "ones": None, "arange": None,
     "empty": None, "scalar_tensor": None, "lift_fresh_copy": None,
     "empty_like": None, "zeros_like": None, "ones_like": None,
-    # Bookkeeping the exporter inserts, not computation. Counting these as
-    # gaps made coverage look far worse than it is: _assert_tensor_metadata
-    # alone is 473 of 4379 nodes and costs nothing at runtime.
+    # Bookkeeping the exporter inserts, not computation. Counting these as gaps made coverage look far worse
+    # than it is: _assert_tensor_metadata alone is 473 of 4379 nodes and costs nothing at runtime.
     "_assert_tensor_metadata": None, "_assert_scalar": None,
     "_local_scalar_dense": None, "sym_size": None, "sym_constrain_range": None,
     "getitem": None, "<built-in function getitem>": None,

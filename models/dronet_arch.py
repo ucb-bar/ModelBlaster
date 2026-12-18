@@ -1,10 +1,4 @@
-"""DroNet model definition (PyTorch).
-
-Vendored from the top-level repo's qnn_models/dronet.py (the original DroNet
-with its SMALL flag parameterized), so this
-submodule doesn't depend on a specific parent-repo layout to find its own
-model architecture. Keep in sync if the upstream copy changes.
-"""
+"""DroNet model definition (PyTorch)."""
 
 import numpy as np
 import torch
@@ -43,15 +37,7 @@ class DronetTorch(nn.Module):
 
         self.dropout1 = nn.Dropout()
 
-        # Flatten width FOLLOWS THE INPUT GEOMETRY. It used to be hardcoded
-        # (2048 for `small`), which silently pinned DroNet to a 112x112 input:
-        # every other resolution built a model whose head could not accept its
-        # own trunk output --
-        #   RuntimeError: mat1 and mat2 shapes cannot be multiplied
-        #                 (1x1152 and 2048x1)
-        # Probing the trunk gives the correct width for ANY img_dims and
-        # reproduces 2048 exactly at the default, so the trained checkpoint
-        # still loads unchanged.
+        # Flatten width FOLLOWS THE INPUT GEOMETRY.
         _was_training = self.training
         self.eval()
         with torch.no_grad():
@@ -74,9 +60,8 @@ class DronetTorch(nn.Module):
         torch.nn.init.kaiming_normal_(self.conv_modules[8].weight)
 
     def _trunk(self, x):
-        """Conv/BN/residual stack up to the flatten. Split out of forward so
-        __init__ can probe its output width; forward's behaviour is
-        unchanged."""
+        """Conv/BN/residual stack up to the flatten. Split out of forward so __init__ can probe its output
+        width; forward's behaviour is unchanged."""
         bn_idx = 0
         conv_idx = 1
         relu_idx = 0

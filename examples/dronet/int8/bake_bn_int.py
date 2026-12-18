@@ -1,24 +1,6 @@
 #!/usr/bin/env python3
-"""Dronet-scoped post-generation bake of integer batchnorm params.
-
-TACIT showed the three dronet BN layers spend ~2.2% of the inference in the
-one-time per-channel float->fixed setup (soft-float on the misa.F=0 core). Those
-scale/bias/scale_in/scale_out are compile-time constants, so this script does the
-whole float->fixed decomposition ONCE in Python (bit-identical float32 math to
-gemmini_q31_rvv_batchnorm2d_s8_direct.c) and bakes int32 Mc[], int32 Bc[], int8
-S[] per BN node, swapping in the zero-float `_iq` kernel.
-
-Scope: patches ONLY the generated dronet files (kernels.c/weights.c/weights.h/
-model.c/kernels.h). It does NOT touch the shared ModelBlaster pipeline, so no
-other model is affected. Idempotent. Run after generate_skeleton (i.e. after the
-normal gen for the hetero build), before `west build`.
-
-Bit-exactness: `direct` computes the SAME Mc/Bc/S at runtime and applies the
-SAME acc=x*Mc+Bc; round_half_away(acc>>S). Baking the identical constants leaves
-the output byte-identical (validated on FPGA: max_abs_err=0).
-
-Usage: python bake_bn_int.py <generated/hetero dir>
-"""
+"""Dronet-scoped post-generation bake of integer batchnorm params. TACIT showed the three dronet BN layers spend
+~2.2% of the inference in the one-time per-channel float->fixed setup (soft-float on the misa.F=0 core)."""
 import sys, os, re, json
 import numpy as np
 
@@ -80,9 +62,7 @@ def main():
         arr_c.append(c_int_array("int8_t",  base + "_S",  Sh))
         for nm, ct, n in ((base+"_Mc","int32_t",len(Mc)),(base+"_Bc","int32_t",len(Bc)),(base+"_S","int8_t",len(Sh))):
             arr_h.append(f"extern const {ct} {nm}[{n}];\n")
-        # rewrite this node's dispatch call in model.c:
-        # kernel_batchnorm2d_s8_dronet(IN, dronet_<node>_scale_..., dronet_<node>_bias_fused_..., OUT, N,C,H,W, Sin f, Sout f, MIN, MAX)
-        #   -> kernel_batchnorm2d_s8_dronet(IN, dronet_<node>_Mc, _Bc, _S, OUT, N,C,H,W, MIN, MAX)
+        # rewrite this node's dispatch call in model.c: kernel_batchnorm2d_s8_dronet.
         pat = re.compile(
             r"kernel_batchnorm2d_s8_dronet\(\s*([^,]+?),\s*dronet_" + re.escape(node) +
             r"_scale_\w+,\s*dronet_" + re.escape(node) +

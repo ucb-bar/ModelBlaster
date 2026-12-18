@@ -1,6 +1,5 @@
-"""Faithful int8 forward: verbatim reuse of modelblaster extract_int8's golden
-simulator loop. Same _sim_* primitives, same requantize, same scheme as the deploy.
-Returns the `activations` dict so the caller can read any output tensor (e.g. steer)."""
+"""Faithful int8 forward: verbatim reuse of modelblaster extract_int8's golden simulator loop. Same _sim_*
+primitives, same requantize, same scheme as the deploy."""
 import numpy as np
 from modelblaster.pipeline.extract_graph import (
     _sim_conv2d_s8, _sim_batchnorm2d_s8, _sim_silu_s8, _sim_conv2d_int32_acc,
@@ -53,9 +52,8 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
                 weights_blob[op["weight"]], weights_blob[op["bias"]])
         elif op["op"] in ("conv2d_batchnorm2d_s8",
                           "conv2d_batchnorm2d_silu_s8"):
-            # Fused conv→bn(→silu): run the sub-ops in sequence through the
-            # same primitives as the standalone path so the golden is
-            # bit-exact with the composed C reference kernel.
+            # Fused conv→bn(→silu): run the sub-ops in sequence through the same primitives as the standalone
+            # path so the golden is bit-exact with the composed C reference kernel.
             cur = in_arr
             for sub in op["sub_ops"]:
                 sk = sub["op"]
@@ -89,13 +87,7 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
             scaled = np.clip(scaled, q["activation_min"], q["activation_max"])
             activations[out_name] = scaled.astype(np.int8)
         elif op["op"] == "conv2d_silu_s8":
-            # Fused conv2d + SiLU (extended fusion, gated by --enable-fusion
-            # in extract_int8). Same accumulate + requantize as conv2d_s8,
-            # but the intermediate is clamped to the PLAIN int8 range
-            # (bias/activation_min/max only bound the final SiLU output,
-            # per CONV2D_SILU_S8's semantics in reference_kernels.py) —
-            # mirrors kernel_conv2d_silu_s8's reference impl exactly,
-            # including reusing the intermediate as the SiLU LUT index.
+            # Fused conv2d + SiLU (extended fusion, gated by --enable-fusion in extract_int8).
             sh = op["shape"]
             q = op["quant"]
             w_q = weights_blob[op["weight"]].astype(np.int32)
@@ -113,13 +105,7 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
             v = np.clip(v, q["activation_min"], q["activation_max"])
             activations[out_name] = v.astype(np.int8)
         elif op["op"] == "conv2d_pool_s8":
-            # Fused conv2d + maxpool2d (extended fusion, gated by
-            # --enable-fusion). Same accumulate + requantize + clamp as
-            # conv2d_s8 (activation_min/max bound the PRE-pool
-            # intermediate exactly as a standalone conv2d_s8 would), then
-            # the SAME sliding-window max as the standalone maxpool2d_s8
-            # branch below, parameterized by this op's pool_* shape keys.
-            # No second requantize — pool is scale-preserving.
+            # Fused conv2d + maxpool2d (extended fusion, gated by --enable-fusion).
             sh = op["shape"]
             q = op["quant"]
             w_q = weights_blob[op["weight"]].astype(np.int32)
@@ -259,9 +245,8 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
         elif op["op"] == "gelu_s8":
             q = op["quant"]
             import math as _math
-            # float32 with the kernel's own constant, not float64 with a more
-            # accurate 1/sqrt(2): the golden must reproduce what the device
-            # computes, including its constant.
+            # float32 with the kernel's own constant, not float64 with a more accurate 1/sqrt(2): the golden
+            # must reproduce what the device computes, including its constant.
             kInvSqrt2 = np.float32(0.70710678118)
             x = in_arr.astype(np.float32) * np.float32(q["scale_in"])
             erf = np.vectorize(_math.erf, otypes=[np.float32])
@@ -293,10 +278,8 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
         elif op["op"] == "lstm_s8":
             sh = op["shape"]; q = op["quant"]
             H = sh["hidden_size"]; IS = sh["input_size"]
-            # float64 throughout, matching the kernel's double: the op is
-            # evaluated in floating point, so golden and device agree only if
-            # both land well inside half an int8 LSB. float32 on both sides
-            # still disagreed by up to 2 LSB.
+            # float64 throughout, matching the kernel's double; golden and device agree only if both land well
+            # inside half an int8 LSB.
             w_ih = weights_blob[op["weight"]].astype(np.float64) * float(q["scale_w_ih"])
             w_hh = weights_blob[op["weight_hh"]].astype(np.float64) * float(q["scale_w_hh"])
             b = np.zeros((4 * H,), dtype=np.float64)
@@ -304,9 +287,8 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
                 b = ((weights_blob[op["bias"]] + weights_blob[op["bias_hh"]])
                      .astype(np.float64) * float(q["scale_b"]))
             h_name, c_name = op["state"]
-            # Persistent state: zero on the first step, then whatever the
-            # previous invocation left. The simulator has to model that or the
-            # golden diverges from the device on step 2 onwards.
+            # Persistent state: zero on the first step, then whatever the previous invocation left. The
+            # simulator has to model that or the golden diverges from the device on step 2 onwards.
             h_q = activations.get(h_name)
             c_q = activations.get(c_name)
             h = (np.zeros(H, np.float64) if h_q is None
@@ -342,9 +324,8 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
             PH, PW = sh["PH"], sh["PW"]
             cip = bool(sh.get("count_include_pad", 1))
             OH, OW = sh["OH"], sh["OW"]
-            # Pad with the quantized zero, which is the real 0 under symmetric
-            # per-tensor quantization -- so padded taps contribute nothing to
-            # the sum and only the divisor distinguishes count_include_pad.
+            # Pad with the quantized zero, which is the real 0 under symmetric per-tensor quantization -- so
+            # padded taps contribute nothing to the sum and only the divisor distinguishes count_include_pad.
             padded = np.pad(in_4d.astype(np.int32),
                             ((0, 0), (0, 0), (PH, PH), (PW, PW)))
             valid = np.pad(np.ones_like(in_4d, dtype=np.int32),
@@ -405,9 +386,8 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
             v = _round_half_away(in_arr.astype(np.float32) * inv)
             activations[out_name] = np.clip(v, -128, 127).astype(np.int8)
         elif op["op"] in ("cat2_c1_f16", "cat3_c1_f16", "cat4_c1_f16"):
-            # fp16 concat is a pure copy -- no requantization, which is the
-            # whole point: the int8 version had to squeeze 512 vision features
-            # (max-abs 0.24) onto the optical-flow-dominated output scale.
+            # fp16 concat is a pure copy -- no requantization, which is the whole point: the int8 version had to
+            # squeeze 512 vision features (max-abs 0.24) onto the optical-flow-dominated output scale.
             sh = op["shape"]
             N_, H_, W_ = sh["N"], sh["H"], sh["W"]
             parts = [activations[n].reshape(N_, c, H_, W_).astype(np.float16)
@@ -423,11 +403,8 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
                 y = y + weights_blob[op["bias"]].astype(np.float32)
             activations[out_name] = y.astype(np.float16)
         elif op["op"] == "lstm_f16":
-            # Mirrors kernel_lstm_f16: fp16 storage AND fp16 gate-GEMM
-            # accumulate (each product rounded to fp16, then added in fp16),
-            # with the sigmoid/tanh/cell update in float32. The fp16 accumulate
-            # is modelled step by step rather than as one matmul, because the
-            # rounding is what the device does.
+            # Mirrors kernel_lstm_f16: fp16 storage AND fp16 gate-GEMM accumulate (each product rounded to fp16,
+            # then added in fp16), with the sigmoid/tanh/cell update in float32.
             sh = op["shape"]
             H = int(sh["hidden_size"]); IS = int(sh["input_size"])
             w_ih = weights_blob[op["weight"]].reshape(4 * H, IS)
@@ -469,7 +446,6 @@ def simulate_int8(ops, weights_blob, inputs_q, input_node_names):
                 f"int8 simulator: unsupported op {op['op']}"
             )
 
-    # Concatenate outputs in IR order (matching multi-output goldens
-    # elsewhere). The surface dtype follows the IR: an fp16-promoted tail
-    # writes f16 outputs, everything else int8.
+    # Concatenate outputs in IR order (matching multi-output goldens elsewhere). The surface dtype follows the
+    # IR: f16 for an fp16-promoted tail, int8 otherwise.
     return activations

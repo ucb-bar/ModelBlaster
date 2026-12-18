@@ -1,7 +1,5 @@
 """A broader int8 calibration set (observations without reference actions) for SmolVLA: the 8 original
-calibration observations' frames at other brightnesses, plus HM01B0 frames from the PULP-DroNet v3 set
-that are NOT in the held-out set (make_heldout.py samples with seed 11; this samples others).
-   python make_calib.py OUT_DIR HELDOUT_DIR [--n-himax 16]"""
+calibration observations' frames at other brightnesses."""
 import argparse, glob, os, random, torch, numpy as np
 from pathlib import Path
 from PIL import Image, ImageEnhance

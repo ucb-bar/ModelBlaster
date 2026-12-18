@@ -1,49 +1,5 @@
-"""SmolVLA model wrapper for the modelblaster flow.
-
-Loads ``lerobot/smolvla_base`` through the canonical ``understanding_pi0``
-``SmolVLAOneStepNoCacheWrapper`` (one-step action inference, no KV
-cache). Two upstream packages are consumed off-tree:
-
-* ``Understanding-PI0`` at ``PI0_ROOT`` / ``UNDERSTANDING_PI0_ROOT``,
-  shipping the SmolVLA loader + the no-cache wrapper.
-* ``lerobot`` at ``LEROBOT_ROOT`` (default: a sibling checkout at
-  ``../lerobot``), shipping the ``SmolVLAPolicy`` class and constant
-  names.
-
-Both are pulled in via ``sys.path`` injection rather than as pip
-dependencies; the upstream pyproject deps would force diffusers /
-accelerate / transformers into every modelblaster venv whether the
-caller needs SmolVLA or not. ``HF_HOME`` should point at the same
-cache that holds the ``models--lerobot--smolvla_base`` snapshot
-(defaults to ``~/.cache/huggingface``); the wrapper does not download
-weights itself.
-
-Tracing: SmolVLA can NOT be FX-symbolically-traced — the policy uses
-``len()`` on dynamic tensors, list comprehensions over an unknown
-number of camera streams, and an HF Transformers model whose internals
-are not FX-traceable. The walker that consumes this module must go
-through ``pipeline/extract_graph_export.py`` (torch.export), same as
-ViNT.
-
-Inputs: ``get_sample_input()`` returns a flat tuple of
-``2 * num_cams + 5`` tensors:
-
-    [img_0 … img_{C-1}, mask_0 … mask_{C-1},
-     lang_tokens, lang_masks, state, noisy_actions, timestep]
-
-Sized per the published ``smolvla_base`` config: ``num_cams`` is
-inferred from the policy's image processor (typically 3 cameras at
-256×256), ``prompt_len`` defaults to 8 tokens.
-
-Environment overrides:
-
-* ``MODELBLASTER_SMOLVLA_MODEL_ID``  default ``lerobot/smolvla_base``
-* ``MODELBLASTER_SMOLVLA_PROMPT_LEN`` default ``8``
-* ``MODELBLASTER_SMOLVLA_IMAGE_HW``   default ``256x256``
-* ``MODELBLASTER_SMOLVLA_DEVICE``     default ``cpu`` (export needs CPU)
-* ``PI0_ROOT`` / ``UNDERSTANDING_PI0_ROOT`` — Understanding-PI0 repo root
-* ``LEROBOT_ROOT`` — lerobot repo root (with src/lerobot inside)
-"""
+"""SmolVLA model wrapper for the modelblaster flow. Loads ``lerobot/smolvla_base`` through the canonical
+``understanding_pi0`` ``SmolVLAOneStepNoCacheWrapper`` (one-step action inference, no KV cache)."""
 
 from __future__ import annotations
 
@@ -61,9 +17,8 @@ _DEFAULT_PROMPT_LEN = 8
 _DEFAULT_IMAGE_HW = (256, 256)
 _DEFAULT_DEVICE = "cpu"
 
-# Sibling checkouts next to this repo. Used as fallbacks when the
-# corresponding *_ROOT env vars are not set. Both are real upstream
-# checkouts, not vendored copies.
+# Sibling checkouts next to this repo. Used as fallbacks when the corresponding *_ROOT env vars are not set.
+# Both are real upstream checkouts, not vendored copies.
 _SIBLINGS = Path(__file__).resolve().parents[2]
 _FALLBACK_PI0_ROOT = _SIBLINGS / "Understanding-PI0"
 _FALLBACK_LEROBOT_ROOT = _SIBLINGS / "lerobot"
@@ -94,12 +49,8 @@ def _prepend_sys_path(p: Path) -> None:
 
 
 def _stub_groot_submodules() -> None:
-    """``lerobot.policies.__init__`` imports
-    ``lerobot.policies.groot.*`` whose dataclass surface is currently
-    broken (upstream issue). Pre-register empty stub modules so the
-    parent ``__init__.py`` succeeds without dragging in the broken
-    GR00T tree. Idempotent: only stubs entries that are not already
-    real modules."""
+    """``lerobot.policies.__init__`` imports ``lerobot.policies.groot.*`` whose dataclass surface is currently
+    broken (upstream issue)."""
     stubs = (
         "lerobot.policies.groot",
         "lerobot.policies.groot.configuration_groot",
@@ -111,18 +62,16 @@ def _stub_groot_submodules() -> None:
             continue
         mod = types.ModuleType(name)
         mod.__path__ = []  # type: ignore[attr-defined]
-        # Some lerobot top-level imports reach for ``GrootConfig`` even
-        # without instantiating it; provide a sentinel dataclass-like
-        # attribute so the import-time read succeeds.
+        # Some lerobot top-level imports reach for ``GrootConfig`` even without instantiating it; provide a
+        # sentinel dataclass-like attribute so the import-time read succeeds.
         if name.endswith(".configuration_groot"):
             mod.GrootConfig = type("GrootConfig", (), {})  # type: ignore[attr-defined]
         sys.modules[name] = mod
 
 
 def _ensure_environment() -> None:
-    """Resolve PI0 + lerobot + HF_HOME and wire them onto sys.path /
-    env. Runs at import time so any downstream import of lerobot
-    inside this module sees the correct paths."""
+    """Resolve PI0 + lerobot + HF_HOME and wire them onto sys.path / env. Runs at import time so any downstream
+    import of lerobot inside this module sees the correct paths."""
     pi0_root = _resolve_root(
         ("PI0_ROOT", "UNDERSTANDING_PI0_ROOT"),
         _FALLBACK_PI0_ROOT, "Understanding-PI0 repo",
@@ -133,9 +82,8 @@ def _ensure_environment() -> None:
         ("LEROBOT_ROOT",),
         _FALLBACK_LEROBOT_ROOT, "lerobot repo",
     )
-    # The lerobot package directory is at <root>/src/lerobot when the
-    # repo was checked out with its modern src-layout, or at
-    # <root>/lerobot for older layouts.
+    # The lerobot package directory is at <root>/src/lerobot when the repo was checked out with its modern src-
+    # layout, or at <root>/lerobot for older layouts.
     src_layout = lerobot_root / "src"
     _prepend_sys_path(src_layout if src_layout.is_dir() else lerobot_root)
 
@@ -199,9 +147,8 @@ def _build_policy_and_wrapper():
     return wrapper, flat_inputs, num_cams
 
 
-# Cached so callers that ask for both the model and the sample input
-# back-to-back do not pay the load cost twice (the policy weights are
-# ~hundreds of MB; instantiation is the dominant cost).
+# Cached so callers that ask for both the model and the sample input back-to-back do not pay the load cost twice
+# (the policy weights are ~hundreds of MB; instantiation is the dominant cost).
 _BUNDLE: Optional[tuple[torch.nn.Module, tuple[torch.Tensor, ...], int]] = None
 
 
@@ -219,23 +166,13 @@ def get_model() -> torch.nn.Module:
 
 
 def get_sample_input() -> tuple[torch.Tensor, ...]:
-    """Return a flat tuple of ``2 * num_cams + 5`` tensors suitable
-    for ``torch.export``. Order matches the wrapper's ``forward``
-    contract: image cams, image masks, then lang_tokens / lang_masks /
-    state / noisy_actions / timestep."""
+    """Return a flat tuple of ``2 * num_cams + 5`` tensors suitable for ``torch.export``."""
     _, flat_inputs, _ = _bundle()
     return tuple(flat_inputs)
 
 
 def get_calibration_spec(num_samples: int = 1) -> dict:
-    """Calibration spec for the modelblaster/datasets loader.
-
-    SmolVLA admission is intentionally limited to fp16 (no int8 PTQ)
-    in this phase; the spec exists so the extractor still emits the
-    declarative metadata that the rest of the pipeline expects. The
-    spec describes a single deterministic dummy sample sized per the
-    image / prompt env overrides.
-    """
+    """Calibration spec for the modelblaster/datasets loader."""
     h, w = _image_hw()
     prompt_len = int(
         os.environ.get("MODELBLASTER_SMOLVLA_PROMPT_LEN",

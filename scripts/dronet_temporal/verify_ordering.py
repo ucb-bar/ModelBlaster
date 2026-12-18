@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Verify frame ordering / contiguity within each acquisition of the PULP-DroNet v3
-HM01B0 dataset. Reports: are frames sequential by int(filename)? What is the
-inter-frame spacing distribution? Are there partition changes within acquisitions?
-"""
+"""Verify frame ordering / contiguity within each acquisition of the PULP-DroNet v3 HM01B0 dataset. Reports: are
+frames sequential by int(filename)? What is the inter-frame spacing distribution?"""
 import os, csv, glob, numpy as np
 from pathlib import Path
 

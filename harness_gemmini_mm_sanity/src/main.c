@@ -1,37 +1,5 @@
-/*
- * Minimal standalone gemmini int32-accumulate sanity test for hart1 of the
- * real riskybird v3 KU040 board (RocketKU040DroneDualConfig,
- * Q31Ws32x32AccGemminiConfig, DIM=32). NOT DroNet -- isolates whether the
- * gemmini systolic array's raw int32 MAC accumulate is correct on this
- * silicon at all, independent of any Q0.31 requant/mvout-scale path
- * (variant A's requant is deterministic and was already spike-bit-exact,
- * so a real-board mismatch there means the ACCUMULATOR itself is wrong).
- *
- * Uses tiled_matmul_auto(..., full_C=true, ...) -- the same high-level
- * gemmini entry point modelblaster's linear_s8/conv2d_s8 bit-exact
- * kernels already call (kernels/gemmini_q31/gemmini_q31_linear_s8_
- * gemmini_tiled_matmul.c) -- with full_C=true so gemmini drains the RAW
- * int32 accumulator with NO scale/round/clamp anywhere in the path. That
- * raw int32 C is compared element-by-element against a CPU int32
- * reference of the SAME known int8 A/B, computed with the identical
- * transpose_B=true convention (weight physically [N,K], gemmini reads it
- * as logical [K,N]).
- *
- * Two sizes, one ELF:
- *   (a) single-tile 32x32x32  (== DIM) -- no gemmini-side tiling/
- *       double-buffering at all; a fail here means basic compute/config
- *       is wrong (DIM/sp/acc/dataflow/mvin-scale mismatch vs the real
- *       bitstream).
- *   (b) multi-tile 128x128x128 (4x4x4 tiles of 32) -- forces the tiled_
- *       matmul_auto scratchpad + double-buffering path (the same class
- *       of path spike's "LOOP_WS bounds too large" aborted on post-BN-
- *       bake). A fail here with (a) passing points at tiling/scratchpad
- *       overflow specifically, not basic array compute.
- *
- * Console line format (one per test):
- *   GEMMINI_MM_INT32 size=<M>x<K>x<N> max_abs_err=<n> PASS|FAIL
- * followed by a handful of "  sample[i]: gemmini=<v> cpu=<v>" lines.
- */
+/* Minimal standalone gemmini int32-accumulate sanity test for hart1 of the real riskybird v3 KU040 board
+ * (RocketKU040DroneDualConfig, Q31Ws32x32AccGemminiConfig, DIM=32). */
 
 #include <stdint.h>
 #include <stddef.h>
@@ -86,18 +54,14 @@ static void run_test(const char *label, int8_t *A, int8_t *Bt, int32_t *C,
     fill(A, M, K, Bt, N);
     cpu_ref(A, Bt, ref, M, K, N);
 
-    /* Enable mstatus.XS=Dirty so RoCC custom-3 instructions don't trap
-     * (same as the modelblaster gemmini kernels do before their first
-     * gemmini call). */
+    /* Enable mstatus.XS=Dirty so RoCC custom-3 instructions don't trap (same as the modelblaster gemmini
+     * kernels do before their first gemmini call). */
     asm volatile("csrs mstatus, %0" : : "r"(0x18000) : "memory");
 
     gemmini_flush(0);
     asm volatile("fence" ::: "memory");
 
-    /* full_C=true: raw int32 accumulator out, no scale/round/clamp.
-     * D=NULL (no bias). transpose_A=false, transpose_B=true (Bt is
-     * physically [N,K], gemmini reads it as logical [K,N]) -- same
-     * convention as gemmini_q31_linear_s8_gemmini_tiled_matmul.c. */
+    /* full_C=true: raw int32 accumulator out, no scale/round/clamp. */
     tiled_matmul_auto(
         (size_t)M, (size_t)N, (size_t)K,
         A, Bt,

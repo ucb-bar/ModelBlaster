@@ -1,6 +1,5 @@
-"""Rocket iterative-multiplier early-out linear_q: algorithm linear_q/rocket_mul_eo, pin_only.
-Enable with MODELBLASTER_EXTENSIONS=<repo>/extensions/rocket_mul_eo.py and pin with --pin-algorithm linear_q=rocket_mul_eo.
-The kernel is kernels/scalar/scalar_linear_q_rocket_mul_eo.c."""
+"""linear_q/rocket_mul_eo (pin_only), kernel kernels/scalar/scalar_linear_q_rocket_mul_eo.c.
+Load with MODELBLASTER_EXTENSIONS=extensions/rocket_mul_eo.py; pin with --pin-algorithm linear_q=rocket_mul_eo."""
 from __future__ import annotations
 
 

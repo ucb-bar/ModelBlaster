@@ -1,25 +1,5 @@
-"""DroNet model wrapper for the modelblaster flow.
-
-Sources the canonical PyTorch class from the vendored dronet_arch.py (see
-that module's docstring) and loads the latest trained checkpoint by
-default. The trained config is:
-
-    img_dims = (112, 112)   img_channels = 3   small = True
-    -> linear_in = 2048 (after the conv/pool stack).
-
-Both 128×128×1 (the original demo) and 112×112×3 (the trained config) yield
-linear_in=2048 with small=True; we follow the trained config so the loaded
-weights match.
-
-Override the checkpoint path via MODELBLASTER_DRONET_CKPT. For a scaled or
-grayscale geometry (see below) the checkpoint is only read when that variable
-names one, and it must then match the geometry exactly.
-
-MODELBLASTER_DRONET_CALIB=<file.npy> supplies real int8 PTQ calibration frames
-(float32 NCHW, N x C x H x W, matching the geometry): get_sample_input() returns
-its first frame and get_calibration_samples(n) evenly spaced frames from it,
-which extract_graph uses with --num-calibration n.
-"""
+"""DroNet model wrapper for the modelblaster flow. Sources the canonical PyTorch class from the vendored
+dronet_arch.py (see that module's docstring) and loads the latest trained checkpoint by default."""
 
 from __future__ import annotations
 
@@ -29,26 +9,14 @@ import torch
 
 from . import dronet_arch
 
-# Committed alongside this module (see models/mlp_control.py for the same
-# fix applied there) -- previously an absolute path into one user's home
-# directory, which doesn't exist on any other checkout.
+# Committed alongside this module (see models/mlp_control.py for the same fix applied there) -- previously an
+# absolute path into one user's home directory, which doesn't exist on any other checkout.
 _DEFAULT_CKPT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "checkpoints", "dronet", "best.pt",
 )
 
 # Trained config: 3-channel input at 112x112.
-#
-# MODELBLASTER_DRONET_INPUT rescales the input for SCALED VARIANTS used in
-# scheduling / performance studies, and MODELBLASTER_DRONET_CHANNELS selects
-# the input channel count for GRAYSCALE variants (default 3 = the trained RGB
-# config, unchanged). Neither fits the default checkpoint, so such a geometry
-# loads a checkpoint only when MODELBLASTER_DRONET_CKPT names one trained for
-# it (strictly: every key and shape must match, see _load_matched_checkpoint),
-# and is otherwise left at its seeded random init. The golden is generated
-# from whichever weights the model holds, so bit-exactness checks either way,
-# but a random-init variant's predictions are meaningless: never quote one as
-# an accuracy result.
 _IMG_CHANNELS = int(os.environ.get("MODELBLASTER_DRONET_CHANNELS", "3"))
 _IMG_H = int(os.environ.get("MODELBLASTER_DRONET_INPUT", "112"))
 _IMG_W = _IMG_H
@@ -57,14 +25,8 @@ _CALIB = os.environ.get("MODELBLASTER_DRONET_CALIB")
 
 
 def _load_matched_checkpoint(m, ckpt_path: str) -> None:
-    """Load a checkpoint trained for THIS geometry into m, or raise.
-
-    Used for scaled / grayscale variants, which are otherwise left at seeded
-    random init. A checkpoint was explicitly asked for, so every key and every
-    shape must match: no partial load, and never a silent fall back to random
-    weights (the committed grayscale model once shipped random weights that
-    way, see the note above).
-    """
+    """Load a checkpoint trained for THIS geometry into m, or raise. Used for scaled / grayscale variants, which
+    are otherwise left at seeded random init."""
     if not os.path.isfile(ckpt_path):
         raise FileNotFoundError(
             f"MODELBLASTER_DRONET_CKPT={ckpt_path} does not exist")
@@ -117,10 +79,8 @@ def get_model(seed: int = 0):
     if unexpected:
         raise RuntimeError(f"unexpected keys in DroNet checkpoint: {unexpected}")
     if missing:
-        # The trained checkpoint only has the steering head trained; linear2
-        # (collision) is at random init in the checkpoint AND in our freshly
-        # built model. They might differ — that's fine for steering inference,
-        # but warn if other keys are missing.
+        # The trained checkpoint only has the steering head trained; linear2 (collision) is at random init in
+        # the checkpoint AND in our freshly built model.
         non_linear2 = [k for k in missing if not k.startswith("linear2.")]
         if non_linear2:
             raise RuntimeError(
@@ -165,10 +125,8 @@ def get_sample_input(seed: int = 1) -> torch.Tensor:
 
 if _CALIB:
     def get_calibration_samples(n: int = 32) -> list:
-        """`n` evenly spaced MODELBLASTER_DRONET_CALIB frames, each a
-        [1, C, H, W] tensor; the first (frame 0) is the io.npz golden anchor.
-        Defined only when the variable is set, so without it
-        --num-calibration keeps its old single-sample fallback."""
+        """`n` evenly spaced MODELBLASTER_DRONET_CALIB frames, each a [1, C, H, W] tensor; the first (frame 0)
+        is the io.npz golden anchor."""
         import numpy as np  # noqa: PLC0415
         a = _calib_frames()
         if n > a.shape[0]:

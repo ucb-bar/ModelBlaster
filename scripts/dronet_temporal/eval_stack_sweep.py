@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Progressive per-op fp16 characterization for the N-channel stacked DroNet
-(adapts fp16_char.py). Locates where the int8 loss lives and whether a fuller
-fp16 promotion (deployable: convs int8, rest fp16) recovers float accuracy.
-Faithful: non-promoted ops = int8 golden; hybrid(empty) verified bit-exact.
-Runs on the FULL leakage-free valid set (natural distribution)."""
+"""Progressive per-op fp16 characterization for the N-channel stacked DroNet (adapts fp16_char.py)."""
 import os, sys, json, csv, glob, time
 N=int(os.environ["N"]); NORM=90.0
 N_CALIB=int(os.environ.get("N_CALIB","64")); N_SUB=int(os.environ.get("N_SUB","6000"))

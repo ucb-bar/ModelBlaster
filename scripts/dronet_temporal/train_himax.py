@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""Train DroNet steering head on the REAL HM01B0 PULP-DroNet v3 dataset.
-Domain-matched: same Himax HM01B0 monochrome sensor as riskybird. Continuous yaw-rate.
-Grayscale 112x112 (deploy input). Official partition split. Steering head only.
-label_yaw_rate is raw deg/s (+-90) -> normalize /90 to [-1,+1] (+CCW=turn left, our convention).
-BALANCE=1 -> WeightedRandomSampler by |yaw| bins to counter the ~83% straight-flight zeros."""
+"""Train DroNet steering head on the REAL HM01B0 PULP-DroNet v3 dataset. Domain-matched: same Himax HM01B0
+monochrome sensor as riskybird. Continuous yaw-rate. Grayscale 112x112 (deploy input)."""
 import os, sys, time, csv, glob, argparse
 from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]    # this ModelBlaster checkout
