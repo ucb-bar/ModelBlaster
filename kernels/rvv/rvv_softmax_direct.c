@@ -46,8 +46,71 @@ static inline vfloat32m8_t mbsm_exp(vfloat32m8_t x, size_t vl)
         __riscv_vadd_vv_i32m8(__riscv_vreinterpret_v_f32m8_i32m8(y), n, vl));
 }
 
+
+#define MBSM_CH 8192
+#define MBSM_MAXCH 1024
+static float mbsm_cm[MBSM_MAXCH], mbsm_cs[MBSM_MAXCH];
+static inline float mbsm_exp1(float x)
+{
+    return __riscv_vfmv_f_s_f32m8_f32(mbsm_exp(__riscv_vfmv_v_f_f32m8(x, 1), 1));
+}
+/* chunked softmax: chunk c gets exp(x - m_c) and its sum s_c while it is cache-hot; then every chunk is scaled by
+ * exp(m_c - M) / sum_c' s_c' exp(m_c' - M), M = max_c m_c. Same expf; summation order differs. */
+static void mbsm_chunked(const float *input, float *output, int M, int K)
+{
+    const size_t vlm = __riscv_vsetvlmax_e32m8();
+    for (int m = 0; m < M; m++) {
+        const float *in = input + (long)m * K;
+        float *out = output + (long)m * K;
+        const int nch = (K + MBSM_CH - 1) / MBSM_CH;
+        float gmax = in[0];
+        for (int c = 0; c < nch; c++) {
+            const int k0 = c * MBSM_CH, k1 = k0 + MBSM_CH < K ? k0 + MBSM_CH : K;
+            vfloat32m8_t vmax = __riscv_vfmv_v_f_f32m8(in[k0], vlm);
+            for (int k = k0; k < k1; ) {
+                size_t vl = __riscv_vsetvl_e32m8((size_t)(k1 - k));
+                vmax = __riscv_vfmax_vv_f32m8_tu(vmax, vmax, __riscv_vle32_v_f32m8(in + k, vl), vl);
+                k += (int)vl;
+            }
+            const float mc = __riscv_vfmv_f_s_f32m1_f32(
+                __riscv_vfredmax_vs_f32m8_f32m1(vmax, __riscv_vfmv_s_f_f32m1(in[k0], 1), vlm));
+            vfloat32m8_t vsum = __riscv_vfmv_v_f_f32m8(0.0f, vlm);
+            for (int k = k0; k < k1; ) {
+                size_t vl = __riscv_vsetvl_e32m8((size_t)(k1 - k));
+                vfloat32m8_t v = mbsm_exp(__riscv_vfsub_vf_f32m8(__riscv_vle32_v_f32m8(in + k, vl), mc, vl), vl);
+                __riscv_vse32_v_f32m8(out + k, v, vl);
+                vsum = __riscv_vfadd_vv_f32m8_tu(vsum, vsum, v, vl);
+                k += (int)vl;
+            }
+            mbsm_cm[c] = mc;
+            mbsm_cs[c] = __riscv_vfmv_f_s_f32m1_f32(
+                __riscv_vfredusum_vs_f32m8_f32m1(vsum, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+            if (mc > gmax) gmax = mc;
+        }
+        float tot = 0.0f;
+        for (int c = 0; c < nch; c++) { mbsm_cm[c] = mbsm_exp1(mbsm_cm[c] - gmax); tot += mbsm_cs[c] * mbsm_cm[c]; }
+        const float inv = 1.0f / tot;
+        for (int c = 0; c < nch; c++) {
+            const int k0 = c * MBSM_CH, k1 = k0 + MBSM_CH < K ? k0 + MBSM_CH : K;
+            const float f = mbsm_cm[c] * inv;
+            for (int k = k0; k < k1; ) {
+                size_t vl = __riscv_vsetvl_e32m8((size_t)(k1 - k));
+                __riscv_vse32_v_f32m8(out + k, __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(out + k, vl), f, vl), vl);
+                k += (int)vl;
+            }
+        }
+    }
+}
+
 void kernel_softmax(const float *input, float *output, int M, int K) {
     const unsigned long irq = mbsm_irq_off();
+#ifdef MBSM_CH
+    if ((K + MBSM_CH - 1) / MBSM_CH <= MBSM_MAXCH) {
+        mbsm_chunked(input, output, M, K);
+        mbsm_irq_on(irq);
+        return;
+    }
+#endif
     const size_t vlm = __riscv_vsetvlmax_e32m8();
     for (int m = 0; m < M; m++) {
         const float *in = input + (long)m * K;

@@ -22,6 +22,27 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 KD = os.path.join(ROOT, "kernels", "rvv")
 BASE = "4ca8fef"
 MAXP = 7
+# variant knobs (set by --knob name=value); defaults = the committed kernels
+KNOBS = {"conv_pix_min_ow": 1 << 30,   # conv2d / stride-1 conv_transpose2d: pixel-lane path when OW >= this
+         "conv_flat_max_ow": 0,         # OC-lane conv path: OW < this -> pixel blocks of 7 flattened over (oh, ow)
+                                        # (pixels given by pointer, blocks may span output rows)
+         "conv_pix_outer": 0,           # OC-lane conv path: 1 = pixel block outer, OC blocks inner (input hot in L1)
+         "pmax": 7,                     # register block (accumulators per loaded vector)
+         "db": 0,                       # 1: inner loops unrolled by 2 with two loaded vectors (hides load latency)
+         "lmul": 4,                     # LMUL of the conv / GEMM micro-kernels (8: pmax should be 3)
+         "packb": 0,                    # GEMM: 1 = B column panels packed contiguous ([k][vl]) once per panel, A packed
+                                        # once per call; panel-outer loop order
+         "btpanel": 0,                  # packb path, matmul_tb / tatb: transpose B per column panel (no full B^T)
+         "btvec": 0,                    # packb=2 transposed-B panel pack with vector loads + strided vector stores
+         "arow": 0,                     # GEMM packb path: 1 = A rows read in place through R row pointers (no A pack)
+         "irqonly": 0,                  # 1: also emit sigmoid/swish/softplus = 4ca8fef + interrupt mask
+         "act": 0,                      # 1: also emit the selu / leaky_relu rewrites
+         "sm_chunk": 0,                 # softmax: >0 = per-chunk max/exp/sum while the chunk is cache-hot, chunks
+                                        # rescaled by exp(m_c - M) / sum in the final pass (one fewer DRAM pass)
+         "exp_magic": 0,                # softmax expf: round-to-nearest via the 1.5*2^23 magic add instead of vfcvt
+                                        # pairs (bit-identical results under RNE)
+         }
+DB = 0
 
 HDR = """/* source: curated */
 /* algorithm: {algo} */
@@ -44,7 +65,20 @@ def orig_as_static(name, op, new):
     t = orig(name)
     t = re.sub(rf"\bvoid\s+kernel_{op}\s*\(", f"static void {new}(", t)
     t = re.sub(rf"\bkernel_{op}\b", new, t)
+    t = t.replace("f32m4", "f32@@4").replace("e32m4", "e32@@4").replace("float32m4_t", "float32@@4_t")   # protected from the LMUL rewrite (see lm())
     return f"/* ---- fallback: the 4ca8fef kernel ({name}), unchanged apart from its name ---- */\n" + t + "\n"
+
+
+LM_FILES = ("rvv_conv2d_rvv_oc_blocked.c", "rvv_conv_transpose2d_rvv_oc_blocked.c", "rvv_matmul_direct.c",
+            "rvv_matmul_ta_direct.c", "rvv_matmul_tb_direct.c", "rvv_matmul_tatb_direct.c", "rvv_bmm_direct.c")
+
+
+def lm(text):
+    """micro-kernel LMUL knob: rewrite the generated m4 code to m<lmul>, leaving the 4ca8fef fallback untouched"""
+    L = KNOBS["lmul"]
+    if L != 4:
+        text = text.replace("f32m4", f"f32m{L}").replace("e32m4", f"e32m{L}").replace("float32m4_t", f"float32m{L}_t")
+    return text.replace("f32@@4", "f32m4").replace("e32@@4", "e32m4").replace("float32@@4_t", "float32m4_t")
 
 
 def irq(p):
@@ -72,16 +106,78 @@ def mk_oclane(p, P):
          "    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);"]
     for i in range(1, P):
         s.append(f"    vfloat32m4_t a{i} = a0;")
-    s += ["    for (int t = 0; t < T; t++) {",
-          "        const float *xp = x + toff[t];",
-          "        vfloat32m4_t vw = __riscv_vle32_v_f32m4(w, vl);",
-          "        w += wst;"]
-    for i in range(P):
-        s.append(f"        a{i} = __riscv_vfmacc_vf_f32m4(a{i}, xp[{i}], vw, vl);")
-    s.append("    }")
+    s += loop2(P, lambda i, j: f"const float *xp{j} = x + toff[t + {i}]; vfloat32m4_t vw{j} = __riscv_vle32_v_f32m4(w + {i} * wst, vl);",
+               lambda r, j, i: f"a{r} = __riscv_vfmacc_vf_f32m4(a{r}, xp{j}[{r}], vw{j}, vl);",
+               lambda i: [f"w += {i} * wst;"])
     for i in range(P):
         s.append(f"    __riscv_vsse32_v_f32m4(o + {i} * opix, ocs, a{i}, vl);")
     s.append("}\n")
+    return "\n".join(s)
+
+
+def loop2(nacc, load, fma, step, T="T", t="t"):
+    """inner loop over t < T: load(i, j) -> C stmt loading operand j for iteration offset i; fma(r, j, i) -> stmt;
+    step(i) -> pointer bump stmts after iteration offset i. DB=1 unrolls by 2 with two operand registers."""
+    s = []
+    if DB:
+        s += [f"    int {t} = 0;", f"    for (; {t} + 1 < {T}; {t} += 2) {{"]
+        s += ["        " + load(0, 0), "        " + load(1, 1)]
+        s += ["        " + fma(r, 0, 0) for r in range(nacc)]
+        s += ["        " + fma(r, 1, 1) for r in range(nacc)]
+        s += ["        " + x for x in step(2)]
+        s += ["    }", f"    if ({t} < {T}) {{", "        " + load(0, 0)]
+        s += ["        " + fma(r, 0, 0) for r in range(nacc)]
+        s += ["    }"]
+    else:
+        s += [f"    for (int {t} = 0; {t} < {T}; {t}++) {{", "        " + load(0, 0)]
+        s += ["        " + fma(r, 0, 0) for r in range(nacc)]
+        s += ["        " + x for x in step(1)]
+        s += ["    }"]
+    return s
+
+
+def tk_rows(p, R):
+    """pixel-lane conv: R output channels x vl output pixels of one row (m4, contiguous in the padded/phase-split
+    copy). Per tap: one unit-stride input load feeds R vfmacc with the R contiguous IHWOC weights as scalars."""
+    s = [f"static void {p}_tk{R}(const float *x, const int32_t *toff, int T, const float *w, ptrdiff_t wst, size_t vl,",
+         f"                     const float *bias, float *o, ptrdiff_t ost)", "{"]
+    for r in range(R):
+        s.append(f"    vfloat32m4_t c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
+    s += loop2(R, lambda i, j: f"vfloat32m4_t vx{j} = __riscv_vle32_v_f32m4(x + toff[t + {i}], vl);",
+               lambda r, j, i: f"c{r} = __riscv_vfmacc_vf_f32m4(c{r}, w[{i} * wst + {r}], vx{j}, vl);",
+               lambda i: [f"w += {i} * wst;"])
+    for r in range(R):
+        s.append(f"    __riscv_vse32_v_f32m4(o + {r} * ost, c{r}, vl);")
+    s.append("}\n")
+    s2 = [f"static void {p}_tk(int R, const float *x, const int32_t *toff, int T, const float *w, ptrdiff_t wst,",
+          f"                   size_t vl, const float *bias, float *o, ptrdiff_t ost)", "{", "    switch (R) {"]
+    for q in range(1, MAXP + 1):
+        s2.append(f"    case {q}: {p}_tk{q}(x, toff, T, w, wst, vl, bias, o, ost); break;")
+    s2 += ["    default: break;", "    }", "}\n"]
+    return "\n".join(s) + ("\n".join(s2) if R == MAXP else "")
+
+
+def mkg_oclane(p, P):
+    """like mk_oclane but pixel i has its own input base xb[i] and output base ob[i] (blocks may span rows)."""
+    s = [f"static void {p}_mg{P}(const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,",
+         f"                     size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)", "{"]
+    for i in range(P):
+        s.append(f"    const float *x{i} = xb[{i}];")
+    s.append("    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);")
+    for i in range(1, P):
+        s.append(f"    vfloat32m4_t a{i} = a0;")
+    s += loop2(P, lambda i, j: f"const ptrdiff_t o{j} = toff[t + {i}]; vfloat32m4_t vw{j} = __riscv_vle32_v_f32m4(w + {i} * wst, vl);",
+               lambda r, j, i: f"a{r} = __riscv_vfmacc_vf_f32m4(a{r}, x{r}[o{j}], vw{j}, vl);",
+               lambda i: [f"w += {i} * wst;"])
+    for i in range(P):
+        s.append(f"    __riscv_vsse32_v_f32m4(ob[{i}], ocs, a{i}, vl);")
+    s.append("}\n")
+    if P == MAXP:
+        s.append(f"static void {p}_mg(int P, const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,")
+        s.append(f"                   size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)\n{{\n    switch (P) {{")
+        for q in range(1, MAXP + 1):
+            s.append(f"    case {q}: {p}_mg{q}(xb, toff, T, w, wst, vl, bias, ob, ocs); break;")
+        s.append("    default: break;\n    }\n}\n")
     return "\n".join(s)
 
 
@@ -101,12 +197,25 @@ def gk_rows(p, R):
          f"                     const float *bias, float *c, ptrdiff_t cst)", "{"]
     for r in range(R):
         s.append(f"    vfloat32m4_t c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
-    s += ["    for (int k = 0; k < K; k++) {",
-          "        vfloat32m4_t vb = __riscv_vle32_v_f32m4(b, vl);",
-          "        b += bst;"]
+    s += loop2(R, lambda i, j: f"vfloat32m4_t vb{j} = __riscv_vle32_v_f32m4(b + {i} * bst, vl);",
+               lambda r, j, i: f"c{r} = __riscv_vfmacc_vf_f32m4(c{r}, a[{i} * ast + {r}], vb{j}, vl);",
+               lambda i: [f"a += {i} * ast;", f"b += {i} * bst;"], T="K", t="k")
     for r in range(R):
-        s.append(f"        c{r} = __riscv_vfmacc_vf_f32m4(c{r}, a[{r}], vb, vl);")
-    s += ["        a += ast;", "    }"]
+        s.append(f"    __riscv_vse32_v_f32m4(c + {r} * cst, c{r}, vl);")
+    s.append("}\n")
+    return "\n".join(s)
+
+
+def gk_rowptr(p, R):
+    """R rows x vl column lanes; A(m0+r, k) = a[r*ars + k*aks] read through R row pointers (no packing)."""
+    s = [f"static void {p}_gr{R}(const float *a, ptrdiff_t ars, ptrdiff_t aks, const float *b, ptrdiff_t bst, int K,",
+         f"                     size_t vl, const float *bias, float *c, ptrdiff_t cst)", "{"]
+    for r in range(R):
+        s.append(f"    const float *a{r} = a + {r} * ars;")
+        s.append(f"    vfloat32m4_t c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
+    s += loop2(R, lambda i, j: f"vfloat32m4_t vb{j} = __riscv_vle32_v_f32m4(b + {i} * bst, vl);",
+               lambda r, j, i: f"c{r} = __riscv_vfmacc_vf_f32m4(c{r}, a{r}[{i} * aks], vb{j}, vl);",
+               lambda i: [f"a{r} += {i} * aks;" for r in range(R)] + [f"b += {i} * bst;"], T="K", t="k")
     for r in range(R):
         s.append(f"    __riscv_vse32_v_f32m4(c + {r} * cst, c{r}, vl);")
     s.append("}\n")
@@ -154,18 +263,162 @@ static int {p}_gemm(const float *A, ptrdiff_t ars, ptrdiff_t aks, const float *B
     return 1;
 }
 """)
+    if KNOBS["packb"]:
+        AROW = KNOBS["arow"]
+        if AROW or KNOBS["packb"] == 2:
+            s += [gk_rowptr(p, R) for R in range(1, MAXP + 1)]
+        s.append(f"""
+#define {p.upper()}_AALL (1L << 20)
+#define {p.upper()}_BPK (4096L * 64)
+static float {p}_aall[{p.upper()}_AALL] __attribute__((aligned(64)));
+static float {p}_bpk[{p.upper()}_BPK] __attribute__((aligned(64)));
+/* packed variant: A row blocks packed once ([block][k][r]), then for each B column panel: copy the panel to a
+ * contiguous [k][vl] buffer and run every row block over it (unit-stride, sequential B loads). */
+static int {p}_gemm_pk(const float *A, ptrdiff_t ars, ptrdiff_t aks, const float *B, ptrdiff_t ldb, float *C,
+                       ptrdiff_t ldc, int M, int K, int N, const float *bias, int btr)
+{{
+    const size_t vlmax = __riscv_vsetvlmax_e32m4();
+    if ((long)M * K > {p.upper()}_AALL || (long)K * (long)vlmax > {p.upper()}_BPK)
+        return btr ? 0 : {p}_gemm(A, ars, aks, B, ldb, C, ldc, M, K, N, bias);
+    const int nb = (M + {MAXP - 1}) / {MAXP};
+    if (ars != 1 && !{AROW}) {{
+        int m0 = 0;
+        for (int bi = 0; bi < nb; bi++) {{
+            const int R = M / nb + (bi < M % nb ? 1 : 0);
+            for (int r = 0; r < R; r++) {{
+                const float *src = A + (ptrdiff_t)(m0 + r) * ars;
+                float *dst = {p}_aall + (ptrdiff_t)m0 * K + r;
+                for (int k = 0; k < K; k++) dst[(ptrdiff_t)k * R] = src[(ptrdiff_t)k * aks];
+            }}
+            m0 += R;
+        }}
+    }}
+    for (int n0 = 0; n0 < N; ) {{
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(N - n0));
+        if (btr) {{   /* B stored [N][K]: transpose the panel's vl rows into the (cache-resident) [k][vl] buffer */
+            for (int k0 = 0; k0 < K; k0 += 16) {{   /* 16-k tiles keep the touched panel lines L1-resident */
+                const int k1 = k0 + 16 < K ? k0 + 16 : K;
+                for (int j = 0; j < (int)vl; j++) {{
+                    const float *row = B + (ptrdiff_t)(n0 + j) * ldb;
+                    float *d = {p}_bpk + j;
+                    for (int k = k0; k < k1; k++) d[(ptrdiff_t)k * vl] = row[k];
+                }}
+            }}
+        }} else
+            for (int k = 0; k < K; k++)
+                __riscv_vse32_v_f32m4({p}_bpk + (ptrdiff_t)k * vl, __riscv_vle32_v_f32m4(B + (ptrdiff_t)k * ldb + n0, vl), vl);
+        int m0 = 0;
+        for (int bi = 0; bi < nb; bi++) {{
+            const int R = M / nb + (bi < M % nb ? 1 : 0);
+            const float *bb = bias ? bias + m0 : NULL;
+            float *c = C + (ptrdiff_t)m0 * ldc + n0;
+            if (ars != 1 && {AROW}) {{
+                const float *a = A + (ptrdiff_t)m0 * ars;
+                switch (R) {{""")
+        for R in range(1, MAXP + 1):
+            s.append(f"                case {R}: {p}_gr{R}(a, ars, aks, {p}_bpk, (ptrdiff_t)vl, K, vl, bb, c, ldc); break;")
+        s.append(f"""                default: break;
+                }}
+                m0 += R;
+                continue;
+            }}
+            const float *a = ars != 1 ? {p}_aall + (ptrdiff_t)m0 * K : A + (ptrdiff_t)m0 * ars;
+            const ptrdiff_t ast = ars != 1 ? R : aks;
+            switch (R) {{""")
+        for R in range(1, MAXP + 1):
+            s.append(f"            case {R}: {p}_gk{R}(a, ast, {p}_bpk, (ptrdiff_t)vl, K, vl, bb, c, ldc); break;")
+        s.append("""            default: break;
+            }
+            m0 += R;
+        }
+        n0 += (int)vl;
+    }
+    return 1;
+}
+""")
+        if KNOBS["packb"] == 2:
+            if KNOBS["btvec"]:   # unit-stride vector row loads + one strided vector store per row segment
+                BTPACK = """            for (int j = 0; j < (int)vl; j++) {
+                const float *row = B + (ptrdiff_t)(n0 + j) * ldb;
+                for (int k = 0; k < K; ) {
+                    size_t kv = __riscv_vsetvl_e32m8((size_t)(K - k));
+                    __riscv_vsse32_v_f32m8(pb + (ptrdiff_t)k * vl + j, (ptrdiff_t)(vl * sizeof(float)),
+                                           __riscv_vle32_v_f32m8(row + k, kv), kv);
+                    k += (int)kv;
+                }
+            }"""
+            else:
+                BTPACK = """            for (int k0 = 0; k0 < K; k0 += 16) {
+                const int k1 = k0 + 16 < K ? k0 + 16 : K;
+                for (int j = 0; j < (int)vl; j++) {
+                    const float *row = B + (ptrdiff_t)(n0 + j) * ldb;
+                    for (int k = k0; k < k1; k++) pb[(ptrdiff_t)k * vl + j] = row[k];
+                }
+            }"""
+            s.append(f"""
+#define {p.upper()}_BPA (1L << 20)
+static float {p}_bpa[{p.upper()}_BPA] __attribute__((aligned(64)));
+/* pack-all variant: every B column panel packed once ([panel][k][vl], panel n0 at n0*K), then row blocks outer
+ * (the block's A rows stay L1-resident across panels), panels inner. */
+static int {p}_gemm_pa(const float *A, ptrdiff_t ars, ptrdiff_t aks, const float *B, ptrdiff_t ldb, float *C,
+                       ptrdiff_t ldc, int M, int K, int N, const float *bias, int btr)
+{{
+    const size_t vlmax = __riscv_vsetvlmax_e32m4();
+    if ((long)K * (long)(N + (long)vlmax) > {p.upper()}_BPA) return {p}_gemm_pk(A, ars, aks, B, ldb, C, ldc, M, K, N, bias, btr);
+    for (int n0 = 0; n0 < N; ) {{
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(N - n0));
+        float *pb = {p}_bpa + (ptrdiff_t)n0 * K;
+        if (btr) {{
+{BTPACK}
+        }} else
+            for (int k = 0; k < K; k++)
+                __riscv_vse32_v_f32m4(pb + (ptrdiff_t)k * vl, __riscv_vle32_v_f32m4(B + (ptrdiff_t)k * ldb + n0, vl), vl);
+        n0 += (int)vl;
+    }}
+    const int nb = (M + {MAXP - 1}) / {MAXP};
+    int m0 = 0;
+    for (int bi = 0; bi < nb; bi++) {{
+        const int R = M / nb + (bi < M % nb ? 1 : 0);
+        const float *a = A + (ptrdiff_t)m0 * ars;
+        const float *bb = bias ? bias + m0 : NULL;
+        for (int n0 = 0; n0 < N; ) {{
+            size_t vl = __riscv_vsetvl_e32m4((size_t)(N - n0));
+            const float *pb = {p}_bpa + (ptrdiff_t)n0 * K;
+            float *c = C + (ptrdiff_t)m0 * ldc + n0;
+            if (ars != 1) {{
+                switch (R) {{""")
+            for R in range(1, MAXP + 1):
+                s.append(f"                case {R}: {p}_gr{R}(a, ars, aks, pb, (ptrdiff_t)vl, K, vl, bb, c, ldc); break;")
+            s.append("""                default: break;
+                }
+            } else {
+                switch (R) {""")
+            for R in range(1, MAXP + 1):
+                s.append(f"                case {R}: {p}_gk{R}(a, aks, pb, (ptrdiff_t)vl, K, vl, bb, c, ldc); break;")
+            s.append("""                default: break;
+                }
+            }
+            n0 += (int)vl;
+        }
+        m0 += R;
+    }
+    return 1;
+}
+""")
     return "\n".join(s)
 
 
 def pixel_blocks():
-    return """
-/* split n pixels into ceil(n/7) balanced blocks: block b has n/nb (+1 for the first n%nb) pixels */
-#define FP32OPT_BLOCKS(n, BODY)                                         \\
+    return f"""
+#define FP32OPT_PMAX {MAXP}
+""" + """
+/* split n pixels into ceil(n/PMAX) balanced blocks: block b has n/nb (+1 for the first n%nb) pixels */
+#define FP32OPT_BLOCKS(n_, BODY)                                         \\
     do {                                                                \\
-        const int nb_ = ((n) + 6) / 7;                                  \\
+        const int nb_ = ((n_) + FP32OPT_PMAX - 1) / FP32OPT_PMAX;        \\
         int u0 = 0;                                                     \\
         for (int b_ = 0; b_ < nb_; b_++) {                              \\
-            const int P = (n) / nb_ + (b_ < (n) % nb_ ? 1 : 0);         \\
+            const int P = (n_) / nb_ + (b_ < (n_) % nb_ ? 1 : 0);         \\
             BODY;                                                       \\
             u0 += P;                                                    \\
         }                                                               \\
@@ -230,11 +483,16 @@ def gen_conv2d():
     out = [HDR.format(algo="rvv_oc_blocked", desc=desc), irq(p), pixel_blocks(), zero_fill(p)]
     out += [mk_oclane(p, P) for P in range(1, MAXP + 1)]
     out.append(mk_dispatch_oclane(p))
+    out += [tk_rows(p, R) for R in range(1, MAXP + 1)]
+    out += [mkg_oclane(p, P) for P in range(1, MAXP + 1)]
     out.append(gemm_driver(p, 7 * 4096))
     out.append(orig_as_static("rvv_conv2d_rvv_oc_blocked.c", "conv2d", f"{p}_orig"))
     out.append(f"""
 #define {p.upper()}_XBUF (1L << 20)      /* floats: padded input copy (4 MB) */
 #define {p.upper()}_TMAX 65536           /* taps */
+#define {p.upper()}_PIXMIN {KNOBS["conv_pix_min_ow"]}   /* OW threshold of the pixel-lane path */
+#define {p.upper()}_FLATMAX {KNOBS["conv_flat_max_ow"]}   /* OW below which pixel blocks span rows */
+#define {p.upper()}_PIXOUTER {KNOBS["conv_pix_outer"]}   /* pixel block outer, OC blocks inner */
 static float {p}_x[{p.upper()}_XBUF] __attribute__((aligned(64)));
 static int32_t {p}_toff[{p.upper()}_TMAX];
 
@@ -286,8 +544,54 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
                               IHp, Jw);
             X = {p}_x;
         }}
+        if (OW >= {p.upper()}_PIXMIN) {{
+            /* pixel lanes x up to 7 output channels, contiguous stores */
+            for (int oh = 0; oh < OH; oh++) {{
+                const float *xr = X + (long)oh * SH * rp;
+                float *orow = output + (long)n * OC * P1 + (long)oh * OW;
+                FP32OPT_BLOCKS(OC, {{
+                    for (int ow0 = 0; ow0 < OW; ) {{
+                        size_t vl = __riscv_vsetvl_e32m4((size_t)(OW - ow0));
+                        {p}_tk(P, xr + ow0, {p}_toff, (int)T, weight + u0, OC, vl, bias ? bias + u0 : NULL,
+                               orow + (long)u0 * P1 + ow0, P1);
+                        ow0 += (int)vl;
+                    }}
+                }});
+            }}
+            continue;
+        }}
+        if (OW < {p.upper()}_FLATMAX) {{
+            /* small rows: pixel blocks of up to PMAX over the flattened (oh, ow) plane */
+            const float *xb[FP32OPT_PMAX];
+            float *ob[FP32OPT_PMAX];
+            for (int oc0 = 0; oc0 < OC; ) {{
+                size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc0));
+                float *oc_base = output + ((long)n * OC + oc0) * P1;
+                FP32OPT_BLOCKS((int)P1, {{
+                    for (int i = 0; i < P; i++) {{
+                        const int q = u0 + i;
+                        xb[i] = X + (long)(q / OW) * SH * rp + (q % OW);
+                        ob[i] = oc_base + q;
+                    }}
+                    {p}_mg(P, xb, {p}_toff, (int)T, weight + oc0, OC, vl, bias ? bias + oc0 : NULL, ob, ocs);
+                }});
+                oc0 += (int)vl;
+            }}
+            continue;
+        }}
         for (int oh = 0; oh < OH; oh++) {{
             const float *xr = X + (long)oh * SH * rp;
+            if ({p.upper()}_PIXOUTER) {{
+                FP32OPT_BLOCKS(OW, {{
+                    for (int oc0 = 0; oc0 < OC; ) {{
+                        size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc0));
+                        {p}_mk(P, xr + u0, {p}_toff, (int)T, weight + oc0, OC, vl, bias ? bias + oc0 : NULL,
+                               output + ((long)n * OC + oc0) * P1 + (long)oh * OW + u0, 1, ocs);
+                        oc0 += (int)vl;
+                    }}
+                }});
+                continue;
+            }}
             for (int oc0 = 0; oc0 < OC; ) {{
                 size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc0));
                 float *orow = output + ((long)n * OC + oc0) * P1 + (long)oh * OW;
@@ -316,12 +620,14 @@ def gen_convt():
     out = [HDR.format(algo="rvv_oc_blocked", desc=desc), irq(p), pixel_blocks(), zero_fill(p)]
     out += [mk_oclane(p, P) for P in range(1, MAXP + 1)]
     out.append(mk_dispatch_oclane(p))
+    out += [tk_rows(p, R) for R in range(1, MAXP + 1)]
     out.append(orig_as_static("rvv_conv_transpose2d_rvv_oc_blocked.c", "conv_transpose2d", f"{p}_orig"))
     out.append(f"""
 #define {p.upper()}_XBUF (1L << 20)      /* floats: padded input copy (4 MB) */
 #define {p.upper()}_WBUF (1L << 19)      /* floats: packed weights (2 MB) */
 #define {p.upper()}_TMAX 65536
 #define {p.upper()}_PHMAX 64
+#define {p.upper()}_PIXMIN {KNOBS["conv_pix_min_ow"]}   /* OW threshold of the pixel-lane path (stride 1) */
 static float {p}_x[{p.upper()}_XBUF] __attribute__((aligned(64)));
 static float {p}_w[{p.upper()}_WBUF] __attribute__((aligned(64)));
 static int32_t {p}_toff[{p.upper()}_TMAX];
@@ -404,6 +710,19 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
         for (int oh = 0; oh < OH; oh++) {{
             const int ph = oh % SH, a = oh / SH;
             const float *xr = {p}_x + (long)a * IWp;
+            if (SW == 1 && OW >= {p.upper()}_PIXMIN) {{
+                const int s0 = {p}_seg0[ph * SW], sn = {p}_segn[ph * SW];
+                float *orow = output + (long)n * OC * P1 + (long)oh * OW;
+                FP32OPT_BLOCKS(OC, {{
+                    for (int ow0 = 0; ow0 < OW; ) {{
+                        size_t vl = __riscv_vsetvl_e32m4((size_t)(OW - ow0));
+                        {p}_tk(P, xr + ow0, {p}_toff + s0, sn, {p}_w + (long)s0 * OC + u0, OC, vl,
+                               bias ? bias + u0 : NULL, orow + (long)u0 * P1 + ow0, P1);
+                        ow0 += (int)vl;
+                    }}
+                }});
+                continue;
+            }}
             for (int pw = 0; pw < SW && pw < OW; pw++) {{
                 const int U = (OW - pw + SW - 1) / SW;
                 const int s0 = {p}_seg0[ph * SW + pw], sn = {p}_segn[ph * SW + pw];
@@ -508,19 +827,31 @@ static void {p}_transpose(const float *B, int N, int K)
         }}
 }}
 """)
-    out.append(call_body.format(p=p, P=p.upper()))
+    P = p.upper()
+    G = {0: "_gemm", 1: "_gemm_pk", 2: "_gemm_pa"}[KNOBS["packb"]]
+    BT0 = ", 0" if KNOBS["packb"] else ""
+    if KNOBS["packb"] and KNOBS["btpanel"]:
+        tb = f"if (!{p}{G}(A, K, 1, B, K, C, N, M, K, N, NULL, 1)) {p}_orig(A, B, C, M, K, N);"
+        tatb = f"if (!{p}{G}(A, 1, M, B, K, C, N, M, K, N, NULL, 1)) {p}_orig(A, B, C, M, K, N);"
+    else:
+        tb = (f"if ((long)K * N <= {P}_BBUF && (long)K * 7 <= 7 * 8192) {{\n        {p}_transpose(B, N, K);\n"
+              f"        {p}{G}(A, K, 1, {p}_bt, N, C, N, M, K, N, NULL{BT0});\n    }} else {p}_orig(A, B, C, M, K, N);")
+        tatb = (f"if ((long)K * N <= {P}_BBUF) {{\n        {p}_transpose(B, N, K);\n"
+                f"        {p}{G}(A, 1, M, {p}_bt, N, C, N, M, K, N, NULL{BT0});\n    }} else {p}_orig(A, B, C, M, K, N);")
+    out.append(call_body.format(p=p, P=P, G=G, BT0=BT0, TBBODY=tb, TATBBODY=tatb))
     return "\n".join(out)
 
 
 def gen_matmuls():
     files = {}
+    G = "_gemm_pk" if KNOBS["packb"] else "_gemm"
     d0 = """ * C = A @ B, all row-major. Register-blocked GEMM: 7 rows of A (packed [k][7]) as scalars x one m4 vector of B
  * columns per k (7 vfmacc per B load), C rows stored contiguously. K reduction order per output unchanged."""
     files["rvv_matmul_direct.c"] = gen_mm("matmul", "rvv_matmul_direct.c", d0, """
 void kernel_matmul(const float *A, const float *B, float *C,
                    int M, int K, int N) {{
     const unsigned long irq = {p}_irq_off();
-    if (!{p}_gemm(A, K, 1, B, N, C, N, M, K, N, NULL)) {p}_orig(A, B, C, M, K, N);
+    if (!{p}{G}(A, K, 1, B, N, C, N, M, K, N, NULL{BT0})) {p}_orig(A, B, C, M, K, N);
     {p}_irq_on(irq);
 }}
 """)
@@ -530,7 +861,7 @@ void kernel_matmul(const float *A, const float *B, float *C,
 void kernel_matmul_ta(const float *A, const float *B, float *C,
                       int M, int K, int N) {{
     const unsigned long irq = {p}_irq_off();
-    if (!{p}_gemm(A, 1, M, B, N, C, N, M, K, N, NULL)) {p}_orig(A, B, C, M, K, N);
+    if (!{p}{G}(A, 1, M, B, N, C, N, M, K, N, NULL{BT0})) {p}_orig(A, B, C, M, K, N);
     {p}_irq_on(irq);
 }}
 """)
@@ -540,10 +871,7 @@ void kernel_matmul_ta(const float *A, const float *B, float *C,
 void kernel_matmul_tb(const float *A, const float *B, float *C,
                       int M, int K, int N) {{
     const unsigned long irq = {p}_irq_off();
-    if ((long)K * N <= {P}_BBUF && (long)K * 7 <= 7 * 8192) {{
-        {p}_transpose(B, N, K);
-        {p}_gemm(A, K, 1, {p}_bt, N, C, N, M, K, N, NULL);
-    }} else {p}_orig(A, B, C, M, K, N);
+    {TBBODY}
     {p}_irq_on(irq);
 }}
 """, bt=True)
@@ -553,10 +881,7 @@ void kernel_matmul_tb(const float *A, const float *B, float *C,
 void kernel_matmul_tatb(const float *A, const float *B, float *C,
                         int M, int K, int N) {{
     const unsigned long irq = {p}_irq_off();
-    if ((long)K * N <= {P}_BBUF) {{
-        {p}_transpose(B, N, K);
-        {p}_gemm(A, 1, M, {p}_bt, N, C, N, M, K, N, NULL);
-    }} else {p}_orig(A, B, C, M, K, N);
+    {TATBBODY}
     {p}_irq_on(irq);
 }}
 """, bt=True)
@@ -567,7 +892,7 @@ void kernel_bmm(const float *A, const float *B, float *C,
     const unsigned long irq = {p}_irq_off();
     int ok = 1;
     for (int b = 0; b < batch && ok; b++)
-        ok = {p}_gemm(A + (long)b * M * K, K, 1, B + (long)b * K * N, N, C + (long)b * M * N, N, M, K, N, NULL);
+        ok = {p}{G}(A + (long)b * M * K, K, 1, B + (long)b * K * N, N, C + (long)b * M * N, N, M, K, N, NULL{BT0});
     if (!ok) {p}_orig(A, B, C, batch, M, K, N);
     {p}_irq_on(irq);
 }}
@@ -576,20 +901,22 @@ void kernel_bmm(const float *A, const float *B, float *C,
 
 
 # --------------------------------------------------------------------------------------------------------- softmax
-def gen_softmax():
-    p = "mbsm"
-    desc = """ * row-wise softmax over the last axis of [M, K]. Same three passes as 4ca8fef (max, exp(x - max) stored + summed,
- * scale by 1/sum) and the same Cephes expf polynomial, but the max and the sum are kept in m8 vector accumulators
- * (tail-undisturbed) and reduced once per row instead of a loop-carried vfredmax / vfredusum per 64 elements; the
- * range reduction uses fused vfnmsac and the input is <= 0 so only the lower clamp is kept."""
-    out = [HDR.format(algo="direct", desc=desc), irq(p)]
-    out.append(f"""
+def exp_core(p):
+    """Cephes expf for x <= 0 (m8), as 4ca8fef's activations, with fused range reduction; returns C text."""
+    if KNOBS["exp_magic"]:
+        rnd = """    /* n = rne(fx) via the 1.5*2^23 magic add; the low bits of the sum's encoding hold n, so (bits << 23) = n << 23 */
+    vfloat32m8_t tm = __riscv_vfadd_vf_f32m8(fx, 12582912.0f, vl);
+    fx = __riscv_vfsub_vf_f32m8(tm, 12582912.0f, vl);
+    vint32m8_t n = __riscv_vreinterpret_v_f32m8_i32m8(tm);"""
+    else:
+        rnd = """    vint32m8_t n = __riscv_vfcvt_x_f_v_i32m8(fx, vl);
+    fx = __riscv_vfcvt_f_x_v_f32m8(n, vl);"""
+    return f"""
 static inline vfloat32m8_t {p}_exp(vfloat32m8_t x, size_t vl)
 {{
     x = __riscv_vfmax_vf_f32m8(x, -87.3f, vl);   /* exp(-87.3) ~ 1.2e-38 stays normal */
     vfloat32m8_t fx = __riscv_vfmul_vf_f32m8(x, 1.44269504088896341f, vl);
-    vint32m8_t n = __riscv_vfcvt_x_f_v_i32m8(fx, vl);
-    fx = __riscv_vfcvt_f_x_v_f32m8(n, vl);
+{rnd}
     x = __riscv_vfnmsac_vf_f32m8(x, 0.693359375f, fx, vl);
     x = __riscv_vfnmsac_vf_f32m8(x, -2.12194440e-4f, fx, vl);
     vfloat32m8_t z = __riscv_vfmul_vv_f32m8(x, x, vl);
@@ -605,9 +932,144 @@ static inline vfloat32m8_t {p}_exp(vfloat32m8_t x, size_t vl)
     return __riscv_vreinterpret_v_i32m8_f32m8(
         __riscv_vadd_vv_i32m8(__riscv_vreinterpret_v_f32m8_i32m8(y), n, vl));
 }}
+"""
 
+
+def gen_selu():
+    p = "mbse"
+    desc = """ * SELU = scale*(x > 0 ? x : alpha*(exp(x) - 1)) without masks: scale*max(x, 0) + (scale*alpha)*(exp(min(x, 0)) - 1)
+ * (exp(0) is exactly 1 in this polynomial, so x > 0 gives scale*x as before). Same Cephes expf as 4ca8fef with fused
+ * range reduction; the 4ca8fef form used a compare mask + vmerge."""
+    out = [HDR.format(algo="direct", desc=desc), irq(p), exp_core(p)]
+    out.append(f"""
+void kernel_selu(const float *input, float *output, int n) {{
+    const float alpha = 1.6732632423543772f;
+    const float scale = 1.0507009873554805f;
+    const float sa = scale * alpha;
+    const unsigned long irq = {p}_irq_off();
+    size_t vl;
+    for (int i = 0; i < n; i += (int)vl) {{
+        vl = __riscv_vsetvl_e32m8((size_t)(n - i));
+        vfloat32m8_t v = __riscv_vle32_v_f32m8(input + i, vl);
+        vfloat32m8_t e = {p}_exp(__riscv_vfmin_vf_f32m8(v, 0.0f, vl), vl);
+        e = __riscv_vfmul_vf_f32m8(__riscv_vfsub_vf_f32m8(e, 1.0f, vl), sa, vl);
+        e = __riscv_vfmacc_vf_f32m8(e, scale, __riscv_vfmax_vf_f32m8(v, 0.0f, vl), vl);
+        __riscv_vse32_v_f32m8(output + i, e, vl);
+    }}
+    {p}_irq_on(irq);
+}}
+""")
+    return "\n".join(out)
+
+
+def gen_leaky():
+    p = "mblr"
+    desc = """ * leaky_relu, out = max(x, x*slope) (0 <= slope <= 1), as 4ca8fef, with the loop unrolled to two independent m4
+ * load/compute/store streams per iteration."""
+    out = [HDR.format(algo="direct", desc=desc), irq(p)]
+    out.append(f"""
+void kernel_leaky_relu(const float *input, float *output,
+                       int n, float negative_slope) {{
+    const unsigned long irq = {p}_irq_off();
+    const int vm = (int)__riscv_vsetvlmax_e32m4();
+    int i = 0;
+    for (; i + 2 * vm <= n; i += 2 * vm) {{
+        vfloat32m4_t a = __riscv_vle32_v_f32m4(input + i, (size_t)vm);
+        vfloat32m4_t b = __riscv_vle32_v_f32m4(input + i + vm, (size_t)vm);
+        a = __riscv_vfmax_vv_f32m4(a, __riscv_vfmul_vf_f32m4(a, negative_slope, (size_t)vm), (size_t)vm);
+        b = __riscv_vfmax_vv_f32m4(b, __riscv_vfmul_vf_f32m4(b, negative_slope, (size_t)vm), (size_t)vm);
+        __riscv_vse32_v_f32m4(output + i, a, (size_t)vm);
+        __riscv_vse32_v_f32m4(output + i + vm, b, (size_t)vm);
+    }}
+    while (i < n) {{
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t a = __riscv_vle32_v_f32m4(input + i, vl);
+        a = __riscv_vfmax_vv_f32m4(a, __riscv_vfmul_vf_f32m4(a, negative_slope, vl), vl);
+        __riscv_vse32_v_f32m4(output + i, a, vl);
+        i += (int)vl;
+    }}
+    {p}_irq_on(irq);
+}}
+""")
+    return "\n".join(out)
+
+
+def gen_softmax():
+    p = "mbsm"
+    desc = """ * row-wise softmax over the last axis of [M, K]. Same three passes as 4ca8fef (max, exp(x - max) stored + summed,
+ * scale by 1/sum) and the same Cephes expf polynomial, but the max and the sum are kept in m8 vector accumulators
+ * (tail-undisturbed) and reduced once per row instead of a loop-carried vfredmax / vfredusum per 64 elements; the
+ * range reduction uses fused vfnmsac and the input is <= 0 so only the lower clamp is kept."""
+    P = p.upper()
+    SMCHUNK = ""
+    if KNOBS["sm_chunk"]:
+        SMCHUNK = f"""#define {P}_CH {KNOBS["sm_chunk"]}
+#define {P}_MAXCH 1024
+static float {p}_cm[{P}_MAXCH], {p}_cs[{P}_MAXCH];
+static inline float {p}_exp1(float x)
+{{
+    return __riscv_vfmv_f_s_f32m8_f32({p}_exp(__riscv_vfmv_v_f_f32m8(x, 1), 1));
+}}
+/* chunked softmax: chunk c gets exp(x - m_c) and its sum s_c while it is cache-hot; then every chunk is scaled by
+ * exp(m_c - M) / sum_c' s_c' exp(m_c' - M), M = max_c m_c. Same expf; summation order differs. */
+static void {p}_chunked(const float *input, float *output, int M, int K)
+{{
+    const size_t vlm = __riscv_vsetvlmax_e32m8();
+    for (int m = 0; m < M; m++) {{
+        const float *in = input + (long)m * K;
+        float *out = output + (long)m * K;
+        const int nch = (K + {P}_CH - 1) / {P}_CH;
+        float gmax = in[0];
+        for (int c = 0; c < nch; c++) {{
+            const int k0 = c * {P}_CH, k1 = k0 + {P}_CH < K ? k0 + {P}_CH : K;
+            vfloat32m8_t vmax = __riscv_vfmv_v_f_f32m8(in[k0], vlm);
+            for (int k = k0; k < k1; ) {{
+                size_t vl = __riscv_vsetvl_e32m8((size_t)(k1 - k));
+                vmax = __riscv_vfmax_vv_f32m8_tu(vmax, vmax, __riscv_vle32_v_f32m8(in + k, vl), vl);
+                k += (int)vl;
+            }}
+            const float mc = __riscv_vfmv_f_s_f32m1_f32(
+                __riscv_vfredmax_vs_f32m8_f32m1(vmax, __riscv_vfmv_s_f_f32m1(in[k0], 1), vlm));
+            vfloat32m8_t vsum = __riscv_vfmv_v_f_f32m8(0.0f, vlm);
+            for (int k = k0; k < k1; ) {{
+                size_t vl = __riscv_vsetvl_e32m8((size_t)(k1 - k));
+                vfloat32m8_t v = {p}_exp(__riscv_vfsub_vf_f32m8(__riscv_vle32_v_f32m8(in + k, vl), mc, vl), vl);
+                __riscv_vse32_v_f32m8(out + k, v, vl);
+                vsum = __riscv_vfadd_vv_f32m8_tu(vsum, vsum, v, vl);
+                k += (int)vl;
+            }}
+            {p}_cm[c] = mc;
+            {p}_cs[c] = __riscv_vfmv_f_s_f32m1_f32(
+                __riscv_vfredusum_vs_f32m8_f32m1(vsum, __riscv_vfmv_s_f_f32m1(0.0f, 1), vlm));
+            if (mc > gmax) gmax = mc;
+        }}
+        float tot = 0.0f;
+        for (int c = 0; c < nch; c++) {{ {p}_cm[c] = {p}_exp1({p}_cm[c] - gmax); tot += {p}_cs[c] * {p}_cm[c]; }}
+        const float inv = 1.0f / tot;
+        for (int c = 0; c < nch; c++) {{
+            const int k0 = c * {P}_CH, k1 = k0 + {P}_CH < K ? k0 + {P}_CH : K;
+            const float f = {p}_cm[c] * inv;
+            for (int k = k0; k < k1; ) {{
+                size_t vl = __riscv_vsetvl_e32m8((size_t)(k1 - k));
+                __riscv_vse32_v_f32m8(out + k, __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(out + k, vl), f, vl), vl);
+                k += (int)vl;
+            }}
+        }}
+    }}
+}}
+"""
+    out = [HDR.format(algo="direct", desc=desc), irq(p), exp_core(p)]
+    out.append(f"""
+{SMCHUNK}
 void kernel_softmax(const float *input, float *output, int M, int K) {{
     const unsigned long irq = {p}_irq_off();
+#ifdef {P}_CH
+    if ((K + {P}_CH - 1) / {P}_CH <= {P}_MAXCH) {{
+        {p}_chunked(input, output, M, K);
+        {p}_irq_on(irq);
+        return;
+    }}
+#endif
     const size_t vlm = __riscv_vsetvlmax_e32m8();
     for (int m = 0; m < M; m++) {{
         const float *in = input + (long)m * K;
@@ -662,17 +1124,32 @@ void kernel_{op}({args_decl}) {{
 
 
 def main():
-    files = {"rvv_conv2d_rvv_oc_blocked.c": gen_conv2d(),
-             "rvv_conv_transpose2d_rvv_oc_blocked.c": gen_convt(),
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=KD, help="output dir (default: kernels/rvv)")
+    ap.add_argument("--knob", action="append", default=[], help="name=value")
+    a = ap.parse_args()
+    global MAXP, DB
+    for kv in a.knob:
+        k, v = kv.split("="); assert k in KNOBS, k; KNOBS[k] = int(v)
+    MAXP, DB = KNOBS["pmax"], KNOBS["db"]
+    files = {"rvv_conv2d_rvv_oc_blocked.c": lm(gen_conv2d()),
+             "rvv_conv_transpose2d_rvv_oc_blocked.c": lm(gen_convt()),
              "rvv_conv2d_dw_rvv_oc_blocked.c": gen_dw(),
              "rvv_softmax_direct.c": gen_softmax()}
-    files.update(gen_matmuls())
-    for f, op, p in (("rvv_sigmoid_direct.c", "sigmoid", "mbsg"), ("rvv_swish_direct.c", "swish", "mbsw"),
-                     ("rvv_softplus_direct.c", "softplus", "mbsp")):
-        files[f] = irq_only(f, op, "const float *input, float *output, int n", "input, output, n", p)
+    if KNOBS["act"]:
+        files.update({"rvv_selu_direct.c": gen_selu(), "rvv_leaky_relu_direct.c": gen_leaky()})
+    files.update({k: lm(v) for k, v in gen_matmuls().items()})
+    if KNOBS["irqonly"]:   # measured 2026-12-17: not needed (the unchanged kernels are valid in per-problem ELFs)
+        for f, op, p in (("rvv_sigmoid_direct.c", "sigmoid", "mbsg"), ("rvv_swish_direct.c", "swish", "mbsw"),
+                         ("rvv_softplus_direct.c", "softplus", "mbsp")):
+            files[f] = irq_only(f, op, "const float *input, float *output, int n", "input, output, n", p)
+    os.makedirs(a.out, exist_ok=True)
     for f, t in files.items():
-        open(os.path.join(KD, f), "w").write(t)
-        print("wrote", f)
+        if f not in LM_FILES:   # only undo the fallback protection
+            t = t.replace("f32@@4", "f32m4").replace("e32@@4", "e32m4").replace("float32@@4_t", "float32m4_t")
+        open(os.path.join(a.out, f), "w").write(t)
+        print("wrote", os.path.join(a.out, f))
 
 
 if __name__ == "__main__":
