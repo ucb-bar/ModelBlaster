@@ -27,6 +27,8 @@ KNOBS = {"conv_pix_min_ow": 1 << 30,   # conv2d / stride-1 conv_transpose2d: pix
          "conv_pix_max_t": 1 << 30,     # ... only when the tap count (IC*KH*KW, or the phase's taps) is <= this
          "convt_flat_max_ow": 0,        # conv_transpose2d stride 1: OW < this -> flattened 7-pixel blocks
          "convt_wskew": 0,              # conv_transpose2d: packed-weight buffer offset (floats) vs its aligned base
+         "convt_wcache": 0,             # conv_transpose2d: keep the packed weights across calls (same weight pointer
+                                        # and shape) instead of re-packing per call
          "conv_nophase": 0,             # conv2d stride 2..4: plain padded copy (or none) + stride-S micro-kernels
          "conv_pix2_min_ow": 1 << 30,   # second pixel-lane window: OW in [min, max] and a multiple of the m4 lane
                                         # count (full vectors), regardless of taps
@@ -802,8 +804,13 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
         {p}_irq_on(irq);
         return;
     }}
-    /* tap lists and packed weights, phase by phase */
-    {{
+    /* tap lists and packed weights, phase by phase (with convt_wcache: done once per weight tensor and shape, like
+     * XNNPACK's packing at load time; the weights are constant model data) */
+    static const float *{p}_cw; static int {p}_cdim[12]; static int {p}_cvalid;
+    const int cdim[12] = {{IC, OC, KH, KW, SH, SW, PH, PW, DH, DW, OH, OW}};
+    int same = {KNOBS["convt_wcache"]} && {p}_cvalid && {p}_cw == weight;
+    for (int i = 0; same && i < 12; i++) same = ({p}_cdim[i] == cdim[i]);
+    if (!same) {{
         int t = 0;
         for (int ph = 0; ph < SH; ph++)
             for (int pw = 0; pw < SW; pw++) {{
@@ -833,6 +840,7 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
                         for (int oc = oc0; oc < oc1; oc++) dst[oc] = src[(long)oc * KH * KW * IC];
                     }}
         }}
+        {p}_cw = weight; for (int i = 0; i < 12; i++) {p}_cdim[i] = cdim[i]; {p}_cvalid = 1;
     }}
     const long P1 = (long)OH * OW;
     const ptrdiff_t ocs = (ptrdiff_t)P1 * (ptrdiff_t)sizeof(float);

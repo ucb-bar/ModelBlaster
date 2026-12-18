@@ -789,8 +789,13 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
         mbct_irq_on(irq);
         return;
     }
-    /* tap lists and packed weights, phase by phase */
-    {
+    /* tap lists and packed weights, phase by phase (with convt_wcache: done once per weight tensor and shape, like
+     * XNNPACK's packing at load time; the weights are constant model data) */
+    static const float *mbct_cw; static int mbct_cdim[12]; static int mbct_cvalid;
+    const int cdim[12] = {IC, OC, KH, KW, SH, SW, PH, PW, DH, DW, OH, OW};
+    int same = 1 && mbct_cvalid && mbct_cw == weight;
+    for (int i = 0; same && i < 12; i++) same = (mbct_cdim[i] == cdim[i]);
+    if (!same) {
         int t = 0;
         for (int ph = 0; ph < SH; ph++)
             for (int pw = 0; pw < SW; pw++) {
@@ -820,6 +825,7 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
                         for (int oc = oc0; oc < oc1; oc++) dst[oc] = src[(long)oc * KH * KW * IC];
                     }
         }
+        mbct_cw = weight; for (int i = 0; i < 12; i++) mbct_cdim[i] = cdim[i]; mbct_cvalid = 1;
     }
     const long P1 = (long)OH * OW;
     const ptrdiff_t ocs = (ptrdiff_t)P1 * (ptrdiff_t)sizeof(float);
