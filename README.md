@@ -79,6 +79,13 @@ eval "$(../scripts/setup_spacemit_toolchain.sh)"
 ../.venv/bin/python -m pytest tests pipeline/tests -q
 ```
 
+## Porting tools and the merge gate
+
+`tools/README.md`: coverage matrix and static port check (`tools/coverage_matrix.py`), one-command port report
+(`tools/mb_port.py`), shape fuzz and regression tests (`tools/fuzz_kernels.py`), flag contracts (`docs/FLAGS.md`), build
+manifest (`tools/MANIFEST.yaml`). `make check` runs the host-only gate; `docs/CONTRIBUTING_AGENTS.md` says what an agent
+branch needs before it is merged.
+
 ## Quick orientation
 
 ```

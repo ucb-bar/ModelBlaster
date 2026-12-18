@@ -22,6 +22,9 @@ enum {
     MBH_CONVT = 11,        /* conv_transpose2d fp16, kernel == stride (bounded error) */
     MBH_LIN16 = 15,        /* opt-in: fp16 linear on HMX fp16 (+ fused act / addend), bounded error */
     MBH_CONV16 = 16,       /* opt-in: fp16 conv2d NCHW (stride-1 columns) on HMX fp16, bounded error */
+    MBH_DWC = 17,
+    MBH_MSDA = 18,
+    MBH_WATTN = 19,        /* vq-lang-gd: Swin window attention (S 49, D 32), fp16 on HVX (dsp/mbhtp_wattn.c) */         /* vq-lang-gd: multi-scale deformable attention core, fp16 on HVX (dsp/mbhtp_msda.c) */          /* vq-ports: grouped conv2d, one input channel per group (depthwise x m), NCHW fp16 on HVX, exact (dsp/mbhtp_dwc.c) */
     /* 32..47: fp16 HMX variant, model-level fusions (htp-dav2; host passes in src/htp_fuse16.c, kernels in
      * dsp/mbhtp_f16x.c) */
     MBH_RSZH = 32,         /* bilinear resize along H (transpose -> matmul -> transpose of a 2-tap matrix), exact */
@@ -45,6 +48,7 @@ enum {
 #define MBH_F_I2C     (1u << 13)  /* linear (with QFUSE): in0 = the im2col's input (fp16), ip[0..13] = im2col params; rows built in VTCM */
 #define MBH_F_LN      (1u << 15)  /* opt-in fp16 HMX linear: also writes out1 = layer_norm(out0 rows) (ip[20] gamma/beta, ip[21] flags, fp[4] eps) */
 #define MBH_F_PIN     (1u << 16)  /* opt-in fp16 HMX linear: output read again much later; keep a forwarded VTCM copy pinned */
+#define MBH_F_HOIST   (1u << 17)  /* vq-dlm-resident: skipped on DDPM steps >= 1 (HTP_HOIST); not kept in the step residency */
 #define MBH_F_WPF     (1u << 14)  /* opt-in fp16 HMX linear: weights may come from the cross-op prefetch ring (dsp/mbhtp_pf.c) */
 #define MBH_F_CHECK   (1u << 8)   /* debug: count hard lanes */
 #define MBH_F_V16     (1u << 9)   /* opt-in variant: 16-bit shifted HMX output (not exact; Q222) */

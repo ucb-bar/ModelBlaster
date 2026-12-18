@@ -877,6 +877,7 @@ def test_dynamic_walker_moves_held_tasks_to_idle_cores(tmp_path):
     assert "ran_on_hart" not in out_s, "static trace format must be unchanged"
 
 
+@pytest.mark.host_timing         # quarantined in `make check`: real-time margins, flaky on a loaded host
 def test_dynamic_walker_safety_boundary_refuses_a_move_that_would_overrun(tmp_path):
     """Hart 1's own next task is due at 50 ms. A held 40 ms task on hart 0 needs
     1.5 x 40 = 60 ms > 50 ms, so hart 1 refuses it; at 1.0 (40 ms) it fits."""

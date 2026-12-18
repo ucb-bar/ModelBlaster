@@ -24,7 +24,8 @@ __attribute__((weak)) const char *k3_kind_names[K_NKINDS] = {
     "quantize_rows_s8", "linear_dq_s8", "linear3_dq_s8", "linear_dq_add_s8", "gelu", "ewise_scalar",
     "silu", "relu", "matmul", "layer_norm_noaffine", "attention", "softmax_dim", "mean_dim", "sum_dim",
     "softplus", "tanh", "mul", "sdpa", "conv_transpose2d", "sigmoid", "im2col",
-    "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce"};
+    "cast", "maxpool2d", "upsample_nearest", "gather", "conv2d_grouped", "cumsum", "strided_scatter", "reduce",
+    "topk", "row_gather", "msda", "wattn"};
 
 #define CK(e, what) do { cl_int _e = (e); if (_e != CL_SUCCESS) { fprintf(stderr, "aocl: %s failed: %d\n", what, _e); exit(4); } } while (0)
 
@@ -47,9 +48,21 @@ int aocl_init(void)
         clGetPlatformInfo(ps[i], CL_PLATFORM_NAME, sizeof nm, nm, NULL);
         if ((want && strstr(nm, want)) || (!want && strstr(nm, "QUALCOMM"))) { g_plat = ps[i]; break; }
     }
-    CK(clGetDeviceIDs(g_plat, CL_DEVICE_TYPE_GPU, 1, &aocl_dev, NULL), "clGetDeviceIDs");
+    /* AOCL_ANYDEV=1: any device type (functional checks on a CPU OpenCL such as PoCL) */
+    CK(clGetDeviceIDs(g_plat, getenv("AOCL_ANYDEV") ? CL_DEVICE_TYPE_ALL : CL_DEVICE_TYPE_GPU, 1, &aocl_dev, NULL), "clGetDeviceIDs");
     cl_int e;
-    aocl_ctx = clCreateContext(NULL, 1, &aocl_dev, NULL, NULL, &e);
+    /* AOCL_PERF_HINT=high|normal|low: cl_qcom_perf_hint context property (CL_CONTEXT_PERF_HINT_QCOM 0x40C2, HIGH 0x40C3,
+     * NORMAL 0x40C4, LOW 0x40C5): asks the GPU DCVS for a clock level for this context (periodic jobs otherwise start at
+     * the governor's idle clock); falls back to no hint if the driver rejects it */
+    const char *ph = getenv("AOCL_PERF_HINT");
+    aocl_ctx = NULL;
+    if (ph) {
+        cl_context_properties cp[] = {0x40C2, !strcmp(ph, "high") ? 0x40C3 : !strcmp(ph, "low") ? 0x40C5 : 0x40C4, 0};
+        aocl_ctx = clCreateContext(cp, 1, &aocl_dev, NULL, NULL, &e);
+        printf("AOCL_PERF_HINT %s: %s (%d)\n", ph, e == CL_SUCCESS ? "set" : "rejected", e);
+        if (e != CL_SUCCESS) aocl_ctx = NULL;
+    }
+    if (!aocl_ctx) aocl_ctx = clCreateContext(NULL, 1, &aocl_dev, NULL, NULL, &e);
     CK(e, "clCreateContext");
     cl_queue_properties qp[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0};
     aocl_q = clCreateCommandQueueWithProperties(aocl_ctx, aocl_dev, aocl_prof ? qp : NULL, &e);
@@ -177,6 +190,13 @@ cl_kernel aocl_kernel(const char *sec, const char *name, const char *defines)
     cl_int e;
     cl_kernel k = clCreateKernel(p, name, &e);
     if (e != CL_SUCCESS) { fprintf(stderr, "aocl: kernel %s in %s: %d\n", name, sec, e); exit(4); }
+    if (getenv("AOCL_KINFO")) {             /* per-fibre footprint: the A623 reports registers as private memory */
+        size_t wg = 0;
+        cl_ulong pm = 0;
+        clGetKernelWorkGroupInfo(k, aocl_dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, NULL);
+        clGetKernelWorkGroupInfo(k, aocl_dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof pm, &pm, NULL);
+        printf("AOCL_KINFO %s %s priv=%llu wgmax=%zu [%s]\n", sec, name, (unsigned long long)pm, wg, defines ? defines : "");
+    }
     return k;
 }
 
@@ -336,6 +356,16 @@ void aocl_prepare(aocl_graph *G)
     int ngpu = 0, ncpu = 0;
     char miss[2048] = "";
     double t0 = aocl_now_ms();
+    /* pass 3: the fused CNN path re-plans the whole graph when every op is a CNN op it covers (aocl_cnn.c) */
+    if (getenv("AOCL_CNN") && atoi(getenv("AOCL_CNN")) && !g_cpu_kinds && aocl_cnn_prepare(G)) {
+        clFinish(aocl_q);
+        int nn = 0;
+        for (int i = 0; i < G->g.n_ops; i++) nn += G->ao[i].gpu == 2;
+        G->nfallback = 0;
+        printf("AOCL_PREPARE %s ops=%d gpu=%d cpu=0 fused_noop=%d cnn=1 prep_ms=%.0f\n", G->tag, G->g.n_ops, G->g.n_ops - nn, nn,
+               aocl_now_ms() - t0);
+        return;
+    }
     for (int i = 0; i < G->g.n_ops; i++) {
         k3_op *op = &G->g.ops[i];
         int r = ((g_cpu_kinds >> op->kind) & 1) ? 0 : aocl_kern_prepare(G, i);
@@ -465,9 +495,14 @@ void aocl_enqueue_ops(aocl_graph *G, int i0, int i1)
             G->rec = NULL;
         }
     }
+    static int flush_first = -1;
+    if (flush_first < 0) flush_first = getenv("AOCL_FLUSH_FIRST") ? atoi(getenv("AOCL_FLUSH_FIRST")) : 0;
+    int nenq = 0;
     for (int i = i0; i < i1; i++) {
         aocl_op *o = &G->ao[i];
         if (o->gpu == 2) continue;
+        /* AOCL_FLUSH_FIRST=n: submit the first n kernels at once so the GPU starts while the host enqueues the rest */
+        if (flush_first && nenq++ == flush_first) clFlush(aocl_q);
         if (!o->gpu) {
             double t0 = aocl_now_ms();
             run_cpu(G, i);
@@ -499,3 +534,95 @@ void aocl_enqueue_ops(aocl_graph *G, int i0, int i1)
 }
 
 void aocl_finish(void) { clFinish(aocl_q); }
+
+/* ---- graph completion and GPU warm-up (idle-opt pass A) ------------------------------------------------------
+ * AOCL_WAIT: 0 (default) clFinish; 1 marker event, flush, spin on its status; 3 a one-fibre kernel after the graph
+ * writes a sequence number into a persistently mapped host-visible buffer (CL_MEM_ALLOC_HOST_PTR), flush, host spins
+ * on it (2 s timeout -> clFinish), as gmpc_rt.c wait mode 3. Every mode leaves the queue drained of graph work. */
+static int g_wait = -1, g_seq;
+static cl_kernel g_kflag;
+static cl_mem g_flagbuf;
+static volatile int *g_flag;
+long aocl_flag_fallbacks;
+int aocl_wait_mode(void)
+{
+    if (g_wait < 0) g_wait = getenv("AOCL_WAIT") ? atoi(getenv("AOCL_WAIT")) : 0;
+    return g_wait;
+}
+void aocl_finish_graph(void)
+{
+    const int w = aocl_wait_mode();
+    if (w == 3) {
+        cl_int e;
+        if (!g_kflag) {
+            g_kflag = aocl_kernel("util", "uflag", "");
+            g_flagbuf = clCreateBuffer(aocl_ctx, CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, 64, NULL, &e);
+            CK(e, "flag buffer");
+            g_flag = (volatile int *)clEnqueueMapBuffer(aocl_q, g_flagbuf, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, 64, 0, NULL,
+                                                        NULL, &e);
+            CK(e, "flag map");
+            g_flag[0] = 0;
+            CK(clSetKernelArg(g_kflag, 0, sizeof(cl_mem), &g_flagbuf), "flag arg");
+        }
+        const int sv = ++g_seq;
+        aocl_arg_i(g_kflag, 1, sv);
+        size_t g1 = 1;
+        CK(clEnqueueNDRangeKernel(aocl_q, g_kflag, 1, NULL, &g1, &g1, 0, NULL, NULL), "flag kernel");
+        clFlush(aocl_q);
+        const double tl = aocl_now_ms() + 2000;
+        while (g_flag[0] != sv)
+            if (aocl_now_ms() > tl) { aocl_flag_fallbacks++; break; }
+        clFinish(aocl_q);                       /* returns at once when the flag was seen (queue already empty) */
+        return;
+    }
+    if (w == 1) {
+        cl_event ev;
+        CK(clEnqueueMarkerWithWaitList(aocl_q, 0, NULL, &ev), "marker");
+        clFlush(aocl_q);
+        cl_int st = CL_QUEUED;
+        while (st != CL_COMPLETE && st >= 0) clGetEventInfo(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof st, &st, NULL);
+        clReleaseEvent(ev);
+        return;
+    }
+    clFinish(aocl_q);
+}
+
+/* GPU warm kernel on its own in-order queue (the walker's xw_gwarm.c primitive inside aocl): a spin of `us`
+ * microseconds of one work-group, calibrated back to back at the first call */
+static cl_command_queue g_wq;
+static cl_kernel g_kwarm;
+static cl_mem g_wbuf;
+static double g_ipu;
+static void warm_launch(int n)
+{
+    size_t g = 64;
+    aocl_arg_i(g_kwarm, 1, n);
+    CK(clEnqueueNDRangeKernel(g_wq, g_kwarm, 1, NULL, &g, &g, 0, NULL, NULL), "warm kernel");
+}
+void aocl_warm(double us, int blocking)
+{
+    cl_int e;
+    if (!g_wq) {
+        g_wq = clCreateCommandQueueWithProperties(aocl_ctx, aocl_dev, NULL, &e);
+        CK(e, "warm queue");
+        g_kwarm = aocl_kernel("util", "uspin", "");
+        g_wbuf = clCreateBuffer(aocl_ctx, CL_MEM_READ_WRITE, 64, NULL, &e);
+        CK(e, "warm buffer");
+        CK(clSetKernelArg(g_kwarm, 0, sizeof(cl_mem), &g_wbuf), "warm arg");
+        warm_launch(1 << 10);
+        clFinish(g_wq);
+        double best = 1e30;
+        for (int r = 0; r < 5; r++) {
+            const double a = aocl_now_ms();
+            warm_launch(1 << 16);
+            clFinish(g_wq);
+            const double d = (aocl_now_ms() - a) * 1e3;
+            if (d < best) best = d;
+        }
+        g_ipu = (double)(1 << 16) / (best > 1 ? best : 1);
+        printf("AOCL_WARM init iters_per_us=%.1f\n", g_ipu);
+    }
+    int n = (int)(us * g_ipu);
+    warm_launch(n < 1 ? 1 : n);
+    if (blocking) clFinish(g_wq); else clFlush(g_wq);
+}

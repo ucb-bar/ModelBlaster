@@ -229,16 +229,7 @@ def main():
 
 
 def lower_digits(ir, w, io, model_mod, lstm_name="lstm.l0", input_name="lowdim", n_cal=32, pct=100.0, log=print):
-    """--mode digits: the state's gate term folded into the LSTM's own int8 W_ih (no new op, no per-tick bias).
-
-    Each state feature k is quantized by the host with its own scale s_k (max |x_k| over the calibration samples /
-    127, or the pct percentile) to an int8 code q_k. Its exact contribution to A_x, in A_x's unit p = s_in * s_w, is
-    G[j,k] * q_k with G = rha(W_ih[j,k] * s_k / p), an integer that may exceed int8; it is split into n_k digits
-    g_1..g_n (|g| <= 127, same sign, sum = G) and the host feeds q_k n_k times. The graph input becomes `<input>_rep`
-    (sum n_k bytes) and joins the concat as an identity input (its declared scale is the concat's output scale), so
-    the LSTM input is [other inputs | q copies] and W_ih = [W_other (int8 at s_w) | digit columns]. Everything stays
-    lstm_s8 / lstm_q_s8: any backend, and any engine that runs a concat plus an int8 matvec, runs it unchanged.
-    The host encoding (feature, scale per byte) is recorded in the input tensor's `host_encode`."""
+    """--mode digits: the state's gate term folded into the LSTM's own int8 W_ih (no new op, no per-tick bias)."""
     import torch
     model = model_mod.get_model()
     lstm, layer = _lstm_module(model, lstm_name)

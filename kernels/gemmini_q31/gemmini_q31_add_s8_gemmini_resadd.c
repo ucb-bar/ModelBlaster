@@ -38,6 +38,12 @@
  * choice -- there is no exact gemmini construction for a two-operand,
  * arbitrary-ratio weighted sum here.
  *
+ * ROOT CAUSE of the 43 LSB (hw-suite H8f, 2026-12-04): ACC_SCALE_IDENTITY is 1 << 30, which on the Q0.31
+ * acc_scale bitstream (ACC_SCALE(x, s) = sat8((x*s + 2^30) >> 31)) is 0.5, not 1: every output was halved. With
+ * C_scale = INT32_MAX (exact identity for |acc| < 2^30) the branch's emulation matches Spike element-wise (max 15 LSB on
+ * yolov8 n_320 with gemmini_tiled_conv), but it lost 0.18 mAP end to end (A17 30.476 < bar 30.63: per-operand mvin
+ * rounding and int8 saturation of ratios > 1), so it stays removed on the H8f end-to-end gate as well.
+ *
  * FIX: the gemmini branch (and the [0.5, 2.0] scale gate that used to
  * select it -- that gate was about mvin scale representability, not
  * correctness, and it accidentally hid this bug from every model whose

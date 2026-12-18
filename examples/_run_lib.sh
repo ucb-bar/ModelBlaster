@@ -461,7 +461,7 @@ if [[ "${RUNNER}" == "firesim" ]]; then
     # FIRESIM_CONF env if running a different config.
     if [[ -n "${FIRESIM_CONF:-}" ]]; then
         FS_CONF="${REPO_ROOT}/harness/backends/${FIRESIM_CONF}"
-    elif [[ "${GEN_TARGET}" == "gemmini_q31_rvv" ]]; then
+    elif [[ "${GEN_TARGET}" == "gemmini_q31_rvv" || "${GEN_TARGET}" == "gemmini_rvv" ]]; then
         # gemmini_q31_rvv (the fused Gemmini+RVV target, split off from
         # gemmini_q31 2026-08-28 — see pipeline/backends.py's SPLIT note)
         # carries `v` in kernel_cflags (kernel_opt_log.jsonl exp
@@ -598,7 +598,7 @@ print(' '.join(b.spike_args))
     # cores/gemmini/include/per_config/<sub>/libgemmini.so — see
     # modelblaster/scripts/validate_q31_matrix.sh.
     SPIKE_BIN_FLAGS=()
-    if [[ "${GEN_TARGET}" == "gemmini" || "${GEN_TARGET}" == "gemmini_q31" || "${GEN_TARGET}" == "gemmini_q31_rvv" ]]; then
+    if [[ "${GEN_TARGET}" == "gemmini" || "${GEN_TARGET}" == "gemmini_q31" || "${GEN_TARGET}" == "gemmini_q31_rvv" || "${GEN_TARGET}" == "gemmini_rvv" ]]; then
         _GEMMINI_SPIKE="${MODELBLASTER_GEMMINI_SPIKE:-${RISCV:-}/bin/spike}"
         _GEMMINI_LIB_DIR="${MODELBLASTER_GEMMINI_LIB_DIR:-${RISCV:-}/lib}"
         if [[ -f "${_GEMMINI_SPIKE}" ]]; then

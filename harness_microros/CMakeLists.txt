@@ -385,6 +385,41 @@ if(DEFINED MODEL_EDGE AND NOT "${MODEL_EDGE}" STREQUAL "")
                    "${_edge_to}(${_edge_to_idx}) mode=${MICROROS_EDGE_MODE}")
 endif()
 
+# hw-suite FireSim P3 (opt-in): several pub/sub edges on the NET_TABLE path. -DMODEL_EDGES=<from>;<to>;<from>;<to>...
+# (model NAMES; MODEL_EDGE must name the first pair, so every single-edge define stays as before). Needs
+# -DMICROROS_NET_EDGE=1 in the C flags (run.sh EDGES=). Unset = unchanged.
+if(DEFINED MODEL_EDGES AND NOT "${MODEL_EDGES}" STREQUAL "")
+    list(LENGTH MODEL_EDGES _n_edges2)
+    math(EXPR _n_edges "${_n_edges2} / 2")
+    math(EXPR _n_odd "${_n_edges2} % 2")
+    if(_n_odd OR _n_edges LESS 1 OR NOT DEFINED MODEL_EDGE)
+        message(FATAL_ERROR "MODEL_EDGES must be <from>;<to> pairs (and MODEL_EDGE its first pair), got '${MODEL_EDGES}'")
+    endif()
+    set(_ef "")
+    set(_et "")
+    math(EXPR _elast "${_n_edges} - 1")
+    foreach(_k RANGE ${_elast})
+        math(EXPR _a "2 * ${_k}")
+        math(EXPR _b "2 * ${_k} + 1")
+        list(GET MODEL_EDGES ${_a} _efn)
+        list(GET MODEL_EDGES ${_b} _etn)
+        list(FIND MODEL_NAMES "${_efn}" _efi)
+        list(FIND MODEL_NAMES "${_etn}" _eti)
+        if(_efi LESS 0 OR _eti LESS 0)
+            message(FATAL_ERROR "MODEL_EDGES pair '${_efn}'->'${_etn}' not both in MODEL_NAMES")
+        endif()
+        list(APPEND _ef ${_efi})
+        list(APPEND _et ${_eti})
+    endforeach()
+    string(REPLACE ";" "," _efs "${_ef}")
+    string(REPLACE ";" "," _ets "${_et}")
+    target_compile_definitions(app PRIVATE
+        MICROROS_NET_EDGES=${_n_edges}
+        "MICROROS_NET_EDGE_FROM_LIST=${_efs}"
+        "MICROROS_NET_EDGE_TO_LIST=${_ets}")
+    message(STATUS "harness_microros: ${_n_edges} edges from {${_efs}} to {${_ets}}")
+endif()
+
 target_compile_definitions(app PRIVATE
     MICROROS_INSTANCE_WINDOW=${_uros_instance_window})
 

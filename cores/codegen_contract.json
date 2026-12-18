@@ -111,13 +111,14 @@
     "runtime_sliceable_ops": {
       "severity": "none",
       "ops": [
+        "linear",
         "linear_s8",
         "matmul_s8",
         "conv2d_f16",
         "depthwise_conv2d_f16"
       ],
       "statement": "These may take a different width in every instance, and need no codegen annotation.",
-      "why": "Row-major weights are sliced at runtime using the entry's own pool width, so nothing is baked at generation time. Recorded explicitly because the width check was once applied to every dispatch, which refused schedules that generate perfectly well -- `ffn_block` has no convolution at all and was still rejected for varying a linear's width. conv2d_f16 and depthwise_conv2d_f16 (C569, k1a27 shard mode) slice their OIHW weights by output channel at runtime the same way: parallel_conv2d_f16 / parallel_depthwise_conv2d_f16 in pipeline/generate_skeleton.py.",
+      "why": "Row-major weights are sliced at runtime using the entry's own pool width, so nothing is baked at generation time. Recorded explicitly because the width check was once applied to every dispatch, which refused schedules that generate perfectly well -- `ffn_block` has no convolution at all and was still rejected for varying a linear's width. conv2d_f16 and depthwise_conv2d_f16 (C569, k1a27 shard mode) slice their OIHW weights by output channel at runtime the same way: parallel_conv2d_f16 / parallel_depthwise_conv2d_f16 in pipeline/generate_skeleton.py. fp32 linear (parallel_linear) splits N by the pool's thread count at runtime too. Ops with no pool path at all (e.g. elu, and the simple s8 layers on non-K3 backends) run on their group's first core whatever the width, so they may also vary per instance; pipeline/schedule_shards.py refuses varying widths only for the uniform_width_across_instances ops (the packed convs, and the simple layers on a K3 build).",
       "enforced_by": "pipeline/schedule_shards.py (absent from _PACKED_WEIGHT_SHARD_OPS)",
       "checkable_from": "schedule"
     },
@@ -202,10 +203,12 @@
       "applies_to_backend_prefixes": [
         "rvv_k3",
         "ime_k3",
-        "V256D128_rvv"
+        "V256D128_rvv",
+        "rvv_x60",
+        "ime_x60"
       ],
-      "statement": "Only these ops can be spread over several cores; every other op runs on the first core of a multi-core group while the rest wait. An op listed under backend_prefixes is shareable only on a backend whose name starts with one of its prefixes (XPU-RT reads the backend in module_name). A scheduler must not offer any other op, or any op on another backend, more than one core. The list applies only on a backend whose name starts with one of applies_to_backend_prefixes (the K3, and the FireSim Saturn rvv profile hw V256D128_rvv, A28); on any other backend (the K1, FireSim Gemmini) every op keeps its multi-core options, as with no list.",
-      "why": "An op spreads only if ModelBlaster has a pool path for it (a parallel_<op> wrapper in pipeline/generate_skeleton.py, or an mbp_<op> wrapper from pipeline/k3_pool_ops.py on the K3 backends, k3-work TASK-017). A multi-core profile of any other op measures the same single-core code, so a 'faster' wider width there is noise, not a gain (k3-work TASK-016).",
+      "statement": "Only these ops can be spread over several cores; every other op runs on the first core of a multi-core group while the rest wait. An op listed under backend_prefixes is shareable only on a backend whose name starts with one of its prefixes (XPU-RT reads the backend in module_name). A scheduler must not offer any other op, or any op on another backend, more than one core. The list applies on a backend whose name starts with one of applies_to_backend_prefixes: the K3 (rvv_k3, ime_k3), the FireSim Saturn rvv profile hw V256D128_rvv (A28) and, since k1a27, the K1 (rvv_x60, ime_x60), where an op with no pool path (elu, the simple s8 layers) given several cores would hold them idle while running on the first one; on any other backend (FireSim Gemmini) every op keeps its multi-core options, as with no list.",
+      "why": "An op spreads only if ModelBlaster has a pool path for it (a parallel_<op> wrapper in pipeline/generate_skeleton.py, or an mbp_<op> wrapper from pipeline/k3_pool_ops.py on the K3 backends, k3-work TASK-017). A multi-core profile of any other op measures the same single-core code, so a 'faster' wider width there is noise, not a gain (k3-work TASK-016). K1 (k1a27, K1 agent): in a periodic deadline-bound cell a reserved but idle helper core is not free -- it blocks single-core work the plan could have placed there -- so the K1 backends are restricted the same way.",
       "derived_from": "pipeline/generate_skeleton.py::shareable_ops and ::shareable_op_backends (pipeline/tests/test_conv_row_split.py keeps this rule equal to them)",
       "enforced_by": "xpu-rt/codegen_contract.py::apply_to_workload",
       "checkable_from": "schedule (op kind in module_name)",

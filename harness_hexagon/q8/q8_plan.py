@@ -19,7 +19,7 @@ MAGIC = 0x4D424B3349520001
 NIN, NOUT, NW, NIP, NFP = 8, 4, 6, 40, 4
 OPW = 3 + NIN + NOUT + NW + NIP + NFP
 K_Q8, K_SIGMOID = 100, 36
-SUB_IN, SUB_CONV, SUB_POOL, SUB_DCONV, SUB_FC = 1, 2, 3, 4, 5
+SUB_IN, SUB_CONV, SUB_POOL, SUB_DCONV, SUB_FC, SUB_UP = 1, 2, 3, 4, 5, 6   # (k1-vipl) SUB_UP: nearest upsample (K1 only)
 CV_U8, CV_V16, CV_ADDI, CV_ADDV = 0, 1, 2, 3
 
 
@@ -133,16 +133,19 @@ class Plan:
 PHASE = [int(v) for v in os.environ.get("Q8_PHASE_LAYERS", "1").split(",") if v]   # stride-1 3x3 layers on the phase layout
 
 
-def build(qm, out, meta):
+def build(qm, out, meta, sem_hw=(360, 640)):
+    """sem_hw (k1-vipl): the semantic image size; (180, 320) is ViPlanner-lite (its 6 x 10 feature map is nearest-upsampled
+    into the concat by a SUB_UP op, which only the K1 / k3ir backend implements)"""
     P = Plan()
+    SH, SW = sem_hw
     depth = P.tensor("depth", nf32=360 * 640)
-    sem = P.tensor("sem", nf32=3 * 360 * 640)
+    sem = P.tensor("sem", nf32=3 * SH * SW)
     goal = P.tensor("goal", nf32=3)
     cat = P.tensor("cat", nbytes=14 * 22 * 1024)
-    for e, xin, C, Cs in (("d", depth, 1, 1), ("s", sem, 3, 4)):
+    for e, xin, C, Cs, H0, W0 in (("d", depth, 1, 1, 360, 640), ("s", sem, 3, 4, SH, SW)):
         # ---- input quantize -> padded NHWC (pad 3, Cs channels)
-        X = P.tensor(f"{e}.in", nbytes=366 * 646 * Cs)
-        ip = [SUB_IN, C, 360, 640, 3, Cs]
+        X = P.tensor(f"{e}.in", nbytes=(H0 + 6) * (W0 + 6) * Cs)
+        ip = [SUB_IN, C, H0, W0, 3, Cs]
         P.op(f"{e}.in", K_Q8, [xin], [X], ip, fp=[np.float32(1.0 / qm.sc[f"{e}.in"])])
         # ---- stem 7x7 s2 p3 -> padded (pad 1) [180][320][64]
         # K layout "stem32" (ip[22] = 1): per kernel row kh one 32-wide k-tile holding (kw, c) = 7 x Cs values, the rest
@@ -155,14 +158,14 @@ def build(qm, out, meta):
         W32[:, :, :7 * Cs] = Wq.reshape(64, 7, 7 * Cs)
         tiles, nt, kt = pack_tiles(W32.reshape(64, -1))
         # stem 7x7 s2 p3 + fused maxpool 3x3 s2 p1 (ip[24] = 1) -> padded (pad 1) [90][160][64]
-        Pl = P.tensor(f"{e}.pool", nbytes=92 * 162 * 64)
+        Pl = P.tensor(f"{e}.pool", nbytes=(H0 // 4 + 2) * (W0 // 4 + 2) * 64)
         ip = [0] * NIP
-        ip[:18] = [SUB_CONV, CV_U8, 360, 640, Cs, 3, 7, 7, 2, 3, 180, 320, 64, 64, 0, 1, kt * 32, kt]
+        ip[:18] = [SUB_CONV, CV_U8, H0, W0, Cs, 3, 7, 7, 2, 3, H0 // 2, W0 // 2, 64, 64, 0, 1, kt * 32, kt]
         ip[22] = 1
         ip[24] = 1
         w0 = P.packed(ip, tiles, banks(cv.sh, cv.ib, nt, False))
         P.op(f"{e}.stem", K_Q8, [X], [Pl], ip, w=[w0])
-        x, IH, IW, Cx = Pl, 90, 160, 64
+        x, IH, IW, Cx = Pl, H0 // 4, W0 // 4, 64
         for li, N, st in Q.LAYERS:
             for bi in (0, 1):
                 stride = st if bi == 0 else 1
@@ -192,7 +195,7 @@ def build(qm, out, meta):
                 # conv2 (v16) + residual + ReLU -> y (u8); the last block of each encoder writes into the concat
                 cv = qm.convs[yn]
                 tiles, nt, kt = pack_tiles(cv.Wq)
-                last = li == 4 and bi == 1
+                last = li == 4 and bi == 1 and (OH, OW) == (12, 20)
                 if last:
                     Y, opitch, ocoff = cat, 1024, (0 if e == "d" else 512)
                 else:
@@ -203,6 +206,10 @@ def build(qm, out, meta):
                 ip[23] = 1 if li in PHASE else 0
                 w0 = P.packed(ip, tiles, banks(cv.sh, cv.ib, nt, True))
                 P.op(yn, K_Q8, [H, skip], [Y], ip, w=[w0])
+                if li == 4 and bi == 1 and not last:   # (k1-vipl) lite: nearest upsample into the concat
+                    ip = [0] * NIP
+                    ip[:10] = [SUB_UP, OH, OW, N, 1, 12, 20, 1024, 0 if e == "d" else 512, 1]
+                    P.op(yn + ".up", K_Q8, [Y], [cat], ip)
                 x, IH, IW, Cx = Y, OH, OW, N
     # ---- decoder conv1: u8 concat (pad 1) 5x5 -> 10 x 18 x 512 u16 planes, goal term per border class
     tiles, nt, kt = pack_tiles(qm.c1_Wq)

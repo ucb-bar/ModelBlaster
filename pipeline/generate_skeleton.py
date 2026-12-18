@@ -20,7 +20,7 @@ import json
 import os
 
 # MB_DATA_ALIGN64K=1: weights and intermediate buffers start on 64 KB boundaries
-# (opt-in; see the weights emitter). Read at import so one build is consistent.
+# (see the weights emitter; on by default for K1 builds through scripts/run_model_k1.sh, opt-in elsewhere). Read at import so one build is consistent.
 _DATA_ALIGN64K = os.environ.get("MB_DATA_ALIGN64K") == "1"
 import re
 from typing import Any, Optional
@@ -499,6 +499,100 @@ static inline void parallel_conv2d(void *pool_,
     kernel_conv2d_{mid}(in, w, b, out, N, IC, IH, IW,
                         OC, KH, KW, SH, SW, PH, PW);
 #endif
+}}
+"""
+
+#: fs-kernels (FireSim Saturn, 2026-12-04): opt-in pool paths for the fp16 convs. conv2d_f16 weights are OIHW on every
+#: backend (_OIHW_ALWAYS_CONV_OPS) and NCHW activations make an output-channel slice of input / weight / bias / output a
+#: contiguous range, so a shard is the unchanged kernel on [oc0, oc1): every output element is computed by the same code in
+#: the same order -> byte-identical to the serial call. Off unless MB_SKEL_F16_POOL=1 at generation time, so existing
+#: builds regenerate unchanged; when on, a width-2 composite (XPU-RT E2) runs the op on both harts.
+_F16_POOL_OPS = ("conv2d_f16", "depthwise_conv2d_f16")
+
+
+def _f16_pool_on() -> bool:
+    return os.environ.get("MB_SKEL_F16_POOL", "0") == "1"
+
+
+_CONV2D_F16_POOL_WRAPPER = """
+/* ---- conv2d_f16: split outer OC (OIHW, NCHW: contiguous slices), N==1 only (MB_SKEL_F16_POOL) ---- */
+typedef struct {{
+    const _Float16 *in; const _Float16 *w; const _Float16 *b; _Float16 *out;
+    int N, IC, IH, IW, OC_total, KH, KW, SH, SW, PH, PW, DH, DW, OH, OW, chunks, align;
+}} parallel_conv2d_f16_ctx_t;
+
+static void parallel_conv2d_f16_fn(void *ctx_, size_t i) {{
+    parallel_conv2d_f16_ctx_t *c = (parallel_conv2d_f16_ctx_t *)ctx_;
+    int oc_per = (c->OC_total + c->chunks - 1) / c->chunks;
+    oc_per = (oc_per + c->align - 1) / c->align * c->align;
+    int oc0 = (int)i * oc_per, oc1 = oc0 + oc_per;
+    if (oc1 > c->OC_total) oc1 = c->OC_total;
+    if (oc0 >= oc1) return;
+    kernel_conv2d_f16_{mid}(c->in, c->w + (size_t)oc0 * c->IC * c->KH * c->KW, c->b ? c->b + oc0 : NULL,
+                            c->out + (size_t)oc0 * c->OH * c->OW, c->N, c->IC, c->IH, c->IW, oc1 - oc0,
+                            c->KH, c->KW, c->SH, c->SW, c->PH, c->PW, c->DH, c->DW);
+}}
+
+static inline void parallel_conv2d_f16(void *pool_, const _Float16 *in, const _Float16 *w, const _Float16 *b,
+                                       _Float16 *out, int N, int IC, int IH, int IW, int OC, int KH, int KW,
+                                       int SH, int SW, int PH, int PW, int DH, int DW) {{
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    size_t T = pool ? modelblaster_pool_get_threads_count(pool) : 1;
+    if (N == 1 && T > 1 && (size_t)OC >= 2 * T) {{
+        parallel_conv2d_f16_ctx_t ctx = {{
+            .in = in, .w = w, .b = b, .out = out, .N = N, .IC = IC, .IH = IH, .IW = IW, .OC_total = OC,
+            .KH = KH, .KW = KW, .SH = SH, .SW = SW, .PH = PH, .PW = PW, .DH = DH, .DW = DW,
+            .OH = (IH + 2 * PH - DH * (KH - 1) - 1) / SH + 1, .OW = (IW + 2 * PW - DW * (KW - 1) - 1) / SW + 1,
+            .chunks = (int)T, .align = (OC >= 12 * (int)T) ? 6 : 1,
+        }};
+        modelblaster_pool_parallelize_1d(pool, parallel_conv2d_f16_fn, &ctx, T, 0);
+        return;
+    }}
+#else
+    (void)pool_;
+#endif
+    kernel_conv2d_f16_{mid}(in, w, b, out, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW, DH, DW);
+}}
+"""
+
+_DW_CONV2D_F16_POOL_WRAPPER = """
+/* ---- depthwise_conv2d_f16: split channels (NCHW, [C,1,KH,KW] weights: contiguous slices), N==1 (MB_SKEL_F16_POOL) ---- */
+typedef struct {{
+    const _Float16 *in; const _Float16 *w; const _Float16 *b; _Float16 *out;
+    int N, IH, IW, C_total, KH, KW, SH, SW, PH, PW, OH, OW, chunks;
+}} parallel_depthwise_conv2d_f16_ctx_t;
+
+static void parallel_depthwise_conv2d_f16_fn(void *ctx_, size_t i) {{
+    parallel_depthwise_conv2d_f16_ctx_t *c = (parallel_depthwise_conv2d_f16_ctx_t *)ctx_;
+    int per = (c->C_total + c->chunks - 1) / c->chunks;
+    int c0 = (int)i * per, c1 = c0 + per;
+    if (c1 > c->C_total) c1 = c->C_total;
+    if (c0 >= c1) return;
+    kernel_depthwise_conv2d_f16_{mid}(c->in + (size_t)c0 * c->IH * c->IW, c->w + (size_t)c0 * c->KH * c->KW,
+                                      c->b ? c->b + c0 : NULL, c->out + (size_t)c0 * c->OH * c->OW,
+                                      c->N, c1 - c0, c->IH, c->IW, c1 - c0, c->KH, c->KW, c->SH, c->SW, c->PH, c->PW);
+}}
+
+static inline void parallel_depthwise_conv2d_f16(void *pool_, const _Float16 *in, const _Float16 *w,
+                                                 const _Float16 *b, _Float16 *out, int N, int IC, int IH, int IW,
+                                                 int OC, int KH, int KW, int SH, int SW, int PH, int PW) {{
+#ifdef MODELBLASTER_USE_POOL
+    modelblaster_pool_t pool = (modelblaster_pool_t)pool_;
+    size_t T = pool ? modelblaster_pool_get_threads_count(pool) : 1;
+    if (N == 1 && T > 1 && (size_t)OC >= 2 * T) {{
+        parallel_depthwise_conv2d_f16_ctx_t ctx = {{
+            .in = in, .w = w, .b = b, .out = out, .N = N, .IH = IH, .IW = IW, .C_total = OC,
+            .KH = KH, .KW = KW, .SH = SH, .SW = SW, .PH = PH, .PW = PW,
+            .OH = (IH + 2 * PH - KH) / SH + 1, .OW = (IW + 2 * PW - KW) / SW + 1, .chunks = (int)T,
+        }};
+        modelblaster_pool_parallelize_1d(pool, parallel_depthwise_conv2d_f16_fn, &ctx, T, 0);
+        return;
+    }}
+#else
+    (void)pool_;
+#endif
+    kernel_depthwise_conv2d_f16_{mid}(in, w, b, out, N, IC, IH, IW, OC, KH, KW, SH, SW, PH, PW);
 }}
 """
 
@@ -1727,6 +1821,10 @@ def _emit_parallel_wrappers(mid: str, used_ops: set[str],
         # pre-packed array. So it is emitted even where the offset-based
         # wrapper below is compiled out.
         parts.append(_CONV2D_S8_SHARD_WRAPPER.format(mid=mid))
+    if _f16_pool_on() and "conv2d_f16" in used_ops:
+        parts.append(_CONV2D_F16_POOL_WRAPPER.format(mid=mid))
+    if _f16_pool_on() and "depthwise_conv2d_f16" in used_ops:
+        parts.append(_DW_CONV2D_F16_POOL_WRAPPER.format(mid=mid))
     if row_split and "conv2d_s8" in used_ops:
         # Convs split by output rows (row_split_convs): full weights, no shards.
         parts.append(_CONV2D_S8_ROWS_WRAPPER.format(mid=mid))
@@ -1985,11 +2083,27 @@ _BACKEND_PACK_MACROS = (
 )
 
 
-def _op_follows_backend_conv_layout(spec) -> bool:
-    """True if this op's reference code branches on the backend pack macros."""
+#: The macro a reference impl must test to read a given packed layout.
+_LAYOUT_PACK_MACRO = {
+    "hwio": "MODELBLASTER_GEMMINI_HWIO_WEIGHTS",
+    "ihwoc": "MODELBLASTER_RVV_IHWOC_WEIGHTS",
+}
+
+
+def _op_follows_backend_conv_layout(spec, layout: Optional[str] = None) -> bool:
+    """True if this op's reference code branches on the backend pack macros.
+
+    With `layout` given, true only if the reference can READ that layout, i.e.
+    it tests the macro the backend defines for it. Mere presence of some pack
+    macro is not enough: conv2d_s8_pc's reference branches on the Gemmini macro
+    only (its rvv kernels are OIHW), and packing it IHWOC on an rvv backend
+    because "it mentions a pack macro" would hand an OIHW kernel an IHWOC blob.
+    """
     sources = [spec.reference_impl or ""]
     sources += [a.reference_impl or "" for a in spec.algorithms]
-    return any(m in s for s in sources for m in _BACKEND_PACK_MACROS)
+    macros = (_BACKEND_PACK_MACROS if layout is None
+              else (_LAYOUT_PACK_MACRO.get(layout, ""),))
+    return any(m and m in s for s in sources for m in macros)
 
 
 def _conv_weight_layout_for_op(op_name: Optional[str],
@@ -2034,8 +2148,9 @@ def _conv_weight_layout_for_op(op_name: Optional[str],
     if declared:
         layout = declared.pop()
         return None if layout == "oihw" else layout
-    if _op_follows_backend_conv_layout(spec):
-        return _conv_weight_layout_for_backend(backend)
+    backend_layout = _conv_weight_layout_for_backend(backend)
+    if backend_layout and _op_follows_backend_conv_layout(spec, backend_layout):
+        return backend_layout
     return None
 
 
@@ -4985,6 +5100,14 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{sh['N']}, {sh['C']}, {sh['IH']}, {sh['IW']}, "
                 f"{sh['scale']})"
             )
+        elif op["op"] in ("cat2_c1_s8_copy", "cat3_c1_s8_copy", "cat4_c1_s8_copy"):
+            sh = op["shape"]
+            in_ptrs = [ptr_for(inp, "in") for inp in op["inputs"]]
+            call = (
+                f"kernel_{op['op']}("
+                + ", ".join(f"{p}, {c}" for p, c in zip(in_ptrs, sh["C_inputs"]))
+                + f", {out_ptr}, {sh['N']}, {sh['H']}, {sh['W']})"
+            )
         elif op["op"] in ("cat2_c1_s8", "cat3_c1_s8", "cat4_c1_s8"):
             sh = op["shape"]
             q = op["quant"]
@@ -5060,6 +5183,76 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                     f"{mult}, {shift}, "
                     f"{q['activation_min']}, {q['activation_max']})"
                 )
+        elif op["op"] == "nhwc_to_nchw_slice_s8":
+            sh = op["shape"]
+            call = (f"kernel_nhwc_to_nchw_slice_s8({ptr_for(op['inputs'][0], 'in')}, {out_ptr}, "
+                    f"{sh['N']}, {sh['C_total']}, {sh['coff']}, {sh['C']}, {sh['H']}, {sh['W']})")
+        elif op["op"] == "pad_s2d_s8":
+            sh = op["shape"]
+            call = (f"kernel_pad_s2d_s8({ptr_for(op['inputs'][0], 'in')}, {out_ptr}, "
+                    f"{sh['H']}, {sh['W']}, {sh['P']}, {sh['Hs']}, {sh['Ws']})")
+        elif op["op"] == "cat2_c1_s8_i":
+            q = op["quant"]; sh = op["shape"]
+            ips = [ptr_for(t, "in") for t in op["inputs"]]
+            (i0, m0, s0), (i1, m1, s1) = q["rq"]
+            c0, c1 = sh["C_inputs"]
+            call = (f"kernel_cat2_c1_s8_i({ips[0]}, {c0}, {i0}, {m0}, {s0}, "
+                    f"{ips[1]}, {c1}, {i1}, {m1}, {s1}, {out_ptr}, "
+                    f"{sh['N']}, {sh['H']}, {sh['W']}, "
+                    f"{q['activation_min']}, {q['activation_max']})")
+        elif op["op"] == "conv2d_s8_pc_n":
+            # racing-opt-rvv (pipeline/rvv_graph.py): NCHW conv with a store-side
+            # upsample; channel-plane offsets folded into the pointers here.
+            q = op["quant"]
+            in_ptr = ptr_for(op["inputs"][0], "in")
+            if q.get("in_off", 0):
+                in_ptr = f"({in_ptr} + {q['in_off']})"
+            _no = out_ptr if not q.get("out_off", 0) else f"({out_ptr} + {q['out_off']})"
+            w = _weight_name(model_name, op["weight"], backend)
+            b = _weight_name(model_name, op["bias"], backend) if op.get("bias") else "NULL"
+            sh = op["shape"]
+            mult = _weight_name(model_name, q["output_multiplier_per_oc_key"], backend)
+            shift = _weight_name(model_name, q["output_shift_per_oc_key"], backend)
+            call = (
+                f"kernel_conv2d_s8_pc_n({in_ptr}, {w}, {b}, {_no}, "
+                f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                f"{q['input_offset']}, {q['filter_offset']}, "
+                f"{q['output_offset']}, "
+                f"{mult}, {shift}, "
+                f"{q['activation_min']}, {q['activation_max']}, {q.get('up', 1)}, {q.get('wpk', 0)})"
+            )
+        elif op["op"] == "conv2d_s8_pc_x":
+            # racing-opt (pipeline/fuse_upcat.py): NHWC channel slices. The
+            # channel offsets are folded into the pointers here.
+            q = op["quant"]
+            in_ptr = ptr_for(op["inputs"][0], "in")
+            if q.get("in_coff", 0):
+                in_ptr = f"({in_ptr} + {q['in_coff']})"
+            _xo = out_ptr if not q.get("out_coff", 0) else f"({out_ptr} + {q['out_coff']})"
+            w = _weight_name(model_name, op["weight"], backend)
+            b = _weight_name(model_name, op["bias"], backend) if op.get("bias") else "NULL"
+            sh = op["shape"]
+            mult = _weight_name(model_name, q["output_multiplier_per_oc_key"], backend)
+            shift = _weight_name(model_name, q["output_shift_per_oc_key"], backend)
+            call = (
+                f"kernel_conv2d_s8_pc_x({in_ptr}, {w}, {b}, {_xo}, "
+                f"{sh['N']}, {sh['IC']}, {sh['IH']}, {sh['IW']}, "
+                f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
+                f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
+                f"{q['input_offset']}, {q['filter_offset']}, "
+                f"{q['output_offset']}, "
+                f"{mult}, {shift}, "
+                f"{q['activation_min']}, {q['activation_max']}, "
+                f"{q['in_pstride']}, {q['out_pstride']}, {q['up']}, "
+                f"{q['rq2']}, {q['rq2_mult']}, {q['rq2_shift']}, "
+                f"{q['rq2_min']}, {q['rq2_max']}, "
+                f"{q.get('s2d', 0)}, {q.get('s2d_ih', 0)}, {q.get('s2d_iw', 0)}, {q.get('s2d_p', 0)}, "
+                f"{q.get('in_pitch', sh['IW'])}, {q.get('in_halo', 0)}, "
+                f"{q.get('out_pitch', sh['OW'] * q.get('up', 1))}, {1 if 'gem_scale' in q else 0}, "
+                f"{q.get('gem_scale_bits', 0)}, {q.get('gem_relu', 0)})"
+            )
         elif op["op"] == "linear_s8_pc":
             in_ptr = ptr_for(op["inputs"][0], "in")
             w = _weight_name(model_name, op["weight"], backend)
@@ -5330,12 +5523,17 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
             in_ptr = ptr_for(op["inputs"][0], "in")
             sh = op["shape"]
             q = op["quant"]
+            # scale_in != scale_out is the normal case (8 of ViNT's 10 pads);
+            # a bare copy of the codes would silently re-scale the whole map.
+            from modelblaster.pipeline.pad_requant import pad_requant_params
+            rq_mult, rq_shift = pad_requant_params(
+                q.get("scale_in"), q.get("scale_out"))
             call = (
                 f"kernel_pad_s8({in_ptr}, {out_ptr}, "
                 f"{sh['N']}, {sh['C']}, {sh['IH']}, {sh['IW']}, "
                 f"{sh['pad_left']}, {sh['pad_right']}, "
                 f"{sh['pad_top']}, {sh['pad_bottom']}, "
-                f"{q.get('pad_value', 0)})"
+                f"{q.get('pad_value', 0)}, {rq_mult}, {rq_shift})"
             )
         elif op["op"] == "adaptive_avg_pool2d_s8":
             in_ptr = ptr_for(op["inputs"][0], "in")
@@ -5476,6 +5674,8 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']}, "
                 f"{sh.get('DH', 1)}, {sh.get('DW', 1)})"
             )
+            if _f16_pool_on():
+                call = call.replace("kernel_conv2d_f16(", "parallel_conv2d_f16(pool, ", 1)
         # ---- Mixed-precision cast kernels ----
         elif op["op"] == "cast_i8_to_f16":
             in_ptr = ptr_for(op["inputs"][0], "in")
@@ -5533,6 +5733,8 @@ typedef model_{mid}_dispatch_fn   model_dispatch_fn;
                 f"{sh['OC']}, {sh['KH']}, {sh['KW']}, "
                 f"{sh['SH']}, {sh['SW']}, {sh['PH']}, {sh['PW']})"
             )
+            if _f16_pool_on():
+                call = call.replace("kernel_depthwise_conv2d_f16(", "parallel_depthwise_conv2d_f16(pool, ", 1)
         elif op["op"] == "layer_norm_f16":
             in_ptr = ptr_for(op["inputs"][0], "in")
             # Optional, same as the s8 branch: an affine-free layer_norm (a

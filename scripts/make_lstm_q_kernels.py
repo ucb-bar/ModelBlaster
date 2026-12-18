@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 """Write the curated lstm_q_s8 kernels from pipeline/lstm_q.py (tables + shared integer post stage).
-
-  python scripts/make_lstm_q_kernels.py [--check]
-
-Every lstm_q_s8 kernel embeds the same 513-entry tables and the same post stage (lstm_q.C_POST); only the two
-matvecs differ. Generating the files keeps them identical to the reference_impl by construction; --check exits
-non-zero if a file on disk differs from what would be generated.
-"""
+Usage: python scripts/make_lstm_q_kernels.py [--check]"""
 import argparse
 import os
 import sys

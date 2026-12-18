@@ -12,7 +12,12 @@ gelu / mish), so it lowers to the generic fp32 ops; `check()` measures it agains
 The DDPM update (10 steps), the normalisers and the timestep sinusoid stay on the host: they are ~1k flops.
 Environment (all required): MB_DLM_CKPT (the student checkpoint), MB_DLM_REPO (the DiffuseLoco release),
 MB_DLM_POLICIES (directory with the `policies` module that defines Student), MB_DLM_DATA (an .npz with
-`state` [N, 45] and `episode_ends`, for calibration / sample inputs).
+`state` [N, Do] and `episode_ends`, or `hist` [N, 8, Do] ready-made raw histories, for calibration / sample inputs).
+Optional: MB_DLM_TS (comma-separated timesteps of the sampler, e.g. "1,0" for the 2-step stairs student; default the
+checkpoint scheduler's `timesteps(10)`).
+
+The observation width Do comes from the checkpoint (cond_obs_emb input + 3): 45 for the blind students, 232 for the
+perceptive (height-scan) stairs student (k3-rocky).
 """
 from __future__ import annotations
 
@@ -113,7 +118,7 @@ class Denoiser(nn.Module):
 
 def build_from(student) -> Denoiser:
     m = student.model
-    d = Denoiser()
+    d = Denoiser(Do=m.cond_obs_emb.in_features + 3)
     sd = {"input_emb": m.input_emb, "cond_obs_emb": m.cond_obs_emb, "cond_obs_emb_2": m.cond_obs_emb_2,
           "enc1": m.encoder[0], "enc2": m.encoder[2], "ln_f": m.ln_f, "head": m.head}
     for k, src in sd.items():
@@ -148,13 +153,22 @@ def _parts():
 
 
 def windows(n: int, offset: int = 0, stride: int = 37) -> list[torch.Tensor]:
-    """n observation histories [8, 45] (raw), consecutive states inside one episode, spread over the data."""
+    """n observation histories [8, Do] (raw), consecutive states inside one episode, spread over the data."""
     z = np.load(_need("MB_DLM_DATA", DATA))
+    if "hist" in z.files:      # ready-made histories (k3-rocky stairs: vq_stairs_port/data/stu_windows.npz)
+        h = z["hist"]
+        return [torch.from_numpy(h[(offset + k * stride * 101) % len(h)].copy()) for k in range(n)]
     st, ends = z["state"], z["episode_ends"]
     starts = np.concatenate([[0], ends[:-1]])
     ok = [i for a, b in zip(starts, ends) for i in range(a, b - 8)]
     idx = [ok[(offset + k * stride * 101) % len(ok)] for k in range(n)]
     return [torch.from_numpy(st[i:i + 8].copy()) for i in idx]
+
+
+def timesteps(steps: int = 10) -> list[int]:
+    """the sampler's timesteps: MB_DLM_TS when set, else the checkpoint scheduler's `timesteps(steps)`"""
+    ts = os.environ.get("MB_DLM_TS")
+    return [int(t) for t in ts.split(",")] if ts else list(_parts()[0].sched.timesteps(steps))
 
 
 def trajectory_inputs(hist_raw: torch.Tensor, seed: int, steps: int = 10):
@@ -164,11 +178,12 @@ def trajectory_inputs(hist_raw: torch.Tensor, seed: int, steps: int = 10):
     g = torch.Generator().manual_seed(seed)
     x = torch.randn((1, 16, 12), generator=g)
     out = []
+    ts = timesteps(steps)
     with torch.no_grad():
-        for t in s.sched.timesteps(steps):
+        for t in ts:
             te = temb(t)
             out.append([x.clone(), te, cond])
-            x = s.sched.step(d(x, te, cond), t, x, steps, g)
+            x = s.sched.step(d(x, te, cond), t, x, len(ts), g)
     return out, x
 
 

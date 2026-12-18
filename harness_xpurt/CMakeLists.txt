@@ -244,6 +244,12 @@ foreach(_i RANGE ${_last})
     endif()
 endforeach()
 
+# hw-suite fs-moonshine: opt-in early placement of arch_secondary_cpu_init (see early_text.ld) for images whose app
+# code exceeds reset.S's +-1 MiB JAL reach. Default off: every other build links exactly as before.
+if("$ENV{XPURT_EARLY_TEXT}" STREQUAL "1")
+    zephyr_linker_sources(ROM_START ${CMAKE_CURRENT_LIST_DIR}/early_text.ld)
+endif()
+
 # Schedule-driven app: xpurt_main.c + the dispatch table .c.
 target_sources(app PRIVATE "${XPURT_MAIN_C}" "${XPURT_SCHEDULE_C}")
 target_include_directories(app PRIVATE "${_STAGE_DIR}" "${XPURT_INCLUDE_DIR}")

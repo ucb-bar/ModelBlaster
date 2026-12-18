@@ -331,6 +331,11 @@ for bs in '${BACKENDS}'.split(','):
             continue
         if a not in seen:
             seen.add(a); out.append(a)
+import os as _os
+if 'zvfh' in _os.environ.get('MB_RVV_KERNEL_MARCH', ''):
+    # mixed int8/fp16 networks linked as rvv (MB_RVV_KERNEL_MARCH=..._zfh_zvfh): spike must decode Zfh/Zvfh too, or the fp16
+    # kernels trap and the run looks hung (vsros fig510 false reproduction)
+    isa_candidates.append('--isa=rv64gcv_zicntr_zfh_zvfh')
 if isa_candidates:
     out.append(max(isa_candidates, key=len))
 print(' '.join(out))

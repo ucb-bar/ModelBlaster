@@ -191,7 +191,7 @@ static inline void hmx_bias(const void *b) { __asm__ volatile("bias = mxmem2(%0)
 /* one output tile: n k-tiles of activation A and weight W (contiguous), deep loads of up to 32 tiles */
 static inline void hmx_tile(const uint8_t *A, const uint8_t *W, int n, uint8_t *O)
 {
-    __asm__ volatile("mxclracc.hf\n" ::: "memory");
+    MBH_HMX_CLRHF();
     for (int k = 0; k < n; k += 32) {
         const int m = n - k < 32 ? n - k : 32;
         const uint32_t rng = 2048u * (uint32_t)m - 1;
@@ -263,7 +263,7 @@ static void sm2_one(at_ctx *c, int cq)
 {
     const int S = c->S, nkt = c->nkt;
     const int npv = (S + 1) / 2;
-    while (atomic_load(&c->ready) <= cq) { }
+    while (atomic_load(&c->ready) <= cq) { MBH_SPIN(); }
     uint8_t *Pc = c->P + (size_t)cq * nkt * T16;
     const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;
     HVX_Vector s0 = Q6_V_vzero(), s1 = Q6_V_vzero(), s2 = s0, s3 = s0;
@@ -390,7 +390,7 @@ static void sm2_one(at_ctx *c, int cq)
 static void max_job(at_ctx *c, int cq)
 {
     const int S = c->S, nkt = c->nkt, npv = (S + 1) / 2;
-    while (atomic_load(&c->ready1) <= cq) { }
+    while (atomic_load(&c->ready1) <= cq) { MBH_SPIN(); }
     const uint8_t *T = c->P + (size_t)cq * nkt * T16;
     const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;     /* tile vector p at p * 128 */
     HVX_Vector m0 = Q6_V_vsplat_R(0xfc00fc00), m1 = m0;            /* -inf */
@@ -487,6 +487,25 @@ static void kc_task(void *vc, int w, int nw)
     }
 }
 
+/* vq-ports C684: binary16 1/sqrt(D) when the op carries no scale (ip[11] = 0). The old default was 0.125 for D = 64 and
+ * 0.25 for every other D, right only for D = 16 / 64: plain sdpa ops with D = 32 got a 1.41x too large score scale. */
+static uint16_t attn_hscale(int D)
+{
+    switch (D) {
+    case 16: return 0x3400;
+    case 32: return 0x31A8;
+    case 64: return 0x3000;
+    case 128: return 0x2DA8;
+    }
+    const float f = 1.0f / sqrtf((float)D);               /* RN binary16 of a normal value in (2^-14, 1) */
+    uint32_t u; memcpy(&u, &f, 4);
+    const int e = (int)((u >> 23) & 0xff) - 127 + 15;
+    uint32_t m = u & 0x7fffff, h = (uint32_t)e << 10 | (m >> 13);
+    const uint32_t r = m & 0x1fff;
+    if (r > 0x1000 || (r == 0x1000 && (h & 1))) h++;
+    return (uint16_t)h;
+}
+
 int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
 {
     const int BH = op->ip[0], S = op->ip[1], D = op->ip[2];
@@ -531,7 +550,7 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
     /* bias banks: pass 1 {scale, 0}, pass 3 {1, 0}; pass 2 per column tile */
     /* layout (fused bmm-softmax-bmm attention, htp_rt.c): ip[3..10] = row / head strides of q, k, v, y in elements
      * (0: dense [BH][S][D]), ip[11] = binary16 scale bits (0: 1/sqrt(D)) */
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;          /* 0.125 / 0.25 */
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);          /* 0.125 / 0.25 */
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)S * D, khs = op->ip[5] ? op->ip[6] : (size_t)S * D,
@@ -601,22 +620,22 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&c.ready1, cq + 1);
             }
             for (int cq = 0; cq < nqt; cq++) {
-                while (!atomic_load(&c.maxdone[cq])) { }
+                while (!atomic_load(&c.maxdone[cq])) { MBH_SPIN(); }
                 hmx_bias(B2s + (size_t)cq * 256);
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&c.ready, cq + 1);
             }
         } else
         for (int cq = 0; cq < nqt; cq++) {
             hmx_bias(B1);
             for (int rk = 0; rk < nkt; rk++) hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, T + (size_t)rk * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
             /* max over the valid keys of each query (pairs of keys interleaved in a vector) */
             HVX_Vector m = Q6_V_vsplat_R(0xfc00fc00);            /* -inf */
             for (int p = 0; p < npv; p++) {
@@ -632,7 +651,7 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
             hmx_bias(B2);
             for (int rk = 0; rk < nkt; rk++)
                 hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
         }
         uint64_t t2 = mbh_qt();
         g_astat[1] += t2 - t1;
@@ -654,7 +673,7 @@ int mbh_sdpa_hmx(const mbh_op *op, uint8_t *base)
             for (int dt = 0; dt < ndt; dt++)
                 for (int cq = 0; cq < nqt; cq++) hmx_tile(Va + (size_t)dt * nkt * T16, P + (size_t)cq * nkt * T16, nkt, Oa + ((size_t)dt * nqt + cq) * T16);
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         up_ctx u = {Oa, Ot, nqt, Sp, 0, ndt};
         atomic_store(&u.next, 0);
         mbh_parallel(up_task, &u, mbh_nworkers());
@@ -731,7 +750,7 @@ int mbh_gemm_hmx(const uint16_t *A, int lda, const uint16_t *B, int bsk, int bsn
         hmx_bias(Bias);
         for (int rt = 0; rt < nrt; rt++)
             for (int ct = 0; ct < nct; ct++) hmx_tile(Aa + (size_t)rt * kt * T16, Bw + (size_t)ct * kt * T16, kt, Ct + ((size_t)rt * nct + ct) * T16);
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         cu_ctx u = {Ct, Cs, nct, Np, rp / 2};
         atomic_store(&u.next, 0);
         mbh_parallel(cu_task, &u, mbh_nworkers());
@@ -784,7 +803,7 @@ int mbh_attn16(const mbh_op *op, uint8_t *base)
     for (uint32_t i = 0; i < 2 * matk; i += 128) vst((uint8_t *)Kc + i, Q6_V_vzero());
     int last = -1;
     if (Mt) last = mbh_dma_1d(Mt, base + op->cs, (uint32_t)nqt * nkt * T16);
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
@@ -847,15 +866,15 @@ int mbh_attn16(const mbh_op *op, uint8_t *base)
         for (int cq = 0; cq < nqt; cq++) {
             for (int rk = 0; rk < nkt; rk++)
                 hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
             atomic_store(&c.ready1, cq + 1);
         }
         for (int cq = 0; cq < nqt; cq++) {
-            while (!atomic_load(&c.maxdone[cq])) { }
+            while (!atomic_load(&c.maxdone[cq])) { MBH_SPIN(); }
             hmx_bias(B2s + (size_t)cq * 256);
             for (int rk = 0; rk < nkt; rk++)
                 hmx_tile(Ka + (size_t)rk * kc * T16, Qw + (size_t)cq * kc * T16, kc, P + ((size_t)cq * nkt + rk) * T16);
-            __asm__ volatile("syncht\n" ::: "memory");
+            MBH_SYNCHT();
             atomic_store(&c.ready, cq + 1);
         }
         uint64_t t2 = mbh_qt();
@@ -867,7 +886,7 @@ int mbh_attn16(const mbh_op *op, uint8_t *base)
             hmx_bias(B3s + (size_t)cq * 256);
             for (int dt = 0; dt < ndt; dt++) hmx_tile(Va + (size_t)dt * nkt * T16, P + (size_t)cq * nkt * T16, nkt, Oa + ((size_t)dt * nqt + cq) * T16);
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         up_ctx u = {Oa, Ot, nqt, Sqp, 0, ndt};
         atomic_store(&u.next, 0);
         mbh_parallel(up_task, &u, nw);
@@ -1083,7 +1102,7 @@ static void sm2_sp(at_ctx *c, int cq, HVX_Vector mv)
 static void sp_pre(at_ctx *c, int cq)
 {
     const int S = c->S, nkt = c->nkt, npv = (S + 1) / 2;
-    while (atomic_load(&c->ready) <= cq) { }
+    while (atomic_load(&c->ready) <= cq) { MBH_SPIN(); }
     uint8_t *T = c->P + (size_t)cq * nkt * T16;
     const uint8_t *Mq = c->Mt ? c->Mt + (size_t)cq * nkt * T16 : NULL;
     HVX_Vector m0 = Q6_V_vsplat_R(0xfc00fc00), m1 = m0;
@@ -1175,7 +1194,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
     uint16_t *y = (uint16_t *)(base + op->out0);
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
@@ -1237,18 +1256,18 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready1, cq + 1);
             }
         }
         for (int h = 0; h < g; h++) {
             uint8_t *hb = A.hb[h];
             for (int cq = 0; cq < nqt; cq++) {
-                while (!atomic_load(&ac[h].maxdone[cq])) { }
+                while (!atomic_load(&ac[h].maxdone[cq])) { MBH_SPIN(); }
                 hmx_bias(hb + L.B2s + (size_t)cq * 256);
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready, cq + 1);
             }
         }
@@ -1265,7 +1284,7 @@ int mbh_attn16b(const mbh_op *op, uint8_t *base)
                     hmx_tile(hb + L.Va + (size_t)dt * nkt * T16, hb + L.P + (size_t)cq * nkt * T16, nkt, hb + L.Oa + ((size_t)dt * nqt + cq) * T16);
             }
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         atomic_store(&A.next, 0);
         mbh_parallel(ab_unpack_task, &A, nw);
         for (int h = 0; h < g; h++)
@@ -1320,7 +1339,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
     uint16_t *y = (uint16_t *)(base + op->out0);
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
@@ -1386,7 +1405,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready1, cq + 1);
             }
         }
@@ -1394,12 +1413,12 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
             uint8_t *hb = A.hb[h];
             for (int cq = 0; cq < nqt; cq++) {
                 if (!sp) {
-                    while (!atomic_load(&ac[h].maxdone[cq])) { }
+                    while (!atomic_load(&ac[h].maxdone[cq])) { MBH_SPIN(); }
                     hmx_bias(hb + L.B2s + (size_t)cq * 256);
                 }
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready, cq + 1);
             }
         }
@@ -1423,7 +1442,7 @@ static int mbh_attn16c(const mbh_op *op, uint8_t *base)
                     hmx_tile(hb + L.Va + vcur + (size_t)dt * nkt * T16, hb + L.P + (size_t)cq * nkt * T16, nkt, hb + L.Oa + ((size_t)dt * nqt + cq) * T16);
             }
         }
-        __asm__ volatile("syncht\n" ::: "memory");
+        MBH_SYNCHT();
         if (g1) mbh_join(ab_prep_task, &A);
         mbh_dma_wait(outl);                                        /* Os of the previous group drained */
         U.G = g;
@@ -1569,7 +1588,7 @@ static void ad_kc4(const uint16_t *Ks, uint16_t *Kc, const float *mean, int S, i
         }
     }
 }
-static inline void ad_spin(atomic_int *a, int v) { while (atomic_load(a) < v) { } }
+static inline void ad_spin(atomic_int *a, int v) { while (atomic_load(a) < v) { MBH_SPIN(); } }
 static void ad_prep_keys(ad_ctx *a, int g, int h, int w)
 {
     (void)w;
@@ -1774,7 +1793,7 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
     const uint16_t *q = (const uint16_t *)(base + op->in0), *k = (const uint16_t *)(base + op->in1),
                    *v = (const uint16_t *)(base + op->in2);
     uint16_t *y = (uint16_t *)(base + op->out0);
-    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : D == 64 ? 0x3000 : 0x3400;
+    const uint16_t hscale = op->ip[11] ? (uint16_t)op->ip[11] : attn_hscale(D);
     const uint32_t qrs = op->ip[3] ? op->ip[3] : D, krs = op->ip[5] ? op->ip[5] : D, vrs = op->ip[7] ? op->ip[7] : D,
                    yrs = op->ip[9] ? op->ip[9] : D;
     const size_t qhs = op->ip[3] ? op->ip[4] : (size_t)Sq * D, khs = op->ip[5] ? op->ip[6] : (size_t)Sk * D,
@@ -1867,7 +1886,7 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc1, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready1, cq + 1);
             }
         }
@@ -1899,13 +1918,13 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
             for (int cq = 0; cq < nqt; cq++) {
                 if (!sp) {
                     uint64_t w0 = mbh_qt();
-                    while (!atomic_load(&ac[h].maxdone[cq])) { }
+                    while (!atomic_load(&ac[h].maxdone[cq])) { MBH_SPIN(); }
                     tw2 += mbh_qt() - w0;
                     hmx_bias(hb + L.B2s + (size_t)cq * 256);
                 }
                 for (int rk = 0; rk < nkt; rk++)
                     hmx_tile(hb + L.Ka + (size_t)rk * kc * T16, hb + L.Qw + (size_t)cq * kc * T16, kc, hb + L.P + ((size_t)cq * nkt + rk) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&ac[h].ready, cq + 1);
             }
             atomic_store(&A->p2gen[h], gi + 1);
@@ -1930,12 +1949,12 @@ static int mbh_attn16d(const mbh_op *op, uint8_t *base)
             }
             for (int cq = 0; cq < nqt; cq++) {
                 uint64_t w0 = mbh_qt();
-                while (!atomic_load(&A->smd[gi & 1][h][cq])) { }
+                while (!atomic_load(&A->smd[gi & 1][h][cq])) { MBH_SPIN(); }
                 tw3 += mbh_qt() - w0;
                 hmx_bias(hb + L.B3s + (size_t)cq * 256);
                 for (int dt = 0; dt < ndt; dt++)
                     hmx_tile(hb + L.Va + vcur + (size_t)dt * nkt * T16, hb + L.P + (size_t)cq * nkt * T16, nkt, hb + L.Oa + ((size_t)dt * nqt + cq) * T16);
-                __asm__ volatile("syncht\n" ::: "memory");
+                MBH_SYNCHT();
                 atomic_store(&A->p3seq[h], gi * nqt + cq + 1);
             }
         }

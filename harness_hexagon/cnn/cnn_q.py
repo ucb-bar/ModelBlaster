@@ -38,7 +38,8 @@ class QModel:
         hr = float(self.o.get("hr", 1.0))
         self.rng = {k: (lo * hr, hi * hr) for k, (lo, hi) in rng.items()}
         self.rngc = {k: (lo * hr, hi * hr) for k, (lo, hi) in rngc.items()}
-        self.qp = {"input": (np.full(3, 1.0 / 255.0), np.zeros(3, np.int64))}
+        self.inp = ir[0]["src"]                 # graph input name ("input"; forest_dog export: "images")
+        self.qp = {self.inp: (np.full(3, 1.0 / 255.0), np.zeros(3, np.int64))}
         self.byo = {d["out"]: d for d in ir if "out" in d}
         for d in ir:
             if d["op"] == "conv":
@@ -90,7 +91,7 @@ class QModel:
             sp, zp = np.full(N, sp), np.full(N, zp, np.int64)
             d["mode"] = "lut"
         elif d.get("v16"):
-            m = max(abs(lo), abs(hi)) * 1.05
+            m = max(abs(lo), abs(hi)) * float(self.o.get("v16hr", 1.05))     # int16 output headroom (wraps past it)
             sp, zp = np.full(N, m / 32000.0), np.zeros(N, np.int64)
             self.qp[d["out"]] = (sp, zp)
             d["mode"] = "v16"
@@ -131,7 +132,7 @@ class QModel:
         """x [N, 3, H, W] float32 -> dict of outputs (float32 numpy)"""
         V = {}
         t = torch.from_numpy(np.asarray(x, np.float32))
-        V["input"] = torch.floor(t * np.float32(255.0) + np.float32(0.5)).clamp(0, 255).to(torch.int64)
+        V[getattr(self, "inp", "input")] = torch.floor(t * np.float32(255.0) + np.float32(0.5)).clamp(0, 255).to(torch.int64)
         out = {}
         col = lambda a: torch.from_numpy(np.asarray(a)).view(1, -1, 1, 1)
         for d in self.ir:

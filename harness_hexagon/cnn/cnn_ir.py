@@ -52,8 +52,14 @@ def build_ir(path, x0):
                            out=out, pre=outs[0], k=W.shape[2], shape=shape(outs[0])))
         elif op == "Add":
             ir.append(dict(op="add", a=val(ins[0]), b=val(ins[1]), out=outs[0], shape=shape(outs[0])))
+        elif op == "Reshape" and T[ins[0]].dim() == 4 and T[outs[0]].dim() == 3:
+            alias[outs[0]] = val(ins[0])           # [1, C, H, W] -> [1, C, H W] head flatten (forest_dog export)
         elif op == "Concat":
             if T[outs[0]].dim() < 4:
+                if T[outs[0]].dim() == 3 and outs[0] in G.outputs and a["axis"] in (2, -1):
+                    # graph output [1, C, sum H W]: per-level conv outputs, flattened and concatenated along the pixels
+                    ir.append(dict(op="flatout", srcs=[val(t) for t in ins], out=outs[0], shape=tuple(T[outs[0]].shape),
+                                   graph_out=True))
                 continue
             ir.append(dict(op="concat", srcs=[val(t) for t in ins], out=outs[0], shape=shape(outs[0])))
         elif op == "Slice":
@@ -100,6 +106,12 @@ def build_ir(path, x0):
                     if c.get("out") == t and c["op"] == "conv":
                         c["v16"] = True
             d["graph_out"] = True
+    for d in ir:
+        if d["op"] == "flatout":
+            for t in d["srcs"]:
+                c = [x for x in ir if x.get("out") == t and x["op"] == "conv"]
+                assert len(c) == 1, t
+                c[0]["v16"] = True
     return G, T, ir
 
 

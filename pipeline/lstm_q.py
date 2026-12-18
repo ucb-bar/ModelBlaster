@@ -1,21 +1,5 @@
-"""Integer LSTM cell (`lstm_q_s8`): build-time constants, tables, numpy model, C text.
-
-The op is `lstm_s8` with its float cell replaced by integer arithmetic (pipeline/lower_lstm_int.py rewrites
-lstm_s8 -> lstm_q_s8). Same int8 weights, int32 biases and int8 h/c state buffers; only the cell differs:
-
-  A_x[j] = b_ih[j] + b_hh[j] + sum_k W_ih[j,k] x[k]      A_h[j] = sum_k W_hh[j,k] h_prev[k]     (int32, exact)
-  G[j]   = clamp((A_x*Mx + A_h*Mh + 2^(S-1)) >> S, -2^19, 2^19-1)                             (Q.16, int64 products)
-  i,f,o  = lut(SIG, G);  g = lut(TANH, G)                                                      (Q0.15)
-  Cn     = ((f * c_prev*256 + 2^14) >> 15) + ((i*g*127 + 2^24) >> 25)                         (units (8/127)/256)
-  c_new  = sat8((Cn + 128) >> 8)
-  h_new  = sat8((o * lut(TANH, clamp((Cn*KC + 2^15) >> 16)) * 127 + 2^29) >> 30)
-  lut(T, G): u = G + 2^19; k = u >> 11; r = u & 2047; T[k] + (((T[k+1]-T[k])*r + 1024) >> 11)
-  T: 513 entries, x_k = (k-256)/32; SIG = min(32767, rha(2^15 sigma(x))), TANH = clamp(rha(2^15 tanh(x)), +-32767)
-
-Requires scale_h = 1/127 and scale_c = 8/127 (what extract_graph emits). The bias scale is scale_in*scale_w_ih by
-construction, so the bias adds into A_x. Constants: Mx = rha(scale_in*scale_w_ih*2^(16+S)), Mh likewise with
-scale_h*scale_w_hh, S the largest shift keeping both <= 2^23-1.
-"""
+"""Integer LSTM cell (`lstm_q_s8`): build-time constants, tables, numpy model, C text. The op is `lstm_s8` with
+its float cell replaced by integer arithmetic (pipeline/lower_lstm_int.py rewrites lstm_s8 -> lstm_q_s8)."""
 from __future__ import annotations
 
 import math

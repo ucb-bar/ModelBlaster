@@ -2,7 +2,7 @@
 /* algorithm: rvv_blis */
 /* accuracy_class: bit_exact */
 /* origin: BLIS-style cache-blocked linear_s8 for Saturn RVV (Chipyard), the
- *   backport of the K3 blocking (harness_k3ir --blis). One loop nest
+ *   backport of the K3 blocking (interp --blis). One loop nest
  *
  *     for jc in N step NC            (no L3: NC = N unless K is split)
  *       for pc in K step KC          (B micro-panel NR x KC in L1)

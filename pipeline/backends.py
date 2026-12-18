@@ -13,6 +13,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Optional
+import os as _os
+
+# racing-opt GateNet / race_planner lowering (ported from fidelity-sched-variants b0487f16): opt-in. With
+# MB_RACING_LOWERING=1 the rvv and gemmini targets take the racing build settings (vsetvl-strategy=simple, the
+# gemmini_rvv include dir, the float-scale libgemmini extlib for Spike, 1 MiB im2col pad); unset, they are unchanged.
+_RACING_LOWERING = _os.environ.get("MB_RACING_LOWERING", "0") == "1"
 
 
 # Verify routing.
@@ -119,6 +125,10 @@ RVV = Backend(
     description="rv64gcv with vector extension intrinsics (riscv_vector.h).",
     kernel_cflags=(
         "-march=rv64gcv",
+        # racing-opt: one vsetvli per vector instruction (no unit-stride access under a
+        # vtype whose SEW != EEW; see GEMMINI_RVV). Measured: the racing planner on
+        # the rvv target hung on FireSim with the default vsetvl fusion (job 4144).
+        *(("--param=vsetvl-strategy=simple",) if _RACING_LOWERING else ()),   # racing-opt, opt-in
         "-mabi=lp64d",
         # Tells universal (non-target-affined) algorithms that conv2d
         # weights are IHWOC-packed. Target-specific RVV algorithms
@@ -234,9 +244,12 @@ RVV_K3 = Backend(
                 "on the board.",
     # The X60's -march without zicbop (added for the K1 X60 only): the K3 keeps the
     # -march it was built and verified with.
+    # MB_CORE_X100 (idle-opt, 2026-12-02): the X100 compiles with the X60's flags, so kernels that need a per-core shape
+    # rule (rvv_f16 IC-blocked 1x1 on large planes: K1 / A100 gain, X100 loses) tell the two apart by this define. No
+    # kernel reads it except those rules; every other kernel compiles to the same code. ime_k3_x100 inherits it.
     kernel_cflags=tuple(
         "-march=rv64gcv_zvl256b_zfh_zvfh" if f.startswith("-march=") else f
-        for f in RVV_X60.kernel_cflags),
+        for f in RVV_X60.kernel_cflags) + ("-DMB_CORE_X100",),
     kernel_includes=RVV_X60.kernel_includes,
     prj_conf_overlay=RVV_X60.prj_conf_overlay,
     spike_args=RVV_X60.spike_args,
@@ -449,7 +462,10 @@ IME = Backend(
     # exactly as rvv_x60 reaches kernels/rvv/. "rvv_f16" last, as on rvv_x60:
     # the X60 has zvfh, so fp16 ops get vector kernels instead of the scalar
     # reference.
-    curated_aliases=("ime", "rvv", "rvv_f16"),
+    # k1_kernels (2026-12-01): "rvv_x60" after "ime", so the K1-only RVV kernels in kernels/rvv_x60/ (silu memo,
+    # separable SPPF maxpool, flat concat / upsample, pixel-vectorised conv2d_s8_pc, ...) serve every op the IME
+    # kernels do not, as they do on rvv_x60 itself; before, an ime_x60 build fell through to the generic rvv set.
+    curated_aliases=("ime", "rvv_x60", "rvv", "rvv_f16"),
     # Same reasoning as rvv_x60: the host is x86 and no simulator models
     # smt.vmadot, so generation cross-compiles and the board settles numerics.
     verify_method=VERIFY_CROSS_COMPILE,
@@ -592,6 +608,11 @@ GEMMINI = Backend(
         # HWIO blob. Other backends (scalar/rvv) leave weights in OIHW,
         # so the define is gemmini-only.
         "-DMODELBLASTER_GEMMINI_HWIO_WEIGHTS=1",
+        # racing-opt isolated targets: the Gemmini-only conv2d_s8_pc_x kernel
+        # (kernels/gemmini/) shares kernels/gemmini_rvv/mb_loopconv_impl.h, which
+        # builds without V (scalar twins of its RVV helpers).
+        *(("-isystem<repo_root>/kernels/gemmini_rvv", "-DMB_GEM_IM2C_PAD_BYTES=1048576")
+          if _RACING_LOWERING else ()),
     ),
     kernel_includes=("\"gemmini.h\"",),
     prj_conf_overlay="gemmini.conf",
@@ -600,7 +621,13 @@ GEMMINI = Backend(
     # libgemmini.so. The modelblaster-flow spike binary doesn't ship that
     # extension; spike_runner.py picks the chipyard spike via
     # MODELBLASTER_GEMMINI_SPIKE env when this backend is selected.
-    spike_args=("--extension=gemmini", "--isa=rv64gc_zicntr"),
+    # racing-opt isolated targets: the float-scale (DefaultGemminiConfig) functional
+    # model, as for gemmini_rvv -- chipyard spike's built-in libgemmini is a Q31
+    # build (RPATH wins over LD_LIBRARY_PATH), so native fp32-scaled stores were
+    # wrong on Spike for this target.
+    spike_args=((("--extlib=/scratch/dima/rose-infra/RoSE/experiments/racing_int8/opt/gemmini_fp32_lib/libgemmini.so",)
+                 if _RACING_LOWERING else ())
+                + ("--extension=gemmini", "--isa=rv64gc_zicntr")),
     optimization_guide="optimization_guide_scalar.md",
     verify_method=VERIFY_SPIKE_HARNESS,
     # The gemmini_im2col_full_C algorithm (validated May 2026) drains raw
@@ -768,6 +795,46 @@ GEMMINI_Q31_RVV = Backend(
     # Every op in this target's curated set (kernels/gemmini_q31_rvv/)
     # is bit-exact; tight atol.
     atol_override=1.0,
+    rtol_override=0.0,
+)
+
+
+# racing-opt (2026-11-12): fused Gemmini+Saturn(RVV) target for the FLOAT-scale
+# DefaultGemminiConfig bitstream (fixed3 dual Rocket + Saturn V256/D128 + Gemmini
+# 16x16; both harts carry V and a Gemmini RoCC). The bit-exact Gemmini kernels on
+# this target never use Gemmini's float acc_scale on the data path: conv drains
+# raw int32 accumulators (loop_conv_ws, then a full-width mvout) and requantises
+# per output channel with integer RVV (vsmul/vssra RNU). Inherits every `gemmini`
+# curated kernel (curated_aliases) for ops that have no gemmini_rvv kernel.
+GEMMINI_RVV = Backend(
+    name="gemmini_rvv",
+    description=(
+        "Fused Gemmini+Saturn(RVV) on the float-scale DefaultGemminiConfig "
+        "bitstream: Gemmini loop_conv_ws conv with raw int32 drain + RVV "
+        "integer per-channel requantize, NHWC activations, RVV glue."
+    ),
+    kernel_cflags=tuple(
+        "-march=rv64imafdcv" if f == "-march=rv64imafdc" else f
+        for f in GEMMINI.kernel_cflags
+    ) + ("-isystem<repo_root>/kernels/rvv", "-isystem<repo_root>/kernels/gemmini_rvv",
+         # One vsetvli per vector instruction: GCC's default vsetvl fusion runs
+         # unit-stride loads/stores under a vtype whose SEW != EEW (legal RVV,
+         # e.g. vle16 under e32m8), which this Saturn build's history treats as a
+         # spike-invisible hazard (rvv_conv2d_s8_rvv_vsmul_vnclip.c noipa note).
+         "--param=vsetvl-strategy=simple"),
+    kernel_includes=GEMMINI.kernel_includes + ("<riscv_vector.h>",),
+    prj_conf_overlay="gemmini_q31.conf",
+    curated_aliases=("gemmini",),
+    # The chipyard spike's built-in libgemmini is a Q31 (int32 acc_scale) build and
+    # its RPATH wins over LD_LIBRARY_PATH, so a float-scale (DefaultGemminiConfig)
+    # functional model has to be loaded explicitly. Built from chipyard's
+    # libgemmini sources with the DefaultGemminiConfig params (racing-opt round 2;
+    # needed for the native-scaling conv path, harmless for raw int32 drains).
+    spike_args=("--extlib=/scratch/dima/rose-infra/RoSE/experiments/racing_int8/opt/gemmini_fp32_lib/libgemmini.so",
+                "--extension=gemmini", "--isa=rv64gcv_zicntr"),
+    optimization_guide=GEMMINI.optimization_guide,
+    verify_method=GEMMINI.verify_method,
+    atol_override=0.0,
     rtol_override=0.0,
 )
 
@@ -1054,6 +1121,7 @@ BACKENDS: dict[str, Backend] = {
     GEMMINI_Q31.name: GEMMINI_Q31,
     GEMMINI_Q31_SOFTFP.name: GEMMINI_Q31_SOFTFP,
     GEMMINI_Q31_RVV.name: GEMMINI_Q31_RVV,
+    GEMMINI_RVV.name: GEMMINI_RVV,
     GEMMINI_Q31_RVV_SOFTFP.name: GEMMINI_Q31_RVV_SOFTFP,
     GEMMINI_Q31_RVV_ZVE64X.name: GEMMINI_Q31_RVV_ZVE64X,
     PEXT.name: PEXT,

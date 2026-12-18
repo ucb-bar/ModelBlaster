@@ -26,4 +26,12 @@ void xk_aocl_get_output(xk_aocl_graph *g, int i, void *dst);
 int xk_aocl_exec(xk_aocl_graph *g);                               /* whole graph, blocking; 0 on success */
 int xk_aocl_exec_ops(xk_aocl_graph *g, int i0, int i1);           /* ops [i0, i1), blocking */
 int xk_aocl_cpu_ops(const xk_aocl_graph *g);                      /* ops left to the CPU reference (0 = all on GPU) */
+/* vq-offload: tensor access for cross-kind hand-offs (the XPU-RT walker's xlink): the plan's tensor table (a k3_graph *)
+ * and a blocking host map / unmap of one tensor (coarse-grained SVM) */
+void *xk_aocl_k3graph(xk_aocl_graph *g);
+void *xk_aocl_map(xk_aocl_graph *g, int tid, int write);
+void xk_aocl_unmap(xk_aocl_graph *g, int tid);
+/* non-blocking SVM copy of one tensor from (to_dev = 1) / to (0) a host buffer; xk_aocl_sync waits for all of them */
+void xk_aocl_tcopy(xk_aocl_graph *g, int tid, void *host, int to_dev);
+void xk_aocl_sync(void);
 #endif

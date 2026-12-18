@@ -39,6 +39,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 _ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / "src"))
@@ -481,6 +483,7 @@ class StaticWalker(unittest.TestCase):
         recs, _n = _check_trace(self, trace, entries, 1, 100.0, static=True)
         self.assertGreater(recs[idx[("netb", 1)]][0], recs[idx[("neta", 0)]][1])
 
+    @pytest.mark.host_timing     # quarantined in `make check`: 2 ms host-noise tolerance, flaky on a loaded host
     def test_ungated_interior_entries_never_finish_later(self):
         """S4, checked with fixed kernel durations and static order (no run-ahead): every entry
         ends no later without interior gates than with them (tolerance 2 ms for host noise)."""

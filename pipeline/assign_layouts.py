@@ -40,6 +40,7 @@ Inserting relayout dispatches renumbers every op after the first one, so the
 output graph carries `id_remap` the same way apply_split_hint's does -- one
 entry per original dispatch_id, list-valued.
 """
+import os
 import argparse, collections, copy, json, sys
 
 from typing import Any
@@ -70,8 +71,17 @@ LAYOUT_AGNOSTIC = {"add_s8", "relu_s8", "mul_s8", "sigmoid_s8", "silu_s8",
 #: exactly what NHWC removes. Design doc section 10.
 ISLAND_FORBIDDEN = {"view", "chunk2_c1", "chunk2_c1_f16", "chunk2_c1_s8",
                     "cat2_c1_s8", "cat3_c1_s8", "cat4_c1_s8",
+                    "cat2_c1_s8_copy", "cat3_c1_s8_copy", "cat4_c1_s8_copy",
                     "cat2_c1_f16", "slice_c_s8", "slice_c_f16",
                     "linear_s8", "linear", "linear_s8_pc"}
+
+# racing-opt GateNet / race_planner lowering (ported from ModelBlaster fidelity-sched-variants b0487f16; opt-in,
+# MB_RACING_LOWERING=1): gemmini_rvv has NHWC kernels for these (loopconv_rawacc, rvv_nhwc_lut, rvv_nhwc), and
+# cat2_c1_s8 / cat2_c1_s8_copy may then join an NHWC island. The codegen gate still refuses any backend without a
+# native NHWC kernel. Unset: the layout rules above are unchanged.
+if os.environ.get("MB_RACING_LOWERING", "0") == "1":
+    NHWC_CAPABLE |= {"conv2d_s8_pc", "cat2_c1_s8", "cat2_c1_s8_copy", "upsample_nearest_s8"}
+    ISLAND_FORBIDDEN -= {"cat2_c1_s8", "cat2_c1_s8_copy"}
 
 
 def report(ir):
