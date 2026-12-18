@@ -370,13 +370,20 @@ class PackingAgreesWithKernelCflags(unittest.TestCase):
                               _kernel_defines(name), name)
         self.assertGreater(packed, 0)
 
-    def test_rvv_backends_keep_conv2d_s8_pc_oihw(self):
-        # The curated rvv pc kernels index OIHW and the reference has no IHWOC
-        # branch; "the op mentions a pack macro" must not turn into IHWOC.
-        for name in ("rvv", "rvv_x60", "rvv_f16", "scalar", "pext"):
+    def test_pc_pack_follows_a_declared_kernel_not_a_mentioned_macro(self):
+        # "The op's reference mentions a pack macro" must not turn into IHWOC. A backend
+        # packs conv2d_s8_pc IHWOC only because an algorithm affined to it declares that
+        # layout (rvv_vsmul_vnclip_pc on the rvv family); with no such kernel it stays OIHW.
+        from modelblaster.pipeline.reference_kernels import KERNEL_SPECS
+        for name in ("rvv", "rvv_x60", "rvv_f16"):
+            declared = {a.weight_layout for a in KERNEL_SPECS["conv2d_s8_pc"].algorithms
+                        if generate_skeleton._affined(a.target_affinity, name)}
+            self.assertEqual(declared, {"ihwoc"}, name)
+            self.assertEqual(
+                generate_skeleton._conv_weight_layout_for_op("conv2d_s8_pc", name), "ihwoc", name)
+        for name in ("scalar", "pext"):
             self.assertIsNone(
                 generate_skeleton._conv_weight_layout_for_op("conv2d_s8_pc", name), name)
-
 
 if __name__ == "__main__":
     unittest.main()
