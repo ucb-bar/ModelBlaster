@@ -265,8 +265,7 @@ static int {p}_gemm(const float *A, ptrdiff_t ars, ptrdiff_t aks, const float *B
 """)
     if KNOBS["packb"]:
         AROW = KNOBS["arow"]
-        if AROW or KNOBS["packb"] == 2:
-            s += [gk_rowptr(p, R) for R in range(1, MAXP + 1)]
+        s += [gk_rowptr(p, R) for R in range(1, MAXP + 1)]   # referenced by the (constant-folded) row-pointer branch
         s.append(f"""
 #define {p.upper()}_AALL (1L << 20)
 #define {p.upper()}_BPK (4096L * 64)

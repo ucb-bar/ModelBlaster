@@ -219,6 +219,209 @@ static int mbmt_gemm(const float *A, ptrdiff_t ars, ptrdiff_t aks, const float *
     return 1;
 }
 
+static void mbmt_gr1(const float *a, ptrdiff_t ars, ptrdiff_t aks, const float *b, ptrdiff_t bst, int K,
+                     size_t vl, const float *bias, float *c, ptrdiff_t cst)
+{
+    const float *a0 = a + 0 * ars;
+    vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(bias ? bias[0] : 0.0f, vl);
+    for (int k = 0; k < K; k++) {
+        vfloat32m4_t vb0 = __riscv_vle32_v_f32m4(b + 0 * bst, vl);
+        c0 = __riscv_vfmacc_vf_f32m4(c0, a0[0 * aks], vb0, vl);
+        a0 += 1 * aks;
+        b += 1 * bst;
+    }
+    __riscv_vse32_v_f32m4(c + 0 * cst, c0, vl);
+}
+
+static void mbmt_gr2(const float *a, ptrdiff_t ars, ptrdiff_t aks, const float *b, ptrdiff_t bst, int K,
+                     size_t vl, const float *bias, float *c, ptrdiff_t cst)
+{
+    const float *a0 = a + 0 * ars;
+    vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(bias ? bias[0] : 0.0f, vl);
+    const float *a1 = a + 1 * ars;
+    vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(bias ? bias[1] : 0.0f, vl);
+    for (int k = 0; k < K; k++) {
+        vfloat32m4_t vb0 = __riscv_vle32_v_f32m4(b + 0 * bst, vl);
+        c0 = __riscv_vfmacc_vf_f32m4(c0, a0[0 * aks], vb0, vl);
+        c1 = __riscv_vfmacc_vf_f32m4(c1, a1[0 * aks], vb0, vl);
+        a0 += 1 * aks;
+        a1 += 1 * aks;
+        b += 1 * bst;
+    }
+    __riscv_vse32_v_f32m4(c + 0 * cst, c0, vl);
+    __riscv_vse32_v_f32m4(c + 1 * cst, c1, vl);
+}
+
+static void mbmt_gr3(const float *a, ptrdiff_t ars, ptrdiff_t aks, const float *b, ptrdiff_t bst, int K,
+                     size_t vl, const float *bias, float *c, ptrdiff_t cst)
+{
+    const float *a0 = a + 0 * ars;
+    vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(bias ? bias[0] : 0.0f, vl);
+    const float *a1 = a + 1 * ars;
+    vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(bias ? bias[1] : 0.0f, vl);
+    const float *a2 = a + 2 * ars;
+    vfloat32m4_t c2 = __riscv_vfmv_v_f_f32m4(bias ? bias[2] : 0.0f, vl);
+    for (int k = 0; k < K; k++) {
+        vfloat32m4_t vb0 = __riscv_vle32_v_f32m4(b + 0 * bst, vl);
+        c0 = __riscv_vfmacc_vf_f32m4(c0, a0[0 * aks], vb0, vl);
+        c1 = __riscv_vfmacc_vf_f32m4(c1, a1[0 * aks], vb0, vl);
+        c2 = __riscv_vfmacc_vf_f32m4(c2, a2[0 * aks], vb0, vl);
+        a0 += 1 * aks;
+        a1 += 1 * aks;
+        a2 += 1 * aks;
+        b += 1 * bst;
+    }
+    __riscv_vse32_v_f32m4(c + 0 * cst, c0, vl);
+    __riscv_vse32_v_f32m4(c + 1 * cst, c1, vl);
+    __riscv_vse32_v_f32m4(c + 2 * cst, c2, vl);
+}
+
+static void mbmt_gr4(const float *a, ptrdiff_t ars, ptrdiff_t aks, const float *b, ptrdiff_t bst, int K,
+                     size_t vl, const float *bias, float *c, ptrdiff_t cst)
+{
+    const float *a0 = a + 0 * ars;
+    vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(bias ? bias[0] : 0.0f, vl);
+    const float *a1 = a + 1 * ars;
+    vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(bias ? bias[1] : 0.0f, vl);
+    const float *a2 = a + 2 * ars;
+    vfloat32m4_t c2 = __riscv_vfmv_v_f_f32m4(bias ? bias[2] : 0.0f, vl);
+    const float *a3 = a + 3 * ars;
+    vfloat32m4_t c3 = __riscv_vfmv_v_f_f32m4(bias ? bias[3] : 0.0f, vl);
+    for (int k = 0; k < K; k++) {
+        vfloat32m4_t vb0 = __riscv_vle32_v_f32m4(b + 0 * bst, vl);
+        c0 = __riscv_vfmacc_vf_f32m4(c0, a0[0 * aks], vb0, vl);
+        c1 = __riscv_vfmacc_vf_f32m4(c1, a1[0 * aks], vb0, vl);
+        c2 = __riscv_vfmacc_vf_f32m4(c2, a2[0 * aks], vb0, vl);
+        c3 = __riscv_vfmacc_vf_f32m4(c3, a3[0 * aks], vb0, vl);
+        a0 += 1 * aks;
+        a1 += 1 * aks;
+        a2 += 1 * aks;
+        a3 += 1 * aks;
+        b += 1 * bst;
+    }
+    __riscv_vse32_v_f32m4(c + 0 * cst, c0, vl);
+    __riscv_vse32_v_f32m4(c + 1 * cst, c1, vl);
+    __riscv_vse32_v_f32m4(c + 2 * cst, c2, vl);
+    __riscv_vse32_v_f32m4(c + 3 * cst, c3, vl);
+}
+
+static void mbmt_gr5(const float *a, ptrdiff_t ars, ptrdiff_t aks, const float *b, ptrdiff_t bst, int K,
+                     size_t vl, const float *bias, float *c, ptrdiff_t cst)
+{
+    const float *a0 = a + 0 * ars;
+    vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(bias ? bias[0] : 0.0f, vl);
+    const float *a1 = a + 1 * ars;
+    vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(bias ? bias[1] : 0.0f, vl);
+    const float *a2 = a + 2 * ars;
+    vfloat32m4_t c2 = __riscv_vfmv_v_f_f32m4(bias ? bias[2] : 0.0f, vl);
+    const float *a3 = a + 3 * ars;
+    vfloat32m4_t c3 = __riscv_vfmv_v_f_f32m4(bias ? bias[3] : 0.0f, vl);
+    const float *a4 = a + 4 * ars;
+    vfloat32m4_t c4 = __riscv_vfmv_v_f_f32m4(bias ? bias[4] : 0.0f, vl);
+    for (int k = 0; k < K; k++) {
+        vfloat32m4_t vb0 = __riscv_vle32_v_f32m4(b + 0 * bst, vl);
+        c0 = __riscv_vfmacc_vf_f32m4(c0, a0[0 * aks], vb0, vl);
+        c1 = __riscv_vfmacc_vf_f32m4(c1, a1[0 * aks], vb0, vl);
+        c2 = __riscv_vfmacc_vf_f32m4(c2, a2[0 * aks], vb0, vl);
+        c3 = __riscv_vfmacc_vf_f32m4(c3, a3[0 * aks], vb0, vl);
+        c4 = __riscv_vfmacc_vf_f32m4(c4, a4[0 * aks], vb0, vl);
+        a0 += 1 * aks;
+        a1 += 1 * aks;
+        a2 += 1 * aks;
+        a3 += 1 * aks;
+        a4 += 1 * aks;
+        b += 1 * bst;
+    }
+    __riscv_vse32_v_f32m4(c + 0 * cst, c0, vl);
+    __riscv_vse32_v_f32m4(c + 1 * cst, c1, vl);
+    __riscv_vse32_v_f32m4(c + 2 * cst, c2, vl);
+    __riscv_vse32_v_f32m4(c + 3 * cst, c3, vl);
+    __riscv_vse32_v_f32m4(c + 4 * cst, c4, vl);
+}
+
+static void mbmt_gr6(const float *a, ptrdiff_t ars, ptrdiff_t aks, const float *b, ptrdiff_t bst, int K,
+                     size_t vl, const float *bias, float *c, ptrdiff_t cst)
+{
+    const float *a0 = a + 0 * ars;
+    vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(bias ? bias[0] : 0.0f, vl);
+    const float *a1 = a + 1 * ars;
+    vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(bias ? bias[1] : 0.0f, vl);
+    const float *a2 = a + 2 * ars;
+    vfloat32m4_t c2 = __riscv_vfmv_v_f_f32m4(bias ? bias[2] : 0.0f, vl);
+    const float *a3 = a + 3 * ars;
+    vfloat32m4_t c3 = __riscv_vfmv_v_f_f32m4(bias ? bias[3] : 0.0f, vl);
+    const float *a4 = a + 4 * ars;
+    vfloat32m4_t c4 = __riscv_vfmv_v_f_f32m4(bias ? bias[4] : 0.0f, vl);
+    const float *a5 = a + 5 * ars;
+    vfloat32m4_t c5 = __riscv_vfmv_v_f_f32m4(bias ? bias[5] : 0.0f, vl);
+    for (int k = 0; k < K; k++) {
+        vfloat32m4_t vb0 = __riscv_vle32_v_f32m4(b + 0 * bst, vl);
+        c0 = __riscv_vfmacc_vf_f32m4(c0, a0[0 * aks], vb0, vl);
+        c1 = __riscv_vfmacc_vf_f32m4(c1, a1[0 * aks], vb0, vl);
+        c2 = __riscv_vfmacc_vf_f32m4(c2, a2[0 * aks], vb0, vl);
+        c3 = __riscv_vfmacc_vf_f32m4(c3, a3[0 * aks], vb0, vl);
+        c4 = __riscv_vfmacc_vf_f32m4(c4, a4[0 * aks], vb0, vl);
+        c5 = __riscv_vfmacc_vf_f32m4(c5, a5[0 * aks], vb0, vl);
+        a0 += 1 * aks;
+        a1 += 1 * aks;
+        a2 += 1 * aks;
+        a3 += 1 * aks;
+        a4 += 1 * aks;
+        a5 += 1 * aks;
+        b += 1 * bst;
+    }
+    __riscv_vse32_v_f32m4(c + 0 * cst, c0, vl);
+    __riscv_vse32_v_f32m4(c + 1 * cst, c1, vl);
+    __riscv_vse32_v_f32m4(c + 2 * cst, c2, vl);
+    __riscv_vse32_v_f32m4(c + 3 * cst, c3, vl);
+    __riscv_vse32_v_f32m4(c + 4 * cst, c4, vl);
+    __riscv_vse32_v_f32m4(c + 5 * cst, c5, vl);
+}
+
+static void mbmt_gr7(const float *a, ptrdiff_t ars, ptrdiff_t aks, const float *b, ptrdiff_t bst, int K,
+                     size_t vl, const float *bias, float *c, ptrdiff_t cst)
+{
+    const float *a0 = a + 0 * ars;
+    vfloat32m4_t c0 = __riscv_vfmv_v_f_f32m4(bias ? bias[0] : 0.0f, vl);
+    const float *a1 = a + 1 * ars;
+    vfloat32m4_t c1 = __riscv_vfmv_v_f_f32m4(bias ? bias[1] : 0.0f, vl);
+    const float *a2 = a + 2 * ars;
+    vfloat32m4_t c2 = __riscv_vfmv_v_f_f32m4(bias ? bias[2] : 0.0f, vl);
+    const float *a3 = a + 3 * ars;
+    vfloat32m4_t c3 = __riscv_vfmv_v_f_f32m4(bias ? bias[3] : 0.0f, vl);
+    const float *a4 = a + 4 * ars;
+    vfloat32m4_t c4 = __riscv_vfmv_v_f_f32m4(bias ? bias[4] : 0.0f, vl);
+    const float *a5 = a + 5 * ars;
+    vfloat32m4_t c5 = __riscv_vfmv_v_f_f32m4(bias ? bias[5] : 0.0f, vl);
+    const float *a6 = a + 6 * ars;
+    vfloat32m4_t c6 = __riscv_vfmv_v_f_f32m4(bias ? bias[6] : 0.0f, vl);
+    for (int k = 0; k < K; k++) {
+        vfloat32m4_t vb0 = __riscv_vle32_v_f32m4(b + 0 * bst, vl);
+        c0 = __riscv_vfmacc_vf_f32m4(c0, a0[0 * aks], vb0, vl);
+        c1 = __riscv_vfmacc_vf_f32m4(c1, a1[0 * aks], vb0, vl);
+        c2 = __riscv_vfmacc_vf_f32m4(c2, a2[0 * aks], vb0, vl);
+        c3 = __riscv_vfmacc_vf_f32m4(c3, a3[0 * aks], vb0, vl);
+        c4 = __riscv_vfmacc_vf_f32m4(c4, a4[0 * aks], vb0, vl);
+        c5 = __riscv_vfmacc_vf_f32m4(c5, a5[0 * aks], vb0, vl);
+        c6 = __riscv_vfmacc_vf_f32m4(c6, a6[0 * aks], vb0, vl);
+        a0 += 1 * aks;
+        a1 += 1 * aks;
+        a2 += 1 * aks;
+        a3 += 1 * aks;
+        a4 += 1 * aks;
+        a5 += 1 * aks;
+        a6 += 1 * aks;
+        b += 1 * bst;
+    }
+    __riscv_vse32_v_f32m4(c + 0 * cst, c0, vl);
+    __riscv_vse32_v_f32m4(c + 1 * cst, c1, vl);
+    __riscv_vse32_v_f32m4(c + 2 * cst, c2, vl);
+    __riscv_vse32_v_f32m4(c + 3 * cst, c3, vl);
+    __riscv_vse32_v_f32m4(c + 4 * cst, c4, vl);
+    __riscv_vse32_v_f32m4(c + 5 * cst, c5, vl);
+    __riscv_vse32_v_f32m4(c + 6 * cst, c6, vl);
+}
+
 
 #define MBMT_AALL (1L << 20)
 #define MBMT_BPK (4096L * 64)
