@@ -25,7 +25,12 @@ MAXP = 7
 # variant knobs (set by --knob name=value); defaults = the committed kernels
 KNOBS = {"conv_pix_min_ow": 1 << 30,   # conv2d / stride-1 conv_transpose2d: pixel-lane path when OW >= this
          "conv_pix_max_t": 1 << 30,     # ... only when the tap count (IC*KH*KW, or the phase's taps) is <= this
+         "convt_flat_max_ow": 0,        # conv_transpose2d stride 1: OW < this -> flattened 7-pixel blocks
+         "convt_wskew": 0,              # conv_transpose2d: packed-weight buffer offset (floats) vs its aligned base
          "conv_nophase": 0,             # conv2d stride 2..4: plain padded copy (or none) + stride-S micro-kernels
+         "conv_pix2_min_ow": 1 << 30,   # second pixel-lane window: OW in [min, max] and a multiple of the m4 lane
+                                        # count (full vectors), regardless of taps
+         "conv_pix2_max_ow": 0,
          "conv_flat_max_ow": 0,         # OC-lane conv path: OW < this -> pixel blocks of 7 flattened over (oh, ow)
                                         # (pixels given by pointer, blocks may span output rows)
          "conv_pix_outer": 0,           # OC-lane conv path: 1 = pixel block outer, OC blocks inner (input hot in L1)
@@ -367,7 +372,33 @@ static int {p}_gemm_pk(const float *A, ptrdiff_t ars, ptrdiff_t aks, const float
 }
 """)
         if KNOBS["packb"] == 2:
-            if KNOBS["btvec"]:   # unit-stride vector row loads + one strided vector store per row segment
+            if KNOBS["btvec"] == 2:   # scalar 4x4 register-block transpose (contiguous 4-float panel writes)
+                BTPACK = """            int j = 0;
+            for (; j + 4 <= (int)vl; j += 4) {
+                const float *r0 = B + (ptrdiff_t)(n0 + j) * ldb, *r1 = r0 + ldb, *r2 = r1 + ldb, *r3 = r2 + ldb;
+                float *d = pb + j;
+                int k = 0;
+                for (; k + 4 <= K; k += 4) {
+                    const float a0 = r0[k], a1 = r0[k + 1], a2 = r0[k + 2], a3 = r0[k + 3];
+                    const float b0 = r1[k], b1 = r1[k + 1], b2 = r1[k + 2], b3 = r1[k + 3];
+                    const float c0 = r2[k], c1 = r2[k + 1], c2 = r2[k + 2], c3 = r2[k + 3];
+                    const float e0 = r3[k], e1 = r3[k + 1], e2 = r3[k + 2], e3 = r3[k + 3];
+                    float *d0 = d + (ptrdiff_t)k * vl;
+                    d0[0] = a0; d0[1] = b0; d0[2] = c0; d0[3] = e0; d0 += vl;
+                    d0[0] = a1; d0[1] = b1; d0[2] = c1; d0[3] = e1; d0 += vl;
+                    d0[0] = a2; d0[1] = b2; d0[2] = c2; d0[3] = e2; d0 += vl;
+                    d0[0] = a3; d0[1] = b3; d0[2] = c3; d0[3] = e3;
+                }
+                for (; k < K; k++) {
+                    float *d0 = d + (ptrdiff_t)k * vl;
+                    d0[0] = r0[k]; d0[1] = r1[k]; d0[2] = r2[k]; d0[3] = r3[k];
+                }
+            }
+            for (; j < (int)vl; j++) {
+                const float *row = B + (ptrdiff_t)(n0 + j) * ldb;
+                for (int k = 0; k < K; k++) pb[(ptrdiff_t)k * vl + j] = row[k];
+            }"""
+            elif KNOBS["btvec"]:   # unit-stride vector row loads + one strided vector store per row segment
                 BTPACK = """            for (int j = 0; j < (int)vl; j++) {
                 const float *row = B + (ptrdiff_t)(n0 + j) * ldb;
                 for (int k = 0; k < K; ) {
@@ -524,6 +555,8 @@ def gen_conv2d():
 #define {p.upper()}_TMAX 65536           /* taps */
 #define {p.upper()}_PIXMIN {KNOBS["conv_pix_min_ow"]}   /* OW threshold of the pixel-lane path */
 #define {p.upper()}_PIXMAXT {KNOBS["conv_pix_max_t"]}   /* ... and at most this many taps */
+#define {p.upper()}_PIXMIN2 {KNOBS["conv_pix2_min_ow"]}   /* or: OW in [PIXMIN2, PIXMAX2], a multiple of the m4 lane count, any taps */
+#define {p.upper()}_PIXMAX2 {KNOBS["conv_pix2_max_ow"]}
 #define {p.upper()}_NOPHASE {KNOBS["conv_nophase"]}   /* stride 2..4: no phase-split copy, strided pixel offsets */
 #define {p.upper()}_FLATMAX {KNOBS["conv_flat_max_ow"]}   /* OW below which pixel blocks span rows */
 #define {p.upper()}_PIXOUTER {KNOBS["conv_pix_outer"]}   /* pixel block outer, OC blocks inner */
@@ -582,7 +615,8 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
                               IHp, Jw);
             X = {p}_x;
         }}
-        if (PS == 1 && OW >= {p.upper()}_PIXMIN && T <= {p.upper()}_PIXMAXT) {{
+        if (PS == 1 && ((OW >= {p.upper()}_PIXMIN && T <= {p.upper()}_PIXMAXT) ||
+                        (OW >= {p.upper()}_PIXMIN2 && OW <= {p.upper()}_PIXMAX2 && OW % (int)__riscv_vsetvlmax_e32m4() == 0))) {{
             /* pixel lanes x up to 7 output channels, contiguous stores */
             for (int oh = 0; oh < OH; oh++) {{
                 const float *xr = X + (long)oh * SH * rp;
@@ -659,16 +693,21 @@ def gen_convt():
     out += [mk_oclane(p, P) for P in range(1, MAXP + 1)]
     out.append(mk_dispatch_oclane(p))
     out += [tk_rows(p, R) for R in range(1, MAXP + 1)]
+    out += [mkg_oclane(p, P) for P in range(1, MAXP + 1)]
     out.append(orig_as_static("rvv_conv_transpose2d_rvv_oc_blocked.c", "conv_transpose2d", f"{p}_orig"))
     out.append(f"""
 #define {p.upper()}_XBUF (1L << 20)      /* floats: padded input copy (4 MB) */
 #define {p.upper()}_WBUF (1L << 19)      /* floats: packed weights (2 MB) */
 #define {p.upper()}_TMAX 65536
 #define {p.upper()}_PHMAX 64
+#define {p.upper()}_FLATMAX {KNOBS["convt_flat_max_ow"]}   /* stride-1 OW below which pixel blocks span rows */
 #define {p.upper()}_PIXMIN {KNOBS["conv_pix_min_ow"]}   /* OW threshold of the pixel-lane path (stride 1) */
 #define {p.upper()}_PIXMAXT {KNOBS["conv_pix_max_t"]}   /* ... and at most this many taps */
+#define {p.upper()}_PIXMIN2 {KNOBS["conv_pix2_min_ow"]}   /* or: OW in [PIXMIN2, PIXMAX2], a multiple of the m4 lane count, any taps */
+#define {p.upper()}_PIXMAX2 {KNOBS["conv_pix2_max_ow"]}
 static float {p}_x[{p.upper()}_XBUF] __attribute__((aligned(64)));
-static float {p}_w[{p.upper()}_WBUF] __attribute__((aligned(64)));
+static float {p}_wbuf[{p.upper()}_WBUF + {KNOBS["convt_wskew"]}] __attribute__((aligned(64)));
+#define {p}_w ({p}_wbuf + {KNOBS["convt_wskew"]})   /* skew (floats) of the packed weights vs the input copy */
 static int32_t {p}_toff[{p.upper()}_TMAX];
 static int32_t {p}_tmap[{p.upper()}_TMAX];
 static int {p}_seg0[{p.upper()}_PHMAX], {p}_segn[{p.upper()}_PHMAX];
@@ -756,10 +795,31 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
             }}
             {p}_zero(d + (long)(IH + Qh) * IWp, (long)(IHp - IH - Qh) * IWp);
         }}
+        if (SH == 1 && SW == 1 && OW < {p.upper()}_FLATMAX) {{
+            /* small rows, stride 1: pixel blocks of up to PMAX over the flattened (oh, ow) plane */
+            const float *xb[FP32OPT_PMAX];
+            float *ob[FP32OPT_PMAX];
+            const int sn = {p}_segn[0];
+            for (int oc0 = 0; oc0 < OC; ) {{
+                size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc0));
+                float *oc_base = output + ((long)n * OC + oc0) * P1;
+                FP32OPT_BLOCKS((int)P1, {{
+                    for (int i = 0; i < P; i++) {{
+                        const int q = u0 + i;
+                        xb[i] = {p}_x + (long)(q / OW) * IWp + (q % OW);
+                        ob[i] = oc_base + q;
+                    }}
+                    {p}_mg(P, xb, {p}_toff, sn, {p}_w + oc0, OC, vl, bias ? bias + oc0 : NULL, ob, ocs);
+                }});
+                oc0 += (int)vl;
+            }}
+            continue;
+        }}
         for (int oh = 0; oh < OH; oh++) {{
             const int ph = oh % SH, a = oh / SH;
             const float *xr = {p}_x + (long)a * IWp;
-            if (SW == 1 && OW >= {p.upper()}_PIXMIN && {p}_segn[ph * SW] <= {p.upper()}_PIXMAXT) {{
+            if (SW == 1 && ((OW >= {p.upper()}_PIXMIN && {p}_segn[ph * SW] <= {p.upper()}_PIXMAXT) ||
+                            (OW >= {p.upper()}_PIXMIN2 && OW <= {p.upper()}_PIXMAX2 && OW % (int)__riscv_vsetvlmax_e32m4() == 0))) {{
                 const int s0 = {p}_seg0[ph * SW], sn = {p}_segn[ph * SW];
                 float *orow = output + (long)n * OC * P1 + (long)oh * OW;
                 FP32OPT_BLOCKS(OC, {{

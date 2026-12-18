@@ -1384,6 +1384,8 @@ static void mbc2_orig(const float *input, const float *weight, const float *bias
 #define MBC2_TMAX 65536           /* taps */
 #define MBC2_PIXMIN 24   /* OW threshold of the pixel-lane path */
 #define MBC2_PIXMAXT 256   /* ... and at most this many taps */
+#define MBC2_PIXMIN2 64   /* or: OW in [PIXMIN2, PIXMAX2], a multiple of the m4 lane count, any taps */
+#define MBC2_PIXMAX2 128
 #define MBC2_NOPHASE 1   /* stride 2..4: no phase-split copy, strided pixel offsets */
 #define MBC2_FLATMAX 16   /* OW below which pixel blocks span rows */
 #define MBC2_PIXOUTER 0   /* pixel block outer, OC blocks inner */
@@ -1442,7 +1444,8 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
                               IHp, Jw);
             X = mbc2_x;
         }
-        if (PS == 1 && OW >= MBC2_PIXMIN && T <= MBC2_PIXMAXT) {
+        if (PS == 1 && ((OW >= MBC2_PIXMIN && T <= MBC2_PIXMAXT) ||
+                        (OW >= MBC2_PIXMIN2 && OW <= MBC2_PIXMAX2 && OW % (int)__riscv_vsetvlmax_e32m4() == 0))) {
             /* pixel lanes x up to 7 output channels, contiguous stores */
             for (int oh = 0; oh < OH; oh++) {
                 const float *xr = X + (long)oh * SH * rp;

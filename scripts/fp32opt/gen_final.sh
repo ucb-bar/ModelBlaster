@@ -7,7 +7,7 @@
 #   matmul_ta                                                : packb=1 (panel-outer, A^T rows contiguous)
 set -e
 D=$(cd "$(dirname "$0")/../.." && pwd); G=$D/scripts/fp32opt/gen_fp32.py; T=$(mktemp -d)
-CONV_KNOBS=${CONV_KNOBS:-"--knob act=1 --knob sm_chunk=8192 --knob conv_flat_max_ow=16 --knob conv_pix_min_ow=24 --knob conv_pix_max_t=256 --knob conv_nophase=1"}
+CONV_KNOBS=${CONV_KNOBS:-"--knob act=1 --knob sm_chunk=8192 --knob conv_flat_max_ow=16 --knob conv_pix_min_ow=24 --knob conv_pix_max_t=256 --knob conv_nophase=1 --knob conv_pix2_min_ow=64 --knob conv_pix2_max_ow=128"}
 python3 $G --out $T/conv $CONV_KNOBS >/dev/null
 python3 $G --out $T/mm --knob packb=2 --knob arow=1 --knob btpanel=1 --knob btvec=1 >/dev/null
 python3 $G --out $T/ta --knob packb=1 >/dev/null

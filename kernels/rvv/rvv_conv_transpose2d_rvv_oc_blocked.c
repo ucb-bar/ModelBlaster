@@ -405,6 +405,196 @@ static void mbct_tk(int R, const float *x, const int32_t *toff, int T, const flo
     }
 }
 
+static void mbct_mg1(const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,
+                     size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)
+{
+    const float *x0 = xb[0];
+    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    for (int t = 0; t < T; t++) {
+        const ptrdiff_t o0 = toff[t + 0]; vfloat32m4_t vw0 = __riscv_vle32_v_f32m4(w + 0 * wst, vl);
+        a0 = __riscv_vfmacc_vf_f32m4(a0, x0[o0], vw0, vl);
+        w += 1 * wst;
+    }
+    __riscv_vsse32_v_f32m4(ob[0], ocs, a0, vl);
+}
+
+static void mbct_mg2(const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,
+                     size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)
+{
+    const float *x0 = xb[0];
+    const float *x1 = xb[1];
+    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    vfloat32m4_t a1 = a0;
+    for (int t = 0; t < T; t++) {
+        const ptrdiff_t o0 = toff[t + 0]; vfloat32m4_t vw0 = __riscv_vle32_v_f32m4(w + 0 * wst, vl);
+        a0 = __riscv_vfmacc_vf_f32m4(a0, x0[o0], vw0, vl);
+        a1 = __riscv_vfmacc_vf_f32m4(a1, x1[o0], vw0, vl);
+        w += 1 * wst;
+    }
+    __riscv_vsse32_v_f32m4(ob[0], ocs, a0, vl);
+    __riscv_vsse32_v_f32m4(ob[1], ocs, a1, vl);
+}
+
+static void mbct_mg3(const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,
+                     size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)
+{
+    const float *x0 = xb[0];
+    const float *x1 = xb[1];
+    const float *x2 = xb[2];
+    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    vfloat32m4_t a1 = a0;
+    vfloat32m4_t a2 = a0;
+    for (int t = 0; t < T; t++) {
+        const ptrdiff_t o0 = toff[t + 0]; vfloat32m4_t vw0 = __riscv_vle32_v_f32m4(w + 0 * wst, vl);
+        a0 = __riscv_vfmacc_vf_f32m4(a0, x0[o0], vw0, vl);
+        a1 = __riscv_vfmacc_vf_f32m4(a1, x1[o0], vw0, vl);
+        a2 = __riscv_vfmacc_vf_f32m4(a2, x2[o0], vw0, vl);
+        w += 1 * wst;
+    }
+    __riscv_vsse32_v_f32m4(ob[0], ocs, a0, vl);
+    __riscv_vsse32_v_f32m4(ob[1], ocs, a1, vl);
+    __riscv_vsse32_v_f32m4(ob[2], ocs, a2, vl);
+}
+
+static void mbct_mg4(const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,
+                     size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)
+{
+    const float *x0 = xb[0];
+    const float *x1 = xb[1];
+    const float *x2 = xb[2];
+    const float *x3 = xb[3];
+    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    vfloat32m4_t a1 = a0;
+    vfloat32m4_t a2 = a0;
+    vfloat32m4_t a3 = a0;
+    for (int t = 0; t < T; t++) {
+        const ptrdiff_t o0 = toff[t + 0]; vfloat32m4_t vw0 = __riscv_vle32_v_f32m4(w + 0 * wst, vl);
+        a0 = __riscv_vfmacc_vf_f32m4(a0, x0[o0], vw0, vl);
+        a1 = __riscv_vfmacc_vf_f32m4(a1, x1[o0], vw0, vl);
+        a2 = __riscv_vfmacc_vf_f32m4(a2, x2[o0], vw0, vl);
+        a3 = __riscv_vfmacc_vf_f32m4(a3, x3[o0], vw0, vl);
+        w += 1 * wst;
+    }
+    __riscv_vsse32_v_f32m4(ob[0], ocs, a0, vl);
+    __riscv_vsse32_v_f32m4(ob[1], ocs, a1, vl);
+    __riscv_vsse32_v_f32m4(ob[2], ocs, a2, vl);
+    __riscv_vsse32_v_f32m4(ob[3], ocs, a3, vl);
+}
+
+static void mbct_mg5(const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,
+                     size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)
+{
+    const float *x0 = xb[0];
+    const float *x1 = xb[1];
+    const float *x2 = xb[2];
+    const float *x3 = xb[3];
+    const float *x4 = xb[4];
+    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    vfloat32m4_t a1 = a0;
+    vfloat32m4_t a2 = a0;
+    vfloat32m4_t a3 = a0;
+    vfloat32m4_t a4 = a0;
+    for (int t = 0; t < T; t++) {
+        const ptrdiff_t o0 = toff[t + 0]; vfloat32m4_t vw0 = __riscv_vle32_v_f32m4(w + 0 * wst, vl);
+        a0 = __riscv_vfmacc_vf_f32m4(a0, x0[o0], vw0, vl);
+        a1 = __riscv_vfmacc_vf_f32m4(a1, x1[o0], vw0, vl);
+        a2 = __riscv_vfmacc_vf_f32m4(a2, x2[o0], vw0, vl);
+        a3 = __riscv_vfmacc_vf_f32m4(a3, x3[o0], vw0, vl);
+        a4 = __riscv_vfmacc_vf_f32m4(a4, x4[o0], vw0, vl);
+        w += 1 * wst;
+    }
+    __riscv_vsse32_v_f32m4(ob[0], ocs, a0, vl);
+    __riscv_vsse32_v_f32m4(ob[1], ocs, a1, vl);
+    __riscv_vsse32_v_f32m4(ob[2], ocs, a2, vl);
+    __riscv_vsse32_v_f32m4(ob[3], ocs, a3, vl);
+    __riscv_vsse32_v_f32m4(ob[4], ocs, a4, vl);
+}
+
+static void mbct_mg6(const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,
+                     size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)
+{
+    const float *x0 = xb[0];
+    const float *x1 = xb[1];
+    const float *x2 = xb[2];
+    const float *x3 = xb[3];
+    const float *x4 = xb[4];
+    const float *x5 = xb[5];
+    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    vfloat32m4_t a1 = a0;
+    vfloat32m4_t a2 = a0;
+    vfloat32m4_t a3 = a0;
+    vfloat32m4_t a4 = a0;
+    vfloat32m4_t a5 = a0;
+    for (int t = 0; t < T; t++) {
+        const ptrdiff_t o0 = toff[t + 0]; vfloat32m4_t vw0 = __riscv_vle32_v_f32m4(w + 0 * wst, vl);
+        a0 = __riscv_vfmacc_vf_f32m4(a0, x0[o0], vw0, vl);
+        a1 = __riscv_vfmacc_vf_f32m4(a1, x1[o0], vw0, vl);
+        a2 = __riscv_vfmacc_vf_f32m4(a2, x2[o0], vw0, vl);
+        a3 = __riscv_vfmacc_vf_f32m4(a3, x3[o0], vw0, vl);
+        a4 = __riscv_vfmacc_vf_f32m4(a4, x4[o0], vw0, vl);
+        a5 = __riscv_vfmacc_vf_f32m4(a5, x5[o0], vw0, vl);
+        w += 1 * wst;
+    }
+    __riscv_vsse32_v_f32m4(ob[0], ocs, a0, vl);
+    __riscv_vsse32_v_f32m4(ob[1], ocs, a1, vl);
+    __riscv_vsse32_v_f32m4(ob[2], ocs, a2, vl);
+    __riscv_vsse32_v_f32m4(ob[3], ocs, a3, vl);
+    __riscv_vsse32_v_f32m4(ob[4], ocs, a4, vl);
+    __riscv_vsse32_v_f32m4(ob[5], ocs, a5, vl);
+}
+
+static void mbct_mg7(const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,
+                     size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)
+{
+    const float *x0 = xb[0];
+    const float *x1 = xb[1];
+    const float *x2 = xb[2];
+    const float *x3 = xb[3];
+    const float *x4 = xb[4];
+    const float *x5 = xb[5];
+    const float *x6 = xb[6];
+    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    vfloat32m4_t a1 = a0;
+    vfloat32m4_t a2 = a0;
+    vfloat32m4_t a3 = a0;
+    vfloat32m4_t a4 = a0;
+    vfloat32m4_t a5 = a0;
+    vfloat32m4_t a6 = a0;
+    for (int t = 0; t < T; t++) {
+        const ptrdiff_t o0 = toff[t + 0]; vfloat32m4_t vw0 = __riscv_vle32_v_f32m4(w + 0 * wst, vl);
+        a0 = __riscv_vfmacc_vf_f32m4(a0, x0[o0], vw0, vl);
+        a1 = __riscv_vfmacc_vf_f32m4(a1, x1[o0], vw0, vl);
+        a2 = __riscv_vfmacc_vf_f32m4(a2, x2[o0], vw0, vl);
+        a3 = __riscv_vfmacc_vf_f32m4(a3, x3[o0], vw0, vl);
+        a4 = __riscv_vfmacc_vf_f32m4(a4, x4[o0], vw0, vl);
+        a5 = __riscv_vfmacc_vf_f32m4(a5, x5[o0], vw0, vl);
+        a6 = __riscv_vfmacc_vf_f32m4(a6, x6[o0], vw0, vl);
+        w += 1 * wst;
+    }
+    __riscv_vsse32_v_f32m4(ob[0], ocs, a0, vl);
+    __riscv_vsse32_v_f32m4(ob[1], ocs, a1, vl);
+    __riscv_vsse32_v_f32m4(ob[2], ocs, a2, vl);
+    __riscv_vsse32_v_f32m4(ob[3], ocs, a3, vl);
+    __riscv_vsse32_v_f32m4(ob[4], ocs, a4, vl);
+    __riscv_vsse32_v_f32m4(ob[5], ocs, a5, vl);
+    __riscv_vsse32_v_f32m4(ob[6], ocs, a6, vl);
+}
+
+static void mbct_mg(int P, const float *const *xb, const int32_t *toff, int T, const float *w, ptrdiff_t wst,
+                   size_t vl, const float *bias, float *const *ob, ptrdiff_t ocs)
+{
+    switch (P) {
+    case 1: mbct_mg1(xb, toff, T, w, wst, vl, bias, ob, ocs); break;
+    case 2: mbct_mg2(xb, toff, T, w, wst, vl, bias, ob, ocs); break;
+    case 3: mbct_mg3(xb, toff, T, w, wst, vl, bias, ob, ocs); break;
+    case 4: mbct_mg4(xb, toff, T, w, wst, vl, bias, ob, ocs); break;
+    case 5: mbct_mg5(xb, toff, T, w, wst, vl, bias, ob, ocs); break;
+    case 6: mbct_mg6(xb, toff, T, w, wst, vl, bias, ob, ocs); break;
+    case 7: mbct_mg7(xb, toff, T, w, wst, vl, bias, ob, ocs); break;
+    default: break;
+    }
+}
+
 /* ---- fallback: the 4ca8fef kernel (rvv_conv_transpose2d_rvv_oc_blocked.c), unchanged apart from its name ---- */
 /* source: curated */
 /* algorithm: rvv_oc_blocked */
@@ -550,10 +740,14 @@ static void mbct_orig(const float *input, const float *weight,
 #define MBCT_WBUF (1L << 19)      /* floats: packed weights (2 MB) */
 #define MBCT_TMAX 65536
 #define MBCT_PHMAX 64
+#define MBCT_FLATMAX 0   /* stride-1 OW below which pixel blocks span rows */
 #define MBCT_PIXMIN 24   /* OW threshold of the pixel-lane path (stride 1) */
 #define MBCT_PIXMAXT 256   /* ... and at most this many taps */
+#define MBCT_PIXMIN2 64   /* or: OW in [PIXMIN2, PIXMAX2], a multiple of the m4 lane count, any taps */
+#define MBCT_PIXMAX2 128
 static float mbct_x[MBCT_XBUF] __attribute__((aligned(64)));
-static float mbct_w[MBCT_WBUF] __attribute__((aligned(64)));
+static float mbct_wbuf[MBCT_WBUF + 0] __attribute__((aligned(64)));
+#define mbct_w (mbct_wbuf + 0)   /* skew (floats) of the packed weights vs the input copy */
 static int32_t mbct_toff[MBCT_TMAX];
 static int32_t mbct_tmap[MBCT_TMAX];
 static int mbct_seg0[MBCT_PHMAX], mbct_segn[MBCT_PHMAX];
@@ -641,10 +835,31 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
             }
             mbct_zero(d + (long)(IH + Qh) * IWp, (long)(IHp - IH - Qh) * IWp);
         }
+        if (SH == 1 && SW == 1 && OW < MBCT_FLATMAX) {
+            /* small rows, stride 1: pixel blocks of up to PMAX over the flattened (oh, ow) plane */
+            const float *xb[FP32OPT_PMAX];
+            float *ob[FP32OPT_PMAX];
+            const int sn = mbct_segn[0];
+            for (int oc0 = 0; oc0 < OC; ) {
+                size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc0));
+                float *oc_base = output + ((long)n * OC + oc0) * P1;
+                FP32OPT_BLOCKS((int)P1, {
+                    for (int i = 0; i < P; i++) {
+                        const int q = u0 + i;
+                        xb[i] = mbct_x + (long)(q / OW) * IWp + (q % OW);
+                        ob[i] = oc_base + q;
+                    }
+                    mbct_mg(P, xb, mbct_toff, sn, mbct_w + oc0, OC, vl, bias ? bias + oc0 : NULL, ob, ocs);
+                });
+                oc0 += (int)vl;
+            }
+            continue;
+        }
         for (int oh = 0; oh < OH; oh++) {
             const int ph = oh % SH, a = oh / SH;
             const float *xr = mbct_x + (long)a * IWp;
-            if (SW == 1 && OW >= MBCT_PIXMIN && mbct_segn[ph * SW] <= MBCT_PIXMAXT) {
+            if (SW == 1 && ((OW >= MBCT_PIXMIN && mbct_segn[ph * SW] <= MBCT_PIXMAXT) ||
+                            (OW >= MBCT_PIXMIN2 && OW <= MBCT_PIXMAX2 && OW % (int)__riscv_vsetvlmax_e32m4() == 0))) {
                 const int s0 = mbct_seg0[ph * SW], sn = mbct_segn[ph * SW];
                 float *orow = output + (long)n * OC * P1 + (long)oh * OW;
                 FP32OPT_BLOCKS(OC, {
