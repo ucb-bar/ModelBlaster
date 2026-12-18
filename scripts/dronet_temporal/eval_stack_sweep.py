@@ -7,7 +7,7 @@ Runs on the FULL leakage-free valid set (natural distribution)."""
 import os, sys, json, csv, glob, time
 N=int(os.environ["N"]); NORM=90.0
 N_CALIB=int(os.environ.get("N_CALIB","64")); N_SUB=int(os.environ.get("N_SUB","6000"))
-OUT=os.environ.get("OUT_DIR",f"/tmp/stack{N}_sweep")
+OUT=os.environ.get("OUT_DIR",__import__("tempfile").gettempdir()+f"/stack{N}_sweep")
 from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]    # this ModelBlaster checkout
 sys.path.insert(0, str(REPO / "src"))         # modelblaster.* namespace

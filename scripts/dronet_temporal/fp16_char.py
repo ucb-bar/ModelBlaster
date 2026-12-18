@@ -8,7 +8,7 @@ import os, sys, json, csv, glob, time
 os.environ["MODELBLASTER_DRONET_CHANNELS"]="1"
 DATASET=os.environ.get("DATASET","simforest")
 N_SUB=int(os.environ.get("N_SUB","40")); N_CALIB=int(os.environ.get("N_CALIB","64"))
-OUT=os.environ.get("OUT_DIR",f"/tmp/fp16char_{DATASET}")
+OUT=os.environ.get("OUT_DIR",__import__("tempfile").gettempdir()+f"/fp16char_{DATASET}")
 from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]    # this ModelBlaster checkout
 sys.path.insert(0, str(REPO / "src"))         # modelblaster.* namespace
