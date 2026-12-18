@@ -43,6 +43,7 @@ KNOBS = {"conv_pix_min_ow": 1 << 30,   # conv2d / stride-1 conv_transpose2d: pix
                                         # once per call; panel-outer loop order
          "btpanel": 0,                  # packb path, matmul_tb / tatb: transpose B per column panel (no full B^T)
          "btvec": 0,                    # packb=2 transposed-B panel pack with vector loads + strided vector stores
+         "pki": 0,                      # matmul_tb/tatb: panel-outer GEMM with the next B^T panel packed between row blocks
          "arow": 0,                     # GEMM packb path: 1 = A rows read in place through R row pointers (no A pack)
          "irqonly": 0,                  # 1: also emit sigmoid/swish/softplus = 4ca8fef + interrupt mask
          "first_mul": 0,                # GEMM micro-kernels: first k as vfmul when there is no bias (no splat init)
@@ -422,6 +423,69 @@ static int {p}_gemm_pk(const float *A, ptrdiff_t ars, ptrdiff_t aks, const float
             m0 += R;
         }
         n0 += (int)vl;
+    }
+    return 1;
+}
+""")
+        if KNOBS["pki"]:
+            s.append(f"""
+#define {p.upper()}_PKI (4096L * 64)
+static float {p}_pki[2][{p.upper()}_PKI] __attribute__((aligned(64)));
+/* B stored [N][K] (transposed operand): rows [j0, j1) of the column panel starting at n0 (width vl) -> buf[k][vl] */
+static inline void {p}_pki_rows(const float *B, ptrdiff_t ldb, int K, int n0, size_t vl, int j0, int j1, float *buf)
+{{
+    for (int j = j0; j < j1; j++) {{
+        const float *row = B + (ptrdiff_t)(n0 + j) * ldb;
+        for (int k = 0; k < K; ) {{
+            size_t kv = __riscv_vsetvl_e32m8((size_t)(K - k));
+            __riscv_vsse32_v_f32m8(buf + (ptrdiff_t)k * vl + j, (ptrdiff_t)(vl * sizeof(float)),
+                                   __riscv_vle32_v_f32m8(row + k, kv), kv);
+            k += (int)kv;
+        }}
+    }}
+}}
+/* panel-outer GEMM for a transposed B: the next panel's transposition is interleaved with the current panel's row
+ * blocks (the strided stores overlap the FMAs instead of running as a separate pass) */
+static int {p}_gemm_pki(const float *A, ptrdiff_t ars, ptrdiff_t aks, const float *B, ptrdiff_t ldb, float *C,
+                        ptrdiff_t ldc, int M, int K, int N, const float *bias)
+{{
+    const size_t vlmax = __riscv_vsetvlmax_e32m4();
+    if ((long)K * (long)vlmax > {p.upper()}_PKI) return 0;
+    const int nb = (M + {MAXP - 1}) / {MAXP};
+    size_t vl = __riscv_vsetvl_e32m4((size_t)N);
+    {p}_pki_rows(B, ldb, K, 0, vl, 0, (int)vl, {p}_pki[0]);
+    int cur = 0;
+    for (int n0 = 0; n0 < N; ) {{
+        const int n1 = n0 + (int)vl;
+        const size_t vln = n1 < N ? __riscv_vsetvl_e32m4((size_t)(N - n1)) : 0;
+        const float *pb = {p}_pki[cur];
+        float *nbuf = {p}_pki[cur ^ 1];
+        int m0 = 0;
+        for (int bi = 0; bi < nb; bi++) {{
+            const int R = M / nb + (bi < M % nb ? 1 : 0);
+            if (vln) {{
+                const int j0 = (int)((long)bi * (long)vln / nb), j1 = (int)((long)(bi + 1) * (long)vln / nb);
+                {p}_pki_rows(B, ldb, K, n1, vln, j0, j1, nbuf);
+            }}
+            const float *a = A + (ptrdiff_t)m0 * ars;
+            const float *bb = bias ? bias + m0 : NULL;
+            float *c = C + (ptrdiff_t)m0 * ldc + n0;
+            if (ars != 1) {{
+                switch (R) {{""")
+            for R in range(1, MAXP + 1):
+                s.append(f"                case {R}: {p}_gr{R}(a, ars, aks, pb, (ptrdiff_t)vl, K, vl, bb, c, ldc); break;")
+            s.append("""                default: break;
+                }
+            } else {
+                switch (R) {""")
+            for R in range(1, MAXP + 1):
+                s.append(f"                case {R}: {p}_gk{R}(a, aks, pb, (ptrdiff_t)vl, K, vl, bb, c, ldc); break;")
+            s.append("""                default: break;
+                }
+            }
+            m0 += R;
+        }
+        n0 = n1; vl = vln; cur ^= 1;
     }
     return 1;
 }
@@ -1000,7 +1064,10 @@ static void {p}_transpose(const float *B, int N, int K)
     P = p.upper()
     G = {0: "_gemm", 1: "_gemm_pk", 2: "_gemm_pa"}[KNOBS["packb"]]
     BT0 = ", 0" if KNOBS["packb"] else ""
-    if KNOBS["packb"] and KNOBS["btpanel"]:
+    if KNOBS["packb"] and KNOBS["pki"]:
+        tb = f"if (!{p}_gemm_pki(A, K, 1, B, K, C, N, M, K, N, NULL)) {p}_orig(A, B, C, M, K, N);"
+        tatb = f"if (!{p}_gemm_pki(A, 1, M, B, K, C, N, M, K, N, NULL)) {p}_orig(A, B, C, M, K, N);"
+    elif KNOBS["packb"] and KNOBS["btpanel"]:
         tb = f"if (!{p}{G}(A, K, 1, B, K, C, N, M, K, N, NULL, 1)) {p}_orig(A, B, C, M, K, N);"
         tatb = f"if (!{p}{G}(A, 1, M, B, K, C, N, M, K, N, NULL, 1)) {p}_orig(A, B, C, M, K, N);"
     else:
