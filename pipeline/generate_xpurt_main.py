@@ -1593,7 +1593,7 @@ static void xpurt_walk(struct xpurt_worker_arg *wa, int warm_)
     /* vsros fig510 lazy-V gap: the Saturn-fork decoupled lazy-V trap enables VS only on an OP-V instruction, so a worker whose
      * first vector access is a vector CSR read (csrr vlenb) dies. One OP-V here, before t=0, on harts with misa.V only. */
     {{ unsigned long misa_; __asm__ volatile("csrr %0, misa" : "=r"(misa_));
-       if (misa_ & (1UL << ('V' - 'A'))) __asm__ volatile(".option push\n.option arch, +v\nvsetivli zero, 0, e8, m1, ta, ma\n.option pop" ::: "memory"); }}
+       if (misa_ & (1UL << ('V' - 'A'))) __asm__ volatile(".option push\\n.option arch, +v\\nvsetivli zero, 0, e8, m1, ta, ma\\n.option pop" ::: "memory"); }}
 #endif
 #if MB_PLACEMENT_LINUX
     /* First action: place this thread on its hart. On a K3 an A100 CPU can be
