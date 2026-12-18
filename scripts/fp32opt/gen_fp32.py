@@ -43,6 +43,7 @@ KNOBS = {"conv_pix_min_ow": 1 << 30,   # conv2d / stride-1 conv_transpose2d: pix
          "btvec": 0,                    # packb=2 transposed-B panel pack with vector loads + strided vector stores
          "arow": 0,                     # GEMM packb path: 1 = A rows read in place through R row pointers (no A pack)
          "irqonly": 0,                  # 1: also emit sigmoid/swish/softplus = 4ca8fef + interrupt mask
+         "first_mul": 0,                # GEMM micro-kernels: first k as vfmul when there is no bias (no splat init)
          "act": 0,                      # 1: also emit the selu / leaky_relu rewrites
          "sm_chunk": 0,                 # softmax: >0 = per-chunk max/exp/sum while the chunk is cache-hot, chunks
                                         # rescaled by exp(m_c - M) / sum in the final pass (one fewer DRAM pass)
@@ -231,8 +232,20 @@ def gk_rows(p, R):
     """R rows x vl column lanes (m4): c[r][j] = bias[r] + sum_k a[k*ast + r] * b[k*bst + j]."""
     s = [f"static void {p}_gk{R}(const float *a, ptrdiff_t ast, const float *b, ptrdiff_t bst, int K, size_t vl,",
          f"                     const float *bias, float *c, ptrdiff_t cst)", "{"]
-    for r in range(R):
-        s.append(f"    vfloat32m4_t c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
+    if KNOBS["first_mul"]:   # no bias: first k as vfmul (0 + x == x, bit-identical), saves R splats per call
+        s.append("    " + " ".join(f"vfloat32m4_t c{r};" for r in range(R)))
+        s.append("    if (!bias && K > 0) {")
+        s.append("        vfloat32m4_t vb = __riscv_vle32_v_f32m4(b, vl);")
+        for r in range(R):
+            s.append(f"        c{r} = __riscv_vfmul_vf_f32m4(vb, a[{r}], vl);")
+        s.append("        a += ast; b += bst; K--;")
+        s.append("    } else {")
+        for r in range(R):
+            s.append(f"        c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
+        s.append("    }")
+    else:
+        for r in range(R):
+            s.append(f"    vfloat32m4_t c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
     s += loop2(R, lambda i, j: f"vfloat32m4_t vb{j} = __riscv_vle32_v_f32m4(b + {i} * bst, vl);",
                lambda r, j, i: f"c{r} = __riscv_vfmacc_vf_f32m4(c{r}, a[{i} * ast + {r}], vb{j}, vl);",
                lambda i: [f"a += {i} * ast;", f"b += {i} * bst;"], T="K", t="k")
@@ -248,7 +261,20 @@ def gk_rowptr(p, R):
          f"                     size_t vl, const float *bias, float *c, ptrdiff_t cst)", "{"]
     for r in range(R):
         s.append(f"    const float *a{r} = a + {r} * ars;")
-        s.append(f"    vfloat32m4_t c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
+    if KNOBS["first_mul"]:
+        s.append("    " + " ".join(f"vfloat32m4_t c{r};" for r in range(R)))
+        s.append("    if (!bias && K > 0) {")
+        s.append("        vfloat32m4_t vb = __riscv_vle32_v_f32m4(b, vl);")
+        for r in range(R):
+            s.append(f"        c{r} = __riscv_vfmul_vf_f32m4(vb, a{r}[0], vl);")
+        s.append("        " + " ".join(f"a{r} += aks;" for r in range(R)) + " b += bst; K--;")
+        s.append("    } else {")
+        for r in range(R):
+            s.append(f"        c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
+        s.append("    }")
+    else:
+        for r in range(R):
+            s.append(f"    vfloat32m4_t c{r} = __riscv_vfmv_v_f_f32m4(bias ? bias[{r}] : 0.0f, vl);")
     s += loop2(R, lambda i, j: f"vfloat32m4_t vb{j} = __riscv_vle32_v_f32m4(b + {i} * bst, vl);",
                lambda r, j, i: f"c{r} = __riscv_vfmacc_vf_f32m4(c{r}, a{r}[{i} * aks], vb{j}, vl);",
                lambda i: [f"a{r} += {i} * aks;" for r in range(R)] + [f"b += {i} * bst;"], T="K", t="k")

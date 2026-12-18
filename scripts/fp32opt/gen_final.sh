@@ -5,12 +5,13 @@
 #   matmul / matmul_tb / matmul_tatb / bmm                   : packb=2 arow=1 btpanel=1 btvec=1 (pack-all B panels,
 #                                                              A rows in place; B^T panels by vector loads + strided stores)
 #   matmul_ta                                                : packb=1 (panel-outer, A^T rows contiguous)
+#   (matmul family: + first_mul=1, the first k product as vfmul instead of a zero splat, bit-identical)
 set -e
 D=$(cd "$(dirname "$0")/../.." && pwd); G=$D/scripts/fp32opt/gen_fp32.py; T=$(mktemp -d)
 CONV_KNOBS=${CONV_KNOBS:-"--knob act=1 --knob sm_chunk=8192 --knob conv_flat_max_ow=16 --knob conv_pix_min_ow=24 --knob conv_pix_max_t=256 --knob conv_nophase=1 --knob conv_pix2_min_ow=64 --knob conv_pix2_max_ow=128"}
 python3 $G --out $T/conv $CONV_KNOBS >/dev/null
-python3 $G --out $T/mm --knob packb=2 --knob arow=1 --knob btpanel=1 --knob btvec=1 >/dev/null
-python3 $G --out $T/ta --knob packb=1 >/dev/null
+python3 $G --out $T/mm --knob packb=2 --knob arow=1 --knob btpanel=1 --knob btvec=1 --knob first_mul=1 >/dev/null
+python3 $G --out $T/ta --knob packb=1 --knob first_mul=1 >/dev/null
 K=$D/kernels/rvv
 for f in rvv_conv2d_rvv_oc_blocked.c rvv_conv_transpose2d_rvv_oc_blocked.c rvv_conv2d_dw_rvv_oc_blocked.c rvv_softmax_direct.c rvv_selu_direct.c; do cp $T/conv/$f $K/$f; done
 for f in rvv_matmul_direct.c rvv_matmul_tb_direct.c rvv_matmul_tatb_direct.c rvv_bmm_direct.c; do cp $T/mm/$f $K/$f; done
