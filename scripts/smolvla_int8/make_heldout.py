@@ -1,5 +1,9 @@
-"""A large held-out SmolVLA observation set (pixels / lang / state / noise + lerobot reference actions) for the
-int8 numerics validation."""
+"""A large held-out SmolVLA observation set (pixels / lang / state / noise + lerobot reference actions)
+for the int8 numerics validation. Prompts are kept only if they tokenize to exactly L tokens (the IRs
+are extracted for one prompt length). Images: the riskybird frames NOT used for calibration, light
+augmentations of them, real HM01B0 frames from the PULP-DroNet v3 set (grayscale, other drones),
+and synthetic scenes.
+   python make_heldout.py OUT_DIR [--frames DIR] [--himax DIR] [--n-himax 120] [--L 14]"""
 import argparse, glob, os, random, sys, torch, numpy as np
 from pathlib import Path
 from PIL import Image, ImageOps, ImageEnhance

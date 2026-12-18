@@ -2,7 +2,7 @@
 
 Original multi-line comments removed or condensed when comments were cut to at most two lines. Generated mechanically from the pre-edit file copies; each entry names the original line and the code line it preceded. Process later.
 
-58 blocks.
+40 blocks.
 
 ### `examples/dronet/int8/bake_bn_int.py`  (2 blocks)
 
@@ -37,31 +37,6 @@ Usage: python bake_bn_int.py <generated/hetero dir>
         # rewrite this node's dispatch call in model.c:
         # kernel_batchnorm2d_s8_dronet(IN, dronet_<node>_scale_..., dronet_<node>_bias_fused_..., OUT, N,C,H,W, Sin f, Sout f, MIN, MAX)
         #   -> kernel_batchnorm2d_s8_dronet(IN, dronet_<node>_Mc, _Bc, _S, OUT, N,C,H,W, MIN, MAX)
-```
-
-
-### `examples/vint/compare_waypoints.py`  (1 blocks)
-
-**original line 138, before `io = np.load(Path(args.ir_dir) / "io.npz")`**
-
-```
-    # ---- (2) int8 representation ceiling ---------------------------------
-    # io.npz["output"] is the captured tensor (PyTorch fp32 at linear_24,
-    # which is the pre-tail intermediate), passed through our composite
-    # kernel's numpy oracle to apply cumsum + normalize. So this is the
-    # "perfect int8 forward" upper bound on accuracy.
-```
-
-
-### `examples/vint/inspect_intermediates.py`  (1 blocks)
-
-**original line 124, before `scale = spike_blocks[nm]["scale"]`**
-
-```
-        # Reference: PyTorch fp32 values. But the spike returns values
-        # at the int8 representation's scale — so we compare apples to
-        # apples by also quantize+dequant the fp32 reference at the
-        # same scale (the "int8 ceiling" at this tensor).
 ```
 
 
@@ -149,113 +124,6 @@ The kernel is kernels/scalar/scalar_linear_q_rocket_mul_eo.c."""
      * D=NULL (no bias). transpose_A=false, transpose_B=true (Bt is
      * physically [N,K], gemmini reads it as logical [K,N]) -- same
      * convention as gemmini_q31_linear_s8_gemmini_tiled_matmul.c. */
-```
-
-
-### `models/dronet_arch.py`  (2 blocks)
-
-**original line 1, before `import numpy as np`**
-
-```
-"""DroNet model definition (PyTorch).
-
-Vendored from the top-level repo's qnn_models/dronet.py (the original DroNet
-with its SMALL flag parameterized), so this
-submodule doesn't depend on a specific parent-repo layout to find its own
-model architecture. Keep in sync if the upstream copy changes.
-"""
-```
-
-**original line 46, before `_was_training = self.training`**
-
-```
-        # Flatten width FOLLOWS THE INPUT GEOMETRY. It used to be hardcoded
-        # (2048 for `small`), which silently pinned DroNet to a 112x112 input:
-        # every other resolution built a model whose head could not accept its
-        # own trunk output --
-        #   RuntimeError: mat1 and mat2 shapes cannot be multiplied
-        #                 (1x1152 and 2048x1)
-        # Probing the trunk gives the correct width for ANY img_dims and
-        # reproduces 2048 exactly at the default, so the trained checkpoint
-        # still loads unchanged.
-```
-
-
-### `models/dronet.py`  (5 blocks)
-
-**original line 1, before `from __future__ import annotations`**
-
-```
-"""DroNet model wrapper for the modelblaster flow.
-
-Sources the canonical PyTorch class from the vendored dronet_arch.py (see
-that module's docstring) and loads the latest trained checkpoint by
-default. The trained config is:
-
-    img_dims = (112, 112)   img_channels = 3   small = True
-    -> linear_in = 2048 (after the conv/pool stack).
-
-Both 128×128×1 (the original demo) and 112×112×3 (the trained config) yield
-linear_in=2048 with small=True; we follow the trained config so the loaded
-weights match.
-
-Override the checkpoint path via MODELBLASTER_DRONET_CKPT. For a scaled or
-grayscale geometry (see below) the checkpoint is only read when that variable
-names one, and it must then match the geometry exactly.
-
-MODELBLASTER_DRONET_CALIB=<file.npy> supplies real int8 PTQ calibration frames
-(float32 NCHW, N x C x H x W, matching the geometry): get_sample_input() returns
-its first frame and get_calibration_samples(n) evenly spaced frames from it,
-which extract_graph uses with --num-calibration n.
-"""
-```
-
-**original line 40, before `_IMG_CHANNELS = int(os.environ.get("MODELBLASTER_DRONET_CHANNELS", "3"))`**
-
-```
-# Trained config: 3-channel input at 112x112.
-#
-# MODELBLASTER_DRONET_INPUT rescales the input for SCALED VARIANTS used in
-# scheduling / performance studies, and MODELBLASTER_DRONET_CHANNELS selects
-# the input channel count for GRAYSCALE variants (default 3 = the trained RGB
-# config, unchanged). Neither fits the default checkpoint, so such a geometry
-# loads a checkpoint only when MODELBLASTER_DRONET_CKPT names one trained for
-# it (strictly: every key and shape must match, see _load_matched_checkpoint),
-# and is otherwise left at its seeded random init. The golden is generated
-# from whichever weights the model holds, so bit-exactness checks either way,
-# but a random-init variant's predictions are meaningless: never quote one as
-# an accuracy result.
-```
-
-**original line 60, before `if not os.path.isfile(ckpt_path):`**
-
-```
-    """Load a checkpoint trained for THIS geometry into m, or raise.
-
-    Used for scaled / grayscale variants, which are otherwise left at seeded
-    random init. A checkpoint was explicitly asked for, so every key and every
-    shape must match: no partial load, and never a silent fall back to random
-    weights (the committed grayscale model once shipped random weights that
-    way, see the note above).
-    """
-```
-
-**original line 120, before `non_linear2 = [k for k in missing if not k.startswith("linear2.")]`**
-
-```
-        # The trained checkpoint only has the steering head trained; linear2
-        # (collision) is at random init in the checkpoint AND in our freshly
-        # built model. They might differ — that's fine for steering inference,
-        # but warn if other keys are missing.
-```
-
-**original line 168, before `import numpy as np  # noqa: PLC0415`**
-
-```
-        """`n` evenly spaced MODELBLASTER_DRONET_CALIB frames, each a
-        [1, C, H, W] tensor; the first (frame 0) is the io.npz golden anchor.
-        Defined only when the variable is set, so without it
-        --num-calibration keeps its old single-sample fallback."""
 ```
 
 
@@ -428,101 +296,6 @@ root (for calibration / the golden anchor) via MODELBLASTER_GTSRB_DATA.
     Each sample is a [1, 1, 48, 48] tensor; the first becomes the io.npz
     golden anchor. More samples widen the per-tensor activation ranges so the
     int8 scales reflect the true distribution (not a single frame)."""
-```
-
-
-### `models/smolvla.py`  (5 blocks)
-
-**original line 1, before `from __future__ import annotations`**
-
-```
-"""SmolVLA model wrapper for the modelblaster flow.
-
-Loads ``lerobot/smolvla_base`` through the canonical ``understanding_pi0``
-``SmolVLAOneStepNoCacheWrapper`` (one-step action inference, no KV
-cache). Two upstream packages are consumed off-tree:
-
-* ``Understanding-PI0`` at ``PI0_ROOT`` / ``UNDERSTANDING_PI0_ROOT``,
-  shipping the SmolVLA loader + the no-cache wrapper.
-* ``lerobot`` at ``LEROBOT_ROOT`` (default: a sibling checkout at
-  ``../lerobot``), shipping the ``SmolVLAPolicy`` class and constant
-  names.
-
-Both are pulled in via ``sys.path`` injection rather than as pip
-dependencies; the upstream pyproject deps would force diffusers /
-accelerate / transformers into every modelblaster venv whether the
-caller needs SmolVLA or not. ``HF_HOME`` should point at the same
-cache that holds the ``models--lerobot--smolvla_base`` snapshot
-(defaults to ``~/.cache/huggingface``); the wrapper does not download
-weights itself.
-
-Tracing: SmolVLA can NOT be FX-symbolically-traced — the policy uses
-``len()`` on dynamic tensors, list comprehensions over an unknown
-number of camera streams, and an HF Transformers model whose internals
-are not FX-traceable. The walker that consumes this module must go
-through ``pipeline/extract_graph_export.py`` (torch.export), same as
-ViNT.
-
-Inputs: ``get_sample_input()`` returns a flat tuple of
-``2 * num_cams + 5`` tensors:
-
-    [img_0 … img_{C-1}, mask_0 … mask_{C-1},
-     lang_tokens, lang_masks, state, noisy_actions, timestep]
-
-Sized per the published ``smolvla_base`` config: ``num_cams`` is
-inferred from the policy's image processor (typically 3 cameras at
-256×256), ``prompt_len`` defaults to 8 tokens.
-
-Environment overrides:
-
-* ``MODELBLASTER_SMOLVLA_MODEL_ID``  default ``lerobot/smolvla_base``
-* ``MODELBLASTER_SMOLVLA_PROMPT_LEN`` default ``8``
-* ``MODELBLASTER_SMOLVLA_IMAGE_HW``   default ``256x256``
-* ``MODELBLASTER_SMOLVLA_DEVICE``     default ``cpu`` (export needs CPU)
-* ``PI0_ROOT`` / ``UNDERSTANDING_PI0_ROOT`` — Understanding-PI0 repo root
-* ``LEROBOT_ROOT`` — lerobot repo root (with src/lerobot inside)
-"""
-```
-
-**original line 97, before `stubs = (`**
-
-```
-    """``lerobot.policies.__init__`` imports
-    ``lerobot.policies.groot.*`` whose dataclass surface is currently
-    broken (upstream issue). Pre-register empty stub modules so the
-    parent ``__init__.py`` succeeds without dragging in the broken
-    GR00T tree. Idempotent: only stubs entries that are not already
-    real modules."""
-```
-
-**original line 136, before `src_layout = lerobot_root / "src"`**
-
-```
-    # The lerobot package directory is at <root>/src/lerobot when the
-    # repo was checked out with its modern src-layout, or at
-    # <root>/lerobot for older layouts.
-```
-
-**original line 222, before `_, flat_inputs, _ = _bundle()`**
-
-```
-    """Return a flat tuple of ``2 * num_cams + 5`` tensors suitable
-    for ``torch.export``. Order matches the wrapper's ``forward``
-    contract: image cams, image masks, then lang_tokens / lang_masks /
-    state / noisy_actions / timestep."""
-```
-
-**original line 231, before `h, w = _image_hw()`**
-
-```
-    """Calibration spec for the modelblaster/datasets loader.
-
-    SmolVLA admission is intentionally limited to fp16 (no int8 PTQ)
-    in this phase; the spec exists so the extractor still emits the
-    declarative metadata that the rest of the pipeline expects. The
-    spec describes a single deterministic dummy sample sized per the
-    image / prompt env overrides.
-    """
 ```
 
 
@@ -833,74 +606,6 @@ inter-frame spacing distribution? Are there partition changes within acquisition
 Every lstm_q_s8 kernel embeds the same 513-entry tables and the same post stage (lstm_q.C_POST); only the two
 matvecs differ. Generating the files keeps them identical to the reference_impl by construction; --check exits
 non-zero if a file on disk differs from what would be generated.
-"""
-```
-
-
-### `scripts/smolvla_int8/make_calib.py`  (1 blocks)
-
-**original line 1, before `import argparse, glob, os, random, torch, numpy as np`**
-
-```
-"""A broader int8 calibration set (observations without reference actions) for SmolVLA: the 8 original
-calibration observations' frames at other brightnesses, plus HM01B0 frames from the PULP-DroNet v3 set
-that are NOT in the held-out set (make_heldout.py samples with seed 11; this samples others).
-   python make_calib.py OUT_DIR HELDOUT_DIR [--n-himax 16]"""
-```
-
-
-### `scripts/smolvla_int8/make_heldout.py`  (1 blocks)
-
-**original line 1, before `import argparse, glob, os, random, sys, torch, numpy as np`**
-
-```
-"""A large held-out SmolVLA observation set (pixels / lang / state / noise + lerobot reference actions)
-for the int8 numerics validation. Prompts are kept only if they tokenize to exactly L tokens (the IRs
-are extracted for one prompt length). Images: the riskybird frames NOT used for calibration, light
-augmentations of them, real HM01B0 frames from the PULP-DroNet v3 set (grayscale, other drones),
-and synthetic scenes.
-   python make_heldout.py OUT_DIR [--frames DIR] [--himax DIR] [--n-himax 120] [--L 14]"""
-```
-
-
-### `scripts/smolvla_int8/validate.py`  (1 blocks)
-
-**original line 1, before `import argparse, copy, fnmatch, glob, json, math, os, sys, time`**
-
-```
-"""int8 SmolVLA numerics validation on the CPU reference walk (int8 kinds bit-exact with the reference C,
-fp32 ops as walk_torch): action-space metrics over a held-out set, per-layer error attribution,
-accumulator / saturation headroom. Run where the fp32 IRs and calibration samples live.
-
-  python validate.py metrics  OUT.jsonl COMBOS_JSON [--save DIR]      per-observation action metrics
-  python validate.py local    OUT.json  POLICY_JSON  [--n 16]          per-linear local error + headroom
-  python validate.py groups   OUT.jsonl POLICY_JSON  GROUPS_JSON [--obs-from metrics.jsonl --worst 12]
-  python validate.py irs      OUT.jsonl IR_ROOT TAG [--save DIR]      extracted IRs (ROOT/{vision,prefix,step}) as they are
-COMBOS: [[tag, {part: policy | null (fp32)}], ...]   (a part missing from a combo: its policy is "linear")
-GROUPS: [[tag, {part: [fnmatch patterns kept fp32 on top of the policy]}], ...]
-Common: --root (fp32 IRs: ROOT/{vision,prefix,step}; or MB_SMOLVLA_IR_ROOT), --cal (dir with cal_{part}.pt and the
-default observation sets obs/, obs14/, heldout/; or MB_SMOLVLA_CAL), --obs (glob, repeatable)."""
-```
-
-
-### `scripts/smolvla_op_inventory.py`  (1 blocks)
-
-**original line 2, before `from __future__ import annotations`**
-
-```
-"""Inventory SmolVLA's operator composition and ModelBlaster's coverage of it.
-
-The plan's SmolVLA milestone is deliberately staged: export and inventory first,
-identify the dominant ops, and only then decide what lowering to add. Full int8
-SmolVLA is a separate milestone and must not block anything.
-
-This produces the inventory. It reads the torch.export graph directly rather
-than ModelBlaster's IR, because the point is to see *everything the model
-contains*, including what the lowering path currently drops -- a walker that
-emits 2 ops for a 450M model is reporting its own coverage, not the model.
-
-Output: counts per aten op, which map to an existing ModelBlaster kernel, and
-which do not, ordered so the biggest gaps come first.
 """
 ```
 
