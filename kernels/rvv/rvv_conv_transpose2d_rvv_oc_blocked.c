@@ -550,10 +550,12 @@ static void mbct_orig(const float *input, const float *weight,
 #define MBCT_WBUF (1L << 19)      /* floats: packed weights (2 MB) */
 #define MBCT_TMAX 65536
 #define MBCT_PHMAX 64
-#define MBCT_PIXMIN 1073741824   /* OW threshold of the pixel-lane path (stride 1) */
+#define MBCT_PIXMIN 24   /* OW threshold of the pixel-lane path (stride 1) */
+#define MBCT_PIXMAXT 256   /* ... and at most this many taps */
 static float mbct_x[MBCT_XBUF] __attribute__((aligned(64)));
 static float mbct_w[MBCT_WBUF] __attribute__((aligned(64)));
 static int32_t mbct_toff[MBCT_TMAX];
+static int32_t mbct_tmap[MBCT_TMAX];
 static int mbct_seg0[MBCT_PHMAX], mbct_segn[MBCT_PHMAX];
 
 static inline int mbct_mod(int x, int m) { int r = x % m; return r < 0 ? r + m : r; }
@@ -607,14 +609,23 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
                             const int vw = pw + PW - kw * DW;
                             if (mbct_mod(vw, SW)) continue;
                             mbct_toff[t] = (int32_t)((long)ic * plane + (long)(vh / SH + Qh) * IWp + vw / SW + Qw);
-                            const float *src = weight + ((long)kh * KW + kw) * IC + ic;
-                            float *dst = mbct_w + (long)t * OC;
-                            for (int oc = 0; oc < OC; oc++) dst[oc] = src[(long)oc * KH * KW * IC];
+                            mbct_tmap[((long)ic * KH + kh) * KW + kw] = t;
                             t++;
                         }
                     }
                 mbct_segn[ph * SW + pw] = t - mbct_seg0[ph * SW + pw];
             }
+        /* pack weights [OC][KH][KW][IC] -> [tap][OC] in 16-OC tiles: 16 sequential IC streams in, 64 B lines out */
+        for (int oc0 = 0; oc0 < OC; oc0 += 16) {
+            const int oc1 = oc0 + 16 < OC ? oc0 + 16 : OC;
+            for (int kh = 0; kh < KH; kh++)
+                for (int kw = 0; kw < KW; kw++)
+                    for (int ic = 0; ic < IC; ic++) {
+                        float *dst = mbct_w + (long)mbct_tmap[((long)ic * KH + kh) * KW + kw] * OC;
+                        const float *src = weight + ((long)kh * KW + kw) * IC + ic;
+                        for (int oc = oc0; oc < oc1; oc++) dst[oc] = src[(long)oc * KH * KW * IC];
+                    }
+        }
     }
     const long P1 = (long)OH * OW;
     const ptrdiff_t ocs = (ptrdiff_t)P1 * (ptrdiff_t)sizeof(float);
@@ -633,7 +644,7 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
         for (int oh = 0; oh < OH; oh++) {
             const int ph = oh % SH, a = oh / SH;
             const float *xr = mbct_x + (long)a * IWp;
-            if (SW == 1 && OW >= MBCT_PIXMIN) {
+            if (SW == 1 && OW >= MBCT_PIXMIN && mbct_segn[ph * SW] <= MBCT_PIXMAXT) {
                 const int s0 = mbct_seg0[ph * SW], sn = mbct_segn[ph * SW];
                 float *orow = output + (long)n * OC * P1 + (long)oh * OW;
                 FP32OPT_BLOCKS(OC, {

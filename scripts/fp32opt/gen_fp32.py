@@ -24,6 +24,8 @@ BASE = "4ca8fef"
 MAXP = 7
 # variant knobs (set by --knob name=value); defaults = the committed kernels
 KNOBS = {"conv_pix_min_ow": 1 << 30,   # conv2d / stride-1 conv_transpose2d: pixel-lane path when OW >= this
+         "conv_pix_max_t": 1 << 30,     # ... only when the tap count (IC*KH*KW, or the phase's taps) is <= this
+         "conv_nophase": 0,             # conv2d stride 2..4: plain padded copy (or none) + stride-S micro-kernels
          "conv_flat_max_ow": 0,         # OC-lane conv path: OW < this -> pixel blocks of 7 flattened over (oh, ow)
                                         # (pixels given by pointer, blocks may span output rows)
          "conv_pix_outer": 0,           # OC-lane conv path: 1 = pixel block outer, OC blocks inner (input hot in L1)
@@ -95,6 +97,35 @@ static inline void {p}_irq_on(unsigned long s)
     if (s & 8UL) __asm__ volatile("csrs mstatus, 8" : : : "memory");
 }}
 """
+
+
+def mk_oclane_s(p, P, S):
+    """mk_oclane with pixel stride S (pixel i at x[i*S] + toff[t]; immediate offsets): stride-S conv without a
+    phase-split input copy."""
+    s = [f"static void {p}_mk{P}s{S}(const float *x, const int32_t *toff, int T, const float *w, ptrdiff_t wst,",
+         f"                     size_t vl, const float *bias, float *o, ptrdiff_t opix, ptrdiff_t ocs)", "{",
+         "    vfloat32m4_t a0 = bias ? __riscv_vle32_v_f32m4(bias, vl) : __riscv_vfmv_v_f_f32m4(0.0f, vl);"]
+    for i in range(1, P):
+        s.append(f"    vfloat32m4_t a{i} = a0;")
+    s += loop2(P, lambda i, j: f"const float *xp{j} = x + toff[t + {i}]; vfloat32m4_t vw{j} = __riscv_vle32_v_f32m4(w + {i} * wst, vl);",
+               lambda r, j, i: f"a{r} = __riscv_vfmacc_vf_f32m4(a{r}, xp{j}[{r * S}], vw{j}, vl);",
+               lambda i: [f"w += {i} * wst;"])
+    for i in range(P):
+        s.append(f"    __riscv_vsse32_v_f32m4(o + {i} * opix, ocs, a{i}, vl);")
+    s.append("}\n")
+    return "\n".join(s)
+
+
+def mks_dispatch(p):
+    s = [f"static void {p}_mks(int P, int S, const float *x, const int32_t *toff, int T, const float *w, ptrdiff_t wst,",
+         f"                    size_t vl, const float *bias, float *o, ptrdiff_t opix, ptrdiff_t ocs)", "{",
+         "    switch (S * 16 + P) {"]
+    for S in range(1, 5):
+        for P in range(1, MAXP + 1):
+            fn = f"{p}_mk{P}" if S == 1 else f"{p}_mk{P}s{S}"
+            s.append(f"    case {S * 16 + P}: {fn}(x, toff, T, w, wst, vl, bias, o, opix, ocs); break;")
+    s += ["    default: break;", "    }", "}\n"]
+    return "\n".join(s)
 
 
 def mk_oclane(p, P):
@@ -484,12 +515,16 @@ def gen_conv2d():
     out.append(mk_dispatch_oclane(p))
     out += [tk_rows(p, R) for R in range(1, MAXP + 1)]
     out += [mkg_oclane(p, P) for P in range(1, MAXP + 1)]
+    out += [mk_oclane_s(p, P, S) for S in range(2, 5) for P in range(1, MAXP + 1)]
+    out.append(mks_dispatch(p))
     out.append(gemm_driver(p, 7 * 4096))
     out.append(orig_as_static("rvv_conv2d_rvv_oc_blocked.c", "conv2d", f"{p}_orig"))
     out.append(f"""
 #define {p.upper()}_XBUF (1L << 20)      /* floats: padded input copy (4 MB) */
 #define {p.upper()}_TMAX 65536           /* taps */
 #define {p.upper()}_PIXMIN {KNOBS["conv_pix_min_ow"]}   /* OW threshold of the pixel-lane path */
+#define {p.upper()}_PIXMAXT {KNOBS["conv_pix_max_t"]}   /* ... and at most this many taps */
+#define {p.upper()}_NOPHASE {KNOBS["conv_nophase"]}   /* stride 2..4: no phase-split copy, strided pixel offsets */
 #define {p.upper()}_FLATMAX {KNOBS["conv_flat_max_ow"]}   /* OW below which pixel blocks span rows */
 #define {p.upper()}_PIXOUTER {KNOBS["conv_pix_outer"]}   /* pixel block outer, OC blocks inner */
 static float {p}_x[{p.upper()}_XBUF] __attribute__((aligned(64)));
@@ -513,10 +548,14 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
                           OC, IC, (int)P1, bias);
         if (ok) {{ {p}_irq_on(irq); return; }}
     }}
-    const int direct = (PH == 0 && PW == 0 && SW == 1);
+    /* PS = pixel stride in the input copy: 1 = phase-split layout (or stride 1); SW (2..4) = plain padded rows,
+     * stride handled by the micro-kernel's immediate offsets (no phase split) */
+    const int PS = ({p.upper()}_NOPHASE && SW >= 2 && SW <= 4) ? SW : 1;
+    const int SWc = PS > 1 ? 1 : SW;       /* stride of the copy's layout */
+    const int direct = (PH == 0 && PW == 0 && SWc == 1);
     const int IHp = IH + 2*PH, IWp = IW + 2*PW;
-    const int Jw = direct ? IW : (IWp + SW - 1) / SW;
-    const int rp = direct ? IW : SW * Jw;
+    const int Jw = direct ? IW : (IWp + SWc - 1) / SWc;
+    const int rp = direct ? IW : SWc * Jw;
     const long plane = (long)(direct ? IH : IHp) * rp;
     const long T = (long)IC * KH * KW;
     if (T > {p.upper()}_TMAX || (!direct && (long)IC * plane > {p.upper()}_XBUF)) {{
@@ -530,7 +569,7 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
             for (int kh = 0; kh < KH; kh++)
                 for (int kw = 0; kw < KW; kw++, t++) {{
                     const int c = kw * DW;
-                    {p}_toff[t] = (int32_t)((long)ic * plane + (long)kh * DH * rp + (c % SW) * Jw + c / SW);
+                    {p}_toff[t] = (int32_t)((long)ic * plane + (long)kh * DH * rp + (c % SWc) * Jw + c / SWc);
                 }}
     }}
     const ptrdiff_t ocs = (ptrdiff_t)P1 * (ptrdiff_t)sizeof(float);
@@ -539,11 +578,11 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
         if (direct) X = input + (long)n * IC * IH * IW;
         else {{
             for (int ic = 0; ic < IC; ic++)
-                {p}_pad_plane({p}_x + (long)ic * plane, input + ((long)n * IC + ic) * IH * IW, IH, IW, PH, PW, SW,
+                {p}_pad_plane({p}_x + (long)ic * plane, input + ((long)n * IC + ic) * IH * IW, IH, IW, PH, PW, SWc,
                               IHp, Jw);
             X = {p}_x;
         }}
-        if (OW >= {p.upper()}_PIXMIN) {{
+        if (PS == 1 && OW >= {p.upper()}_PIXMIN && T <= {p.upper()}_PIXMAXT) {{
             /* pixel lanes x up to 7 output channels, contiguous stores */
             for (int oh = 0; oh < OH; oh++) {{
                 const float *xr = X + (long)oh * SH * rp;
@@ -569,7 +608,7 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
                 FP32OPT_BLOCKS((int)P1, {{
                     for (int i = 0; i < P; i++) {{
                         const int q = u0 + i;
-                        xb[i] = X + (long)(q / OW) * SH * rp + (q % OW);
+                        xb[i] = X + (long)(q / OW) * SH * rp + (long)(q % OW) * PS;
                         ob[i] = oc_base + q;
                     }}
                     {p}_mg(P, xb, {p}_toff, (int)T, weight + oc0, OC, vl, bias ? bias + oc0 : NULL, ob, ocs);
@@ -584,7 +623,7 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
                 FP32OPT_BLOCKS(OW, {{
                     for (int oc0 = 0; oc0 < OC; ) {{
                         size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc0));
-                        {p}_mk(P, xr + u0, {p}_toff, (int)T, weight + oc0, OC, vl, bias ? bias + oc0 : NULL,
+                        {p}_mks(P, PS, xr + (long)u0 * PS, {p}_toff, (int)T, weight + oc0, OC, vl, bias ? bias + oc0 : NULL,
                                output + ((long)n * OC + oc0) * P1 + (long)oh * OW + u0, 1, ocs);
                         oc0 += (int)vl;
                     }}
@@ -594,8 +633,8 @@ void kernel_conv2d(const float *input, const float *weight, const float *bias,
             for (int oc0 = 0; oc0 < OC; ) {{
                 size_t vl = __riscv_vsetvl_e32m4((size_t)(OC - oc0));
                 float *orow = output + ((long)n * OC + oc0) * P1 + (long)oh * OW;
-                FP32OPT_BLOCKS(OW, {p}_mk(P, xr + u0, {p}_toff, (int)T, weight + oc0, OC, vl,
-                                          bias ? bias + oc0 : NULL, orow + u0, 1, ocs));
+                FP32OPT_BLOCKS(OW, {p}_mks(P, PS, xr + (long)u0 * PS, {p}_toff, (int)T, weight + oc0, OC, vl,
+                                           bias ? bias + oc0 : NULL, orow + u0, 1, ocs));
                 oc0 += (int)vl;
             }}
         }}
@@ -627,9 +666,11 @@ def gen_convt():
 #define {p.upper()}_TMAX 65536
 #define {p.upper()}_PHMAX 64
 #define {p.upper()}_PIXMIN {KNOBS["conv_pix_min_ow"]}   /* OW threshold of the pixel-lane path (stride 1) */
+#define {p.upper()}_PIXMAXT {KNOBS["conv_pix_max_t"]}   /* ... and at most this many taps */
 static float {p}_x[{p.upper()}_XBUF] __attribute__((aligned(64)));
 static float {p}_w[{p.upper()}_WBUF] __attribute__((aligned(64)));
 static int32_t {p}_toff[{p.upper()}_TMAX];
+static int32_t {p}_tmap[{p.upper()}_TMAX];
 static int {p}_seg0[{p.upper()}_PHMAX], {p}_segn[{p.upper()}_PHMAX];
 
 static inline int {p}_mod(int x, int m) {{ int r = x % m; return r < 0 ? r + m : r; }}
@@ -683,14 +724,23 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
                             const int vw = pw + PW - kw * DW;
                             if ({p}_mod(vw, SW)) continue;
                             {p}_toff[t] = (int32_t)((long)ic * plane + (long)(vh / SH + Qh) * IWp + vw / SW + Qw);
-                            const float *src = weight + ((long)kh * KW + kw) * IC + ic;
-                            float *dst = {p}_w + (long)t * OC;
-                            for (int oc = 0; oc < OC; oc++) dst[oc] = src[(long)oc * KH * KW * IC];
+                            {p}_tmap[((long)ic * KH + kh) * KW + kw] = t;
                             t++;
                         }}
                     }}
                 {p}_segn[ph * SW + pw] = t - {p}_seg0[ph * SW + pw];
             }}
+        /* pack weights [OC][KH][KW][IC] -> [tap][OC] in 16-OC tiles: 16 sequential IC streams in, 64 B lines out */
+        for (int oc0 = 0; oc0 < OC; oc0 += 16) {{
+            const int oc1 = oc0 + 16 < OC ? oc0 + 16 : OC;
+            for (int kh = 0; kh < KH; kh++)
+                for (int kw = 0; kw < KW; kw++)
+                    for (int ic = 0; ic < IC; ic++) {{
+                        float *dst = {p}_w + (long){p}_tmap[((long)ic * KH + kh) * KW + kw] * OC;
+                        const float *src = weight + ((long)kh * KW + kw) * IC + ic;
+                        for (int oc = oc0; oc < oc1; oc++) dst[oc] = src[(long)oc * KH * KW * IC];
+                    }}
+        }}
     }}
     const long P1 = (long)OH * OW;
     const ptrdiff_t ocs = (ptrdiff_t)P1 * (ptrdiff_t)sizeof(float);
@@ -709,7 +759,7 @@ void kernel_conv_transpose2d(const float *input, const float *weight,
         for (int oh = 0; oh < OH; oh++) {{
             const int ph = oh % SH, a = oh / SH;
             const float *xr = {p}_x + (long)a * IWp;
-            if (SW == 1 && OW >= {p.upper()}_PIXMIN) {{
+            if (SW == 1 && OW >= {p.upper()}_PIXMIN && {p}_segn[ph * SW] <= {p.upper()}_PIXMAXT) {{
                 const int s0 = {p}_seg0[ph * SW], sn = {p}_segn[ph * SW];
                 float *orow = output + (long)n * OC * P1 + (long)oh * OW;
                 FP32OPT_BLOCKS(OC, {{
