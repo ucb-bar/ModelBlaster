@@ -44,6 +44,7 @@ KNOBS = {"conv_pix_min_ow": 1 << 30,   # conv2d / stride-1 conv_transpose2d: pix
          "arow": 0,                     # GEMM packb path: 1 = A rows read in place through R row pointers (no A pack)
          "irqonly": 0,                  # 1: also emit sigmoid/swish/softplus = 4ca8fef + interrupt mask
          "first_mul": 0,                # GEMM micro-kernels: first k as vfmul when there is no bias (no splat init)
+         "oc_segstore": 0,              # OC-lane conv micro-kernels: segment stores (P contiguous pixels per OC row)
          "act": 0,                      # 1: also emit the selu / leaky_relu rewrites
          "sm_chunk": 0,                 # softmax: >0 = per-chunk max/exp/sum while the chunk is cache-hot, chunks
                                         # rescaled by exp(m_c - M) / sum in the final pass (one fewer DRAM pass)
@@ -105,6 +106,22 @@ static inline void {p}_irq_on(unsigned long s)
 """
 
 
+def SEGSTORE(P):
+    """vssseg<P> stores of the P pixel accumulators (m4 split into four m1 parts of 8 OC lanes)."""
+    if P < 2:
+        return None
+    lines = ["    if (opix == 1) {   /* segment stores: per 8-OC part, the P pixels of each OC row are contiguous */",
+             "        size_t done = 0;"]
+    for part in range(4):
+        args = ", ".join(f"__riscv_vget_v_f32m4_f32m1(a{j}, {part})" for j in range(P))
+        lines.append("        if (done < vl) { size_t n8 = vl - done < 8 ? vl - done : 8;")
+        lines.append(f"            __riscv_vssseg{P}e32_v_f32m1x{P}(o + {part * 8} * (ocs / (ptrdiff_t)sizeof(float)), ocs, "
+                     f"__riscv_vcreate_v_f32m1x{P}({args}), n8);")
+        lines.append("            done += n8; }")
+    lines.append("    } else {")
+    return lines
+
+
 def mk_oclane_s(p, P, S):
     """mk_oclane with pixel stride S (pixel i at x[i*S] + toff[t]; immediate offsets): stride-S conv without a
     phase-split input copy."""
@@ -116,8 +133,13 @@ def mk_oclane_s(p, P, S):
     s += loop2(P, lambda i, j: f"const float *xp{j} = x + toff[t + {i}]; vfloat32m4_t vw{j} = __riscv_vle32_v_f32m4(w + {i} * wst, vl);",
                lambda r, j, i: f"a{r} = __riscv_vfmacc_vf_f32m4(a{r}, xp{j}[{r * S}], vw{j}, vl);",
                lambda i: [f"w += {i} * wst;"])
+    seg = SEGSTORE(P) if KNOBS["oc_segstore"] else None
+    if seg:
+        s += seg
     for i in range(P):
-        s.append(f"    __riscv_vsse32_v_f32m4(o + {i} * opix, ocs, a{i}, vl);")
+        s.append(f"    {'    ' if seg else ''}__riscv_vsse32_v_f32m4(o + {i} * opix, ocs, a{i}, vl);")
+    if seg:
+        s.append("    }")
     s.append("}\n")
     return "\n".join(s)
 
@@ -146,8 +168,13 @@ def mk_oclane(p, P):
     s += loop2(P, lambda i, j: f"const float *xp{j} = x + toff[t + {i}]; vfloat32m4_t vw{j} = __riscv_vle32_v_f32m4(w + {i} * wst, vl);",
                lambda r, j, i: f"a{r} = __riscv_vfmacc_vf_f32m4(a{r}, xp{j}[{r}], vw{j}, vl);",
                lambda i: [f"w += {i} * wst;"])
+    seg = SEGSTORE(P) if KNOBS["oc_segstore"] else None
+    if seg:
+        s += seg
     for i in range(P):
-        s.append(f"    __riscv_vsse32_v_f32m4(o + {i} * opix, ocs, a{i}, vl);")
+        s.append(f"    {'    ' if seg else ''}__riscv_vsse32_v_f32m4(o + {i} * opix, ocs, a{i}, vl);")
+    if seg:
+        s.append("    }")
     s.append("}\n")
     return "\n".join(s)
 
@@ -1129,6 +1156,62 @@ void kernel_leaky_relu(const float *input, float *output,
     return "\n".join(out)
 
 
+def gen_leaky_pipe():
+    p = "mblr"
+    desc = """ * leaky_relu, out = max(x, x*slope) (0 <= slope <= 1), as 4ca8fef (m8), software-pipelined: the next chunk's load
+ * is issued before the current chunk's store, so the vector load does not wait behind the store."""
+    out = [HDR.format(algo="direct", desc=desc), irq(p)]
+    out.append(f"""
+void kernel_leaky_relu(const float *input, float *output,
+                       int n, float negative_slope) {{
+    const unsigned long irq = {p}_irq_off();
+    if (n > 0) {{
+        size_t vl = __riscv_vsetvl_e32m8((size_t)n);
+        vfloat32m8_t v = __riscv_vle32_v_f32m8(input, vl);
+        int i = 0;
+        for (;;) {{
+            const int inext = i + (int)vl;
+            vfloat32m8_t r = __riscv_vfmax_vv_f32m8(v, __riscv_vfmul_vf_f32m8(v, negative_slope, vl), vl);
+            size_t vln = 0;
+            if (inext < n) {{
+                vln = __riscv_vsetvl_e32m8((size_t)(n - inext));
+                v = __riscv_vle32_v_f32m8(input + inext, vln);
+            }}
+            __riscv_vse32_v_f32m8(output + i, r, vl);
+            if (inext >= n) break;
+            i = inext; vl = vln;
+        }}
+    }}
+    {p}_irq_on(irq);
+}}
+""")
+    return "\n".join(out)
+
+
+def gen_leaky_batch(L, NB):
+    p = "mblr"
+    desc = f""" * leaky_relu, out = max(x, x*slope) (0 <= slope <= 1), as 4ca8fef, with loads and stores batched: {NB} m{L}
+ * loads, then {NB} computes, then {NB} stores per iteration (fewer read/write turnarounds on the memory side)."""
+    out = [HDR.format(algo="direct", desc=desc), irq(p)]
+    T = f"vfloat32m{L}_t"
+    lines = [f"void kernel_leaky_relu(const float *input, float *output,", f"                       int n, float negative_slope) {{",
+             f"    const unsigned long irq = {p}_irq_off();", f"    const int vm = (int)__riscv_vsetvlmax_e32m{L}();", "    int i = 0;",
+             f"    for (; i + {NB} * vm <= n; i += {NB} * vm) {{"]
+    for b in range(NB):
+        lines.append(f"        {T} v{b} = __riscv_vle32_v_f32m{L}(input + i + {b} * vm, (size_t)vm);")
+    for b in range(NB):
+        lines.append(f"        v{b} = __riscv_vfmax_vv_f32m{L}(v{b}, __riscv_vfmul_vf_f32m{L}(v{b}, negative_slope, (size_t)vm), (size_t)vm);")
+    for b in range(NB):
+        lines.append(f"        __riscv_vse32_v_f32m{L}(output + i + {b} * vm, v{b}, (size_t)vm);")
+    lines += ["    }", "    while (i < n) {", f"        size_t vl = __riscv_vsetvl_e32m{L}((size_t)(n - i));",
+              f"        {T} a = __riscv_vle32_v_f32m{L}(input + i, vl);",
+              f"        a = __riscv_vfmax_vv_f32m{L}(a, __riscv_vfmul_vf_f32m{L}(a, negative_slope, vl), vl);",
+              f"        __riscv_vse32_v_f32m{L}(output + i, a, vl);", "        i += (int)vl;", "    }",
+              f"    {p}_irq_on(irq);", "}", ""]
+    out.append("\n".join(lines))
+    return "\n".join(out)
+
+
 def gen_softmax():
     p = "mbsm"
     desc = """ * row-wise softmax over the last axis of [M, K]. Same three passes as 4ca8fef (max, exp(x - max) stored + summed,
@@ -1273,7 +1356,9 @@ def main():
              "rvv_conv2d_dw_rvv_oc_blocked.c": gen_dw(),
              "rvv_softmax_direct.c": gen_softmax()}
     if KNOBS["act"]:
-        files.update({"rvv_selu_direct.c": gen_selu(), "rvv_leaky_relu_direct.c": gen_leaky()})
+        files.update({"rvv_selu_direct.c": gen_selu(),
+                      "rvv_leaky_relu_direct.c": gen_leaky_pipe() if KNOBS["act"] == 2 else
+                      gen_leaky_batch(8, 3) if KNOBS["act"] == 3 else gen_leaky_batch(4, 6) if KNOBS["act"] == 4 else gen_leaky()})
     files.update({k: lm(v) for k, v in gen_matmuls().items()})
     if KNOBS["irqonly"]:   # measured 2026-12-17: not needed (the unchanged kernels are valid in per-problem ELFs)
         for f, op, p in (("rvv_sigmoid_direct.c", "sigmoid", "mbsg"), ("rvv_swish_direct.c", "swish", "mbsw"),
