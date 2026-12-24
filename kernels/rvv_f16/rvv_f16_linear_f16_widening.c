@@ -36,7 +36,7 @@ void kernel_linear_f16(const _Float16 *input, const _Float16 *weight,
                 vfloat16m2_t va = __riscv_vle16_v_f16m2(in_row + k, vl);
                 vfloat16m2_t vb = __riscv_vle16_v_f16m2(w_row  + k, vl);
                 /* vfwmacc: vacc[i] += (float)va[i] * (float)vb[i]. */
-                vacc = __riscv_vfwmacc_vv_f32m4(vacc, va, vb, vl);
+                vacc = __riscv_vfwmacc_vv_f32m4_tu(vacc, va, vb, vl);
                 k += (int)vl;
             }
 

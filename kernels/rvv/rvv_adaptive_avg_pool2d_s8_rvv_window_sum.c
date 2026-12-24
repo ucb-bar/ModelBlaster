@@ -84,7 +84,7 @@ void kernel_adaptive_avg_pool2d_s8(const int8_t *input, int8_t *output,
                                 vint8m1_t v8 = __riscv_vle8_v_i8m1(row + k, vl8);
                                 size_t vl = __riscv_vsetvl_e32m4(n_elem);
                                 vint32m4_t v32 = __riscv_vsext_vf4_i32m4(v8, vl);
-                                vacc = __riscv_vadd_vv_i32m4(vacc, v32, vl);
+                                vacc = __riscv_vadd_vv_i32m4_tu(vacc, vacc, v32, vl);
                                 k += (int)vl8;
                             }
                         }

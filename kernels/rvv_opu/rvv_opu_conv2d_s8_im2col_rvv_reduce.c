@@ -214,7 +214,7 @@ void kernel_conv2d_s8(const int8_t *input, const int8_t *weight,
                             vint8m1_t va = __riscv_vle8_v_i8m1(strip_row + k, vl);
                             vint8m1_t vb = __riscv_vle8_v_i8m1(w_row + k, vl);
                             vint16m2_t prod = __riscv_vwmul_vv_i16m2(va, vb, vl);
-                            vacc = __riscv_vwadd_wv_i32m4(vacc, prod, vl);
+                            vacc = __riscv_vwadd_wv_i32m4_tu(vacc, vacc, prod, vl);
                         }
                         /* Defensive: hide the AVL=1 from gcc so it can't
                          * lower vmv_s_x to vsetivli e32/m1 uimm=1 (we don't

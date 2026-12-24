@@ -46,7 +46,7 @@ void kernel_bmm_tb_f16(const _Float16 *A, const _Float16 *B,
                     vfloat16m2_t va = __riscv_vle16_v_f16m2(a_row + k, vl);
                     vfloat16m2_t vb = __riscv_vle16_v_f16m2(b_row + k, vl);
                     /* vacc[i] += (float)va[i] * (float)vb[i] */
-                    vacc = __riscv_vfwmacc_vv_f32m4(vacc, va, vb, vl);
+                    vacc = __riscv_vfwmacc_vv_f32m4_tu(vacc, va, vb, vl);
                     k += (int)vl;
                 }
 

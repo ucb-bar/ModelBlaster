@@ -119,7 +119,7 @@ void kernel_softmax_s8(const int8_t *input, int8_t *output, int M, int K,
             while (k < K) {
                 size_t vl = __riscv_vsetvl_e8m1((size_t)(K - k));
                 vint8m1_t v = __riscv_vle8_v_i8m1(row_in + k, vl);
-                vmax = __riscv_vmax_vv_i8m1(vmax, v, vl);
+                vmax = __riscv_vmax_vv_i8m1_tu(vmax, vmax, v, vl);
                 k += (int)vl;
             }
             /* The tail lanes still hold row_in[0], which is a real element of
