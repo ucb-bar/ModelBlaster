@@ -38,8 +38,8 @@ void kernel_layer_norm_f16(const _Float16 *input, const _Float16 *gamma,
             size_t vl = __riscv_vsetvl_e16m2((size_t)(K - k));
             vfloat16m2_t v = __riscv_vle16_v_f16m2(row_in + k, vl);
             /* vfwadd.wv: fp32 accumulator += widened fp16 lane. */
-            vsum = __riscv_vfwadd_wv_f32m4(vsum, v, vl);
-            vsq = __riscv_vfwmacc_vv_f32m4(vsq, v, v, vl);
+            vsum = __riscv_vfwadd_wv_f32m4_tu(vsum, vsum, v, vl);
+            vsq = __riscv_vfwmacc_vv_f32m4_tu(vsq, v, v, vl);
             k += (int)vl;
         }
         vfloat32m1_t vz = __riscv_vfmv_v_f_f32m1(0.0f, 1);

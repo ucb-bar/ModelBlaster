@@ -43,7 +43,7 @@ static inline _Float16 mb_dot_f16(const _Float16 *a, const _Float16 *b, int n) {
         vl = __riscv_vsetvl_e16m4(n - k);
         vfloat16m4_t va = __riscv_vle16_v_f16m4(a + k, vl);
         vfloat16m4_t vb = __riscv_vle16_v_f16m4(b + k, vl);
-        vacc = __riscv_vfmacc_vv_f16m4(vacc, va, vb, vl);   /* fp16 MAC, fp16 acc */
+        vacc = __riscv_vfmacc_vv_f16m4_tu(vacc, va, vb, vl);   /* fp16 MAC, fp16 acc */
     }
     vfloat16m1_t vs = __riscv_vfmv_s_f_f16m1((_Float16)0.0f, 1);
     vs = __riscv_vfredusum_vs_f16m4_f16m1(vacc, vs, __riscv_vsetvlmax_e16m4());

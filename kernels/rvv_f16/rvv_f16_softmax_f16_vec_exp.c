@@ -90,8 +90,8 @@ void kernel_softmax_f16(const _Float16 *input, _Float16 *output,
             int k = 0;
             while (k < K) {
                 size_t vl = __riscv_vsetvl_e16m8((size_t)(K - k));
-                vmax = __riscv_vfmax_vv_f16m8(
-                    vmax, __riscv_vle16_v_f16m8(row_in + k, vl), vl);
+                vmax = __riscv_vfmax_vv_f16m8_tu(
+                    vmax, vmax, __riscv_vle16_v_f16m8(row_in + k, vl), vl);
                 k += (int)vl;
             }
             _Float16 hmax = __riscv_vfmv_f_s_f16m1_f16(
@@ -120,7 +120,7 @@ void kernel_softmax_f16(const _Float16 *input, _Float16 *output,
              * reference does */
             __riscv_vse16_v_f16m2(row_out + k,
                                   __riscv_vfncvt_f_f_w_f16m2(e, vl), vl);
-            vsum = __riscv_vfadd_vv_f32m4(vsum, e, vl);
+            vsum = __riscv_vfadd_vv_f32m4_tu(vsum, vsum, e, vl);
             k += (int)vl;
         }
         vfloat32m1_t vz = __riscv_vfmv_v_f_f32m1(0.0f, 1);

@@ -28,7 +28,7 @@ static inline int32_t mb_lstm_dot_s8(const int8_t *a, const int8_t *b, int n) {
         vint8m1_t va = __riscv_vle8_v_i8m1(a + k, vl);
         vint8m1_t vb = __riscv_vle8_v_i8m1(b + k, vl);
         vint16m2_t prod = __riscv_vwmul_vv_i16m2(va, vb, vl);
-        vacc = __riscv_vwadd_wv_i32m4(vacc, prod, vl);
+        vacc = __riscv_vwadd_wv_i32m4_tu(vacc, vacc, prod, vl);
     }
     vint32m1_t vinit = __riscv_vmv_s_x_i32m1(0, 1);
     vint32m1_t vsum = __riscv_vredsum_vs_i32m4_i32m1(

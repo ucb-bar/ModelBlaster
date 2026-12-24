@@ -75,7 +75,7 @@ void kernel_conv2d_f16(const _Float16 *input, const _Float16 *weight,
                                 vfloat16m2_t vb = __riscv_vlse16_v_f16m2(
                                     w_base  + (size_t)ic * KH * KW,
                                     w_ic_stride_bytes, vl);
-                                vacc = __riscv_vfwmacc_vv_f32m4(
+                                vacc = __riscv_vfwmacc_vv_f32m4_tu(
                                     vacc, va, vb, vl);
                                 ic += (int)vl;
                             }

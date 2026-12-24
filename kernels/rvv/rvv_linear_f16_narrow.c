@@ -50,7 +50,7 @@ static inline _Float16 mb_linear_f16_one(const _Float16 *in_row, const _Float16 
         vl = __riscv_vsetvl_e16m4(K - k);
         vfloat16m4_t va = __riscv_vle16_v_f16m4(in_row + k, vl);
         vfloat16m4_t vb = __riscv_vle16_v_f16m4(w_row + k, vl);
-        vacc = __riscv_vfmacc_vv_f16m4(vacc, va, vb, vl);
+        vacc = __riscv_vfmacc_vv_f16m4_tu(vacc, va, vb, vl);
     }
     vfloat16m1_t vs = __riscv_vfmv_s_f_f16m1((_Float16)0.0f, 1);
     vs = __riscv_vfredosum_vs_f16m4_f16m1(vacc, vs, vlmax);
@@ -82,16 +82,16 @@ void kernel_linear_f16(const _Float16 *input, const _Float16 *weight,
                 vfloat16m4_t va = __riscv_vle16_v_f16m4(in_row + k, vl);  /* loaded ONCE, shared by 4 outputs */
 
                 vfloat16m4_t vb0 = __riscv_vle16_v_f16m4(w0 + k, vl);
-                vacc0 = __riscv_vfmacc_vv_f16m4(vacc0, va, vb0, vl);
+                vacc0 = __riscv_vfmacc_vv_f16m4_tu(vacc0, va, vb0, vl);
 
                 vfloat16m4_t vb1 = __riscv_vle16_v_f16m4(w1 + k, vl);
-                vacc1 = __riscv_vfmacc_vv_f16m4(vacc1, va, vb1, vl);
+                vacc1 = __riscv_vfmacc_vv_f16m4_tu(vacc1, va, vb1, vl);
 
                 vfloat16m4_t vb2 = __riscv_vle16_v_f16m4(w2 + k, vl);
-                vacc2 = __riscv_vfmacc_vv_f16m4(vacc2, va, vb2, vl);
+                vacc2 = __riscv_vfmacc_vv_f16m4_tu(vacc2, va, vb2, vl);
 
                 vfloat16m4_t vb3 = __riscv_vle16_v_f16m4(w3 + k, vl);
-                vacc3 = __riscv_vfmacc_vv_f16m4(vacc3, va, vb3, vl);
+                vacc3 = __riscv_vfmacc_vv_f16m4_tu(vacc3, va, vb3, vl);
             }
 
             vfloat16m1_t vs0 = __riscv_vfmv_s_f_f16m1((_Float16)0.0f, 1);

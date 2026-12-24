@@ -18,7 +18,7 @@ void kernel_linear(const float *input, const float *weight, const float *bias,
                 size_t vl = __riscv_vsetvl_e32m8(K - k);
                 vfloat32m8_t a = __riscv_vle32_v_f32m8(ir + k, vl);
                 vfloat32m8_t w = __riscv_vle32_v_f32m8(wr + k, vl);
-                vsum = __riscv_vfmacc_vv_f32m8(vsum, a, w, vl);
+                vsum = __riscv_vfmacc_vv_f32m8_tu(vsum, a, w, vl);
                 k += vl;
             }
             vfloat32m1_t z = __riscv_vfmv_s_f_f32m1(0.0f, 1);

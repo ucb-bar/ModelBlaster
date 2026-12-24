@@ -62,16 +62,16 @@ static inline void mb_dot4_f16(const _Float16 *a, const _Float16 *const w[4],
         vfloat16m4_t va = __riscv_vle16_v_f16m4(a + k, vl);   /* loaded ONCE, shared by 4 gates */
 
         vfloat16m4_t vb0 = __riscv_vle16_v_f16m4(w[0] + k, vl);
-        vacc0 = __riscv_vfmacc_vv_f16m4(vacc0, va, vb0, vl);
+        vacc0 = __riscv_vfmacc_vv_f16m4_tu(vacc0, va, vb0, vl);
 
         vfloat16m4_t vb1 = __riscv_vle16_v_f16m4(w[1] + k, vl);
-        vacc1 = __riscv_vfmacc_vv_f16m4(vacc1, va, vb1, vl);
+        vacc1 = __riscv_vfmacc_vv_f16m4_tu(vacc1, va, vb1, vl);
 
         vfloat16m4_t vb2 = __riscv_vle16_v_f16m4(w[2] + k, vl);
-        vacc2 = __riscv_vfmacc_vv_f16m4(vacc2, va, vb2, vl);
+        vacc2 = __riscv_vfmacc_vv_f16m4_tu(vacc2, va, vb2, vl);
 
         vfloat16m4_t vb3 = __riscv_vle16_v_f16m4(w[3] + k, vl);
-        vacc3 = __riscv_vfmacc_vv_f16m4(vacc3, va, vb3, vl);
+        vacc3 = __riscv_vfmacc_vv_f16m4_tu(vacc3, va, vb3, vl);
     }
     vfloat16m1_t vs0 = __riscv_vfmv_s_f_f16m1((_Float16)0.0f, 1);
     vfloat16m1_t vs1 = __riscv_vfmv_s_f_f16m1((_Float16)0.0f, 1);
